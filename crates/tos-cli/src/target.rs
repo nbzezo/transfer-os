@@ -1,0 +1,490 @@
+//! Máy mới: đọc gói → kiểm tra trước (ánh xạ user, chỗ trống, quyền) → áp có journal → báo cáo.
+//! Hoàn tác (`rollback`) hoặc giữ kết quả (`accept`).
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tos_core::win::{WinFs, WinSleep, create_profile, detect_target};
+use tos_core::{AwakeGuard, FileApplier, FileJournal, Job, Severity, TargetMachine, fmt_bytes};
+use tos_model::{Applier, ConflictPolicy, ItemStatus, Plan, Report, UserMapping};
+use tos_package::{PackageReader, PackageSource};
+use tos_transport::{FileSource, NetReceiver};
+
+use crate::{
+    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, fail, same_name, short_name,
+    unix_now,
+};
+
+/// Tốc độ ghi đĩa ước lượng khi áp (gói đã nằm trên máy mới hoặc ổ rời).
+const APPLY_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
+/// Mã gói của lần chuyển đang mở trong thư mục journal.
+const PACKAGE_MARKER: &str = "package.txt";
+
+#[derive(Clone, Debug, Default)]
+pub struct ApplyOpts {
+    /// `(user cũ, user mới)`; user không ghi thì sang tài khoản cùng tên.
+    pub maps: Vec<(String, String)>,
+    pub on_conflict: ConflictPolicy,
+    /// Không hỏi lại trước khi chép.
+    pub yes: bool,
+}
+
+/// `import --from <thư mục>`: thư mục gói, hoặc thư mục chứa đúng một gói (`--package` để chọn).
+pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpts) -> Result<()> {
+    let (root, id) = find_package(from, package)?;
+    let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
+    apply(env, source, opts)
+}
+
+fn find_package(from: &Path, package: Option<&str>) -> Result<(PathBuf, String)> {
+    if let Some(id) = package {
+        return Ok((from.to_path_buf(), id.to_string()));
+    }
+    let is_pkg = |d: &Path| d.join(tos_package::MANIFEST).is_file();
+    if is_pkg(from)
+        && let (Some(parent), Some(name)) =
+            (from.parent(), from.file_name().and_then(|n| n.to_str()))
+    {
+        return Ok((parent.to_path_buf(), name.to_string()));
+    }
+    let mut found = Vec::new();
+    let mut partial = false;
+    for e in fs::read_dir(from)
+        .with_context(|| format!("đọc {}", from.display()))?
+        .flatten()
+    {
+        let d = e.path();
+        let Some(name) = e.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if is_pkg(&d) {
+            found.push(name);
+        } else if d.join(tos_transport::file::RECEIVED_LOG).is_file() {
+            partial = true;
+        }
+    }
+    match &found[..] {
+        [one] => Ok((from.to_path_buf(), one.clone())),
+        [] if partial => Err(fail(
+            EXIT_ERROR,
+            format!(
+                "gói trong {} chưa đóng xong; chạy lại `tos-cli export` trên máy cũ",
+                from.display()
+            ),
+        )),
+        [] => Err(fail(
+            EXIT_ERROR,
+            format!("không thấy gói nào trong {}", from.display()),
+        )),
+        many => Err(fail(
+            EXIT_ERROR,
+            format!(
+                "{} có nhiều gói ({}); chọn một bằng --package <mã>",
+                from.display(),
+                many.join(", ")
+            ),
+        )),
+    }
+}
+
+/// `receive`: nghe `addr`, ghép đôi (so mã 6 số), nhận gói vào `incoming\` rồi áp như `import`.
+/// `ready(địa chỉ đang nghe)` được gọi trước khi chờ máy gửi (in địa chỉ cho người dùng).
+pub fn receive(
+    env: &mut Env,
+    addr: SocketAddr,
+    opts: &ApplyOpts,
+    ready: &mut dyn FnMut(SocketAddr),
+) -> Result<()> {
+    let incoming = env.incoming_dir();
+    fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
+    let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
+    let local = receiver.local_addr()?;
+    // Gỡ luật khi rời hàm, kể cả khi lỗi.
+    let _rule = if env.test.is_none() {
+        match tos_win::firewall::InboundRule::allow_tcp(local.port()) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!(
+                    "Cảnh báo: không mở được tường lửa cho cổng {} ({e}).\n\
+                     Nếu máy cũ không kết nối được: mở Windows Security → Firewall & network protection → \
+                     Allow an app through firewall, cho phép tos-cli.exe trên mạng Private, rồi chạy lại.",
+                    local.port()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    ready(local);
+    let ask = &mut env.ask;
+    let mut declined = false;
+    let mut confirm = |code: &str| {
+        let ok = ask(&format!(
+            "Mã ghép đôi: {code}. Máy cũ có hiện đúng mã này không?"
+        ));
+        declined |= !ok;
+        ok
+    };
+    let dir = match receiver.serve(&incoming, &mut confirm) {
+        Ok(d) => d,
+        Err(_) if declined => {
+            return Err(fail(EXIT_DECLINED, "bạn chưa đồng ý mã ghép đôi; đã dừng"));
+        }
+        Err(e) => return Err(anyhow::Error::from(e).context("nhận dữ liệu")),
+    };
+    drop(_rule);
+    let id = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("thư mục gói không hợp lệ")?
+        .to_string();
+    println!("Đã nhận đủ gói {id}.");
+    apply(env, FileSource::open(&incoming, &id)?, opts)
+}
+
+/// Áp một gói lên máy này.
+pub fn apply(env: &mut Env, source: impl PackageSource, opts: &ApplyOpts) -> Result<()> {
+    let (manifest, mut reader) = PackageReader::open(source).context("đọc gói")?;
+    println!(
+        "Gói {} từ máy {} ({}), {} mục.",
+        manifest.package_id,
+        manifest.source.hostname,
+        manifest.source.os_product,
+        manifest.items.len()
+    );
+    for (old, _) in &opts.maps {
+        if !manifest.users.iter().any(|u| same_name(old, &u.account)) {
+            let have: Vec<_> = manifest.users.iter().map(|u| u.account.as_str()).collect();
+            return Err(fail(
+                EXIT_ERROR,
+                format!("gói không có user \"{old}\" (có: {})", have.join(", ")),
+            ));
+        }
+    }
+    let user_map: Vec<UserMapping> = manifest
+        .users
+        .iter()
+        .map(|u| UserMapping {
+            source: u.sid.clone(),
+            target_account: opts
+                .maps
+                .iter()
+                .find(|(old, _)| same_name(old, &u.account))
+                .map_or_else(
+                    || short_name(&u.account).to_string(),
+                    |(_, new)| new.clone(),
+                ),
+        })
+        .collect();
+    for m in &user_map {
+        let src = manifest.users.iter().find(|u| u.sid == m.source);
+        println!(
+            "  {} → {}",
+            src.map_or(m.source.0.as_str(), |u| u.account.as_str()),
+            m.target_account
+        );
+    }
+
+    let journal_dir = env.journal_dir();
+    fs::create_dir_all(&journal_dir).with_context(|| format!("tạo {}", journal_dir.display()))?;
+    let mut target = match &env.test {
+        Some(t) => t.target.clone(),
+        None => {
+            let accounts: Vec<&str> = user_map.iter().map(|m| m.target_account.as_str()).collect();
+            detect_target(&accounts, &journal_dir)?
+        }
+    };
+    // Tài khoản đích chưa có hồ sơ: lập kế hoạch với thư mục dự kiến; chỉ tạo hồ sơ thật sau khi
+    // kiểm tra trước đạt và người dùng đồng ý.
+    let missing: Vec<usize> = (0..target.users.len())
+        .filter(|&i| {
+            target.users[i].profile_dir.is_none()
+                && user_map
+                    .iter()
+                    .any(|m| same_name(&m.target_account, &target.users[i].account))
+        })
+        .collect();
+    let users_root = format!(
+        r"{}\Users",
+        std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())
+    );
+    for &i in &missing {
+        let name = short_name(&target.users[i].account).to_string();
+        target.users[i].profile_dir = Some(format!(r"{users_root}\{name}"));
+    }
+    let plan = Plan {
+        package_id: manifest.package_id.clone(),
+        selected: manifest.items.iter().map(|i| i.id).collect(),
+        user_map,
+        apps: vec![],
+        on_conflict: opts.on_conflict,
+    };
+    let mut job = tos_core::plan(&manifest, &plan, &target, APPLY_BYTES_PER_SEC);
+    print_checks(&job);
+    if !job.can_start() {
+        return Err(fail(
+            EXIT_BLOCKED,
+            "kiểm tra trước không đạt; chưa thay đổi gì trên máy này",
+        ));
+    }
+    println!(
+        "Sẽ chép {} mục ({}), ước tính {} phút.",
+        job.items.len(),
+        fmt_bytes(job.total_bytes),
+        job.estimate_secs.div_ceil(60)
+    );
+    for &i in &missing {
+        println!(
+            "Sẽ tạo hồ sơ cho tài khoản {} (chưa đăng nhập lần nào). Hoàn tác không xóa hồ sơ này.",
+            target.users[i].account
+        );
+    }
+    if !opts.yes && !env.ask("Bắt đầu chép vào máy này?") {
+        return Err(fail(EXIT_DECLINED, "đã hủy; chưa thay đổi gì trên máy này"));
+    }
+    if env.test.is_none() {
+        tos_win::privilege::enable_backup_restore()?;
+        if !missing.is_empty() {
+            for &i in &missing {
+                let dir = create_profile(&target.users[i])?;
+                println!("Đã tạo hồ sơ {dir}.");
+                target.users[i].profile_dir = Some(dir);
+            }
+            job = tos_core::plan(&manifest, &plan, &target, APPLY_BYTES_PER_SEC);
+            if !job.can_start() {
+                print_checks(&job);
+                return Err(fail(
+                    EXIT_BLOCKED,
+                    "kiểm tra lại sau khi tạo hồ sơ không đạt",
+                ));
+            }
+        }
+    }
+
+    let mut journal = open_journal(&journal_dir, &manifest.package_id)?;
+    let fs_ops = WinFs;
+    let applier = FileApplier::new(&fs_ops);
+    let _awake = AwakeGuard::new(&WinSleep)?;
+    let started = unix_now();
+    let mut results = Vec::with_capacity(job.items.len());
+    let mut last = Instant::now();
+    for (n, item) in job.items.iter().enumerate() {
+        let r = match reader.item_data(item.id) {
+            Some(mut data) => applier.apply(item, Some(&mut data), &job.ctx, &mut journal),
+            None => applier.apply(item, None, &job.ctx, &mut journal),
+        };
+        if r.status == ItemStatus::Failed {
+            eprintln!(
+                "Lỗi: mục {}: {}",
+                item.id.0,
+                r.message.as_deref().unwrap_or_default()
+            );
+        }
+        results.push(r);
+        if last.elapsed() >= Duration::from_secs(2) {
+            last = Instant::now();
+            println!("  {}/{} mục", n + 1, job.items.len());
+        }
+    }
+    let report = Report {
+        package_id: manifest.package_id.clone(),
+        started_unix: started,
+        finished_unix: unix_now(),
+        results,
+        manual_tasks: vec![],
+    };
+    let report_dir = env.reports_dir().join(&manifest.package_id);
+    tos_core::write_report(&report_dir, &report, &manifest)?;
+    let failed = print_summary(&report);
+    println!(
+        "Báo cáo: {}\nKiểm tra máy mới rồi chạy `tos-cli accept` để giữ kết quả, hoặc `tos-cli rollback` để hoàn tác.",
+        report_dir.join("report.html").display()
+    );
+    if failed > 0 {
+        return Err(fail(
+            EXIT_PARTIAL,
+            format!("{failed} mục không chép được (xem báo cáo)"),
+        ));
+    }
+    Ok(())
+}
+
+fn print_checks(job: &Job) {
+    for c in &job.checks {
+        match c.severity {
+            Severity::Blocker => eprintln!("Không thể bắt đầu: {}", c.message),
+            Severity::Warning => eprintln!("Cảnh báo: {}", c.message),
+        }
+    }
+}
+
+/// In số mục theo kết quả; trả số mục lỗi.
+fn print_summary(report: &Report) -> usize {
+    let count = |s| report.results.iter().filter(|r| r.status == s).count();
+    let failed = count(ItemStatus::Failed);
+    println!(
+        "Xong: {} · Bỏ qua: {} · Lỗi: {failed}",
+        count(ItemStatus::Done),
+        count(ItemStatus::Skipped)
+    );
+    failed
+}
+
+/// Journal của lần chuyển này. Còn lần dở của **cùng gói** thì làm tiếp (mục đã chép bị bỏ qua vì
+/// giống hệt); của gói khác thì từ chối.
+fn open_journal(dir: &Path, package_id: &str) -> Result<FileJournal> {
+    let marker = dir.join(PACKAGE_MARKER);
+    let j = FileJournal::resume(dir)?;
+    if j.entries().is_empty() {
+        fs::write(&marker, package_id).with_context(|| format!("ghi {}", marker.display()))?;
+        return Ok(j);
+    }
+    let open = fs::read_to_string(&marker).unwrap_or_default();
+    if open.trim() == package_id {
+        println!(
+            "Tiếp tục lần chép dở của gói này ({} bước đã ghi).",
+            j.entries().len()
+        );
+        return Ok(j);
+    }
+    Err(fail(
+        EXIT_BLOCKED,
+        format!(
+            "máy này còn một lần chuyển chưa xong (gói {}). Chạy `tos-cli rollback` để hoàn tác hoặc `tos-cli accept` để giữ kết quả, rồi chạy lại",
+            open.trim()
+        ),
+    ))
+}
+
+/// Journal đang mở (có bước chưa hoàn tác/chưa chấp nhận), không tạo gì nếu chưa có.
+fn open_pending(env: &Env) -> Result<Option<(FileJournal, String)>> {
+    let dir = env.journal_dir();
+    if !dir.join("journal.jsonl").is_file() {
+        return Ok(None);
+    }
+    let j = FileJournal::resume(&dir)?;
+    if j.entries().is_empty() {
+        return Ok(None);
+    }
+    let id = fs::read_to_string(dir.join(PACKAGE_MARKER)).unwrap_or_default();
+    Ok(Some((j, id.trim().to_string())))
+}
+
+/// `rollback`: hoàn tác lần chuyển đang mở theo thứ tự ngược (xóa file/thư mục đã chép, trả lại
+/// file bị ghi đè). Lỗi giữa chừng thì chạy lại được.
+pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
+    let Some((journal, id)) = open_pending(env)? else {
+        println!("Không có lần chuyển nào để hoàn tác.");
+        return Ok(());
+    };
+    println!(
+        "Sẽ hoàn tác {} bước của gói {id}: xóa file và thư mục đã chép, trả lại file bị ghi đè.",
+        journal.entries().len()
+    );
+    if !yes && !env.ask("Hoàn tác?") {
+        return Err(fail(EXIT_DECLINED, "đã hủy; chưa hoàn tác gì"));
+    }
+    if env.test.is_none() {
+        tos_win::privilege::enable_backup_restore()?;
+    }
+    let fs_ops = WinFs;
+    let applier = FileApplier::new(&fs_ops);
+    let failures = journal.rollback(&[&applier as &dyn Applier])?;
+    if failures.is_empty() {
+        let _ = fs::remove_file(env.journal_dir().join(PACKAGE_MARKER));
+        println!("Đã hoàn tác xong.");
+        return Ok(());
+    }
+    for f in &failures {
+        eprintln!("Lỗi: {f}");
+    }
+    Err(fail(
+        EXIT_ERROR,
+        format!(
+            "còn {} bước chưa hoàn tác được; sửa lỗi rồi chạy lại `tos-cli rollback`",
+            failures.len()
+        ),
+    ))
+}
+
+/// `accept`: giữ kết quả; lần chuyển này không hoàn tác được nữa.
+pub fn accept(env: &mut Env) -> Result<()> {
+    let Some((journal, id)) = open_pending(env)? else {
+        println!("Không có lần chuyển nào đang chờ.");
+        return Ok(());
+    };
+    journal.finish()?;
+    let _ = fs::remove_file(env.journal_dir().join(PACKAGE_MARKER));
+    println!(
+        "Đã giữ kết quả gói {id}; không hoàn tác được nữa. Bản sao lưu file bị ghi đè vẫn ở {} (xóa tay nếu không cần).",
+        env.journal_dir().join("backup").display()
+    );
+    Ok(())
+}
+
+/// `report`: tóm tắt báo cáo của gói (mặc định: lần gần nhất) và đường dẫn bản HTML.
+pub fn report(env: &Env, package: Option<&str>) -> Result<()> {
+    let root = env.reports_dir();
+    let dir = match package {
+        Some(id) => root.join(id),
+        None => fs::read_dir(&root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("report.json").is_file())
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+            .map(|e| e.path())
+            .ok_or_else(|| fail(EXIT_ERROR, "chưa có báo cáo nào trên máy này"))?,
+    };
+    let json = dir.join("report.json");
+    let report: Report = serde_json::from_slice(
+        &fs::read(&json).with_context(|| format!("đọc {}", json.display()))?,
+    )
+    .with_context(|| format!("{} hỏng", json.display()))?;
+    println!(
+        "Gói {}: {} giây.",
+        report.package_id,
+        (report.finished_unix - report.started_unix).max(0)
+    );
+    print_summary(&report);
+    for r in report
+        .results
+        .iter()
+        .filter(|r| r.status == ItemStatus::Failed)
+    {
+        println!(
+            "  Lỗi mục {}: {}",
+            r.id.0,
+            r.message.as_deref().unwrap_or_default()
+        );
+    }
+    println!("Chi tiết: {}", dir.join("report.html").display());
+    Ok(())
+}
+
+/// Máy đích dùng trong test (không thăm dò máy thật): lấy làm mẫu cho `TestMachine::target`.
+pub fn test_target(users: Vec<tos_core::TargetUser>, drive: char) -> TargetMachine {
+    TargetMachine {
+        info: tos_model::MachineInfo {
+            hostname: "MAY-MOI".into(),
+            os_product: "Windows 11 Pro".into(),
+            os_build: 26100,
+            os_display_version: "24H2".into(),
+            arch: tos_model::Arch::X64,
+            locale: "vi-VN".into(),
+        },
+        is_admin: true,
+        users,
+        free_bytes: [(drive, u64::MAX / 4)].into(),
+        program_files: r"C:\Program Files".into(),
+        program_files_x86: r"C:\Program Files (x86)".into(),
+        program_data: r"C:\ProgramData".into(),
+        protected_drives: Default::default(),
+        journal_drive: drive,
+    }
+}

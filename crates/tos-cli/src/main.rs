@@ -1,4 +1,210 @@
-//! Công cụ dòng lệnh: scan, export, import, send, receive, rollback, report. Làn C.
-fn main() {
-    println!("tos-cli {}", env!("CARGO_PKG_VERSION"));
+//! Công cụ dòng lệnh: scan, export, import, send, receive, rollback, accept, report. Làn C.
+//!
+//! Chạy trực tiếp bằng quyền admin (Phase 1, chưa qua agent). Mã thoát: 0 xong, 1 lỗi,
+//! 2 sai tham số, 3 thiếu quyền admin, 4 kiểm tra trước không đạt / còn lần chuyển dở,
+//! 5 người dùng từ chối, 6 chép xong nhưng có mục lỗi.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use tos_cli::target::ApplyOpts;
+use tos_cli::{EXIT_NOT_ADMIN, Env, ask_stdin, exit_code, fail, source, target};
+use tos_model::ConflictPolicy;
+use tos_transport::net::DEFAULT_PORT;
+
+/// Chuyển dữ liệu hồ sơ người dùng (Desktop, Tài liệu, Ảnh...) từ máy Windows cũ sang máy mới.
+#[derive(Parser)]
+#[command(name = "tos-cli", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Máy cũ: liệt kê user, thư mục và dung lượng sẽ chuyển (không ghi gì).
+    Scan {
+        /// Chỉ user này (lặp lại được); bỏ trống = mọi user.
+        #[arg(long = "user")]
+        users: Vec<String>,
+    },
+    /// Máy cũ: đóng gói vào thư mục trên ổ rời, ví dụ `--to E:\`.
+    Export {
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long = "user")]
+        users: Vec<String>,
+    },
+    /// Máy mới: chép gói từ ổ rời vào máy này, ví dụ `--from E:\`.
+    Import {
+        #[arg(long)]
+        from: PathBuf,
+        /// Mã gói, khi thư mục có nhiều gói.
+        #[arg(long)]
+        package: Option<String>,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Máy cũ: gửi qua mạng LAN/cáp tới máy mới đang chạy `receive`, ví dụ `--to 192.168.1.20:47820`.
+    Send {
+        #[arg(long)]
+        to: String,
+        #[arg(long = "user")]
+        users: Vec<String>,
+        /// Mất kết nối thì thử nối lại trong chừng này phút.
+        #[arg(long, default_value_t = 10)]
+        retry_minutes: u64,
+        /// Gửi tiếp gói của lần trước (mã gói in ra khi bắt đầu gửi).
+        #[arg(long)]
+        resume: Option<String>,
+    },
+    /// Máy mới: chờ máy cũ gửi qua mạng rồi chép vào máy này.
+    Receive {
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Máy mới: hoàn tác lần chuyển gần nhất chưa được giữ.
+    Rollback {
+        /// Không hỏi lại.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Máy mới: giữ kết quả lần chuyển gần nhất (không hoàn tác được nữa).
+    Accept,
+    /// Máy mới: xem báo cáo lần chuyển (mặc định: gần nhất).
+    Report {
+        #[arg(long)]
+        package: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct ApplyArgs {
+    /// Ánh xạ user cũ sang user mới, ví dụ `--map olduser=newuser` (lặp lại được).
+    /// User không ghi thì sang tài khoản cùng tên trên máy mới.
+    #[arg(long = "map", value_parser = parse_map)]
+    maps: Vec<(String, String)>,
+    /// Máy mới đã có file cùng tên: giữ cả hai, ghi đè (bản cũ lưu để hoàn tác) hoặc bỏ qua.
+    #[arg(long, value_enum, default_value = "keep-both")]
+    on_conflict: Conflict,
+    /// Không hỏi lại trước khi chép (mã ghép đôi vẫn phải xác nhận).
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Conflict {
+    KeepBoth,
+    Overwrite,
+    Skip,
+}
+
+impl ApplyArgs {
+    fn opts(self) -> ApplyOpts {
+        ApplyOpts {
+            maps: self.maps,
+            on_conflict: match self.on_conflict {
+                Conflict::KeepBoth => ConflictPolicy::KeepBoth,
+                Conflict::Overwrite => ConflictPolicy::Overwrite,
+                Conflict::Skip => ConflictPolicy::Skip,
+            },
+            yes: self.yes,
+        }
+    }
+}
+
+fn parse_map(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((a, b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
+            Ok((a.trim().to_string(), b.trim().to_string()))
+        }
+        _ => Err("dạng đúng: usercu=usermoi".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Lỗi: {e:#}");
+            tracing::error!(error = %format!("{e:#}"), "command failed");
+            ExitCode::from(exit_code(&e) as u8)
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    if !matches!(cli.cmd, Cmd::Report { .. }) && !tos_win::privilege::is_elevated()? {
+        return Err(fail(
+            EXIT_NOT_ADMIN,
+            "cần chạy bằng quyền quản trị: mở PowerShell bằng \"Run as administrator\" rồi chạy lại lệnh",
+        ));
+    }
+    let mut env = Env::real(Box::new(ask_stdin));
+    let log = env.data_dir.join("logs").join("tos.log");
+    if let Err(e) = tos_core::init_file_log(&log) {
+        eprintln!("Cảnh báo: {e}");
+    }
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-cli start");
+    match cli.cmd {
+        Cmd::Scan { users } => source::scan(&env, &users),
+        Cmd::Export { to, users } => source::export(&mut env, &to, &users),
+        Cmd::Send {
+            to,
+            users,
+            retry_minutes,
+            resume,
+        } => source::send(
+            &mut env,
+            &to,
+            &users,
+            Duration::from_secs(retry_minutes * 60),
+            resume.as_deref(),
+        ),
+        Cmd::Import {
+            from,
+            package,
+            apply,
+        } => target::import(&mut env, &from, package.as_deref(), &apply.opts()),
+        Cmd::Receive { port, apply } => target::receive(
+            &mut env,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+            &apply.opts(),
+            &mut print_addresses,
+        ),
+        Cmd::Rollback { yes } => target::rollback(&mut env, yes),
+        Cmd::Accept => target::accept(&mut env),
+        Cmd::Report { package } => target::report(&env, package.as_deref()),
+    }
+}
+
+/// In lệnh cho máy cũ với từng địa chỉ IPv4 đang dùng; cáp nối thẳng (USB/Thunderbolt) trước.
+fn print_addresses(addr: SocketAddr) {
+    println!(
+        "Đang chờ máy cũ ở cổng {}. Trên máy cũ chạy một trong các lệnh:",
+        addr.port()
+    );
+    let mut list = tos_win::net::adapters().unwrap_or_default();
+    list.retain(|a| a.up);
+    list.sort_by_key(|a| !a.is_direct_cable());
+    for a in &list {
+        for (ip, _) in a.addrs.iter().filter(|(ip, _)| ip.is_ipv4()) {
+            println!(
+                "  tos-cli send --to {ip}:{}    ({}{})",
+                addr.port(),
+                a.name,
+                if a.is_direct_cable() {
+                    ", cáp nối thẳng"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
 }

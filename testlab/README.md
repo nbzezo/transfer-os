@@ -150,3 +150,110 @@ Sau khi sửa bất kỳ script nào, chạy lại lệnh này.
 
 - ACL, chủ sở hữu, thời gian tạo/sửa file (cần khi test khác SID ở P1-12).
 - Wi-Fi, ứng dụng cài sẵn, file đang bị khóa (VSS): sẽ thêm khi các phase tương ứng có chức năng.
+
+## Chạy E2E P1-12 bằng `tos-cli`
+
+Phase 1 chỉ chuyển **file và thư mục** trong Desktop, Documents, Downloads, Pictures, Music, Videos,
+Favorites của từng user. Vì vậy với `verify-target.ps1` hiện tại, các dòng sau **dự kiến FAIL** ở
+Phase 1 và không tính là lỗi: `junctions` (Phase 1 bỏ qua liên kết, không tạo lại), `registry`
+và `envVars` (Phase 2). Mọi dòng `files` và `streams` phải PASS.
+
+### Chuẩn bị (host)
+
+```powershell
+cargo build --release -p tos-cli
+foreach ($vm in 'TOS-SRC', 'TOS-DST') {
+    Copy-VMFile $vm -SourcePath .\target\release\tos-cli.exe -DestinationPath C:\TOS\tos-cli.exe -CreateFullPath -FileSource Host -Force
+}
+```
+
+`tos-cli` phải chạy **quyền admin** (không thì thoát mã 3). Chạy trong cửa sổ VM (Hyper-V Connect)
+bằng "Terminal (Admin)". Mã thoát: 0 xong, 1 lỗi, 2 sai tham số, 3 thiếu quyền admin,
+4 kiểm tra trước không đạt hoặc còn lần chuyển dở, 5 bạn trả lời "n", 6 chép xong nhưng có mục lỗi.
+Nhật ký: `C:\ProgramData\TransferOS\logs\tos.log`; báo cáo: `C:\ProgramData\TransferOS\reports\<mã gói>\report.html`.
+
+Trước mỗi kịch bản: `Restore-Lab.ps1`, chép lại `tos-cli.exe` và script, chạy `seed-source.ps1` (mục "Mỗi lần chạy E2E").
+
+### Kịch bản 1: ổ rời, khác tên user (`olduser` → `newuser`)
+
+Hyper-V không giả lập được ổ USB: dùng một VHDX gắn nóng (SCSI) làm "ổ rời". `export` sẽ cảnh báo
+"không phải ổ rời (USB)", bình thường.
+
+```powershell
+# Host
+New-VHD -Path C:\TOS-lab\usb.vhdx -SizeBytes 20GB -Dynamic
+Add-VMHardDiskDrive TOS-SRC -Path C:\TOS-lab\usb.vhdx
+```
+
+Trong TOS-SRC (admin):
+
+```powershell
+Get-Disk | Where-Object PartitionStyle -eq RAW | Initialize-Disk -PassThru |
+    New-Partition -DriveLetter E -UseMaximumSize | Format-Volume -FileSystem NTFS -NewFileSystemLabel TOSUSB
+C:\TOS\tos-cli.exe scan
+C:\TOS\tos-cli.exe export --to E:\ --user olduser
+```
+
+Thử đứt giữa chừng: trong lúc `export` đang ghi file 2 GB, bấm Ctrl+C rồi chạy lại đúng lệnh `export`:
+phải in "Tiếp tục gói dở …" và chỉ ghi phần còn thiếu (đếm dòng `E:\<mã gói>\received.jsonl` không
+có tên khối trùng).
+
+```powershell
+# Host: chuyển "ổ rời" sang máy mới
+Get-VMHardDiskDrive TOS-SRC | Where-Object Path -eq C:\TOS-lab\usb.vhdx | Remove-VMHardDiskDrive
+Add-VMHardDiskDrive TOS-DST -Path C:\TOS-lab\usb.vhdx
+```
+
+Trong TOS-DST (admin; nếu đĩa hiện Offline: `Get-Disk | Where-Object IsOffline | Set-Disk -IsOffline $false`):
+
+```powershell
+C:\TOS\tos-cli.exe import --from E:\ --map olduser=newuser
+```
+
+Kiểm: chạy `verify-target.ps1` như user `newuser` (mục "Mỗi lần chạy E2E"); `tos-cli report`.
+Rồi hoàn tác và kiểm máy về như cũ:
+
+```powershell
+C:\TOS\tos-cli.exe rollback --yes
+Test-Path C:\Users\newuser\Documents\TOSTest   # phải False
+```
+
+Thử thêm (không bắt buộc): `import` lần nữa với `--on-conflict overwrite` sau khi sửa một file đích,
+rồi `rollback` phải trả lại đúng bản đã sửa.
+
+### Kịch bản 2: LAN, cùng tên user (`olduser` → `olduser`)
+
+Trong TOS-DST (admin): `C:\TOS\tos-cli.exe receive`. Lệnh mở luật tường lửa tạm cho cổng 47820
+(gỡ khi xong) và in các lệnh `send` kèm địa chỉ của máy.
+
+Trong TOS-SRC (admin): `C:\TOS\tos-cli.exe send --to <địa chỉ in ở máy mới>:47820 --user olduser`.
+
+Hai máy hiện cùng **mã 6 số**: so rồi gõ `y` ở cả hai. Máy mới nhận xong thì hỏi "Bắt đầu chép
+vào máy này?" → `y`. Kiểm bằng `verify-target.ps1` như user `olduser`, rồi `rollback --yes`.
+
+Kiểm tra thêm: gõ `n` khi so mã ở máy cũ → máy cũ thoát mã 5, máy mới không nhận khối nào và
+không chép gì vào hồ sơ (Ctrl+C để dừng `receive`).
+
+### Kịch bản 3: ngắt mạng giữa chừng
+
+Như kịch bản 2, khi `send` đang gửi file 2 GB:
+
+```powershell
+# Host
+Disconnect-VMNetworkAdapter TOS-SRC
+Start-Sleep 30
+Connect-VMNetworkAdapter TOS-SRC -SwitchName 'Default Switch'   # hoặc tên switch đã dùng
+```
+
+Máy cũ phải in "Mất kết nối …; thử lại sau 5 giây" rồi gửi tiếp **không hỏi lại mã** (mặc định thử
+trong 10 phút, đổi bằng `--retry-minutes`). Lặp lại 3 lần. Kiểm `received.jsonl` trong
+`C:\ProgramData\TransferOS\incoming\<mã gói>\` của máy mới: mỗi khối một dòng.
+
+Dừng hẳn (Ctrl+C ở cả hai máy): chạy lại `receive` trên máy mới, rồi trên máy cũ
+`send --to … --resume <mã gói in lúc bắt đầu>`. Phải so mã lại (chứng chỉ mới) nhưng chỉ khối
+còn thiếu được gửi.
+
+### Ghi kết quả
+
+Điền dòng P1-12 trong `docs/TON-DONG.md`: kịch bản, PASS/FAIL của `verify-target`, tốc độ (MB/s)
+và lỗi nếu có (kèm `tos.log`, `report.json`).
