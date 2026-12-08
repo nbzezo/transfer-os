@@ -1,0 +1,16 @@
+{
+  "name": "Bitwarden",
+  "category": "Security",
+  "display_match": [
+    "*Bitwarden*"
+  ],
+  "always": false,
+  "winget_id": "Bitwarden.Bitwarden",
+  "files": [
+    "%APPDATA%\\Bitwarden\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,19 @@
+{
+  "name": "Microsoft OneNote",
+  "category": "Productivity",
+  "display_match": [
+    "*OneNote*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.Office",
+  "files": [
+    "%APPDATA%\\Microsoft\\OneNote\\",
+    "%LOCALAPPDATA%\\Microsoft\\OneNote\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\OneNote"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

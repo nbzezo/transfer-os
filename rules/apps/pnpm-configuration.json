@@ -1,0 +1,16 @@
+{
+  "name": "pnpm Configuration",
+  "category": "Development",
+  "display_match": [
+    "*pnpm*"
+  ],
+  "always": false,
+  "winget_id": null,
+  "files": [
+    "%LOCALAPPDATA%\\pnpm\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

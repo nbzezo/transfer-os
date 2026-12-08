@@ -1,0 +1,20 @@
+{
+  "name": "Microsoft Outlook",
+  "category": "Email",
+  "display_match": [
+    "*Outlook*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.Office",
+  "files": [
+    "%APPDATA%\\Microsoft\\Outlook\\",
+    "%APPDATA%\\Microsoft\\Signatures\\",
+    "%LOCALAPPDATA%\\Microsoft\\Outlook\\RoamCache\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Outlook"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

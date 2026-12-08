@@ -1,0 +1,17 @@
+{
+  "name": "Davinci Resolve",
+  "category": "Creative",
+  "display_match": [
+    "*DaVinci*",
+    "*Resolve*"
+  ],
+  "always": false,
+  "winget_id": "BlackmagicDesign.DaVinciResolve",
+  "files": [
+    "%APPDATA%\\Blackmagic Design\\DaVinci Resolve\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

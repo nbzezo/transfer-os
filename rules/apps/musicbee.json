@@ -1,0 +1,16 @@
+{
+  "name": "MusicBee",
+  "category": "Media",
+  "display_match": [
+    "*MusicBee*"
+  ],
+  "always": false,
+  "winget_id": "MusicBee.MusicBee",
+  "files": [
+    "%APPDATA%\\MusicBee\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

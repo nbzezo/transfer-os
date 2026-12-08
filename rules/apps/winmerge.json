@@ -1,0 +1,16 @@
+{
+  "name": "WinMerge",
+  "category": "Development",
+  "display_match": [
+    "*WinMerge*"
+  ],
+  "always": false,
+  "winget_id": "WinMerge.WinMerge",
+  "files": [
+    "%APPDATA%\\WinMerge\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

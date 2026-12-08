@@ -1,0 +1,28 @@
+{
+  "name": "Microsoft Office 365",
+  "category": "Productivity",
+  "display_match": [
+    "*Microsoft Office*",
+    "*Microsoft 365*",
+    "*Office 16*",
+    "*Office 15*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.Office",
+  "files": [
+    "%APPDATA%\\Microsoft\\Office\\",
+    "%APPDATA%\\Microsoft\\Templates\\",
+    "%APPDATA%\\Microsoft\\UProof\\",
+    "%APPDATA%\\Microsoft\\Proof\\",
+    "%APPDATA%\\Microsoft\\Excel\\",
+    "%APPDATA%\\Microsoft\\Word\\",
+    "%APPDATA%\\Microsoft\\PowerPoint\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0",
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\Common"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

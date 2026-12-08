@@ -1,0 +1,20 @@
+{
+  "name": "AWS CLI",
+  "category": "Cloud",
+  "display_match": [
+    "*AWS CLI*",
+    "*AWSCLI*",
+    "*Amazon*AWS*"
+  ],
+  "always": false,
+  "winget_id": "Amazon.AWSCLI",
+  "files": [
+    "%USERPROFILE%\\.aws\\"
+  ],
+  "registry": [],
+  "sensitive": true,
+  "notes": [
+    "Contains credentials and access keys - handle with care during migration"
+  ],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Blender",
+  "category": "Creative",
+  "display_match": [
+    "*Blender*"
+  ],
+  "always": false,
+  "winget_id": "BlenderFoundation.Blender",
+  "files": [
+    "%APPDATA%\\Blender Foundation\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

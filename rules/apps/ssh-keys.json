@@ -1,0 +1,16 @@
+{
+  "name": "SSH Keys",
+  "category": "Security",
+  "display_match": [],
+  "always": true,
+  "winget_id": null,
+  "files": [
+    "%USERPROFILE%\\.ssh\\"
+  ],
+  "registry": [],
+  "sensitive": true,
+  "notes": [
+    "Contains private keys - handle with care during migration"
+  ],
+  "source": "win11migrator@0b749eef0a7c"
+}

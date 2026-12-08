@@ -1,0 +1,20 @@
+{
+  "name": "SAP GUI",
+  "category": "Productivity",
+  "display_match": [
+    "*SAP GUI*",
+    "*SAP Business*",
+    "*SAP Logon*"
+  ],
+  "always": false,
+  "winget_id": "SAP.SAPGui",
+  "files": [
+    "%APPDATA%\\SAP\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\SAP"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,17 @@
+{
+  "name": "Battle.net",
+  "category": "Gaming",
+  "display_match": [
+    "*Battle.net*",
+    "*Blizzard*"
+  ],
+  "always": false,
+  "winget_id": "Blizzard.BattleNet",
+  "files": [
+    "%APPDATA%\\Battle.net\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

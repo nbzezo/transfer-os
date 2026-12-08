@@ -1,0 +1,17 @@
+{
+  "name": "7-Zip Settings",
+  "category": "Utilities",
+  "display_match": [
+    "*7-Zip*",
+    "*7zip*"
+  ],
+  "always": false,
+  "winget_id": "7zip.7zip",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\7-Zip"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

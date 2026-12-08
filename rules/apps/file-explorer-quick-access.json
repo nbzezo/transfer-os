@@ -1,0 +1,16 @@
+{
+  "name": "File Explorer Quick Access",
+  "category": "System",
+  "display_match": [],
+  "always": true,
+  "winget_id": null,
+  "files": [
+    "%APPDATA%\\Microsoft\\Windows\\Recent\\",
+    "%APPDATA%\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\",
+    "%APPDATA%\\Microsoft\\Windows\\Recent\\CustomDestinations\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

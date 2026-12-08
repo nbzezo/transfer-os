@@ -1,0 +1,16 @@
+{
+  "name": "Epic Games Launcher",
+  "category": "Gaming",
+  "display_match": [
+    "*Epic Games*"
+  ],
+  "always": false,
+  "winget_id": "EpicGames.EpicGamesLauncher",
+  "files": [
+    "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\Config\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

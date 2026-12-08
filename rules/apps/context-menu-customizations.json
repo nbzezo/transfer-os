@@ -1,0 +1,15 @@
+{
+  "name": "Context Menu Customizations",
+  "category": "System",
+  "display_match": [],
+  "always": true,
+  "winget_id": null,
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\Classes\\*\\shell",
+    "HKCU\\SOFTWARE\\Classes\\Directory\\shell"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

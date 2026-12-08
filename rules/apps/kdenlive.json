@@ -1,0 +1,16 @@
+{
+  "name": "Kdenlive",
+  "category": "Creative",
+  "display_match": [
+    "*Kdenlive*"
+  ],
+  "always": false,
+  "winget_id": "KDE.Kdenlive",
+  "files": [
+    "%APPDATA%\\kdenlive\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

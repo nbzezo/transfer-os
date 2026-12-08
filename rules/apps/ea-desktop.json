@@ -1,0 +1,20 @@
+{
+  "name": "EA Desktop",
+  "category": "Gaming",
+  "display_match": [
+    "*EA Desktop*",
+    "*EA App*",
+    "*Origin*"
+  ],
+  "always": false,
+  "winget_id": "ElectronicArts.EADesktop",
+  "files": [
+    "%LOCALAPPDATA%\\Electronic Arts\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Electronic Arts"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

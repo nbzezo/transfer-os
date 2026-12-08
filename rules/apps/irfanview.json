@@ -1,0 +1,18 @@
+{
+  "name": "IrfanView",
+  "category": "Media",
+  "display_match": [
+    "*IrfanView*"
+  ],
+  "always": false,
+  "winget_id": "IrfanSkiljan.IrfanView",
+  "files": [
+    "%APPDATA%\\IrfanView\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\IrfanView"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Greenshot",
+  "category": "Productivity",
+  "display_match": [
+    "*Greenshot*"
+  ],
+  "always": false,
+  "winget_id": "Greenshot.Greenshot",
+  "files": [
+    "%APPDATA%\\Greenshot\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

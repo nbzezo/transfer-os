@@ -1,0 +1,16 @@
+{
+  "name": "MobaXterm",
+  "category": "Remote Access",
+  "display_match": [
+    "*MobaXterm*"
+  ],
+  "always": false,
+  "winget_id": "Mobatek.MobaXterm",
+  "files": [
+    "%APPDATA%\\MobaXterm\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

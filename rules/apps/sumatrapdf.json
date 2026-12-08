@@ -1,0 +1,17 @@
+{
+  "name": "SumatraPDF",
+  "category": "Productivity",
+  "display_match": [
+    "*SumatraPDF*",
+    "*Sumatra PDF*"
+  ],
+  "always": false,
+  "winget_id": "SumatraPDF.SumatraPDF",
+  "files": [
+    "%LOCALAPPDATA%\\SumatraPDF\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

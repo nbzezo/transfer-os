@@ -1,0 +1,16 @@
+{
+  "name": "Logseq",
+  "category": "Productivity",
+  "display_match": [
+    "*Logseq*"
+  ],
+  "always": false,
+  "winget_id": "Logseq.Logseq",
+  "files": [
+    "%USERPROFILE%\\.logseq\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

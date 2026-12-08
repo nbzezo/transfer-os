@@ -1,0 +1,24 @@
+{
+  "name": "Adobe Creative Cloud",
+  "category": "Creative",
+  "display_match": [
+    "*Adobe Creative*",
+    "*Adobe Photoshop*",
+    "*Adobe Illustrator*",
+    "*Adobe Premiere*",
+    "*Adobe After Effects*",
+    "*Adobe InDesign*",
+    "*Adobe Lightroom*"
+  ],
+  "always": false,
+  "winget_id": "Adobe.CreativeCloud",
+  "files": [
+    "%APPDATA%\\Adobe\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Adobe"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

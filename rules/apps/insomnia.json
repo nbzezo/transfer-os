@@ -1,0 +1,16 @@
+{
+  "name": "Insomnia",
+  "category": "Development",
+  "display_match": [
+    "*Insomnia*"
+  ],
+  "always": false,
+  "winget_id": "Kong.Insomnia",
+  "files": [
+    "%APPDATA%\\Insomnia\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

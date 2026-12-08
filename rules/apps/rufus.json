@@ -1,0 +1,16 @@
+{
+  "name": "Rufus",
+  "category": "Utilities",
+  "display_match": [
+    "*Rufus*"
+  ],
+  "always": false,
+  "winget_id": "Rufus.Rufus",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\Rufus"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

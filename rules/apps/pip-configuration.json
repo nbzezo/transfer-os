@@ -1,0 +1,16 @@
+{
+  "name": "pip Configuration",
+  "category": "Development",
+  "display_match": [
+    "*Python*"
+  ],
+  "always": false,
+  "winget_id": "Python.Python.3.12",
+  "files": [
+    "%APPDATA%\\pip\\pip.ini"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

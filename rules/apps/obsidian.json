@@ -1,0 +1,16 @@
+{
+  "name": "Obsidian",
+  "category": "Productivity",
+  "display_match": [
+    "*Obsidian*"
+  ],
+  "always": false,
+  "winget_id": "Obsidian.Obsidian",
+  "files": [
+    "%APPDATA%\\obsidian\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

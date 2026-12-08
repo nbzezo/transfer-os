@@ -1,0 +1,18 @@
+{
+  "name": "WinZip",
+  "category": "Utilities",
+  "display_match": [
+    "*WinZip*"
+  ],
+  "always": false,
+  "winget_id": "Corel.WinZip",
+  "files": [
+    "%APPDATA%\\WinZip\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Nico Mak Computing\\WinZip"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

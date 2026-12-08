@@ -1,0 +1,17 @@
+{
+  "name": "PuTTY Sessions",
+  "category": "Remote Access",
+  "display_match": [
+    "*PuTTY*"
+  ],
+  "always": false,
+  "winget_id": "PuTTY.PuTTY",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\SimonTatham\\PuTTY\\Sessions",
+    "HKCU\\SOFTWARE\\SimonTatham\\PuTTY\\SshHostKeys"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

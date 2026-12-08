@@ -1,0 +1,20 @@
+{
+  "name": "Microsoft Teams",
+  "category": "Communication",
+  "display_match": [
+    "*Microsoft Teams*",
+    "*Teams*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.Teams",
+  "files": [
+    "%APPDATA%\\Microsoft\\Teams\\",
+    "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\Teams"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

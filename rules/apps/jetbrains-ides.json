@@ -1,0 +1,24 @@
+{
+  "name": "JetBrains IDEs",
+  "category": "Development",
+  "display_match": [
+    "*IntelliJ*",
+    "*PyCharm*",
+    "*WebStorm*",
+    "*Rider*",
+    "*DataGrip*",
+    "*GoLand*",
+    "*RubyMine*",
+    "*CLion*",
+    "*PhpStorm*"
+  ],
+  "always": false,
+  "winget_id": "JetBrains.IntelliJIDEA.Community",
+  "files": [
+    "%APPDATA%\\JetBrains\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

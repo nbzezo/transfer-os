@@ -1,0 +1,16 @@
+{
+  "name": "Gimp",
+  "category": "Creative",
+  "display_match": [
+    "*GIMP*"
+  ],
+  "always": false,
+  "winget_id": "GIMP.GIMP",
+  "files": [
+    "%APPDATA%\\GIMP\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

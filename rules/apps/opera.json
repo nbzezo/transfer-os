@@ -1,0 +1,18 @@
+{
+  "name": "Opera",
+  "category": "Browser",
+  "display_match": [
+    "*Opera*"
+  ],
+  "always": false,
+  "winget_id": "Opera.Opera",
+  "files": [
+    "%APPDATA%\\Opera Software\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Opera Software"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

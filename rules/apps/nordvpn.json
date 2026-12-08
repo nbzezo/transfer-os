@@ -1,0 +1,16 @@
+{
+  "name": "NordVPN",
+  "category": "Network",
+  "display_match": [
+    "*NordVPN*"
+  ],
+  "always": false,
+  "winget_id": "NordVPN.NordVPN",
+  "files": [
+    "%LOCALAPPDATA%\\NordVPN\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

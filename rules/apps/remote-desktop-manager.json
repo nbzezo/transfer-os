@@ -1,0 +1,16 @@
+{
+  "name": "Remote Desktop Manager",
+  "category": "Remote Access",
+  "display_match": [
+    "*Remote Desktop Manager*"
+  ],
+  "always": false,
+  "winget_id": null,
+  "files": [
+    "%LOCALAPPDATA%\\Devolutions\\RemoteDesktopManager\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

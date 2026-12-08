@@ -1,0 +1,19 @@
+{
+  "name": "Steam",
+  "category": "Gaming",
+  "display_match": [
+    "*Steam*"
+  ],
+  "always": false,
+  "winget_id": "Valve.Steam",
+  "files": [
+    "%PROGRAMFILES(X86)%\\Steam\\config\\",
+    "%PROGRAMFILES(X86)%\\Steam\\userdata\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Valve\\Steam"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

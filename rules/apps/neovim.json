@@ -1,0 +1,17 @@
+{
+  "name": "Neovim",
+  "category": "Development",
+  "display_match": [
+    "*Neovim*",
+    "*nvim*"
+  ],
+  "always": false,
+  "winget_id": "Neovim.Neovim",
+  "files": [
+    "%LOCALAPPDATA%\\nvim\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

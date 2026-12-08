@@ -1,0 +1,16 @@
+{
+  "name": "Helm",
+  "category": "Development",
+  "display_match": [
+    "*helm*"
+  ],
+  "always": false,
+  "winget_id": null,
+  "files": [
+    "%APPDATA%\\helm\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

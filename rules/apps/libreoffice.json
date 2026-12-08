@@ -1,0 +1,16 @@
+{
+  "name": "LibreOffice",
+  "category": "Productivity",
+  "display_match": [
+    "*LibreOffice*"
+  ],
+  "always": false,
+  "winget_id": "TheDocumentFoundation.LibreOffice",
+  "files": [
+    "%APPDATA%\\LibreOffice\\4\\user\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

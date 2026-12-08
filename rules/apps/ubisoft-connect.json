@@ -1,0 +1,19 @@
+{
+  "name": "Ubisoft Connect",
+  "category": "Gaming",
+  "display_match": [
+    "*Ubisoft*",
+    "*Uplay*"
+  ],
+  "always": false,
+  "winget_id": "Ubisoft.Connect",
+  "files": [
+    "%LOCALAPPDATA%\\Ubisoft Game Launcher\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Ubisoft"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

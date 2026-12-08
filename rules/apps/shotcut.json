@@ -1,0 +1,16 @@
+{
+  "name": "Shotcut",
+  "category": "Creative",
+  "display_match": [
+    "*Shotcut*"
+  ],
+  "always": false,
+  "winget_id": "Meltytech.Shotcut",
+  "files": [
+    "%APPDATA%\\Meltytech\\Shotcut\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

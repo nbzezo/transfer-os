@@ -1,0 +1,19 @@
+{
+  "name": "Logitech Options",
+  "category": "Utilities",
+  "display_match": [
+    "*Logitech*"
+  ],
+  "always": false,
+  "winget_id": "Logitech.OptionsPlus",
+  "files": [
+    "%APPDATA%\\Logishrd\\",
+    "%LOCALAPPDATA%\\Logi\\LogiOptions\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Logitech"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,17 @@
+{
+  "name": "SQL Server Management Studio",
+  "category": "Development",
+  "display_match": [
+    "*SQL Server Management*",
+    "*SSMS*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.SQLServerManagementStudio",
+  "files": [
+    "%APPDATA%\\Microsoft\\SQL Server Management Studio\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "ScreenPresso",
+  "category": "Productivity",
+  "display_match": [
+    "*Screenpresso*"
+  ],
+  "always": false,
+  "winget_id": "Learnpulse.Screenpresso",
+  "files": [
+    "%LOCALAPPDATA%\\Learnpulse\\Screenpresso\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

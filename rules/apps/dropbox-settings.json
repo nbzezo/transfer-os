@@ -1,0 +1,17 @@
+{
+  "name": "Dropbox Settings",
+  "category": "Cloud",
+  "display_match": [
+    "*Dropbox*"
+  ],
+  "always": false,
+  "winget_id": "Dropbox.Dropbox",
+  "files": [
+    "%APPDATA%\\Dropbox\\",
+    "%LOCALAPPDATA%\\Dropbox\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}
