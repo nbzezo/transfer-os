@@ -10,7 +10,7 @@ Thư mục dự án hiện chỉ có `THIET-KE.md` (bản thiết kế v0.1), ch
 
 | Mục | Chọn | Lý do |
 |---|---|---|
-| Hệ điều hành | Windows 10 22H2 + Windows 11 (x64, ARM64 chỉ cảnh báo) | Rust và WebView2 không hỗ trợ ổn Win7/8.1 |
+| Hệ điều hành | **Windows 11** (x64, ARM64 chỉ cảnh báo) trước; Windows 10 22H2 bổ sung sau (P6-8) | Chạy ổn định trên Win11 trước (quyết định 2026-12-08); Rust và WebView2 không hỗ trợ ổn Win7/8.1 |
 | Lõi | Rust stable, workspace nhiều crate | Mỗi crate = 1 làn việc song song, không đụng file nhau |
 | API Windows | Hỗn hợp: crate Rust + công cụ dòng lệnh có sẵn của Windows; helper C# chỉ khi spike Rust thất bại | Làm ít mã nhất cho từng phần (mục "Chiến lược gọi API Windows") |
 | Giao diện | **Tauri 2** + React + TypeScript + Vite | React là thứ agent/người dễ viết nhất; Tauri cho exe nhỏ |
@@ -136,7 +136,7 @@ Kết quả: `tos-cli` chuyển được hồ sơ người dùng giữa 2 máy, 
 | P1-9 | **Journal hoàn tác**: lưu bản gốc file/khóa bị ghi đè, lệnh `tos-cli rollback` | C | P1-8 |
 | P1-10 | Chống ngủ máy khi chuyển, nhật ký `tracing` ra file, báo cáo JSON + HTML | C | P1-7 |
 | P1-11 | `tos-cli`: `scan`, `export --to E:\`, `import --from E:\`, `send`, `receive`, `rollback`, `report` | C | P1-5..P1-10 |
-| P1-12 | E2E trên testlab: Win10→Win11 qua ổ rời và LAN; cùng tên user và khác tên user; ngắt mạng giữa chừng | Q | P1-11 |
+| P1-12 | E2E trên testlab: Win11→Win11 qua ổ rời và LAN; cùng tên user và khác tên user; ngắt mạng giữa chừng | Q | P1-11 |
 
 Song song: làn W (P1-1..3), làn M (P1-4), làn T (P1-5, P1-6 sau P1-4), làn Q viết kịch bản E2E trước. Làn U tiếp tục dựng GUI trên dữ liệu giả (xem Phase 3).
 
@@ -213,6 +213,7 @@ Song song: P5-2, P5-3, P5-4 độc lập.
 | P6-5 | CLI cho IT: file cấu hình, mẫu theo phòng ban, chạy không cần người, mã thoát chuẩn | ✔ |
 | P6-6 | Ký số exe (chứng chỉ code signing), đóng gói bản chạy thẳng từ USB (kiểm tra WebView2 có sẵn) | — |
 | P6-7 | Tài liệu người dùng + tài liệu IT; thử nghiệm thực tế 10 máy trong công ty; sửa lỗi | — |
+| P6-8 | **Hỗ trợ Windows 10 22H2**: VSS selftest, cửa sổ Acrylic, testlab nguồn Win10 (`New-Lab.ps1 -Win10Iso`), E2E Win10→Win11 | ✔ |
 
 **Tổng ước tính**: ~26 tuần nếu làm tuần tự với 1 người; với lead + 3–5 agent song song theo làn: **~14–16 tuần**. Ước tính thô, sẽ chỉnh sau Phase 0.
 
@@ -236,7 +237,7 @@ Song song: P5-2, P5-3, P5-4 độc lập.
 - **Đơn vị**: `cargo nextest run` cho mọi crate; snapshot manifest bằng `insta`; `proptest` cho đổi đường dẫn và ánh xạ user.
 - **Tích hợp**: chạy collector/applier trên thư mục tạm và hive registry tạm (`RegLoadKey` file test).
 - **E2E testlab**: khôi phục checkpoint VM → `seed-source.ps1` → `tos-cli send`/`receive` (và qua ổ rời) → `verify-target.ps1` so băm file, giá trị registry, Wi-Fi, app mở được → `tos-cli rollback` → xác minh máy về trạng thái cũ.
-- **GUI**: Playwright trên chế độ mock; kiểm tra thủ công Win10 + Win11, sáng/tối, tắt trong suốt, High Contrast.
+- **GUI**: Playwright trên chế độ mock; kiểm tra thủ công trên Win11 (Win10 ở P6-8), sáng/tối, tắt trong suốt, High Contrast.
 - **Hiệu năng**: ≥ 90 MB/s trên LAN 1 GbE, 100 GB dữ liệu thật không lỗi, ngắt mạng 3 lần vẫn hoàn tất.
 
 ---

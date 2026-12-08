@@ -1,6 +1,7 @@
 # Testlab (P0-9)
 
-Lab Hyper-V lặp lại được để chạy E2E cho Transfer OS: máy nguồn Win10 → máy đích Win11, cùng tên
+Lab Hyper-V lặp lại được để chạy E2E cho Transfer OS: máy nguồn Win11 → máy đích Win11 (hỗ trợ
+nguồn Win10 làm sau, P6-8: truyền thêm `-Win10Iso` cho `New-Lab.ps1`), cùng tên
 user hoặc khác tên user, rồi kiểm tra tự động băm file, ADS, junction, registry (đã đổi đường dẫn hồ sơ
 cũ → mới) và biến môi trường.
 
@@ -19,7 +20,7 @@ không BOM thì 5.1 đọc theo ANSI và làm hỏng tên file tiếng Việt. `
 
 - Windows 10/11 Pro/Enterprise, đã bật Hyper-V
   (`Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All`, khởi động lại).
-- ISO Windows 10 22H2 và Windows 11 24H2 (tải từ trang Microsoft).
+- ISO Windows 11 24H2 (tải từ trang Microsoft). Dùng chung cho cả hai VM.
 - RAM trống ≥ 8 GB (mỗi VM 4 GB), ổ đĩa trống ≥ 60 GB (VHDX động, tối đa 80 GB mỗi VM).
 
 ## Dựng lab lần đầu
@@ -27,7 +28,7 @@ không BOM thì 5.1 đọc theo ANSI và làm hỏng tên file tiếng Việt. `
 ### 1. Tạo VM
 
 ```powershell
-.\testlab\New-Lab.ps1 -Win10Iso D:\iso\Win10_22H2.iso -Win11Iso D:\iso\Win11_24H2.iso
+.\testlab\New-Lab.ps1 -Win11Iso D:\iso\Win11_24H2.iso
 ```
 
 Mặc định dùng `Default Switch` (NAT + DHCP + Internet, các VM thấy nhau). Truyền `-SwitchName TOS-LAB`
@@ -38,10 +39,11 @@ VM đã tồn tại sẽ được bỏ qua, chạy lại không sao.
 
 Mở Hyper-V Manager → Connect từng VM, bấm phím bất kỳ khi hiện "Press any key to boot from CD or DVD".
 
-**TOS-SRC (Win10 22H2)**
-1. Cài Windows 10 Pro, chọn "I don't have a product key".
-2. OOBE: chọn "Offline account" (hoặc "Domain join instead") để tạo tài khoản cục bộ **`olduser`**.
-3. Tắt hết tùy chọn quyền riêng tư, bỏ qua Cortana/OneDrive.
+**TOS-SRC (Win11 24H2)**
+1. Cài Windows 11 Pro, chọn "I don't have a product key".
+2. OOBE: tạo tài khoản cục bộ **`olduser`** bằng cách `Shift+F10` → `start ms-cxh:localonly` như TOS-DST bên dưới.
+3. Tắt hết tùy chọn quyền riêng tư, bỏ qua OneDrive.
+   (Khi làm hỗ trợ Win10: cài Windows 10 Pro, OOBE chọn "Offline account".)
 
 **TOS-DST (Win11 24H2)**
 1. Cài Windows 11 Pro.
