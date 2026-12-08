@@ -535,13 +535,12 @@ mod tests {
 
     #[test]
     fn removes_hive_copies_of_dead_processes_only() {
-        let mut child = std::process::Command::new("cmd")
-            .args(["/c", "exit"])
-            .spawn()
+        // PID của tiến trình con vừa thoát có thể bị cấp lại ngay (test chập chờn trên CI);
+        // dùng PID rất lớn chắc chắn không tồn tại.
+        let dead = (1..)
+            .map(|i| u32::MAX - 3 - 4 * i)
+            .find(|&p| !process_alive(p))
             .unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-        drop(child); // còn handle thì đối tượng tiến trình vẫn tồn tại
         let stale = std::env::temp_dir().join(format!("tos-hive-{dead}-0"));
         let mine = std::env::temp_dir().join(format!("tos-hive-{}-999", std::process::id()));
         for d in [&stale, &mine] {
