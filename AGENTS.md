@@ -1,0 +1,46 @@
+# Luật làm việc cho agent (Claude, Codex, người)
+
+Dự án **Transfer OS**: chuyển máy Windows 10/11 cũ sang máy mới (dữ liệu, cài đặt, ứng dụng).
+Kế hoạch đầy đủ: `docs/KE-HOACH.md`. Đọc mục "Phase & task" để biết task của mình.
+
+## Làn (lane) — mỗi làn chỉ sửa thư mục của mình
+
+| Làn | Thư mục được sửa |
+|---|---|
+| M — hợp đồng | `crates/tos-model/`, `crates/tos-package/`, `crates/tos-ipc/`, `docs/schema/` |
+| C — lõi | `crates/tos-core/`, `crates/tos-agent/`, `crates/tos-cli/` |
+| W — API Windows | `crates/tos-win/` |
+| T — đường truyền | `crates/tos-transport/` |
+| A — ứng dụng | `crates/tos-apps/`, `rules/` |
+| U — giao diện | `apps/gui/` |
+| Q — kiểm thử & CI | `testlab/`, `.github/` |
+
+- Sửa ngoài làn của mình (kể cả `Cargo.toml` gốc, `Cargo.lock` do thêm thư viện) → ghi rõ trong PR để lead gộp.
+- **Không tự đổi hợp đồng** (kiểu công khai trong `tos-model`, trait, schema manifest, lệnh IPC). Cần đổi → đề xuất qua ADR trong `docs/adr/`, lead duyệt.
+
+## Quy trình
+
+1. Mỗi task một nhánh `lane/<làn>-<mô-tả-ngắn>` (worktree riêng nếu chạy song song), mở PR vào `main`.
+2. Trước khi mở PR, cả 4 lệnh phải xanh:
+   ```
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test
+   cargo build
+   ```
+3. "Xong" = CI xanh + tiêu chí trong `docs/KE-HOACH.md` đạt bằng kiểm tra tự động. Báo cáo tự khai không được tính.
+4. Chỉ lead (phiên Claude chính) gộp vào `main`.
+
+## Cấm
+
+- Nới hoặc xóa test cho qua; `#[allow(...)]` để né clippy mà không ghi lý do một dòng.
+- Đọc chữ in ra của công cụ Windows (`netsh`, `schtasks`...) để quyết định: chữ bị dịch theo ngôn ngữ máy. Chỉ dùng mã thoát và file XML/JSON xuất ra.
+- Gọi `vssadmin`, `wmic`, `reg save HKLM\SAM|SECURITY` (bị Defender coi là dấu hiệu ransomware/đánh cắp).
+- Ghi lên máy nguồn. Máy nguồn chỉ được đọc.
+- Đưa mật khẩu, khóa, token thật vào mã, test hoặc log.
+
+## Quy ước mã
+
+- Rust stable, edition 2024. `unsafe` chỉ trong `tos-win`, mỗi khối có một dòng `// SAFETY:` giải thích.
+- Lỗi: `thiserror` trong thư viện, `anyhow` trong `tos-cli`/`tos-agent`.
+- Thông báo cho người dùng bằng tiếng Việt; tên hàm, biến, log kỹ thuật bằng tiếng Anh.
