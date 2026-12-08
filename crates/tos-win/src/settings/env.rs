@@ -4,10 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tos_model::{
@@ -16,18 +13,16 @@ use tos_model::{
     UserProfile,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ,
 };
 use winreg::{RegKey, RegValue};
 
-use crate::{Ctx, TempDir};
+use crate::Ctx;
+use crate::profile::UserHive;
 
 /// `Collector::name()`, `Applier::name()` và `JournalEntry::owner` (snake_case của `SettingKind::EnvVar`).
 pub const NAME: &str = "env_var";
@@ -204,17 +199,17 @@ fn to_env(v: &RegValue) -> Option<EnvValue> {
 
 /// Biến chuỗi trong khóa, đã bỏ biến gắn máy và giá trị không phải chuỗi.
 fn read_all(key: &RegKey, system: bool) -> io::Result<Vec<(String, EnvValue)>> {
-    let mut out = Vec::new();
-    for entry in key.enum_values() {
-        let (name, raw) = entry?;
-        if is_machine_bound(&name, system) {
-            continue;
-        }
-        if let Some(v) = to_env(&raw) {
-            out.push((name, v));
-        }
-    }
-    Ok(out)
+    Ok(filter_env(
+        key.enum_values().collect::<io::Result<_>>()?,
+        system,
+    ))
+}
+
+fn filter_env(raw: Vec<(String, RegValue<'_>)>, system: bool) -> Vec<(String, EnvValue)> {
+    raw.into_iter()
+        .filter(|(name, _)| !is_machine_bound(name, system))
+        .filter_map(|(name, raw)| to_env(&raw).map(|v| (name, v)))
+        .collect()
 }
 
 /// `None` = chưa có. Giá trị có sẵn nhưng không phải chuỗi → lỗi (ghi đè sẽ mất kiểu cũ).
@@ -337,52 +332,10 @@ impl Collector for EnvCollector {
     }
 }
 
-fn env_under(root: &RegKey) -> io::Result<Vec<(String, EnvValue)>> {
-    match root.open_subkey_with_flags(USER_ENV, KEY_READ) {
-        Ok(key) => read_all(&key, false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
-}
-
 fn read_user_env(user: &UserProfile) -> crate::Result<Vec<(String, EnvValue)>> {
     let what = format!("đọc biến môi trường của {}", user.account);
-    if let Ok(root) = RegKey::predef(HKEY_USERS).open_subkey_with_flags(&user.sid.0, KEY_READ) {
-        return env_under(&root).ctx(what);
-    }
-    read_hive_copy(&Path::new(&user.profile_dir).join("NTUSER.DAT")).ctx(what)
-}
-
-/// shortcut: lặp lại cách `UserHive::load_copy` (chép hive + log ra thư mục tạm `tos-hive-*`
-/// rồi `RegLoadAppKeyW`) vì `UserHive` chỉ đọc được từng value theo tên, không liệt kê được;
-/// bỏ khi profile.rs có hàm liệt kê value (đề xuất trong báo cáo P2-4).
-fn read_hive_copy(ntuser: &Path) -> io::Result<Vec<(String, EnvValue)>> {
-    let temp = TempDir::new("tos-hive").map_err(io::Error::other)?;
-    let copy = temp.0.join("NTUSER.DAT");
-    copy_backup(ntuser, &copy)?;
-    for ext in [".LOG1", ".LOG2"] {
-        let mut log = ntuser.as_os_str().to_owned();
-        log.push(ext);
-        let mut dest = copy.as_os_str().to_owned();
-        dest.push(ext);
-        match copy_backup(Path::new(&log), Path::new(&dest)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            other => other?,
-        }
-    }
-    // Khóa đóng (gỡ hive) trước khi `temp` bị xóa: khai báo sau nên drop trước.
-    let hive = RegKey::load_app_key_with_flags(&copy, KEY_READ, 0)?;
-    env_under(&hive)
-}
-
-fn copy_backup(src: &Path, dest: &Path) -> io::Result<()> {
-    let mut from = OpenOptions::new()
-        .read(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(src)?;
-    io::copy(&mut from, &mut File::create_new(dest)?)?;
-    Ok(())
+    let raw = UserHive::open(user)?.values(USER_ENV).ctx(what)?;
+    Ok(filter_env(raw, false))
 }
 
 // ---- applier ----
@@ -566,6 +519,7 @@ impl Applier for EnvApplier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TempDir;
     use std::path::PathBuf;
     use tos_model::{ItemId, Sid};
 
@@ -854,8 +808,12 @@ mod tests {
             write_var(&env, "TEMP", &v(r"%USERPROFILE%\AppData\Local\Temp", true)).unwrap();
         }
         let before = std::fs::read(&hive_path).unwrap();
+        let raw = UserHive::load_copy(&hive_path)
+            .unwrap()
+            .values(USER_ENV)
+            .unwrap();
         assert_eq!(
-            read_hive_copy(&hive_path).unwrap(),
+            filter_env(raw, false),
             vec![("GOPATH".into(), v(r"%USERPROFILE%\go", true))]
         );
         assert_eq!(

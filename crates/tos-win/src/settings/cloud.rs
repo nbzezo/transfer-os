@@ -65,16 +65,22 @@ pub fn detect_cloud_folders(user: &UserProfile, hive: Option<&UserHive>) -> Vec<
         .find(|f| f.name == "LocalAppData")
         .map(|f| f.path)
         .unwrap_or_else(|| format!(r"{}\AppData\Local", user.profile_dir));
+    let accounts = hive
+        .map(|h| h.subkeys(ONEDRIVE_ACCOUNTS))
+        .unwrap_or_default();
     detect(
         user,
+        &accounts,
         &|key, value| hive.and_then(|h| h.get_string(key, value)),
         Path::new(&local),
     )
 }
 
-/// `reg(khóa con HKCU, tên value)`; tách khỏi `UserHive` để test không cần registry thật.
+/// `accounts`: tên khóa con dưới `ONEDRIVE_ACCOUNTS` (`Personal`, `Business1`...);
+/// `reg(khóa con HKCU, tên value)`. Tách khỏi `UserHive` để test không cần registry thật.
 fn detect(
     user: &UserProfile,
+    accounts: &[String],
     reg: &dyn Fn(&str, &str) -> Option<String>,
     local_appdata: &Path,
 ) -> Vec<CloudFolder> {
@@ -86,19 +92,17 @@ fn detect(
     };
     let mut out = Vec::new();
 
-    // shortcut: UserHive chưa liệt kê được khóa con nên dò tên cố định Personal, Business1..9;
-    // đổi sang liệt kê khi UserHive có hàm đó.
-    let accounts =
-        std::iter::once("Personal".to_string()).chain((1..=9).map(|n| format!("Business{n}")));
     for account in accounts {
+        let provider = if account.eq_ignore_ascii_case("Personal") {
+            CloudProvider::OneDrive
+        } else if account.to_ascii_lowercase().starts_with("business") {
+            CloudProvider::OneDriveBusiness
+        } else {
+            continue;
+        };
         let key = format!(r"{ONEDRIVE_ACCOUNTS}\{account}");
         let non_empty = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
         if let Some(path) = non_empty(reg(&key, "UserFolder")) {
-            let provider = if account == "Personal" {
-                CloudProvider::OneDrive
-            } else {
-                CloudProvider::OneDriveBusiness
-            };
             out.push(folder(
                 provider,
                 Some(path),
@@ -274,14 +278,16 @@ mod tests {
             match (key, value) {
                 (r"\Personal", "UserFolder") => Some(od.clone()),
                 (r"\Personal", "UserEmail") => Some("test@example.invalid".into()),
-                (r"\Business1", "UserFolder") => Some(odb.clone()),
-                (r"\Business1", "UserEmail") => Some(String::new()),
+                // Quá Business9: trước đây dò tên cố định nên bỏ sót.
+                (r"\Business12", "UserFolder") => Some(odb.clone()),
+                (r"\Business12", "UserEmail") => Some(String::new()),
                 _ => None,
             }
         };
         let u = user(&profile);
 
-        let found = detect(&u, &reg, &local);
+        let accounts = ["Personal", "Business1", "Business12", "Other"].map(String::from);
+        let found = detect(&u, &accounts, &reg, &local);
 
         let summary: Vec<_> = found
             .iter()
@@ -331,7 +337,12 @@ mod tests {
         let tmp = TempDir::new("tos-test-cloud-g").unwrap();
         let local = tmp.0.join(r"AppData\Local");
         fs::create_dir_all(local.join(r"Google\DriveFS")).unwrap();
-        let found = detect(&user(&tmp.0.display().to_string()), &|_, _| None, &local);
+        let found = detect(
+            &user(&tmp.0.display().to_string()),
+            &[],
+            &|_, _| None,
+            &local,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].provider, CloudProvider::GoogleDrive);
         assert!(exclusion_patterns(&found).is_empty());

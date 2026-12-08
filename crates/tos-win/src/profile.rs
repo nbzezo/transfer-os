@@ -23,8 +23,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{HSTRING, PWSTR};
-use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
+use winreg::{RegKey, RegValue};
 
 use crate::{Ctx, LocalMem, Result, TempDir, WinError};
 
@@ -372,6 +372,37 @@ impl UserHive {
             .open_subkey_with_flags(subkey, KEY_READ)
             .and_then(|k| k.get_value(value))
             .ok()
+    }
+
+    /// Mọi value (tên, dữ liệu thô) dưới khóa con `subkey`; khóa không có → rỗng.
+    pub fn values(&self, subkey: &str) -> io::Result<Vec<(String, RegValue<'static>)>> {
+        match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(k) => k
+                .enum_values()
+                .map(|r| {
+                    r.map(|(name, v)| {
+                        let bytes = v.bytes.into_owned().into();
+                        (
+                            name,
+                            RegValue {
+                                bytes,
+                                vtype: v.vtype,
+                            },
+                        )
+                    })
+                })
+                .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Tên các khóa con trực tiếp của `subkey`; khóa không có hoặc lỗi đọc → rỗng.
+    pub fn subkeys(&self, subkey: &str) -> Vec<String> {
+        self.key
+            .open_subkey_with_flags(subkey, KEY_READ)
+            .map(|k| k.enum_keys().filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
     }
 }
 
