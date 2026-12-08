@@ -15,16 +15,30 @@
 .done__icon {
   color: var(--green);
 }
-.done__verified {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-sm);
-  color: var(--green);
-}
-.done__skipped {
-  margin-left: calc(-1 * var(--space-4));
+.done__busy {
   color: var(--accent-text);
+}
+.done__undo-bar {
+  width: 100%;
+  max-width: 360px;
+  height: 8px;
+}
+.done__notes {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.done__task-title,
+.done__task-detail {
+  display: block;
+}
+.done__task-detail {
+  font-size: var(--text-sm);
+  margin-top: 2px;
+}
+.panel__footer-info .done__error {
+  color: var(--red);
 }
 .done__todo-head {
   display: flex;

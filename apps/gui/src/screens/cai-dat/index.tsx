@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import { Copy, FolderOpen, Plus, X } from "lucide-react";
 import { t } from "../../i18n";
+import { leaveSettings } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import mock from "./mock.json";
 import "./style.css";
@@ -29,7 +30,7 @@ export function SettingsLog() {
       footer={
         <>
           <span className="panel__footer-info" />
-          <button className="btn btn--primary" onClick={() => history.back()}>
+          <button className="btn btn--primary" onClick={leaveSettings}>
             {t("common.done")}
           </button>
         </>

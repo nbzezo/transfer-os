@@ -1,6 +1,6 @@
 {
   "items": [
-    { "code": "low_space", "severity": "error", "params": { "need": "12,4 GB", "selected": "424,4 GB", "free": "412 GB" }, "action": true },
+    { "code": "low_space", "severity": "error", "params": { "need": 13314398617, "selected": 455696263987, "free": 442381631488 }, "action": true },
     { "code": "license", "severity": "warning", "params": { "app": "Adobe Photoshop 2024" }, "action": true },
     { "code": "wholesale", "severity": "warning", "params": { "app": "MISA SME 2023" }, "action": false },
     { "code": "antivirus", "severity": "warning", "params": { "app": "Kaspersky Standard" }, "action": false },

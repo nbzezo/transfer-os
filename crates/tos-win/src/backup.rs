@@ -5,6 +5,8 @@
 //! - Máy đích: [`write_file`]/[`create_dir`] dựng lại file/thư mục từ `FileItem`/`DirItem`
 //!   (ADS, ACL dạng SDDL, thuộc tính, thời gian).
 //! - Cùng máy: [`copy_file`] chép nguyên khối bằng `BackupRead`/`BackupWrite` (journal hoàn tác).
+//! - Thao tác lẻ cho applier (`tos_core::FsOps`): [`attributes`]/[`set_attributes`],
+//!   [`rename_no_replace`], [`sync_dir`]. Không thao tác nào đi theo reparse point.
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -27,7 +29,8 @@ use windows::Win32::Storage::FileSystem::{
     BackupRead, BackupWrite, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
     FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    GetFileInformationByHandleEx, SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
+    GetFileInformationByHandleEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows::core::{BOOL, HSTRING};
 
@@ -297,16 +300,20 @@ fn set_basic_info(f: &File, info: FILE_BASIC_INFO) -> Result<()> {
 }
 
 /// Chép một file trên cùng máy kèm ADS, ACL (chủ sở hữu, nhóm, DACL), thuộc tính, thời gian
-/// bằng `BackupRead`/`BackupWrite`. Dùng cho journal hoàn tác: sao lưu bản gốc trước khi ghi đè,
-/// chép trả khi hoàn tác. `dest` đã có thì lỗi; lỗi giữa chừng thì xóa `dest` vừa tạo.
+/// bằng `BackupRead`/`BackupWrite`, rồi flush xuống đĩa (`FlushFileBuffers`). Dùng cho journal
+/// hoàn tác: sao lưu bản gốc trước khi ghi đè, chép trả khi hoàn tác.
+/// `replace = false`: `dest` đã có thì lỗi. `true`: ghi đè file `dest` có sẵn (file giữ chỗ rỗng
+/// của journal). Lỗi giữa chừng thì xóa `dest`.
 /// File của user khác: bật `privilege::enable_backup_restore()` trước.
-pub fn copy_file(src: &Path, dest: &Path) -> Result<()> {
+pub fn copy_file(src: &Path, dest: &Path, replace: bool) -> Result<()> {
     let src = verbatim(src)?;
     let dest = verbatim(dest)?;
     let from = open_read(&src)?;
     let to = OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create_new(!replace)
+        .create(replace)
+        .truncate(replace)
         .access_mode(GENERIC_WRITE.0 | WRITE_DAC.0 | WRITE_OWNER.0)
         .custom_flags(OPEN_FLAGS)
         .open(&dest)
@@ -331,13 +338,84 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<()> {
             attrs
         };
         info.ChangeTime = 0;
-        set_basic_info(&to, info)
+        set_basic_info(&to, info)?;
+        to.sync_all().ctx(format!("flush {}", dest.display()))
     })();
     if copied.is_err() {
         drop(to);
         let _ = fs::remove_file(&dest);
     }
     copied
+}
+
+/// `FILE_ATTRIBUTE_*` của file/thư mục, không đi theo liên kết.
+pub fn attributes(path: &Path) -> Result<u32> {
+    Ok(fs::symlink_metadata(verbatim(path)?)
+        .ctx(format!("đọc thuộc tính {}", path.display()))?
+        .file_attributes())
+}
+
+/// Đặt các thuộc tính đặt được (READONLY, HIDDEN, SYSTEM, ARCHIVE, TEMPORARY, NOT_CONTENT_INDEXED)
+/// đúng bằng `attrs`; bit khác bỏ qua. Không đi theo reparse point.
+pub fn set_attributes(path: &Path, attrs: u32) -> Result<()> {
+    let path = verbatim(path)?;
+    let f = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+        .share_mode(SHARE_ALL)
+        .custom_flags(OPEN_FLAGS)
+        .open(&path)
+        .ctx(format!("mở {}", path.display()))?;
+    let attrs = attrs & SETTABLE_ATTRS;
+    set_basic_info(
+        &f,
+        FILE_BASIC_INFO {
+            // 0 = giữ nguyên; NORMAL mới xóa hết (cả với thư mục).
+            FileAttributes: if attrs == 0 {
+                FILE_ATTRIBUTE_NORMAL.0
+            } else {
+                attrs
+            },
+            ..Default::default()
+        },
+    )
+}
+
+/// Đổi tên, **không** ghi đè: `to` đã có (kể cả liên kết) thì lỗi. Ghi xuyên xuống đĩa
+/// (`MOVEFILE_WRITE_THROUGH`) để đổi tên còn nguyên sau mất điện.
+pub fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
+    let (f, t) = (verbatim(from)?, verbatim(to)?);
+    // SAFETY: both HSTRINGs are NUL-terminated and alive for the call.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(f.as_os_str()),
+            &HSTRING::from(t.as_os_str()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .ctx(format!("đổi tên {} → {}", from.display(), to.display()))
+}
+
+/// Flush mục thư mục (file vừa tạo/đổi tên trong `dir`) xuống đĩa: `FlushFileBuffers` trên
+/// handle thư mục mở có quyền ghi. `dir` là liên kết thì lỗi, không flush chỗ nó trỏ tới.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    let dir = verbatim(dir)?;
+    let f = OpenOptions::new()
+        .write(true)
+        .share_mode(SHARE_ALL)
+        .custom_flags(OPEN_FLAGS)
+        .open(&dir)
+        .ctx(format!("mở {}", dir.display()))?;
+    let attrs = f
+        .metadata()
+        .ctx(format!("đọc {}", dir.display()))?
+        .file_attributes();
+    if attrs & REPARSE != 0 {
+        return Err(WinError::Invalid(format!(
+            "{} là liên kết, không phải thư mục",
+            dir.display()
+        )));
+    }
+    f.sync_all().ctx(format!("flush {}", dir.display()))
 }
 
 /// Ngữ cảnh của một chuỗi lệnh `BackupRead`/`BackupWrite`; drop gọi lệnh hủy để giải phóng.
@@ -431,7 +509,7 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("a.txt:ghi chú"), "ads thứ hai").unwrap();
-        let me = current_user_sid();
+        let me = current_user_sid().unwrap();
         set_sddl(&src, &format!("O:{me}D:P(A;;FA;;;{me})(A;;FR;;;WD)")).unwrap();
         add_attributes(&src, FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0);
         src
@@ -509,15 +587,68 @@ mod tests {
             TempDir::new("tos-test-dst").unwrap(),
         );
         let src = make_source(&s.0);
-        copy_file(&src, &d.0.join("a.txt")).unwrap();
+        copy_file(&src, &d.0.join("a.txt"), false).unwrap();
         assert_same(&s.0, &d.0);
-        assert!(copy_file(&src, &d.0.join("a.txt")).is_err());
+        assert!(copy_file(&src, &d.0.join("a.txt"), false).is_err());
+        // Ghi đè file giữ chỗ rỗng (journal): kết quả như chép mới.
+        let d2 = TempDir::new("tos-test-dst").unwrap();
+        fs::write(d2.0.join("a.txt"), "").unwrap();
+        copy_file(&src, &d2.0.join("a.txt"), true).unwrap();
+        assert_same(&s.0, &d2.0);
+    }
+
+    #[test]
+    fn rename_never_replaces_and_attributes_roundtrip() {
+        let d = TempDir::new("tos-test-ren").unwrap();
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert!(rename_no_replace(&a, &b).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        fs::remove_file(&b).unwrap();
+        let want = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0;
+        set_attributes(&a, want).unwrap();
+        rename_no_replace(&a, &b).unwrap(); // file chỉ đọc vẫn đổi tên được
+        // NTFS tự bật ARCHIVE khi đổi tên.
+        let got = attributes(&b).unwrap() & SETTABLE_ATTRS & !FILE_ATTRIBUTE_ARCHIVE.0;
+        assert_eq!(got, want);
+        set_attributes(&b, 0).unwrap();
+        assert_eq!(attributes(&b).unwrap() & SETTABLE_ATTRS, 0);
+
+        // Thư mục: đặt rồi xóa HIDDEN; flush được.
+        let sub = d.0.join("sub");
+        fs::create_dir(&sub).unwrap();
+        set_attributes(&sub, FILE_ATTRIBUTE_HIDDEN.0).unwrap();
+        assert_ne!(attributes(&sub).unwrap() & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        set_attributes(&sub, 0).unwrap();
+        assert_eq!(attributes(&sub).unwrap() & SETTABLE_ATTRS, 0);
+        sync_dir(&sub).unwrap();
+        sync_dir(&d.0).unwrap();
+    }
+
+    /// Junction trỏ sang thư mục khác: đổi thuộc tính và flush không đi theo nó.
+    #[test]
+    fn link_is_not_followed() {
+        let d = TempDir::new("tos-test-link").unwrap();
+        let (target, link) = (d.0.join("target"), d.0.join("link"));
+        fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J");
+        assert!(sync_dir(&link).is_err());
+        set_attributes(&link, FILE_ATTRIBUTE_HIDDEN.0).unwrap();
+        assert_eq!(attributes(&target).unwrap() & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert!(rename_no_replace(&target, &link).is_err());
     }
 
     #[test]
     fn create_dir_sets_acl_and_attributes() {
         let d = TempDir::new("tos-test-dir").unwrap();
-        let me = current_user_sid();
+        let me = current_user_sid().unwrap();
         let sddl = format!("O:{me}D:P(A;OICI;FA;;;{me})");
         let item = DirItem {
             path: LogicalPath::new(PathRoot::Drive('C'), "x").unwrap(),

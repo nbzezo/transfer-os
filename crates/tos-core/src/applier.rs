@@ -513,11 +513,7 @@ fn write_file(
     ctx: &ApplyContext,
     rewritable: bool,
 ) -> Result<(), ModelError> {
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .map_err(io_at(dest))?;
+    let mut out = create_new(dest).map_err(io_at(dest))?;
     {
         let mut main = data.stream(None)?;
         if rewritable {
@@ -552,16 +548,26 @@ fn write_file(
         let mut stream_path = dest.as_os_str().to_owned();
         stream_path.push(format!(":{}", ads.name));
         let stream_path = PathBuf::from(stream_path);
-        let mut s = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&stream_path)
-            .map_err(io_at(&stream_path))?;
+        let mut s = create_new(&stream_path).map_err(io_at(&stream_path))?;
         io::copy(&mut data.stream(Some(&ads.name))?, &mut s).map_err(io_at(&stream_path))?;
         s.sync_all().map_err(io_at(&stream_path))?;
     }
     set_times(&out, f.created_ft, f.modified_ft).map_err(io_at(dest))?;
     out.sync_all().map_err(io_at(dest))
+}
+
+/// Tạo file mới để ghi; `create_new` không ghi xuyên liên kết và không đè file có sẵn. Trên
+/// Windows mở với `FILE_FLAG_BACKUP_SEMANTICS`: đã bật SeRestore thì ghi được cả khi ACL thư mục
+/// đích (vừa đặt theo máy cũ) không cho admin ghi.
+fn create_new(path: &Path) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    o.open(path)
 }
 
 /// Xóa file (bỏ cờ chỉ đọc nếu có); không có thì thôi. Liên kết chỉ bị xóa chính nó.

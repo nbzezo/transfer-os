@@ -645,7 +645,7 @@ pub(crate) mod tests {
     fn collected_sddl_has_no_machine_aliases() {
         let tmp = TempDir::new("tos-test-alias").unwrap();
         let sddl = read_sddl(&tmp.0).unwrap();
-        let me = crate::profile::current_user_sid();
+        let me = crate::profile::current_user_sid().unwrap();
         assert!(
             sddl.starts_with(&format!("O:{me}")) || sddl.starts_with("O:BA"),
             "{sddl}"

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Once, OnceLock};
 
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER};
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
     LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO, POLICY_INFORMATION_CLASS,
@@ -17,7 +17,9 @@ use windows::Win32::Security::Authentication::Identity::{
     PolicyPrimaryDomainInformation,
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
-use windows::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
+use windows::Win32::Security::{
+    LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
@@ -453,13 +455,13 @@ fn copy_raw(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn current_user_sid() -> String {
+/// SID của user chạy tiến trình này.
+pub fn current_user_sid() -> Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 
-    let token = crate::privilege::process_token(TOKEN_QUERY).unwrap();
+    let token = crate::privilege::process_token(TOKEN_QUERY)?;
     let mut buf = vec![0u64; 64];
     let mut len = 0;
     // SAFETY: 8-byte aligned buffer of the size passed; handle is open.
@@ -472,9 +474,103 @@ pub(crate) fn current_user_sid() -> String {
             &mut len,
         )
     }
-    .unwrap();
+    .ctx("GetTokenInformation(TokenUser)")?;
     // SAFETY: on success the buffer starts with a TOKEN_USER whose SID points inside it.
-    unsafe { sid_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid) }.unwrap()
+    unsafe { sid_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid) }
+}
+
+/// Tài khoản user theo tên ("tên", "MÁY\tên", "DOMAIN\tên") → (SID, "MÁY\tên" chuẩn).
+/// Tên không phải tài khoản user (nhóm, máy...) thì lỗi.
+pub fn lookup_account_name(name: &str) -> Result<(Sid, String)> {
+    let hname = HSTRING::from(name);
+    let (mut sid_len, mut dom_len) = (0u32, 0u32);
+    let mut kind = SID_NAME_USE::default();
+    // SAFETY: size query; null buffers with zero lengths as documented, out-pointers are locals.
+    let _ = unsafe {
+        LookupAccountNameW(
+            None,
+            &hname,
+            None,
+            &mut sid_len,
+            None,
+            &mut dom_len,
+            &mut kind,
+        )
+    };
+    if sid_len == 0 {
+        return Err(WinError::Invalid(format!(
+            "không có tài khoản \"{name}\" trên máy này"
+        )));
+    }
+    let mut sid = vec![0u32; (sid_len as usize).div_ceil(4)];
+    let mut domain = vec![0u16; dom_len.max(1) as usize];
+    // SAFETY: buffers are at least the sizes passed (SID buffer 4-byte aligned).
+    unsafe {
+        LookupAccountNameW(
+            None,
+            &hname,
+            Some(PSID(sid.as_mut_ptr().cast())),
+            &mut sid_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut dom_len,
+            &mut kind,
+        )
+    }
+    .ctx(format!("LookupAccountNameW({name})"))?;
+    if kind != SidTypeUser {
+        return Err(WinError::Invalid(format!(
+            "\"{name}\" không phải tài khoản người dùng"
+        )));
+    }
+    // SAFETY: the buffer now holds a valid SID written by the call above.
+    let sid = unsafe { sid_string(PSID(sid.as_mut_ptr().cast())) }?;
+    let account = lookup_account(&sid)?;
+    Ok((Sid(sid), account))
+}
+
+/// Thư mục hồ sơ của `sid` theo `ProfileList`, nếu có và thư mục còn tồn tại.
+pub fn profile_dir(sid: &Sid) -> Option<String> {
+    let raw: String = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(format!(r"{PROFILE_LIST}\{}", sid.0), KEY_READ)
+        .and_then(|k| k.get_value("ProfileImagePath"))
+        .ok()?;
+    let dir = expand(&raw, &system_vars());
+    Path::new(&dir).is_dir().then_some(dir)
+}
+
+/// Tạo hồ sơ cho tài khoản chưa đăng nhập lần nào (`CreateProfile`, userenv.dll; cần admin),
+/// trả thư mục hồ sơ. Đã có hồ sơ thì trả thư mục đó. `user_name`: tên không kèm máy/domain,
+/// Windows dùng làm tên thư mục (`C:\Users\<tên>`, trùng thì thêm hậu tố).
+pub fn create_profile(sid: &Sid, user_name: &str) -> Result<String> {
+    if let Some(dir) = profile_dir(sid) {
+        return Ok(dir);
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: both HSTRINGs are NUL-terminated and alive; the wrapper passes the buffer length.
+    let made = unsafe {
+        windows::Win32::UI::Shell::CreateProfile(
+            &HSTRING::from(sid.0.as_str()),
+            &HSTRING::from(user_name),
+            &mut path,
+        )
+    };
+    match made {
+        Ok(()) => {
+            let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+            Ok(String::from_utf16_lossy(&path[..len]))
+        }
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
+            profile_dir(sid).ok_or_else(|| {
+                WinError::Invalid(format!(
+                    "Windows báo đã có hồ sơ của {user_name} nhưng không tìm thấy thư mục"
+                ))
+            })
+        }
+        Err(source) => Err(WinError::Api {
+            what: format!("tạo hồ sơ cho {user_name} (CreateProfile)"),
+            source,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -592,7 +688,7 @@ mod tests {
     /// Không cần admin: hồ sơ của chính mình có mặt, hive đang nạp đọc được.
     #[test]
     fn lists_current_user() {
-        let me = current_user_sid();
+        let me = current_user_sid().unwrap();
         let profiles = list_profiles().unwrap();
         let mine = profiles
             .iter()
@@ -613,7 +709,7 @@ mod tests {
     #[ignore = "cần quyền Administrator và một user khác chưa đăng nhập"]
     fn reads_other_users_hive_as_admin() {
         crate::privilege::enable_backup().unwrap();
-        let me = current_user_sid();
+        let me = current_user_sid().unwrap();
         let others: Vec<_> = list_profiles()
             .unwrap()
             .into_iter()
@@ -628,5 +724,22 @@ mod tests {
                 p.warnings
             );
         }
+    }
+
+    #[test]
+    fn looks_up_accounts_by_name() {
+        let me = Sid(current_user_sid().unwrap());
+        let account = lookup_account(&me.0).unwrap();
+        let short = account.rsplit('\\').next().unwrap();
+        for name in [account.as_str(), short] {
+            let (sid, canon) = lookup_account_name(name).unwrap();
+            assert_eq!(sid, me, "{name}");
+            assert_eq!(canon, account);
+        }
+        assert!(lookup_account_name("Administrators").is_err(), "nhóm");
+        assert!(lookup_account_name("khong-co-tai-khoan-nay-123").is_err());
+        // Đã có hồ sơ: trả thư mục cũ, không gọi CreateProfile (nên không cần admin).
+        let dir = profile_dir(&me).unwrap();
+        assert_eq!(create_profile(&me, short).unwrap(), dir);
     }
 }

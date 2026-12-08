@@ -38,33 +38,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.transfer__details {
+.transfer__phase {
+  margin-bottom: var(--space-2);
+}
+.transfer__warnings {
   margin-top: var(--space-5);
 }
-.transfer__details summary {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  list-style: none;
-  font-weight: var(--weight-medium);
-  padding: var(--space-1) var(--space-2);
-  margin: 0 0 var(--space-2) calc(-1 * var(--space-2));
-  border-radius: var(--radius-control);
+.transfer__warn {
+  color: var(--yellow);
+  flex: none;
 }
-.transfer__details summary::-webkit-details-marker {
-  display: none;
-}
-.transfer__chevron {
-  transform: rotate(-90deg);
-  transition: transform var(--dur-medium) var(--ease-spring);
-}
-.transfer__details[open] .transfer__chevron {
-  transform: none;
-}
-.transfer__ok {
-  color: var(--green);
-}
-.transfer__mini {
-  width: 120px;
-  height: 6px;
+.panel__footer-info .transfer__error {
+  color: var(--red);
 }

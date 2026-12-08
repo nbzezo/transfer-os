@@ -17,6 +17,15 @@ function subscribe(onChange: () => void) {
 
 export const useScreen = () => useSyncExternalStore(subscribe, current);
 
+// Last wizard screen shown, so leaving Settings returns there even when Settings was opened first.
+let lastFlow: ScreenId = current() === "cai-dat" ? "chao-mung" : current();
+addEventListener("hashchange", () => {
+  if (current() !== "cai-dat") lastFlow = current();
+});
+
+/** Close Settings: back to the wizard screen the user came from (`chao-mung` if none). */
+export const leaveSettings = () => go(lastFlow);
+
 export function go(id: ScreenId) {
   location.hash = `/${id}`;
 }
