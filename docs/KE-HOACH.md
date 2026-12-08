@@ -265,7 +265,7 @@ Gọi từ Rust qua crate **`windows`** (Microsoft tự sinh từ metadata chín
 
 ### A.4 Registry
 - `RegOpenKeyExW` / `RegEnumKeyExW` / `RegQueryValueExW` / `RegSetValueExW` (qua `winreg`).
-- **Hive của user không đăng nhập**: `RegLoadKeyW` nạp file `C:\Users\<ten>\NTUSER.DAT` vào `HKEY_USERS\TOS_Temp`, đọc/ghi, rồi `RegUnLoadKeyW` (cần SeBackup/SeRestore).
+- **Hive của user không đăng nhập** (máy nguồn, chỉ đọc): chép `C:\Users\<ten>\NTUSER.DAT` (kèm `.LOG1`/`.LOG2`) ra thư mục tạm rồi nạp bản chép bằng `RegLoadAppKeyW` (hive riêng của tiến trình, nhân tự gỡ khi đóng khóa hoặc tiến trình chết; cần SeBackup để chép). Không nạp file thật vì nạp hive có ghi vào file. Máy đích cần ghi HKCU của user chưa đăng nhập thì mới dùng `RegLoadKeyW`/`RegUnLoadKeyW` (SeBackup + SeRestore).
 - `RegSaveKeyExW` / `RegRestoreKeyW`: lưu/khôi phục nguyên cây khóa (dùng cho journal hoàn tác).
 - **Chuyển hướng 32/64-bit**: app 32-bit ghi vào `WOW6432Node`; dùng cờ `KEY_WOW64_64KEY`/`KEY_WOW64_32KEY` để đọc đúng nhánh.
 - Đổi đường dẫn: giá trị `REG_SZ`/`REG_EXPAND_SZ` chứa `C:\Users\cu` → đổi được; giá trị nhị phân chứa đường dẫn → không đổi an toàn, ghi cảnh báo.
