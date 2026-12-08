@@ -26,7 +26,15 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
-$Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+# Không có -Root là ghi thẳng vào hồ sơ thật: chỉ cho phép trong VM TOS-SRC (tên do dịch vụ Hyper-V Data Exchange ghi).
+if (-not $PSBoundParameters.ContainsKey('Root')) {
+    $vm = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -ErrorAction SilentlyContinue
+    if (-not $vm -or -not ($vm.PSObject.Properties.Name -contains 'VirtualMachineName') -or $vm.VirtualMachineName -ne 'TOS-SRC') {
+        throw "Chỉ chạy không có -Root trong VM TOS-SRC. Trên máy khác hãy truyền -Root <thư mục tạm>."
+    }
+}
+
+$Root =[IO.Path]::GetFullPath($Root).TrimEnd('\')
 if ($Root.StartsWith('\\')) { throw "Root phải là ổ đĩa cục bộ, không phải UNC: $Root" }
 if (-not $ExpectedPath) { $ExpectedPath = "$Root\Desktop\expected.json" }
 $RegKey = 'HKCU:\Software\TOSTest'

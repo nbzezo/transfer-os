@@ -18,7 +18,8 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ps = (Get-Process -Id $PID).Path
+# Luôn chạy script con bằng Windows PowerShell 5.1 (đích thật của lab), kể cả khi gọi từ pwsh 7.
+$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $RegKey = 'HKCU:\Software\TOSTest'
 $fail = 0
 
