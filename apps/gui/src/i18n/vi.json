@@ -205,23 +205,23 @@
     "moved": "Đã chuyển",
     "speed": "Tốc độ",
     "remaining": "Còn lại",
-    "files": "Mục",
+    "files": "Mục đã chuyển",
     "now": "Đang chép",
     "waiting": "Đang chuẩn bị…",
     "warnings": "Cảnh báo ({n})",
     "phase": {
-      "scanning": "Đang quét",
-      "snapshot": "Đang tạo bản chụp ổ đĩa",
-      "transferring": "Đang chép dữ liệu",
+      "scanning": "Đang quét máy cũ",
+      "snapshot": "Đang chuẩn bị dữ liệu",
+      "transferring": "Đang chép dữ liệu sang máy mới",
       "installing": "Đang cài ứng dụng",
-      "applying": "Đang áp dụng cài đặt",
-      "verifying": "Đang kiểm tra",
+      "applying": "Đang đưa tệp và cài đặt vào máy mới",
+      "verifying": "Đang kiểm tra dữ liệu đã chuyển",
       "rolling_back": "Đang hoàn tác"
     }
   },
   "done": {
     "title": "Đã chuyển xong",
-    "summary": "{done} mục xong · {skipped} bỏ qua · {failed} lỗi · {manual} cần làm tay · trong {time}",
+    "summary": "Đã chuyển {done} mục trong {time} · {skipped} bỏ qua · {failed} lỗi · {manual} cần làm tay",
     "todoTitle": "Việc cần làm tay",
     "todoHint": "Những việc phần mềm không tự làm được. Đánh dấu khi xong.",
     "todoProgress": "{done}/{total} việc",
@@ -230,10 +230,10 @@
     "undoTitle": "Hoàn tác lần chuyển này?",
     "undoBody": "Mọi tệp, cài đặt và ứng dụng vừa chuyển sẽ bị gỡ khỏi máy mới, đưa máy về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
     "undoConfirm": "Hoàn tác",
-    "noTransfer": "Chưa có lần chuyển nào để xem báo cáo.",
+    "noTransfer": "Chưa chuyển dữ liệu lần nào nên chưa có báo cáo.",
     "undoing": "Đang hoàn tác lần chuyển…",
     "undoCount": "{done}/{total} mục",
-    "undone": "Đã hoàn tác lần chuyển",
+    "undone": "Đã hoàn tác xong",
     "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng."
   },
   "settings": {
