@@ -1549,6 +1549,31 @@
             "type",
             "value"
           ]
+        },
+        {
+          "description": "Đường dẫn tuyệt đối tới file sao lưu rỗng; GUI dùng nguyên văn.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "backup_path"
+            },
+            "value": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
         }
       ]
     },
@@ -1913,6 +1938,33 @@
               "required": [
                 "task_id",
                 "entry"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "description": "GUI → agent, trong một việc phiên user đang mở: giữ chỗ file sao lưu mà user đó ghi được.\nKết quả: `Reply::BackupPath`. Chỉ dùng khi bản gốc không gói gọn trong `undo` JSON (ADR 0007).",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "reserve_backup"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "task_id": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "task_id"
               ]
             }
           },
