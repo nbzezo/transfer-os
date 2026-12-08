@@ -27,3 +27,5 @@ export function formatBytes(bytes: number): string {
   }
   return `${number.format(bytes)} ${units[i]}`;
 }
+
+export const formatSpeed = (bytesPerSec: number) => `${formatBytes(bytesPerSec)}/s`;

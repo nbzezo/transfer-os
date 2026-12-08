@@ -52,9 +52,12 @@ Giới hạn đã biết:
 - Góc cửa sổ thật do Windows quyết định (8 px trên Win11, vuông trên Win10). Bán kính 28 px áp dụng cho
   panel nổi bên trong cửa sổ (nội dung, thanh bên, sheet), không phải viền cửa sổ.
 - Acrylic trên Win10 bị giật khi kéo/đổi cỡ cửa sổ (giới hạn của DWM, ghi trong tài liệu `window-vibrancy`).
-- Màu nhấn và trạng thái trong suốt chỉ đọc lúc mở app; đổi trong Cài đặt Windows cần mở lại app
-  (`shortcut:` trong `main.rs`, làm ở P3-1 bằng `WM_SETTINGCHANGE`).
-- Chưa có Snap Layouts khi rê chuột lên nút phóng to (cần xử lý `WM_NCHITTEST`, để P3-1).
+- Màu nhấn, độ trong suốt và High Contrast: `src-tauri` đọc lại registry mỗi 2 giây, đổi thì bật/tắt Mica và gửi
+  sự kiện `appearance` cho webview (P3-1). `shortcut:` hỏi vòng thay vì `WM_SETTINGCHANGE`, vì móc thông điệp cửa sổ
+  cần `unsafe` mà `unsafe` chỉ được nằm trong `tos-win`.
+- Chưa có Snap Layouts khi rê chuột lên nút phóng to. WebView2 phủ kín vùng client nên `WM_NCHITTEST` của cửa sổ
+  cha không nhận được chuột ở nút tự vẽ; cần cửa sổ phủ trong suốt hoặc API vùng non-client của WebView2, Tauri
+  chưa hỗ trợ sẵn. Hoãn (P3-1 không làm); Win+Z vẫn mở Snap Layouts.
 
 ### Design token (`apps/gui/src/styles/tokens.css`)
 
