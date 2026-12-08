@@ -16,6 +16,8 @@ async function applyAppearance() {
     root.dataset.glass = new URLSearchParams(location.search).get("glass") ?? "on";
     return;
   }
+  // Solid until Windows says glass is on, so a failed call never leaves a see-through window.
+  root.dataset.glass = "off";
   const a = await invoke<Appearance>("appearance");
   root.dataset.glass = a.glass ? "on" : "off";
   if (a.accent) root.style.setProperty("--accent", a.accent);

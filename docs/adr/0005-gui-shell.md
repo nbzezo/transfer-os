@@ -91,4 +91,15 @@ Mỗi token có bản sáng, tối, nền đặc (`data-glass="off"`) và High C
 
 - Agent P3-3..P3-5 chỉ sửa thư mục `src/screens/<ten>/` của mình và (nếu thêm chữ) `vi.json`.
 - P3-2 thay `mock.json` bằng IPC; hình dạng dữ liệu giả hiện tại **không** phải hợp đồng, hợp đồng là `tos-model`.
-- Cần chụp màn hình cửa sổ thật trên Win10 và Win11 để xác nhận Mica/Acrylic (tiêu chí P0-7).
+- **P0-7 mới đạt một phần**: có ảnh cửa sổ thật trên Win11 (Mica), **chưa có ảnh Win10** (Acrylic, và khi tắt hiệu ứng trong suốt). Chụp trên VM Win10 của testlab rồi mới đóng P0-7.
+- **P0-8 chờ anh duyệt giao diện** qua ảnh trong `apps/gui/docs/screenshots/`.
+
+## Từ review PR #5 (việc cho Phase 3)
+
+- Đã sửa khi gộp: CSP thêm `connect-src ipc: http://ipc.localhost` cho IPC; `main.tsx` đặt nền đặc trước khi gọi `appearance` để lỗi IPC không làm cửa sổ trong suốt.
+- `mock.json` còn chuỗi đã định dạng (`"112 MB/s"`, `"12,4 GB"`): đổi sang số byte thô, định dạng bằng `formatBytes`.
+- Nút quay lại dùng `history.back()`: không có tác dụng khi Cài đặt là trang đầu; quay về màn luồng gần nhất hoặc `chao-mung`.
+- Chỉ đọc giao diện Windows lúc khởi động; P3-1 xử lý `WM_SETTINGCHANGE` và `WM_NCHITTEST` (Snap Layouts).
+- CI chưa build GUI (gốc loại `apps/`): làn Q thêm `npm ci && npm run build` và `cargo clippy` trong `apps/gui/src-tauri`.
+- Bản phát hành phải build bằng `tauri build`; `cargo build --release` thiếu feature `custom-protocol` nên exe sẽ tải `http://localhost:1420`.
+- Sinh file ghi công bên thứ ba (lucide-react, ISC) khi đóng gói. Có thể thu hẹp `core:default` còn `core:window:default` + `core:event:default`.
