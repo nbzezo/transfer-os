@@ -19,5 +19,7 @@
 //! - Nơi đọc/ghi registry nhận khóa gốc làm tham số để test dùng
 //!   `HKCU\Software\TransferOS-test\<tên duy nhất>` (xóa khi xong); test không đụng cài đặt thật.
 
+pub mod cloud;
+pub mod devconfig;
 pub mod env;
 pub mod wifi;
