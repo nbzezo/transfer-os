@@ -169,7 +169,8 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
             }
         };
         let Some(dst_dir) = &dst.profile_dir else {
-            // shortcut: chưa tạo hồ sơ tự động; cần CreateProfile (userenv.dll) từ tos-win.
+            // Bên gọi tạo hồ sơ (`win::create_profile`) sau khi kiểm tra trước đạt rồi lập kế
+            // hoạch lại; tới đây vẫn chưa có thì tạo hồ sơ đã lỗi.
             block(format!(
                 "tài khoản {} chưa có hồ sơ trên máy mới; hãy đăng nhập tài khoản này một lần rồi chạy lại",
                 dst.account
@@ -361,7 +362,7 @@ fn profile_root(kind: &ItemKind) -> Option<&Sid> {
 }
 
 /// "MAY\\an" khớp "an" và "may\\AN" (tên tài khoản Windows không phân biệt hoa thường).
-fn same_account(a: &str, b: &str) -> bool {
+pub(crate) fn same_account(a: &str, b: &str) -> bool {
     let name = |s: &str| s.rsplit('\\').next().unwrap_or(s).to_lowercase();
     if a.contains('\\') && b.contains('\\') {
         a.to_lowercase() == b.to_lowercase()
