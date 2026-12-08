@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { CircleCheck, CircleX, Info, TriangleAlert } from "lucide-react";
 import { formatBytes, t, type Key } from "../../i18n";
+import { call, IpcFailure } from "../../ipc";
 import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import mock from "./mock.json";
@@ -18,6 +19,8 @@ const withBytes = (params: Record<string, string | number | undefined>) =>
 
 export function Preflight() {
   const [resolved, setResolved] = useState<string[]>([]);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string>();
   const items = mock.items.map((i) => ({
     ...i,
     params: withBytes(i.params),
@@ -25,6 +28,19 @@ export function Preflight() {
   }));
   const n = (s: Severity) => items.filter((i) => i.severity === s).length;
   const blocked = n("error") > 0;
+
+  // shortcut: the warning list above stays sample data until the contract has a preflight call (see PR).
+  async function start() {
+    setStarting(true);
+    setError(undefined);
+    try {
+      await call({ method: "start" });
+      go("dang-chuyen");
+    } catch (e) {
+      setError(e instanceof IpcFailure ? e.message : String(e));
+      setStarting(false);
+    }
+  }
 
   return (
     <Panel
@@ -35,11 +51,16 @@ export function Preflight() {
           <p className="panel__footer-info" aria-live="polite">
             <span>{t("preflight.summary", { errors: n("error"), warnings: n("warning"), infos: n("info") })}</span>
             {blocked && <strong className="preflight__blocked">{t("preflight.blocked")}</strong>}
+            {error && (
+              <strong className="preflight__blocked" role="alert">
+                {error}
+              </strong>
+            )}
           </p>
           <button className="btn" onClick={() => step("kiem-tra", -1)}>
             {t("common.back")}
           </button>
-          <button className="btn btn--primary" disabled={blocked} onClick={() => go("dang-chuyen")}>
+          <button className="btn btn--primary" disabled={blocked || starting} onClick={start}>
             {t("preflight.start")}
           </button>
         </>
