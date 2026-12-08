@@ -3,6 +3,7 @@
 //! - [`profile`]: liệt kê user, hồ sơ và Known Folders (P1-1).
 //! - [`walk`]: duyệt file một gốc ra `FileItem`/`DirItem` (P1-2).
 //! - [`backup`], [`privilege`], [`vss`]: đọc/ghi giữ metadata, đặc quyền, bản chụp VSS (P1-3).
+//! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
@@ -11,6 +12,7 @@ compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối ti�
 pub mod backup;
 pub mod privilege;
 pub mod profile;
+pub mod settings;
 pub mod vss;
 pub mod walk;
 
