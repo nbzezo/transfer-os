@@ -84,7 +84,12 @@ fn dir_item(id: u64, rel: &str, sddl: &str) -> Item {
 }
 
 fn ctx(root: &Path) -> ApplyContext {
+    ctx_p(root, ConflictPolicy::KeepBoth)
+}
+
+fn ctx_p(root: &Path, on_conflict: ConflictPolicy) -> ApplyContext {
     ApplyContext {
+        on_conflict,
         roots: BTreeMap::from([(
             PathRoot::Profile(Sid(SRC.into())),
             root.to_string_lossy().into_owned(),
@@ -120,21 +125,44 @@ fn apply(
     item: &Item,
     d: Option<&mut MemData>,
 ) -> (tos_model::ItemResult, FileJournal) {
-    let mut j = FileJournal::open(&e.jdir).unwrap();
-    let a = FileApplier::new(&e.ops, j.backup_dir(), policy);
+    let mut j = FileJournal::resume(&e.jdir).unwrap();
+    let a = FileApplier::new(&e.ops);
     let r = a.apply(
         item,
         d.map(|d| d as &mut dyn ItemData),
-        &ctx(&e.root),
+        &ctx_p(&e.root, policy),
         &mut j,
     );
     (r, j)
 }
 
 fn rollback(e: &Env) -> Vec<String> {
-    let j = FileJournal::open(&e.jdir).unwrap();
-    let a = FileApplier::new(&e.ops, j.backup_dir(), ConflictPolicy::KeepBoth);
-    j.rollback(&[&a])
+    let j = FileJournal::resume(&e.jdir).unwrap();
+    j.rollback(&[&FileApplier::new(&e.ops)]).unwrap()
+}
+
+/// Áp lần lượt `crash_items()`; dừng khi journal báo chết.
+fn run_items(
+    e: &Env,
+    policy: ConflictPolicy,
+    j: &mut dyn Journal,
+    crashed: &dyn Fn(&dyn Journal) -> bool,
+) {
+    let a = FileApplier::new(&e.ops);
+    for (item, content) in crash_items() {
+        let mut d = data(content);
+        let d = matches!(item.kind, ItemKind::File(_)).then_some(&mut d);
+        let r = a.apply(
+            &item,
+            d.map(|d| d as &mut dyn ItemData),
+            &ctx_p(&e.root, policy),
+            j,
+        );
+        if crashed(j) {
+            break;
+        }
+        assert_ne!(r.status, ItemStatus::Failed, "{:?}", r.message);
+    }
 }
 
 /// Cây thư mục (không đi theo liên kết) + ACL/thuộc tính giả, để so trước/sau.
@@ -206,7 +234,8 @@ fn new_file_with_parents_ads_times_and_acl() {
             _ => "?",
         })
         .collect();
-    assert_eq!(kinds, ["dir", "dir", "file"]);
+    // 2 thư mục cha, file tạm, tên thật.
+    assert_eq!(kinds, ["dir", "dir", "file", "file"]);
     assert!(
         j.entries()
             .iter()
@@ -217,27 +246,62 @@ fn new_file_with_parents_ads_times_and_acl() {
     assert!(snapshot(&e).is_empty());
 }
 
+/// Có băm trong manifest: cùng ngày sửa và kích thước mà khác băm thì không phải cùng file.
+#[test]
+fn identical_checks_hash_when_known() {
+    let e = env();
+    let item = file_item(1, "a.txt", "abc");
+    let (r, _) = apply(&e, ConflictPolicy::KeepBoth, &item, Some(&mut data("abc")));
+    assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    let with_hash = |h: String| {
+        let mut it = item.clone();
+        let ItemKind::File(f) = &mut it.kind else {
+            unreachable!()
+        };
+        f.blake3 = Some(h);
+        it
+    };
+    let same = with_hash(blake3::hash(b"abc").to_hex().to_uppercase());
+    let (r, _) = apply(&e, ConflictPolicy::KeepBoth, &same, Some(&mut data("abc")));
+    assert_eq!(r.status, ItemStatus::Skipped, "{:?}", r.message);
+    let other = with_hash(blake3::hash(b"xyz").to_hex().to_string());
+    let (r, _) = apply(&e, ConflictPolicy::KeepBoth, &other, Some(&mut data("abc")));
+    assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    assert!(e.root.join("a (máy cũ).txt").exists());
+}
+
 #[test]
 fn keep_both_names_and_skip_and_identical() {
     let e = env();
     fs::write(e.root.join("a.txt"), "cua may moi").unwrap();
     fs::write(e.root.join("README"), "x").unwrap();
-    for (rel, expect) in [
-        ("a.txt", "a (máy cũ).txt"),
-        ("a.txt", "a (máy cũ 2).txt"),
-        ("README", "README (máy cũ)"),
+    for (rel, content, expect) in [
+        ("a.txt", "tu may cu", "a (máy cũ).txt"),
+        ("a.txt", "tu may cu 2", "a (máy cũ 2).txt"),
+        ("README", "tu may cu", "README (máy cũ)"),
     ] {
         let (r, _) = apply(
             &e,
             ConflictPolicy::KeepBoth,
-            &file_item(1, rel, "tu may cu"),
-            Some(&mut data("tu may cu")),
+            &file_item(1, rel, content),
+            Some(&mut data(content)),
         );
         assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
         assert!(r.message.unwrap().contains(expect));
-        assert_eq!(fs::read(e.root.join(expect)).unwrap(), b"tu may cu");
+        assert_eq!(fs::read(e.root.join(expect)).unwrap(), content.as_bytes());
     }
     assert_eq!(fs::read(e.root.join("a.txt")).unwrap(), b"cua may moi");
+
+    // Chạy lại: đã có bản "(máy cũ)" giống hệt → bỏ qua, không đẻ "(máy cũ 3)".
+    let (r, _) = apply(
+        &e,
+        ConflictPolicy::KeepBoth,
+        &file_item(1, "a.txt", "tu may cu"),
+        Some(&mut data("tu may cu")),
+    );
+    assert_eq!(r.status, ItemStatus::Skipped, "{:?}", r.message);
+    assert!(r.message.unwrap().contains("a (máy cũ).txt"));
+    assert!(!e.root.join("a (máy cũ 3).txt").exists());
 
     let (r, _) = apply(
         &e,
@@ -291,10 +355,16 @@ fn overwrite_keeps_backup_and_undo_restores() {
     assert_eq!(fs::read(e.root.join("a.txt")).unwrap(), b"moi");
     assert!(matches!(
         j.entries()[..],
-        [JournalEntry {
-            action: JournalAction::FileReplaced { .. },
-            ..
-        }]
+        [
+            JournalEntry {
+                action: JournalAction::FileReplaced { .. },
+                ..
+            },
+            JournalEntry {
+                action: JournalAction::FileCreated { .. },
+                ..
+            }
+        ]
     ));
     drop(j);
     assert!(rollback(&e).is_empty());
@@ -379,19 +449,21 @@ impl ItemData for Broken {
 fn partial_write_never_takes_final_name() {
     let e = env();
     let item = file_item(1, "a.txt", "day du");
-    let mut j = FileJournal::open(&e.jdir).unwrap();
-    let a = FileApplier::new(&e.ops, j.backup_dir(), ConflictPolicy::KeepBoth);
+    // File lạ trùng kiểu tên file tạm: không được đụng tới.
+    fs::write(e.root.join("a.txt.0.tos-part"), "cua nguoi dung").unwrap();
+    let mut j = FileJournal::start(&e.jdir).unwrap();
+    let a = FileApplier::new(&e.ops);
     let r = a.apply(&item, Some(&mut Broken), &ctx(&e.root), &mut j);
     assert_eq!(r.status, ItemStatus::Failed);
     assert!(!e.root.join("a.txt").exists());
-    assert!(e.root.join("a.txt.tos-part").exists());
+    assert!(e.root.join("a.txt.1.tos-part").exists());
 
     let r = a.apply(&item, Some(&mut data("day du")), &ctx(&e.root), &mut j);
     assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
     assert_eq!(
         snapshot(&e).keys().collect::<Vec<_>>(),
-        ["a.txt"],
-        "không còn file tạm hay bản trùng"
+        ["a.txt", "a.txt.0.tos-part", "a.txt.1.tos-part"],
+        "không bản trùng; file tạm dở còn lại tới lúc hoàn tác"
     );
     let r = a.apply(&item, Some(&mut data("day du")), &ctx(&e.root), &mut j);
     assert_eq!(r.status, ItemStatus::Skipped);
@@ -404,7 +476,15 @@ fn partial_write_never_takes_final_name() {
     );
     drop(j);
     assert!(rollback(&e).is_empty());
-    assert!(snapshot(&e).is_empty(), "{:?}", snapshot(&e));
+    assert_eq!(
+        snapshot(&e).keys().collect::<Vec<_>>(),
+        ["a.txt.0.tos-part"],
+        "chỉ còn file lạ của người dùng"
+    );
+    assert_eq!(
+        fs::read(e.root.join("a.txt.0.tos-part")).unwrap(),
+        b"cua nguoi dung"
+    );
 }
 
 /// Junction có sẵn trên máy đích không được đi theo: không ghi gì ra ngoài gốc.
@@ -465,6 +545,13 @@ impl Journal for Crashing {
         self.count += 1;
         self.inner.record(entry)
     }
+
+    fn reserve_backup(&mut self) -> Result<PathBuf, ModelError> {
+        if self.crashed {
+            return Err(ModelError::Other("đã chết".into()));
+        }
+        self.inner.reserve_backup()
+    }
 }
 
 fn crash_items() -> Vec<(Item, &'static str)> {
@@ -492,7 +579,7 @@ fn crash_at_every_step_then_rollback_restores_initial_state() {
         let mut total = None;
         let mut at = 0;
         while total.is_none_or(|t| at <= t) {
-            for after in [false, true] {
+            for (after, resume) in [(false, false), (true, false), (false, true), (true, true)] {
                 let e = env();
                 fs::create_dir(e.root.join("Docs")).unwrap();
                 fs::write(e.root.join("Docs").join("a.txt"), "a cu").unwrap();
@@ -506,20 +593,20 @@ fn crash_at_every_step_then_rollback_restores_initial_state() {
                 let before = snapshot(&e);
 
                 let mut j = Crashing {
-                    inner: FileJournal::open(&e.jdir).unwrap(),
+                    inner: FileJournal::start(&e.jdir).unwrap(),
                     at,
                     after,
                     count: 0,
                     crashed: false,
                 };
-                let a = FileApplier::new(&e.ops, j.inner.backup_dir(), policy);
+                let a = FileApplier::new(&e.ops);
                 for (item, content) in crash_items() {
                     let mut d = data(content);
                     let d = matches!(item.kind, ItemKind::File(_)).then_some(&mut d);
                     let r = a.apply(
                         &item,
                         d.map(|d| d as &mut dyn ItemData),
-                        &ctx(&e.root),
+                        &ctx_p(&e.root, policy),
                         &mut j,
                     );
                     if j.crashed {
@@ -531,26 +618,35 @@ fn crash_at_every_step_then_rollback_restores_initial_state() {
                     total = Some(j.count);
                 }
                 drop(j);
+                if resume {
+                    // Khởi động lại máy: làm tiếp cả lần chuyển rồi mới hoàn tác.
+                    let mut j = FileJournal::resume(&e.jdir).unwrap();
+                    run_items(&e, policy, &mut j, &|_| false);
+                }
 
                 let fails = rollback(&e);
                 assert!(
                     fails.is_empty(),
-                    "{policy:?} at={at} after={after}: {fails:?}"
+                    "{policy:?} at={at} after={after} resume={resume}: {fails:?}"
                 );
-                assert_eq!(snapshot(&e), before, "{policy:?} at={at} after={after}");
+                assert_eq!(
+                    snapshot(&e),
+                    before,
+                    "{policy:?} at={at} after={after} resume={resume}"
+                );
                 assert!(rollback(&e).is_empty());
                 assert_eq!(snapshot(&e), before, "lần 2: {policy:?} at={at}");
             }
             at += 1;
         }
-        assert!(total.unwrap() >= 6, "{policy:?}: {total:?}");
+        assert!(total.unwrap() >= 10, "{policy:?}: {total:?}");
     }
 }
 
 /// Mất điện giữa lúc hoàn tác (mới hoàn tác được `k` bước cuối), chạy lại hoàn tác → trạng thái đầu.
 #[test]
 fn interrupted_rollback_then_rerun() {
-    for k in 0..8 {
+    for k in 0..14 {
         let e = env();
         fs::create_dir(e.root.join("Docs")).unwrap();
         fs::write(e.root.join("Docs").join("a.txt"), "a cu").unwrap();
@@ -562,18 +658,9 @@ fn interrupted_rollback_then_rerun() {
             },
         );
         let before = snapshot(&e);
-        let mut j = FileJournal::open(&e.jdir).unwrap();
-        let a = FileApplier::new(&e.ops, j.backup_dir(), ConflictPolicy::Overwrite);
-        for (item, content) in crash_items() {
-            let mut d = data(content);
-            let d = matches!(item.kind, ItemKind::File(_)).then_some(&mut d);
-            a.apply(
-                &item,
-                d.map(|d| d as &mut dyn ItemData),
-                &ctx(&e.root),
-                &mut j,
-            );
-        }
+        let mut j = FileJournal::start(&e.jdir).unwrap();
+        run_items(&e, ConflictPolicy::Overwrite, &mut j, &|_| false);
+        let a = FileApplier::new(&e.ops);
         for entry in j.entries().iter().rev().take(k) {
             a.undo(entry).unwrap();
         }
@@ -581,6 +668,119 @@ fn interrupted_rollback_then_rerun() {
         assert!(rollback(&e).is_empty());
         assert_eq!(snapshot(&e), before, "k={k}");
     }
+}
+
+/// Chết sau khi đã gỡ bản gốc, file mới ghi xong nhưng chưa đổi tên (ghi đè): tên thật trống;
+/// hoàn tác trả lại bản gốc, chạy tiếp thì ra file mới.
+#[test]
+fn crash_after_removing_original_before_rename() {
+    for resume in [false, true] {
+        let e = env();
+        fs::write(e.root.join("a.txt"), "ban goc").unwrap();
+        let before = snapshot(&e);
+        e.ops.fail_rename.set(true);
+        let (r, j) = apply(
+            &e,
+            ConflictPolicy::Overwrite,
+            &file_item(1, "a.txt", "moi"),
+            Some(&mut data("moi")),
+        );
+        drop(j);
+        e.ops.fail_rename.set(false);
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert!(!e.root.join("a.txt").exists(), "bản gốc đã gỡ");
+        assert_eq!(fs::read(e.root.join("a.txt.0.tos-part")).unwrap(), b"moi");
+        if resume {
+            let (r, _) = apply(
+                &e,
+                ConflictPolicy::Overwrite,
+                &file_item(1, "a.txt", "moi"),
+                Some(&mut data("moi")),
+            );
+            assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+            assert_eq!(fs::read(e.root.join("a.txt")).unwrap(), b"moi");
+        }
+        assert!(rollback(&e).is_empty());
+        assert_eq!(snapshot(&e), before, "resume={resume}");
+    }
+}
+
+/// Thư mục có sẵn: ACL hiện tại không đọc được → không đổi (không có gì để hoàn tác);
+/// gốc hồ sơ chỉ đổi thuộc tính, không thay DACL.
+#[test]
+fn dir_metadata_rules() {
+    let e = env();
+    fs::create_dir(e.root.join("Docs")).unwrap();
+    let (r, j) = apply(
+        &e,
+        ConflictPolicy::KeepBoth,
+        &dir_item(1, "Docs", "O:BA"),
+        None,
+    );
+    assert_eq!(r.status, ItemStatus::Failed);
+    assert!(r.message.unwrap().contains("không đọc được ACL"));
+    assert!(j.entries().is_empty());
+    drop(j);
+
+    let root_meta = Meta {
+        sddl: Some("O:SYD:(A;;FA;;;SY)".into()),
+        attributes: 0x10,
+    };
+    e.ops
+        .meta
+        .borrow_mut()
+        .insert(e.root.clone(), root_meta.clone());
+    let mut root = dir_item(2, "", &format!("O:{SRC}D:(A;;FA;;;{SRC})"));
+    let ItemKind::Directory(d) = &mut root.kind else {
+        unreachable!()
+    };
+    d.attributes = 0x10 | 0x2;
+    let (r, j) = apply(&e, ConflictPolicy::KeepBoth, &root, None);
+    assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    assert_eq!(
+        e.ops.meta.borrow()[&e.root],
+        Meta {
+            sddl: root_meta.sddl.clone(),
+            attributes: 0x12
+        }
+    );
+    drop(j);
+    assert!(rollback(&e).is_empty());
+    assert_eq!(e.ops.meta.borrow()[&e.root], root_meta);
+}
+
+/// Sau khi chép, ai đó thay thư mục cha bằng junction trỏ ra ngoài: hoàn tác không được xóa
+/// file bên ngoài.
+#[cfg(windows)]
+#[test]
+fn undo_refuses_junction_planted_in_parent() {
+    let e = env();
+    let (r, j) = apply(
+        &e,
+        ConflictPolicy::KeepBoth,
+        &file_item(1, r"Docs\x.txt", "x"),
+        Some(&mut data("x")),
+    );
+    assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    drop(j);
+    let outside = e.root.parent().unwrap().join("ngoai");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("x.txt"), "quan trong").unwrap();
+    fs::rename(e.root.join("Docs"), e.root.join("Docs-that")).unwrap();
+    let ok = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(e.root.join("Docs"))
+        .arg(&outside)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "mklink /J");
+
+    let fails = rollback(&e);
+    assert!(!fails.is_empty());
+    assert!(fails.iter().any(|f| f.contains("liên kết")), "{fails:?}");
+    assert_eq!(fs::read(outside.join("x.txt")).unwrap(), b"quan trong");
 }
 
 /// SID ngẫu nhiên dạng `S-1-5-21-a-b-c-rid`.

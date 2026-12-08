@@ -7,14 +7,16 @@ use std::path::Path;
 
 use tos_model::{ItemKind, ItemStatus, Manifest, ModelError, Report};
 
+use crate::journal::io_at;
+
 /// Ghi `report.json` và `report.html` vào `dir`.
 pub fn write_report(dir: &Path, report: &Report, manifest: &Manifest) -> Result<(), ModelError> {
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir).map_err(io_at(dir))?;
     let json =
         serde_json::to_string_pretty(report).map_err(|e| ModelError::Other(e.to_string()))?;
-    fs::write(dir.join("report.json"), json)?;
-    fs::write(dir.join("report.html"), render_html(report, manifest))?;
-    Ok(())
+    let (j, h) = (dir.join("report.json"), dir.join("report.html"));
+    fs::write(&j, json).map_err(io_at(&j))?;
+    fs::write(&h, render_html(report, manifest)).map_err(io_at(&h))
 }
 
 pub fn status_label(s: ItemStatus) -> &'static str {
@@ -42,7 +44,10 @@ table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #ddd;
         esc(&manifest.source.os_product),
         esc(&manifest.source.os_display_version),
         esc(&report.package_id),
-        (report.finished_unix - report.started_unix).max(0),
+        report
+            .finished_unix
+            .saturating_sub(report.started_unix)
+            .max(0),
     );
     let _ = write!(
         h,

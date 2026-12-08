@@ -26,10 +26,11 @@ pub struct AppChoice {
     pub strategy: AppStrategy,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
     /// Mặc định: giữ cả hai, file chuyển sang đổi tên "a (máy cũ).txt".
+    #[default]
     KeepBoth,
     /// Ghi đè (bản gốc vẫn lưu trong journal để hoàn tác).
     Overwrite,

@@ -10,9 +10,13 @@ use tos_model::ModelError;
 /// Gọi một lần lúc khởi động `tos-cli`/`tos-agent`.
 pub fn init_file_log(path: &Path) -> Result<(), ModelError> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(crate::journal::io_at(dir))?;
     }
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(crate::journal::io_at(path))?;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()

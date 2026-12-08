@@ -11,7 +11,9 @@ mod run;
 
 pub use applier::{FILE_APPLIER, FileApplier, FsOps, Meta, SETTABLE_ATTRIBUTES};
 pub use journal::FileJournal;
-pub use planner::{Check, Job, MIN_BUILD, Severity, TargetMachine, TargetUser, fmt_bytes, plan};
+pub use planner::{
+    Check, Job, MIN_BUILD, Severity, TargetMachine, TargetUser, fmt_bytes, plan, protected_drives,
+};
 pub use report::{render_html, status_label, write_report};
 pub use rewrite::{is_config_file, rewrite_bytes, rewrite_paths};
 pub use run::{AwakeGuard, SleepBlocker, init_file_log};

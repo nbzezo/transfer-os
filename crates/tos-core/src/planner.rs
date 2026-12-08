@@ -1,10 +1,12 @@
 //! Planner (P1-7): từ `Manifest` + `Plan` + thông tin máy đích ra danh sách việc theo thứ tự,
 //! `ApplyContext`, các kiểm tra trước và ước tính thời gian.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use tos_model::{
-    ApplyContext, Arch, Item, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Sid, UserProfile,
+    ApplyContext, Arch, ConflictPolicy, Item, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Sid,
+    UserProfile,
 };
 
 /// Bản dựng thấp nhất được hỗ trợ: Windows 10 22H2.
@@ -23,6 +25,32 @@ pub struct TargetMachine {
     pub program_files: String,
     pub program_files_x86: String,
     pub program_data: String,
+    /// Ổ hệ thống và ổ có `Windows`, `Users` hoặc `Program Files` (xem `protected_drives`):
+    /// mục `PathRoot::Drive` của manifest (không tin cậy) không được ghi vào các ổ này, vì với
+    /// quyền admin nó ghi được vào `Windows\System32`, hồ sơ user khác, thư mục Startup.
+    pub protected_drives: BTreeSet<char>,
+    /// Ổ chứa journal: bản sao lưu file bị ghi đè nằm ở đây.
+    pub journal_drive: char,
+}
+
+/// Dò ổ cần bảo vệ trong `letters`: ổ `%SystemDrive%` và ổ có `Windows`, `Users`,
+/// `Program Files` ở gốc.
+pub fn protected_drives(letters: impl IntoIterator<Item = char>) -> BTreeSet<char> {
+    let system = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|d| drive_letter(&d))
+        .unwrap_or('C');
+    let mut out = BTreeSet::from([system]);
+    for c in letters {
+        let c = c.to_ascii_uppercase();
+        if ["Windows", "Users", "Program Files"]
+            .iter()
+            .any(|d| Path::new(&format!("{c}:\\{d}")).exists())
+        {
+            out.insert(c);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +122,7 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
             (PathRoot::ProgramFilesX86, target.program_files_x86.clone()),
             (PathRoot::ProgramData, target.program_data.clone()),
         ]),
+        on_conflict: plan.on_conflict,
         ..Default::default()
     };
 
@@ -112,16 +141,32 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
             block(format!("chưa chọn tài khoản trên máy mới cho {name}"));
             continue;
         };
-        let Some(dst) = target
+        let found: Vec<&TargetUser> = target
             .users
             .iter()
-            .find(|u| same_account(&u.account, &mapping.target_account))
-        else {
-            block(format!(
-                "máy mới chưa có tài khoản {}; hãy tạo tài khoản trước",
-                mapping.target_account
-            ));
-            continue;
+            .filter(|u| same_account(&u.account, &mapping.target_account))
+            .collect();
+        let dst = match found[..] {
+            [dst] => dst,
+            [] => {
+                block(format!(
+                    "máy mới chưa có tài khoản {}; hãy tạo tài khoản trước",
+                    mapping.target_account
+                ));
+                continue;
+            }
+            _ => {
+                block(format!(
+                    "tên tài khoản {} khớp nhiều tài khoản trên máy mới ({}); hãy ghi rõ dạng MÁY\\tên",
+                    mapping.target_account,
+                    found
+                        .iter()
+                        .map(|u| u.account.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                continue;
+            }
         };
         let Some(dst_dir) = &dst.profile_dir else {
             // shortcut: chưa tạo hồ sơ tự động; cần CreateProfile (userenv.dll) từ tos-win.
@@ -142,8 +187,10 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         }
     }
 
-    // Chỗ trống theo ổ của thư mục đích.
+    // Chỗ trống theo ổ của thư mục đích (và ổ journal cho bản sao lưu khi ghi đè).
     let mut need: BTreeMap<char, u64> = BTreeMap::new();
+    let mut total_bytes = Some(0u64);
+    let mut overflow = false;
     let mut files = 0u64;
     for item in &items {
         let (path, size) = match &item.kind {
@@ -153,6 +200,14 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         };
         files += u64::from(matches!(item.kind, ItemKind::File(_)));
         let root_dir = match &path.root {
+            PathRoot::Drive(c) if target.protected_drives.contains(&c.to_ascii_uppercase()) => {
+                // Không thêm gốc: `ApplyContext::resolve` sẽ từ chối mục này.
+                block(format!(
+                    "gói muốn ghi thẳng vào ổ {}: (ổ có Windows/hồ sơ người dùng); không cho phép",
+                    c.to_ascii_uppercase()
+                ));
+                continue;
+            }
             PathRoot::Drive(c) => {
                 let dir = format!("{}:\\", c.to_ascii_uppercase());
                 ctx.roots.insert(path.root.clone(), dir.clone());
@@ -163,14 +218,32 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
                 None => continue, // đã báo thiếu ánh xạ user ở trên
             },
         };
+        let mut add = |drive: char| {
+            let slot = need.entry(drive).or_default();
+            match slot.checked_add(size) {
+                Some(v) => *slot = v,
+                None => overflow = true,
+            }
+        };
         match drive_letter(&root_dir) {
-            Some(d) => *need.entry(d).or_default() += size,
+            Some(d) => add(d),
             None => block(format!(
                 "thư mục đích {root_dir} không nằm trên ổ đĩa cục bộ"
             )),
         }
+        if plan.on_conflict == ConflictPolicy::Overwrite {
+            // Cận trên: file bị ghi đè cỡ bằng file mới.
+            add(target.journal_drive.to_ascii_uppercase());
+        }
+        total_bytes = total_bytes.and_then(|t| t.checked_add(size));
     }
-    let total_bytes: u64 = need.values().sum();
+    let total_bytes = total_bytes.unwrap_or_else(|| {
+        overflow = true;
+        u64::MAX
+    });
+    if overflow {
+        block("dung lượng ghi trong gói không hợp lệ (tràn số)".into());
+    }
     for (drive, bytes) in &need {
         match target.free_bytes.get(drive) {
             None => block(format!("máy mới không có ổ {drive}:")),
@@ -214,6 +287,25 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         ));
     }
 
+    let machine_bound = items
+        .iter()
+        .filter(|i| {
+            let sddl = match &i.kind {
+                ItemKind::File(f) => f.sddl.as_deref(),
+                ItemKind::Directory(d) => d.sddl.as_deref(),
+                ItemKind::RegistryKey(r) => r.sddl.as_deref(),
+                ItemKind::Setting(_) => None,
+            };
+            sddl.is_some_and(has_machine_alias)
+        })
+        .count();
+    if machine_bound > 0 {
+        warn(format!(
+            "{machine_bound} mục có quyền (ACL) ghi theo tài khoản riêng của máy/miền cũ \
+             (LA, LG, DA, DU...); quyền đó có thể không đúng trên máy mới"
+        ));
+    }
+
     items.sort_by_key(|i| match &i.kind {
         ItemKind::Directory(d) => (0, d.path.rel.split('\\').count()),
         ItemKind::File(_) => (1, 0),
@@ -221,8 +313,9 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         ItemKind::Setting(_) => (3, 0),
     });
 
-    let estimate_ms =
-        (total_bytes as u128 * 1000 / bytes_per_sec.max(1) as u128) as u64 + files * PER_FILE_MS;
+    let estimate_ms = (total_bytes as u128 * 1000 / bytes_per_sec.max(1) as u128
+        + files as u128 * PER_FILE_MS as u128)
+        .min(u64::MAX as u128) as u64;
     Job {
         items,
         ctx,
@@ -230,6 +323,29 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         total_bytes,
         estimate_secs: estimate_ms.div_ceil(1000),
     }
+}
+
+/// Bí danh SID trong SDDL chỉ có nghĩa với máy hoặc miền đã sinh ra nó (Administrator/Guest
+/// cục bộ, các nhóm của domain). Làn W mở rộng thành SID đầy đủ lúc thu thập; còn sót thì cảnh báo.
+const MACHINE_ALIASES: &[&str] = &[
+    "LA", "LG", "DA", "DU", "DG", "DC", "DD", "CA", "EA", "SA", "PA", "RS", "RO", "CN",
+];
+
+/// Chỉ xét chỗ đứng của người được cấp quyền: sau `O:`/`G:` và trường cuối của mỗi ACE
+/// (các trường khác có chữ trùng, ví dụ quyền `DC`).
+fn has_machine_alias(sddl: &str) -> bool {
+    let is_alias = |t: &str| MACHINE_ALIASES.contains(&t);
+    let owner_group = ["O:", "G:"].iter().any(|p| {
+        sddl.find(p)
+            .and_then(|i| sddl.get(i + 2..i + 4))
+            .is_some_and(is_alias)
+    });
+    owner_group
+        || sddl
+            .split('(')
+            .skip(1)
+            .filter_map(|ace| ace.split(')').next())
+            .any(|ace| ace.rsplit(';').next().is_some_and(is_alias))
 }
 
 fn profile_root(kind: &ItemKind) -> Option<&Sid> {
@@ -396,6 +512,8 @@ mod tests {
             program_files: r"C:\Program Files".into(),
             program_files_x86: r"C:\Program Files (x86)".into(),
             program_data: r"C:\ProgramData".into(),
+            protected_drives: BTreeSet::from(['C']),
+            journal_drive: 'C',
         };
         (manifest, plan, target)
     }
@@ -462,6 +580,104 @@ mod tests {
         let (_, p, _) = fixture();
         t.users[0].profile_dir = None;
         assert!(blockers(&plan(&m, &p, &t, 1))[0].contains("chưa có hồ sơ"));
+    }
+
+    #[test]
+    fn drive_items_never_target_system_drives() {
+        let (mut m, mut p, t) = fixture();
+        m.items.push(item(
+            6,
+            file(r"Windows\System32\evil.dll", 1, PathRoot::Drive('c')),
+        ));
+        p.selected.push(ItemId(6));
+        let job = plan(&m, &p, &t, 1);
+        let b = blockers(&job);
+        assert!(
+            b.iter()
+                .any(|m| m.contains("ổ C:") && m.contains("không cho phép")),
+            "{b:?}"
+        );
+        assert!(!job.ctx.roots.contains_key(&PathRoot::Drive('c')));
+        assert!(job.ctx.roots.contains_key(&PathRoot::Drive('d')));
+        let evil = job.items.iter().find(|i| i.id == ItemId(6)).unwrap();
+        let ItemKind::File(f) = &evil.kind else {
+            unreachable!()
+        };
+        assert!(job.ctx.resolve(&f.path).is_err(), "resolve phải từ chối");
+    }
+
+    #[test]
+    fn protected_drives_includes_this_system_drive() {
+        let sys = std::env::var("SystemDrive").unwrap_or("C:".into());
+        let c = sys.chars().next().unwrap().to_ascii_uppercase();
+        assert!(protected_drives([c]).contains(&c));
+    }
+
+    #[test]
+    fn ambiguous_account_overflow_and_backup_space() {
+        let (m, p, mut t) = fixture();
+        t.users.push(TargetUser {
+            account: r"CONGTY\an.tuan".into(),
+            sid: Sid("S-1-5-21-5-5-5-1100".into()),
+            profile_dir: Some(r"C:\Users\an.tuan.CONGTY".into()),
+        });
+        let b = plan(&m, &p, &t, 1);
+        assert!(
+            blockers(&b)[0].contains("khớp nhiều tài khoản"),
+            "{:?}",
+            b.checks
+        );
+        let mut p2 = p.clone();
+        p2.user_map[0].target_account = r"MAYMOI\an.tuan".into();
+        assert!(plan(&m, &p2, &t, 1).can_start());
+
+        let (mut m, p, t) = fixture();
+        for (i, it) in m.items.iter_mut().enumerate() {
+            if let ItemKind::File(f) = &mut it.kind {
+                f.size = u64::MAX - i as u64;
+            }
+        }
+        let job = plan(&m, &p, &t, 1);
+        assert!(
+            blockers(&job).iter().any(|m| m.contains("tràn số")),
+            "{:?}",
+            job.checks
+        );
+
+        // Ghi đè: ổ journal (C) phải đủ chỗ cho cả bản sao lưu.
+        let (m, mut p, mut t) = fixture();
+        t.free_bytes.insert('C', 5_000_000);
+        assert!(plan(&m, &p, &t, 1).can_start());
+        p.on_conflict = ConflictPolicy::Overwrite;
+        let job = plan(&m, &p, &t, 1);
+        assert!(
+            blockers(&job).iter().any(|m| m.contains("ổ C:")),
+            "{:?}",
+            job.checks
+        );
+        assert_eq!(job.ctx.on_conflict, ConflictPolicy::Overwrite);
+    }
+
+    #[test]
+    fn machine_bound_sid_aliases() {
+        assert!(has_machine_alias("O:LAG:SYD:(A;;FA;;;SY)"));
+        assert!(has_machine_alias("O:BAD:(A;OICI;FA;;;DU)"));
+        assert!(!has_machine_alias(
+            "O:BAG:SYD:(A;;DC;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)"
+        ));
+
+        let (mut m, p, t) = fixture();
+        let ItemKind::File(f) = &mut m.items[0].kind else {
+            unreachable!()
+        };
+        f.sddl = Some("O:LAD:(A;;FA;;;LA)".into());
+        let job = plan(&m, &p, &t, 1);
+        assert!(job.can_start());
+        assert!(
+            job.checks.iter().any(|c| c.message.contains("LA, LG")),
+            "{:?}",
+            job.checks
+        );
     }
 
     #[test]

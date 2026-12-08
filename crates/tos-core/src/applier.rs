@@ -1,7 +1,14 @@
 //! Áp file và thư mục lên máy đích (P1-8): ánh xạ gốc/SID, đổi đường dẫn trong file cấu hình,
 //! xử lý trùng tên theo `ConflictPolicy`, không đi theo junction/symlink có sẵn trên máy đích.
+//!
+//! Ghi một file: (sao lưu bản cũ + `FileReplaced` nếu ghi đè) → `FileCreated(<tên>.<n>.tos-part)`
+//! → ghi dữ liệu, thời gian, ACL vào file tạm → `FileCreated(<tên>)` → đổi tên **không ghi đè**.
+//! Tên thật không bao giờ chứa bản ghi dở, và file mang tên thật luôn đủ ACL.
+//!
+//! shortcut: kiểm liên kết bằng `symlink_metadata` rồi mới thao tác theo đường dẫn có khe hở
+//! (race) nếu ai đó cài junction đúng lúc đó; thay bằng mở từng cấp theo handle (`NtCreateFile`
+//! tương đối thư mục cha + `FILE_FLAG_OPEN_REPARSE_POINT`) khi tos-win (làn W) có API đó.
 
-use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +18,7 @@ use tos_model::{
     ItemStatus, Journal, JournalAction, JournalEntry, LogicalPath, ModelError, Sid, remap_sddl,
 };
 
+use crate::journal::io_at;
 use crate::rewrite::{MAX_REWRITE_BYTES, is_config_file, rewrite_bytes};
 
 /// `Applier::name()` của bộ áp dụng file/thư mục, ghi trong `JournalEntry::owner`.
@@ -42,40 +50,18 @@ pub trait FsOps {
         sddl: Option<&str>,
         attributes: u32,
     ) -> Result<(), ModelError>;
+    /// Đổi tên trong cùng thư mục, lỗi nếu `to` đã có (kể cả file chỉ đọc ở `from`).
+    /// tos-win: `MoveFileExW(from, to, 0)` (không `MOVEFILE_REPLACE_EXISTING`).
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError>;
 }
 
 pub struct FileApplier<'a> {
     ops: &'a dyn FsOps,
-    backup_dir: PathBuf,
-    on_conflict: ConflictPolicy,
-    next_backup: Cell<u64>,
 }
 
 impl<'a> FileApplier<'a> {
-    /// `backup_dir`: thường là `FileJournal::backup_dir()`.
-    pub fn new(ops: &'a dyn FsOps, backup_dir: PathBuf, on_conflict: ConflictPolicy) -> Self {
-        Self {
-            ops,
-            backup_dir,
-            on_conflict,
-            next_backup: Cell::new(0),
-        }
-    }
-
-    /// Giữ chỗ một tên file sao lưu chưa dùng (kể cả bản của lần chạy trước).
-    fn reserve_backup(&self) -> Result<PathBuf, ModelError> {
-        let mut n = self.next_backup.get();
-        loop {
-            let path = self.backup_dir.join(format!("{n:08}"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => {
-                    self.next_backup.set(n + 1);
-                    return Ok(path);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
-                Err(e) => return Err(e.into()),
-            }
-        }
+    pub fn new(ops: &'a dyn FsOps) -> Self {
+        Self { ops }
     }
 
     fn apply_file(
@@ -102,29 +88,36 @@ impl<'a> FileApplier<'a> {
                 )));
             }
             Existing::File(m) => {
-                if file_time(&m) == Some(f.modified_ft) && (m.len() == f.size || rewritable) {
+                if identical(&target, &m, f, rewritable)? {
                     return Ok((
                         ItemStatus::Skipped,
-                        Some("máy mới đã có file này (cùng kích thước và ngày sửa)".into()),
+                        Some("máy mới đã có file này (giống hệt)".into()),
                     ));
                 }
-                match self.on_conflict {
+                match ctx.on_conflict {
                     ConflictPolicy::Skip => {
                         return Ok((
                             ItemStatus::Skipped,
                             Some("máy mới đã có file cùng tên, giữ nguyên".into()),
                         ));
                     }
-                    ConflictPolicy::KeepBoth => {
-                        let free = free_name(&target)?;
-                        note = Some(format!(
-                            "máy mới đã có file cùng tên; bản từ máy cũ lưu thành \"{}\"",
-                            free.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                        free
-                    }
+                    ConflictPolicy::KeepBoth => match keep_both_name(&target, f, rewritable)? {
+                        Ok(free) => {
+                            note = Some(format!(
+                                "máy mới đã có file cùng tên; bản từ máy cũ lưu thành \"{}\"",
+                                file_name(&free)
+                            ));
+                            free
+                        }
+                        Err(same) => {
+                            return Ok((
+                                ItemStatus::Skipped,
+                                Some(format!("đã có bản giống hệt \"{}\"", file_name(&same))),
+                            ));
+                        }
+                    },
                     ConflictPolicy::Overwrite => {
-                        let backup = self.reserve_backup()?;
+                        let backup = journal.reserve_backup()?;
                         self.ops.copy_full(&target, &backup)?;
                         record(
                             journal,
@@ -142,7 +135,26 @@ impl<'a> FileApplier<'a> {
                 }
             }
         };
+
+        let part = free_part_name(&dest)?;
+        record(
+            journal,
+            user,
+            JournalAction::FileCreated {
+                path: path_str(&part),
+            },
+        )?;
+        write_file(&part, f, data, ctx, rewritable)?;
+        self.ops.write_meta(
+            &part,
+            f.sddl
+                .as_deref()
+                .map(|s| remap_sddl(s, &ctx.sid_map))
+                .as_deref(),
+            f.attributes & SETTABLE_ATTRIBUTES,
+        )?;
         if !replaced {
+            // Ghi đè: `FileReplaced` đã lo tên thật khi hoàn tác.
             record(
                 journal,
                 user,
@@ -151,20 +163,7 @@ impl<'a> FileApplier<'a> {
                 },
             )?;
         }
-        // Ghi vào file tạm rồi mới đổi tên: chết giữa chừng thì tên thật không bao giờ chứa bản dở.
-        // ACL đặt sau khi đổi tên; chết đúng khe đó thì lần chạy lại coi file là đã có (thiếu ACL).
-        let part = part_path(&dest);
-        remove_file_force(&part)?;
-        write_file(&part, f, data, ctx, rewritable)?;
-        fs::rename(&part, &dest)?;
-        self.ops.write_meta(
-            &dest,
-            f.sddl
-                .as_deref()
-                .map(|s| remap_sddl(s, &ctx.sid_map))
-                .as_deref(),
-            f.attributes & SETTABLE_ATTRIBUTES,
-        )?;
+        self.ops.rename_no_replace(&part, &dest)?;
         Ok((ItemStatus::Done, note))
     }
 
@@ -192,23 +191,31 @@ impl<'a> FileApplier<'a> {
                         path: path_str(&target),
                     },
                 )?;
-                fs::create_dir(&target)?;
+                fs::create_dir(&target).map_err(io_at(&target))?;
                 self.ops.write_meta(&target, sddl.as_deref(), attributes)?;
                 Ok((ItemStatus::Done, None))
             }
             Existing::Dir => {
+                // Gốc có sẵn (thư mục hồ sơ, ổ): chỉ đổi thuộc tính, không thay DACL của máy mới.
+                let sddl = if d.path.rel.is_empty() { None } else { sddl };
                 let cur = self.ops.read_meta(&target)?;
                 if sddl.as_ref().is_none_or(|s| cur.sddl.as_ref() == Some(s))
                     && cur.attributes & SETTABLE_ATTRIBUTES == attributes
                 {
                     return Ok((ItemStatus::Done, None));
                 }
+                let Some(old_sddl) = cur.sddl else {
+                    return Err(ModelError::Other(format!(
+                        "không đọc được ACL hiện có của {}; không đổi để còn hoàn tác được",
+                        target.display()
+                    )));
+                };
                 record(
                     journal,
                     user,
                     JournalAction::DirMetadataChanged {
                         path: path_str(&target),
-                        sddl: cur.sddl,
+                        sddl: Some(old_sddl),
                         attributes: cur.attributes,
                     },
                 )?;
@@ -257,14 +264,27 @@ impl Applier for FileApplier<'_> {
         }
     }
 
+    /// Đường dẫn trong journal là tuyệt đối: kiểm **mọi** cấp cha không phải liên kết trước khi
+    /// xóa/khôi phục, để một junction cài vào sau không kéo việc xóa ra ngoài gốc.
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
-        match &entry.action {
-            JournalAction::FileCreated { path } => {
-                remove_file_force(&part_path(Path::new(path)))?;
-                remove_file_force(Path::new(path))
+        let path = match &entry.action {
+            JournalAction::FileCreated { path }
+            | JournalAction::FileReplaced { path, .. }
+            | JournalAction::DirCreated { path }
+            | JournalAction::DirMetadataChanged { path, .. } => Path::new(path),
+            _ => {
+                return Err(ModelError::Other(
+                    "bước này không do bộ áp dụng file ghi".into(),
+                ));
             }
-            JournalAction::FileReplaced { path, backup } => {
-                let (path, backup) = (Path::new(path), Path::new(backup));
+        };
+        if !no_link_ancestors(path)? {
+            return Ok(()); // một cấp cha không còn: không có gì để hoàn tác ở đây
+        }
+        match &entry.action {
+            JournalAction::FileCreated { .. } => remove_file_force(path),
+            JournalAction::FileReplaced { backup, .. } => {
+                let backup = Path::new(backup);
                 if !backup.is_file() {
                     return Err(ModelError::Other(format!(
                         "mất bản sao lưu {} của {}",
@@ -273,26 +293,20 @@ impl Applier for FileApplier<'_> {
                     )));
                 }
                 // Xóa trước để không ghi xuyên qua một liên kết đặt vào chỗ file.
-                remove_file_force(&part_path(path))?;
                 remove_file_force(path)?;
                 self.ops.copy_full(backup, path)
             }
-            JournalAction::DirCreated { path } => remove_dir_if_empty(Path::new(path)),
+            JournalAction::DirCreated { .. } => remove_dir_if_empty(path),
             JournalAction::DirMetadataChanged {
-                path,
-                sddl,
-                attributes,
-            } => match existing(Path::new(path))? {
-                Existing::Dir => self.ops.write_meta(
-                    Path::new(path),
-                    sddl.as_deref(),
-                    attributes & SETTABLE_ATTRIBUTES,
-                ),
+                sddl, attributes, ..
+            } => match existing(path)? {
+                Existing::Dir => {
+                    self.ops
+                        .write_meta(path, sddl.as_deref(), attributes & SETTABLE_ATTRIBUTES)
+                }
                 _ => Ok(()),
             },
-            _ => Err(ModelError::Other(
-                "bước này không do bộ áp dụng file ghi".into(),
-            )),
+            _ => unreachable!("đã lọc ở trên"),
         }
     }
 }
@@ -311,7 +325,7 @@ fn existing(path: &Path) -> Result<Existing, ModelError> {
         Ok(m) if m.is_dir() => Ok(Existing::Dir),
         Ok(m) => Ok(Existing::File(m)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Existing::None),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(io_at(path)(e)),
     }
 }
 
@@ -322,12 +336,30 @@ fn link_error(path: &Path) -> ModelError {
     ))
 }
 
-/// Kiểm từng cấp thư mục cha dưới gốc: cấp nào là liên kết thì dừng, cấp nào thiếu thì tạo
-/// (ghi journal trước). Trả đường dẫn đầy đủ của mục.
-///
-/// shortcut: kiểm-rồi-mở bằng std có khe hở (race) giữa `symlink_metadata` và lúc tạo file;
-/// thay bằng mở từng cấp theo handle (`NtCreateFile` tương đối + `FILE_FLAG_OPEN_REPARSE_POINT`)
-/// khi tos-win có API đó.
+/// Mọi cấp cha của `path` (tới gốc ổ) đều là thư mục thật. Liên kết → lỗi;
+/// một cấp không tồn tại → `false` (bên dưới không thể có gì).
+fn no_link_ancestors(path: &Path) -> Result<bool, ModelError> {
+    for dir in path.ancestors().skip(1) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        match existing(dir)? {
+            Existing::Dir => {}
+            Existing::None => return Ok(false),
+            Existing::Link => return Err(link_error(dir)),
+            Existing::File(_) => {
+                return Err(ModelError::Other(format!(
+                    "{} là file, không phải thư mục",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Kiểm gốc và mọi cấp trên nó, rồi từng cấp thư mục cha dưới gốc: cấp nào là liên kết thì dừng,
+/// cấp nào thiếu thì tạo (ghi journal trước). Trả đường dẫn đầy đủ của mục.
 fn prepare_parents(
     path: &LogicalPath,
     ctx: &ApplyContext,
@@ -336,6 +368,17 @@ fn prepare_parents(
 ) -> Result<PathBuf, ModelError> {
     let target = ctx.resolve(path)?;
     let mut cur = PathBuf::from(&ctx.roots[&path.root]);
+    let root_ok = match existing(&cur)? {
+        Existing::Dir => no_link_ancestors(&cur)?,
+        Existing::Link => return Err(link_error(&cur)),
+        _ => false,
+    };
+    if !root_ok {
+        return Err(ModelError::Other(format!(
+            "thư mục đích {} không tồn tại trên máy mới",
+            cur.display()
+        )));
+    }
     let parts: Vec<&str> = path.rel.split('\\').filter(|p| !p.is_empty()).collect();
     for part in parts.iter().take(parts.len().saturating_sub(1)) {
         cur.push(part);
@@ -356,16 +399,47 @@ fn prepare_parents(
                         path: path_str(&cur),
                     },
                 )?;
-                fs::create_dir(&cur)?;
+                fs::create_dir(&cur).map_err(io_at(&cur))?;
             }
         }
     }
     Ok(target)
 }
 
-/// "a.txt" → "a (máy cũ).txt", rồi "a (máy cũ 2).txt"...
-fn free_name(path: &Path) -> Result<PathBuf, ModelError> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+/// File có sẵn là chính file này: cùng ngày sửa, và cùng kích thước + băm (file cấu hình đã đổi
+/// đường dẫn thì nội dung khác bản gốc, chỉ so ngày sửa).
+fn identical(
+    path: &Path,
+    m: &fs::Metadata,
+    f: &FileItem,
+    rewritable: bool,
+) -> Result<bool, ModelError> {
+    if file_time(m) != Some(f.modified_ft) {
+        return Ok(false);
+    }
+    if rewritable {
+        return Ok(true);
+    }
+    if m.len() != f.size {
+        return Ok(false);
+    }
+    let Some(want) = &f.blake3 else {
+        return Ok(true);
+    };
+    let mut hasher = blake3::Hasher::new();
+    let mut file = File::open(path).map_err(io_at(path))?;
+    io::copy(&mut file, &mut hasher).map_err(io_at(path))?;
+    Ok(hasher.finalize().to_hex().eq_ignore_ascii_case(want))
+}
+
+/// "a.txt" → "a (máy cũ).txt", rồi "a (máy cũ 2).txt"... `Ok(tên trống)`, hoặc `Err(tên)` khi
+/// đã có một bản giống hệt (chạy lại sau khi chết).
+fn keep_both_name(
+    path: &Path,
+    f: &FileItem,
+    rewritable: bool,
+) -> Result<Result<PathBuf, PathBuf>, ModelError> {
+    let name = file_name(path);
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
         _ => (&*name, String::new()),
@@ -377,14 +451,41 @@ fn free_name(path: &Path) -> Result<PathBuf, ModelError> {
             format!("máy cũ {n}")
         };
         let candidate = path.with_file_name(format!("{stem} ({tag}){ext}"));
-        if matches!(existing(&candidate)?, Existing::None) {
-            return Ok(candidate);
+        match existing(&candidate)? {
+            Existing::None => return Ok(Ok(candidate)),
+            Existing::File(m) if identical(&candidate, &m, f, rewritable)? => {
+                return Ok(Err(candidate));
+            }
+            _ => {}
         }
     }
     Err(ModelError::Other(format!(
         "không tìm được tên trống cho {}",
         path.display()
     )))
+}
+
+/// `<tên>.<n>.tos-part` chưa có; không bao giờ đụng tới file lạ cùng kiểu tên.
+fn free_part_name(dest: &Path) -> Result<PathBuf, ModelError> {
+    for n in 0..1000 {
+        let mut p = dest.as_os_str().to_owned();
+        p.push(format!(".{n}.tos-part"));
+        let p = PathBuf::from(p);
+        if matches!(existing(&p)?, Existing::None) {
+            return Ok(p);
+        }
+    }
+    Err(ModelError::Other(format!(
+        "không tìm được tên file tạm cho {}",
+        dest.display()
+    )))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn record(
@@ -399,19 +500,12 @@ fn record(
     })
 }
 
-/// File tạm cạnh file đích trong lúc ghi.
-fn part_path(dest: &Path) -> PathBuf {
-    let mut p = dest.as_os_str().to_owned();
-    p.push(".tos-part");
-    PathBuf::from(p)
-}
-
 fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
 /// Ghi luồng chính (đổi đường dẫn nếu là file cấu hình), từng ADS, rồi thời gian của file.
-/// `dest` vừa được xóa: `create_new` không ghi xuyên liên kết.
+/// `create_new` không ghi xuyên liên kết và không đè file có sẵn.
 fn write_file(
     dest: &Path,
     f: &FileItem,
@@ -419,18 +513,33 @@ fn write_file(
     ctx: &ApplyContext,
     rewritable: bool,
 ) -> Result<(), ModelError> {
-    let mut out = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(io_at(dest))?;
     {
         let mut main = data.stream(None)?;
-        if rewritable && f.size <= MAX_REWRITE_BYTES {
+        if rewritable {
+            // Không tin `f.size` (manifest từ máy khác): đọc tối đa giới hạn + 1.
             let mut bytes = Vec::new();
-            main.read_to_end(&mut bytes)?;
-            match rewrite_bytes(&bytes, &ctx.path_rewrites) {
-                Some(new) => out.write_all(&new)?,
-                None => out.write_all(&bytes)?,
+            (&mut main)
+                .take(MAX_REWRITE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(io_at(dest))?;
+            let name = f.path.rel.rsplit('\\').next().unwrap_or_default();
+            match (bytes.len() as u64 <= MAX_REWRITE_BYTES)
+                .then(|| rewrite_bytes(&bytes, &ctx.path_rewrites, name))
+                .flatten()
+            {
+                Some(new) => out.write_all(&new).map_err(io_at(dest))?,
+                None => {
+                    out.write_all(&bytes).map_err(io_at(dest))?;
+                    io::copy(&mut main, &mut out).map_err(io_at(dest))?;
+                }
             }
         } else {
-            io::copy(&mut main, &mut out)?;
+            io::copy(&mut main, &mut out).map_err(io_at(dest))?;
         }
     }
     for ads in &f.alt_streams {
@@ -442,16 +551,17 @@ fn write_file(
         }
         let mut stream_path = dest.as_os_str().to_owned();
         stream_path.push(format!(":{}", ads.name));
+        let stream_path = PathBuf::from(stream_path);
         let mut s = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&stream_path)?;
-        io::copy(&mut data.stream(Some(&ads.name))?, &mut s)?;
-        s.sync_all()?;
+            .open(&stream_path)
+            .map_err(io_at(&stream_path))?;
+        io::copy(&mut data.stream(Some(&ads.name))?, &mut s).map_err(io_at(&stream_path))?;
+        s.sync_all().map_err(io_at(&stream_path))?;
     }
-    set_times(&out, f.created_ft, f.modified_ft)?;
-    out.sync_all()?;
-    Ok(())
+    set_times(&out, f.created_ft, f.modified_ft).map_err(io_at(dest))?;
+    out.sync_all().map_err(io_at(dest))
 }
 
 /// Xóa file (bỏ cờ chỉ đọc nếu có); không có thì thôi. Liên kết chỉ bị xóa chính nó.
@@ -462,15 +572,17 @@ fn remove_file_force(path: &Path) -> Result<(), ModelError> {
             "{} là thư mục, không xóa",
             path.display()
         ))),
-        Existing::Link => Ok(fs::remove_file(path).or_else(|_| fs::remove_dir(path))?),
+        Existing::Link => fs::remove_file(path)
+            .or_else(|_| fs::remove_dir(path))
+            .map_err(io_at(path)),
         Existing::File(m) => {
             if m.permissions().readonly() {
                 let mut p = m.permissions();
                 #[allow(clippy::permissions_set_readonly_false)] // chỉ bỏ cờ READONLY của Windows
                 p.set_readonly(false);
-                fs::set_permissions(path, p)?;
+                fs::set_permissions(path, p).map_err(io_at(path))?;
             }
-            Ok(fs::remove_file(path)?)
+            fs::remove_file(path).map_err(io_at(path))
         }
     }
 }
@@ -479,7 +591,7 @@ fn remove_file_force(path: &Path) -> Result<(), ModelError> {
 fn remove_dir_if_empty(path: &Path) -> Result<(), ModelError> {
     match existing(path)? {
         Existing::None => Ok(()),
-        Existing::Link => Ok(fs::remove_dir(path)?),
+        Existing::Link => fs::remove_dir(path).map_err(io_at(path)),
         Existing::File(_) => Err(ModelError::Other(format!(
             "{} là file, không phải thư mục đã tạo",
             path.display()
@@ -489,7 +601,7 @@ fn remove_dir_if_empty(path: &Path) -> Result<(), ModelError> {
                 tracing::warn!(path = %path.display(), "undo: directory not empty, kept");
                 Ok(())
             }
-            r => Ok(r?),
+            r => r.map_err(io_at(path)),
         },
     }
 }
@@ -508,7 +620,7 @@ fn file_time(m: &fs::Metadata) -> Option<u64> {
     }
 }
 
-fn set_times(file: &File, created_ft: u64, modified_ft: u64) -> Result<(), ModelError> {
+fn set_times(file: &File, created_ft: u64, modified_ft: u64) -> io::Result<()> {
     let mut times = fs::FileTimes::new();
     if let Some(t) = from_filetime(modified_ft) {
         times = times.set_modified(t);
@@ -520,7 +632,7 @@ fn set_times(file: &File, created_ft: u64, modified_ft: u64) -> Result<(), Model
     }
     #[cfg(not(windows))]
     let _ = created_ft;
-    Ok(file.set_times(times)?)
+    file.set_times(times)
 }
 
 fn from_filetime(ft: u64) -> Option<std::time::SystemTime> {
@@ -541,6 +653,8 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct FakeOps {
         pub meta: RefCell<BTreeMap<PathBuf, Meta>>,
+        /// Giả lập chết ngay trước khi đổi tên file tạm.
+        pub fail_rename: std::cell::Cell<bool>,
     }
 
     impl FsOps for FakeOps {
@@ -574,6 +688,22 @@ pub(crate) mod fake {
             }
             m.attributes =
                 (m.attributes & !SETTABLE_ATTRIBUTES) | (attributes & SETTABLE_ATTRIBUTES);
+            Ok(())
+        }
+
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+            if self.fail_rename.get() {
+                return Err(ModelError::Other("giả lập mất điện".into()));
+            }
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(ModelError::Other(format!("{} đã có", to.display())));
+            }
+            fs::rename(from, to)?;
+            let mut meta = self.meta.borrow_mut();
+            match meta.remove(from) {
+                Some(m) => meta.insert(to.to_path_buf(), m),
+                None => meta.remove(to),
+            };
             Ok(())
         }
     }
