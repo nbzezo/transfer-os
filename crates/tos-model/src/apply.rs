@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot, RegHive, RegView, RunContext,
-    SettingKind, Sid, UserProfile,
+    ConflictPolicy, Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot, RegHive,
+    RegView, RunContext, SettingKind, Sid, UserProfile,
 };
 
 /// Một mục do collector tìm thấy; `tos-core` gán `ItemId`, nhóm và `context` của collector.
@@ -73,6 +73,8 @@ pub struct ApplyContext {
     pub sid_map: BTreeMap<Sid, Sid>,
     /// Đổi chuỗi đường dẫn trong file cấu hình/registry, ví dụ `C:\Users\olduser` → `C:\Users\newuser`.
     pub path_rewrites: Vec<(String, String)>,
+    /// Trùng tên file trên máy đích; lấy từ `Plan::on_conflict`.
+    pub on_conflict: ConflictPolicy,
 }
 
 impl ApplyContext {
