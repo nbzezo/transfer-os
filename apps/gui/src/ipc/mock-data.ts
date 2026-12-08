@@ -1,0 +1,162 @@
+// Sample agent data in the real contract shapes (types.ts), so screens built on mock mode work unchanged with the agent.
+import type { Item, Manifest, Report, Sid } from "./types";
+
+const LAN: Sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+const MINH: Sid = "S-1-5-21-3623811015-3361044348-30300820-1002";
+const GB = 1024 ** 3;
+// FILETIME as a string (exceeds 2^53): 2024-06-01 08:00 UTC.
+const FT = "133616832000000000";
+
+let nextId = 0;
+const profile = (sid: Sid) => ({ kind: "profile" as const, value: sid });
+
+function dir(group: string, owner: Sid, rel: string): Item {
+  return {
+    id: nextId++,
+    group,
+    context: "admin",
+    owner,
+    kind: { type: "directory", path: { root: profile(owner), rel }, attributes: 16 },
+  };
+}
+
+function file(group: string, owner: Sid, rel: string, size: number): Item {
+  return {
+    id: nextId++,
+    group,
+    context: "admin",
+    owner,
+    kind: {
+      type: "file",
+      path: { root: profile(owner), rel },
+      size,
+      attributes: 32,
+      created_ft: FT,
+      modified_ft: FT,
+      alt_streams: rel.endsWith(".pdf") ? [{ name: "Zone.Identifier", size: 26 }] : [],
+    },
+  };
+}
+
+const items: Item[] = [
+  dir("Tài liệu", LAN, "Documents"),
+  file("Tài liệu", LAN, "Documents\\Bao cao Q3.xlsx", 2_400_000),
+  file("Tài liệu", LAN, "Documents\\Hop dong 2024.pdf", 845_000),
+  dir("Ảnh", LAN, "Pictures"),
+  file("Ảnh", LAN, "Pictures\\2024\\Da Lat\\IMG_4821.HEIC", 3_100_000),
+  file("Video", LAN, "Videos\\Tat nien.mp4", Math.round(12.4 * GB)),
+  dir("Màn hình nền", LAN, "Desktop"),
+  file("Màn hình nền", LAN, "Desktop\\Ghi chu.txt", 1_200),
+  file("Tài liệu", MINH, "Documents\\Luan van.docx", 5_600_000),
+  {
+    id: nextId++,
+    group: "Zalo",
+    context: "admin",
+    owner: LAN,
+    kind: {
+      type: "registry_key",
+      hive: { kind: "user", sid: LAN },
+      key: "Software\\Zalo",
+      view: "native",
+      values: [{ name: "Language", data: { type: "sz", value: "vi" } }],
+    },
+  },
+  {
+    id: nextId++,
+    group: "Wi-Fi",
+    context: "admin",
+    owner: null,
+    kind: { type: "setting", kind: "wifi_profile", name: "VanPhong-5G", payload: {} },
+  },
+  {
+    id: nextId++,
+    group: "Máy in",
+    context: "user",
+    owner: LAN,
+    kind: { type: "setting", kind: "printer", name: "HP LaserJet M404", payload: {} },
+  },
+  {
+    id: nextId++,
+    group: "Biến môi trường",
+    context: "user",
+    owner: LAN,
+    kind: { type: "setting", kind: "env_var", name: "PATH (user)", payload: {} },
+  },
+];
+
+const zaloKey = items.find((i) => i.group === "Zalo")!.id;
+
+export const MANIFEST: Manifest = {
+  schema_version: 1,
+  package_id: "mock-20241209-0800",
+  created_unix: 1733731200,
+  source: {
+    hostname: "LAPTOP-KETOAN",
+    os_product: "Windows 11 Pro",
+    os_display_version: "24H2",
+    os_build: 26100,
+    arch: "x64",
+    locale: "vi-VN",
+  },
+  users: [
+    { sid: LAN, account: "LAPTOP-KETOAN\\lan", profile_dir: "C:\\Users\\lan", is_domain: false },
+    { sid: MINH, account: "LAPTOP-KETOAN\\minh", profile_dir: "C:\\Users\\minh", is_domain: false },
+  ],
+  items,
+  apps: [
+    {
+      id: 1,
+      name: "Zalo",
+      version: "24.11.1",
+      publisher: "VNG Corp.",
+      sources: ["uninstall_key", "winget"],
+      winget_id: "VNG.ZaloPC",
+      tier: "green",
+      reasons: ["Có trên winget và có quy tắc chép cài đặt"],
+      strategy: "reinstall",
+      components: [zaloKey],
+    },
+    {
+      id: 2,
+      name: "MISA SME 2023",
+      version: "R12",
+      publisher: "MISA JSC",
+      install_dir: { root: { kind: "program_files_x86" }, rel: "MISA Group\\MISA SME.NET 2023" },
+      sources: ["uninstall_key", "program_files"],
+      tier: "yellow",
+      reasons: ["Không có trên winget, sẽ chép nguyên khối"],
+      strategy: "copy_whole",
+      components: [],
+    },
+    {
+      id: 3,
+      name: "Kaspersky Standard",
+      version: "21.19",
+      publisher: "Kaspersky",
+      sources: ["uninstall_key"],
+      tier: "red",
+      reasons: ["Phần mềm diệt virus có driver, phải cài lại bằng tay"],
+      strategy: "manual_only",
+      components: [],
+    },
+  ],
+};
+
+/** Report for `MANIFEST` with everything selected. */
+export function report(packageId: string): Report {
+  return {
+    package_id: packageId,
+    started_unix: 1733731200,
+    finished_unix: 1733733660,
+    results: items.map((i) =>
+      i.kind.type === "setting" && i.kind.kind === "printer"
+        ? { id: i.id, status: "manual", message: "Máy in cục bộ: cần cài driver trên máy mới" }
+        : { id: i.id, status: "done" },
+    ),
+    manual_tasks: [
+      { app: 3, title: "Cài lại Kaspersky Standard", detail: "Phần mềm diệt virus không chuyển được; tải từ trang hãng." },
+      { title: "Cài driver máy in HP LaserJet M404", detail: "Tải driver từ trang HP rồi thêm máy in trong Cài đặt." },
+      { title: "Đăng nhập lại OneDrive", detail: "Tệp trên OneDrive không chép; đăng nhập để đồng bộ lại." },
+    ],
+  };
+}
