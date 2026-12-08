@@ -16,9 +16,17 @@ pub const RECEIVED_LOG: &str = "received.jsonl";
 /// Chừa lại trên ổ đích ngoài cỡ blob (file tạm, log, hệ thống tệp).
 const SPACE_MARGIN: u64 = 16 * 1024 * 1024;
 
-/// `package_id` thành tên thư mục: chỉ chữ, số, `-`, `_` (tới từ máy khác qua mạng).
+/// `package_id` thành tên thư mục: chỉ chữ, số, `-`, `_` (tới từ máy khác qua mạng), không phải
+/// tên thiết bị Windows (`CON`, `NUL`, `COM1`...). Không có `.` nên không thể có đuôi kiểu `CON.txt`.
+/// Id chỉ khác hoa thường là cùng một gói (NTFS không phân biệt): thư mục dùng chữ thường.
 pub fn check_package_id(id: &str) -> io::Result<()> {
+    let up = id.to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str())
+        || (up.len() == 4
+            && (up.starts_with("COM") || up.starts_with("LPT"))
+            && up.as_bytes()[3].is_ascii_digit());
     let ok = (1..=64).contains(&id.len())
+        && !device
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
@@ -32,7 +40,7 @@ pub fn check_package_id(id: &str) -> io::Result<()> {
 /// Thư mục của gói `package_id` dưới `root` (vd. `E:\` → `E:\<package_id>`).
 pub fn package_dir(root: &Path, package_id: &str) -> io::Result<PathBuf> {
     check_package_id(package_id)?;
-    Ok(root.join(package_id))
+    Ok(root.join(package_id.to_ascii_lowercase()))
 }
 
 fn ensure_space(free: u64, len: u64) -> io::Result<()> {
@@ -63,19 +71,38 @@ pub struct FileSink {
 }
 
 /// Blob đang ghi dở vào file tạm (dùng cho cả `put` lẫn nhận từ mạng theo từng mẩu).
+/// Drop khi chưa `commit` (mất mạng, lỗi đĩa) thì xóa file tạm.
 pub(crate) struct BlobWriter {
     name: String,
     tmp: PathBuf,
-    file: File,
+    /// `None` sau khi `commit` đã lấy file.
+    file: Option<File>,
     hasher: blake3::Hasher,
     size: u64,
 }
 
+/// Test: blob tên này giả lập ổ đầy sau mẩu đầu tiên (lỗi ghi giữa blob).
+#[cfg(test)]
+pub(crate) const FAIL_WRITE_NAME: &str = "chunks/999999.zst";
+
 impl BlobWriter {
     pub(crate) fn write(&mut self, b: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.name == FAIL_WRITE_NAME && self.size > 0 {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "giả lập ổ đầy"));
+        }
         self.hasher.update(b);
         self.size += b.len() as u64;
-        self.file.write_all(b)
+        self.file.as_mut().expect("chưa commit").write_all(b)
+    }
+}
+
+impl Drop for BlobWriter {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            drop(f);
+            let _ = fs::remove_file(&self.tmp);
+        }
     }
 }
 
@@ -90,17 +117,18 @@ impl FileSink {
             .create(true)
             .truncate(false)
             .open(dir.join(RECEIVED_LOG))?;
-        let mut text = String::new();
-        log.read_to_string(&mut text)?;
+        // Đọc theo byte: log hỏng (không phải UTF-8) không được chặn việc tiếp tục.
+        let mut text = Vec::new();
+        log.read_to_end(&mut text)?;
         // Dòng cuối bị cụt (tắt ngang lúc ghi): cắt bỏ để dòng mới không dính vào.
-        let keep = text.rfind('\n').map_or(0, |i| i + 1);
+        let keep = text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         if keep < text.len() {
             log.set_len(keep as u64)?;
         }
         log.seek(SeekFrom::End(0))?;
         let mut have = HashMap::new();
-        for line in text[..keep].lines() {
-            if let Ok(l) = serde_json::from_str::<LogLine>(line)
+        for line in text[..keep].split(|&b| b == b'\n') {
+            if let Ok(l) = serde_json::from_slice::<LogLine>(line)
                 && check_blob_name(&l.name).is_ok()
             {
                 have.insert(l.name, (l.blake3, l.size));
@@ -113,9 +141,17 @@ impl FileSink {
         &self.dir
     }
 
-    /// Các blob đã ghi xong: (tên, băm).
+    /// Các blob đã ghi xong và **còn trên đĩa đúng cỡ**: (tên, băm). Cùng điều kiện với `has`.
     pub(crate) fn have(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.have.iter().map(|(n, (h, _))| (n.as_str(), h.as_str()))
+        self.have
+            .iter()
+            .filter(|(n, (_, size))| self.on_disk(n, *size))
+            .map(|(n, (h, _))| (n.as_str(), h.as_str()))
+    }
+
+    /// Log có dòng mà file mất/cụt (đổi tên chưa xuống đĩa khi mất điện) = chưa có.
+    fn on_disk(&self, name: &str, size: u64) -> bool {
+        fs::metadata(self.dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == size)
     }
 
     /// Kiểm tên và chỗ trống, mở file tạm.
@@ -128,31 +164,28 @@ impl FileSink {
         let tmp = self.dir.join(format!("{name}.tmp"));
         Ok(BlobWriter {
             name: name.into(),
-            file: File::create(&tmp)?,
+            file: Some(File::create(&tmp)?),
             tmp,
             hasher: blake3::Hasher::new(),
             size: 0,
         })
     }
 
-    /// Băm khớp `blake3` → fsync → đổi tên → ghi log (fsync). Sai băm thì xóa file tạm.
-    pub(crate) fn commit(&mut self, w: BlobWriter, blake3: &str) -> io::Result<()> {
-        let BlobWriter {
-            name,
-            tmp,
-            file,
-            hasher,
-            size,
-        } = w;
-        let got = hasher.finalize().to_hex();
+    /// Băm khớp `blake3` → fsync → đổi tên → ghi log (fsync). Hỏng trước khi đổi tên thì
+    /// `w` drop và xóa file tạm.
+    pub(crate) fn commit(&mut self, mut w: BlobWriter, blake3: &str) -> io::Result<()> {
+        let got = w.hasher.finalize().to_hex();
         if !got.as_str().eq_ignore_ascii_case(blake3) {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err(Error::HashMismatch(name).into());
+            return Err(Error::HashMismatch(w.name.clone()).into());
         }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, self.dir.join(&name))?;
+        w.file.as_ref().expect("chưa commit").sync_all()?;
+        drop(w.file.take());
+        let dest = self.dir.join(&w.name);
+        if let Err(e) = fs::rename(&w.tmp, &dest) {
+            let _ = fs::remove_file(&w.tmp);
+            return Err(e);
+        }
+        let (name, size) = (std::mem::take(&mut w.name), w.size);
         let mut line = serde_json::to_vec(&LogLine {
             name: name.clone(),
             blake3: got.to_string(),
@@ -179,9 +212,7 @@ impl PackageSink for FileSink {
         let Some((h, size)) = self.have.get(name) else {
             return Ok(false);
         };
-        // Log có dòng mà file mất/cụt (đổi tên chưa xuống đĩa khi mất điện) = chưa có.
-        let on_disk = fs::metadata(self.dir.join(name)).is_ok_and(|m| m.len() == *size);
-        Ok(h.eq_ignore_ascii_case(blake3) && on_disk)
+        Ok(h.eq_ignore_ascii_case(blake3) && self.on_disk(name, *size))
     }
 
     fn finish(&mut self) -> io::Result<()> {
@@ -346,5 +377,85 @@ mod tests {
         let s = FileSink::create(&tmpdir("file-space"), "p").unwrap();
         let e = s.begin("chunks/000000.zst", MAX_BLOB + 1).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn package_ids_reject_device_names_and_ignore_case() {
+        for bad in [
+            "CON",
+            "nul",
+            "Com1",
+            "LPT9",
+            "aux",
+            "",
+            "a.b",
+            "a b",
+            &"x".repeat(65),
+        ] {
+            assert!(check_package_id(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["COM", "COM10", "console", "goi-1_A"] {
+            check_package_id(ok).unwrap();
+        }
+        // Chỉ khác hoa thường = cùng một gói, cùng thư mục.
+        let root = tmpdir("file-case");
+        let mut s = FileSink::create(&root, "Goi-A").unwrap();
+        s.put("manifest.json", b"{}").unwrap();
+        let mut s2 = FileSink::create(&root, "goi-a").unwrap();
+        assert!(s2.has("manifest.json", &hash(b"{}")).unwrap());
+        let mut src = FileSource::open(&root, "GOI-A").unwrap();
+        assert_eq!(src.get("manifest.json").unwrap(), b"{}");
+    }
+
+    #[test]
+    fn missing_or_truncated_blobs_are_not_advertised() {
+        let root = tmpdir("file-have");
+        let mut s = FileSink::create(&root, "p").unwrap();
+        for n in [
+            "chunks/000000.zst",
+            "chunks/000001.zst",
+            "chunks/000002.zst",
+        ] {
+            s.put(n, b"abcdef").unwrap();
+        }
+        drop(s);
+        // Mất điện: một khối mất, một khối cụt; log vẫn còn dòng của cả hai.
+        fs::remove_file(root.join("p/chunks/000000.zst")).unwrap();
+        fs::write(root.join("p/chunks/000001.zst"), b"abc").unwrap();
+        let s = FileSink::create(&root, "p").unwrap();
+        let have: Vec<&str> = s.have().map(|(n, _)| n).collect();
+        assert_eq!(have, ["chunks/000002.zst"]);
+    }
+
+    #[test]
+    fn unfinished_blob_leaves_no_temp_file() {
+        let root = tmpdir("file-tmp");
+        let s = FileSink::create(&root, "p").unwrap();
+        let mut w = s.begin("chunks/000004.zst", 10).unwrap();
+        w.write(b"12345").unwrap();
+        assert!(root.join("p/chunks/000004.zst.tmp").exists());
+        drop(w); // mất mạng giữa blob
+        assert!(!root.join("p/chunks/000004.zst.tmp").exists());
+
+        let mut w = s.begin(FAIL_WRITE_NAME, 10).unwrap();
+        w.write(b"12345").unwrap();
+        let e = w.write(b"67890").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        drop(w);
+        assert_eq!(fs::read_dir(root.join("p/chunks")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn corrupt_log_bytes_do_not_block_resume() {
+        let root = tmpdir("file-badlog");
+        let mut s = FileSink::create(&root, "p").unwrap();
+        s.put("index.json", b"x").unwrap();
+        drop(s);
+        let log = root.join("p").join(RECEIVED_LOG);
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(b"\xff\xfe r\xc3ac\n").unwrap(); // không phải UTF-8
+        drop(f);
+        let mut s = FileSink::create(&root, "p").unwrap();
+        assert!(s.has("index.json", &hash(b"x")).unwrap());
     }
 }

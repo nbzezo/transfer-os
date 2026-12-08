@@ -3,7 +3,8 @@
 //! R = máy nhận (máy chủ TLS), S = máy gửi. Sau bắt tay TLS hai chiều:
 //! - **Lần đầu**: R `hello{commit}` → S `nonce` → R `reveal` → hai máy hiện mã (gắn hai chứng chỉ,
 //!   khóa phiên TLS, hai nonce) → S đồng ý thì gửi `open{package_id}` → R đồng ý thì `accept{have}`.
-//!   Từ đó hai bên **ghim** vân tay chứng chỉ của nhau.
+//!   Máy gửi **ghim** vân tay máy nhận khi có `accept`; máy nhận ghim máy gửi khi blob đầu tiên
+//!   (hoặc `finish`) xong. Đứt trước đó thì lần sau ghép lại (so mã lần nữa), không kẹt.
 //! - **Tiếp tục** (sau khi đứt): chứng chỉ bên kia phải đúng vân tay đã ghim, không hỏi mã lại:
 //!   R `hello{commit: None}` → S `open` → R `accept{have}`.
 //! - **Blob**: S `put{name, len}` + `len` byte + `seal{blake3}` → R kiểm tên, vừa nhận vừa băm vào
@@ -42,7 +43,7 @@ pub const MDNS_SERVICE: &str = "_transfer-os._tcp.local.";
 pub struct Timeouts {
     /// Mở kết nối TCP.
     pub connect: Duration,
-    /// TLS và từng bước bắt tay máy-máy (không gồm lúc người dùng so mã).
+    /// TLS và từng bước bắt tay máy-máy trước khi ghép đôi (không gồm lúc người dùng so mã).
     pub handshake: Duration,
     /// Chờ người dùng máy bên kia so mã.
     pub confirm: Duration,
@@ -56,7 +57,8 @@ impl Default for Timeouts {
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(5),
-            handshake: Duration::from_secs(30),
+            // Ngắn: máy chưa ghép đôi kết nối liên tục không chiếm được máy nhận lâu.
+            handshake: Duration::from_secs(5),
             confirm: Duration::from_secs(300),
             io: Duration::from_secs(60),
             idle: Duration::from_secs(1800),
@@ -139,12 +141,17 @@ impl NetSender {
                     Error::Protocol(format!("khác phiên bản giao thức ({version})")).into(),
                 );
             }
-            Msg::Reject { msg } => return Err(Error::Rejected(msg).into()),
+            Msg::Reject { msg } => return Err(proto::remote_reject(&msg)),
             m => return Err(unexpected(&m)),
         };
         match (self.pin, commit) {
             (Some(_), None) => {}
-            (None, Some(commit)) => {
+            // Máy nhận chưa ghim (vd. đứt trước blob đầu tiên): ghép lại, người dùng so mã lần nữa.
+            // Chứng chỉ máy nhận đã được kiểm khớp vân tay ghim ở trên.
+            (_, Some(commit)) => {
+                if self.failures >= MAX_PAIR_FAILURES {
+                    return Err(Error::PairingLimit(self.failures).into());
+                }
                 // Từ khi gửi nonce, mọi kết cục không phải ghép xong = một lần thất bại.
                 self.failures += 1;
                 let ns = proto::random32()?;
@@ -163,15 +170,15 @@ impl NetSender {
                     return Err(Error::Rejected("bạn chưa đồng ý mã".into()).into());
                 }
             }
-            _ => {
-                return Err(Error::Protocol("máy nhận không nhận ra lần ghép trước".into()).into());
+            (None, None) => {
+                return Err(Error::Rejected(
+                    "máy nhận coi máy này đã ghép đôi nhưng máy này thì chưa;                      hãy bắt đầu lại ở cả hai máy để ghép đôi lại"
+                        .into(),
+                )
+                .into());
             }
         }
-        let wait = if self.pin.is_some() {
-            t.handshake
-        } else {
-            t.confirm
-        };
+        let wait = if commit.is_none() { t.io } else { t.confirm };
         let have = rt.block_on(async {
             let open = Msg::Open {
                 package_id: package_id.into(),
@@ -179,10 +186,13 @@ impl NetSender {
             send(&mut s, &open, t.handshake).await?;
             match recv(&mut s, BIG, wait, "máy nhận đồng ý").await? {
                 Msg::Accept { have } => Ok(have),
-                Msg::Reject { msg } => Err(Error::Rejected(msg).into()),
+                Msg::Reject { msg } => Err(proto::remote_reject(&msg)),
                 m => Err(unexpected(&m)),
             }
         })?;
+        if commit.is_some() {
+            self.failures = 0; // giới hạn là số lần hỏng liên tiếp
+        }
         self.pin = Some(peer);
         Ok(NetSink {
             rt,
@@ -230,7 +240,7 @@ impl PackageSink for NetSink {
             .await?;
             match recv(s, SMALL, t.io, "máy nhận xác nhận blob").await? {
                 Msg::Ack { name: n } if n == name => Ok(blake3),
-                Msg::Nack { msg, .. } => Err(Error::Remote(msg).into()),
+                Msg::Nack { msg, .. } => Err(Error::Remote(proto::clip(&msg)).into()),
                 m => Err(unexpected(&m)),
             }
         })?;
@@ -360,7 +370,11 @@ impl NetReceiver {
                         }
                     })
                     .map_err(retry)?;
-                if self.package_id.as_ref() != Some(&id) {
+                if !self
+                    .package_id
+                    .as_ref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&id))
+                {
                     let msg = "máy nhận đang nhận một gói khác".into();
                     let _ = self
                         .rt
@@ -371,6 +385,9 @@ impl NetReceiver {
             }
             None => self.pair(&mut s, &peer, &ekm, confirm).map_err(retry)?,
         };
+        // Ghim máy gửi khi blob đầu tiên (hoặc `finish`) xong, không phải ngay sau khi ghép: nếu
+        // `accept` thất lạc, máy gửi chưa ghim sẽ đòi ghép lại và máy nhận phải chịu ghép lại.
+        let mut pin_now = self.pin.is_none().then(|| (peer, package_id.clone()));
 
         // Chỉ sau khi hai bên đồng ý mới tạo thư mục, ghi gì đó.
         let mut sink = FileSink::create(root, &package_id).map_err(Stop::Fatal)?;
@@ -382,7 +399,7 @@ impl NetReceiver {
             })
             .collect();
         self.rt
-            .block_on(send(&mut s, &Msg::Accept { have }, t.handshake))
+            .block_on(send(&mut s, &Msg::Accept { have }, t.io))
             .map_err(retry)?;
 
         let mut buf = vec![0; PIECE];
@@ -405,28 +422,43 @@ impl NetReceiver {
                             return Err(Stop::Fatal(e));
                         }
                     };
-                    // Lỗi mạng (ngoài) → chờ nối lại; lỗi ghi đĩa (trong) → dừng hẳn.
-                    let (wrote, blake3) = self
+                    // Lỗi mạng → chờ nối lại (`w` drop thì xóa file tạm). Lỗi ghi đĩa → đọc nốt
+                    // phần còn lại (để máy gửi kịp đọc `nack`, không bị RST), `nack`, dừng hẳn.
+                    let (disk_err, blake3) = self
                         .rt
                         .block_on(async {
+                            let mut disk_err = None;
                             let mut left = len;
                             while left > 0 {
                                 let n = left.min(PIECE as u64) as usize;
                                 timed(t.io, "nhận dữ liệu", s.read_exact(&mut buf[..n])).await?;
-                                if let Err(e) = w.write(&buf[..n]) {
-                                    return Ok((Err(e), String::new()));
+                                if disk_err.is_none() {
+                                    disk_err = w.write(&buf[..n]).err();
                                 }
                                 left -= n as u64;
                             }
                             match recv(&mut s, SMALL, t.io, "băm blob").await? {
-                                Msg::Seal { blake3 } => Ok((Ok(()), blake3)),
+                                Msg::Seal { blake3 } => Ok((disk_err, blake3)),
                                 m => Err(unexpected(&m)),
                             }
                         })
                         .map_err(retry)?;
-                    wrote.map_err(Stop::Fatal)?;
+                    if let Some(e) = disk_err {
+                        drop(w);
+                        let nack = Msg::Nack {
+                            name,
+                            msg: e.to_string(),
+                        };
+                        let _ = self.rt.block_on(send(&mut s, &nack, t.io));
+                        return Err(Stop::Fatal(e));
+                    }
                     let reply = match sink.commit(w, &blake3) {
-                        Ok(()) => Msg::Ack { name },
+                        Ok(()) => {
+                            if let Some((p, id)) = pin_now.take() {
+                                self.pin_sender(p, id);
+                            }
+                            Msg::Ack { name }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => Msg::Nack {
                             name,
                             msg: e.to_string(),
@@ -446,6 +478,9 @@ impl NetReceiver {
                 }
                 Msg::Finish => {
                     sink.finish().map_err(Stop::Fatal)?;
+                    if let Some((p, id)) = pin_now.take() {
+                        self.pin_sender(p, id);
+                    }
                     let _ = self.rt.block_on(send(&mut s, &Msg::Done, t.io)); // bên kia có thể đã đóng
                     return Ok(sink.dir().to_path_buf());
                 }
@@ -454,7 +489,13 @@ impl NetReceiver {
         }
     }
 
-    /// Ghép đôi lần đầu, trả `package_id` máy gửi mở. Thành công thì ghim chứng chỉ máy gửi.
+    fn pin_sender(&mut self, peer: Fingerprint, package_id: String) {
+        self.pin = Some(peer);
+        self.package_id = Some(package_id);
+        self.failures = 0; // giới hạn là số lần hỏng liên tiếp
+    }
+
+    /// Ghép đôi, trả `package_id` máy gửi mở. Phiên gọi ghim máy gửi sau blob đầu tiên.
     fn pair(
         &mut self,
         s: &mut server::TlsStream<TcpStream>,
@@ -498,8 +539,6 @@ impl NetReceiver {
             return Err(Error::Rejected(msg).into());
         }
         check_package_id(&id)?;
-        self.pin = Some(*peer);
-        self.package_id = Some(id.clone());
         Ok(id)
     }
 }
@@ -513,13 +552,14 @@ impl Drop for Advert {
     }
 }
 
-/// `instance`: tên máy hiện cho người dùng (vd. tên máy tính).
+/// `instance`: tên máy hiện cho người dùng (vd. tên máy tính); được làm sạch trước khi dùng.
 pub fn advertise(instance: &str, port: u16) -> io::Result<Advert> {
+    let (instance, host) = mdns_names(instance);
     let d = mdns_sd::ServiceDaemon::new().map_err(io::Error::other)?;
     let info = mdns_sd::ServiceInfo::new(
         MDNS_SERVICE,
-        instance,
-        &format!("{instance}.local."),
+        &instance,
+        &format!("{host}.local."),
         "",
         port,
         None::<HashMap<String, String>>,
@@ -528,6 +568,29 @@ pub fn advertise(instance: &str, port: u16) -> io::Result<Advert> {
     .enable_addr_auto();
     d.register(info).map_err(io::Error::other)?;
     Ok(Advert(d))
+}
+
+/// (tên dịch vụ, tên host) mDNS từ tên hiển thị. Tên dịch vụ: bỏ ký tự điều khiển và `.`,
+/// tối đa 63 byte (nhãn DNS). Tên host: chỉ chữ/số ASCII và `-` (chữ khác thành `-`), ≤ 63 byte.
+fn mdns_names(display: &str) -> (String, String) {
+    let mut instance = String::new();
+    for c in display.chars().filter(|c| !c.is_control() && *c != '.') {
+        if instance.len() + c.len_utf8() > 63 {
+            break;
+        }
+        instance.push(c);
+    }
+    let host: String = instance
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(63)
+        .collect();
+    let host = host.trim_matches('-');
+    let instance = instance.trim();
+    if host.is_empty() || instance.is_empty() {
+        return ("transfer-os".into(), "transfer-os".into());
+    }
+    (instance.into(), host.into())
 }
 
 #[derive(Debug, Clone)]

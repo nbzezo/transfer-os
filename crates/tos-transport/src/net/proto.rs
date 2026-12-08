@@ -118,13 +118,23 @@ pub(crate) async fn write_data<S: AsyncWrite + Unpin>(
     Ok(h.finalize().to_hex().to_string())
 }
 
+/// Chuỗi từ máy khác để hiện/ghi log: bỏ ký tự điều khiển, tối đa 200 ký tự (cắt theo ký tự,
+/// không theo byte: cắt giữa ký tự nhiều byte làm panic).
+pub(crate) fn clip(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
 pub(crate) fn unexpected(m: &Msg) -> io::Error {
-    let m = format!("{m:?}");
     Error::Protocol(format!(
         "thông điệp không mong đợi: {}",
-        &m[..m.len().min(200)]
+        clip(&format!("{m:?}"))
     ))
     .into()
+}
+
+/// `reject` do máy bên kia gửi (có thể là máy chưa ghép đôi): ghi rõ nguồn.
+pub(crate) fn remote_reject(msg: &str) -> io::Error {
+    Error::Rejected(format!("máy bên kia báo: {}", clip(msg))).into()
 }
 
 fn provider() -> Arc<CryptoProvider> {

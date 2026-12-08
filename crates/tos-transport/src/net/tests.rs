@@ -295,3 +295,213 @@ fn loopback_throughput() {
     println!("@stats mb={mb:.0} secs={secs:.2} mbps={:.1}", mb / secs);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Máy lạ (chưa ghép đôi) nối tới máy nhận bằng TLS thật, gửi gì tùy ý.
+fn raw_client(addr: SocketAddr) -> (Runtime, client::TlsStream<TcpStream>) {
+    let rt = runtime().unwrap();
+    let tls = TlsConnector::from(Identity::new().unwrap().client_config().unwrap());
+    let s = rt
+        .block_on(async {
+            let tcp = TcpStream::connect(addr).await?;
+            tls.connect(proto::server_name(), tcp).await
+        })
+        .unwrap();
+    (rt, s)
+}
+
+/// Đọc tới khi bên kia đóng (để bước sau của test chạy sau khi bên kia xử lý xong).
+async fn drain<S: tokio::io::AsyncRead + Unpin>(s: &mut S) {
+    let mut b = [0u8; 4096];
+    while s.read(&mut b).await.is_ok_and(|n| n > 0) {}
+}
+
+/// Máy nhận giả: nhận một kết nối TLS rồi chạy `script`.
+fn fake_receiver(
+    script: impl FnOnce(&Runtime, &mut server::TlsStream<TcpStream>) + Send + 'static,
+) -> SocketAddr {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = runtime().unwrap();
+        let l = rt
+            .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        tx.send(l.local_addr().unwrap()).unwrap();
+        let acc = TlsAcceptor::from(Identity::new().unwrap().server_config().unwrap());
+        let (tcp, _) = rt.block_on(l.accept()).unwrap();
+        let mut s = rt.block_on(acc.accept(tcp)).unwrap();
+        script(&rt, &mut s);
+        rt.block_on(drain(&mut s));
+    });
+    rx.recv().unwrap()
+}
+
+fn long_vietnamese() -> String {
+    "é".repeat(300) // 600 byte: byte thứ 200 rơi giữa một ký tự
+}
+
+#[test]
+fn junk_before_pairing_does_not_crash_receiver() {
+    let root = tmpdir("net-junk");
+    let (addr, codes, h) = receiver(&root, true, quick());
+    let d = quick().io;
+
+    // Khung khai báo quá lớn.
+    let (rt, mut s) = raw_client(addr);
+    rt.block_on(async {
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // hello
+        s.write_all(&(1u32 << 20).to_le_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        drain(&mut s).await;
+    });
+    // Rác không phải JSON.
+    let (rt, mut s) = raw_client(addr);
+    rt.block_on(async {
+        recv(&mut s, SMALL, d, "test").await.unwrap();
+        s.write_all(&5u32.to_le_bytes()).await.unwrap();
+        s.write_all(b"\xff{x}!").await.unwrap();
+        s.flush().await.unwrap();
+        drain(&mut s).await;
+    });
+    // Sai loại thông điệp, chuỗi tiếng Việt dài (từng làm panic khi cắt theo byte).
+    let (rt, mut s) = raw_client(addr);
+    rt.block_on(async {
+        recv(&mut s, SMALL, d, "test").await.unwrap();
+        let m = Msg::Reject {
+            msg: long_vietnamese(),
+        };
+        send(&mut s, &m, d).await.unwrap();
+        drain(&mut s).await;
+    });
+
+    // Máy nhận vẫn sống, chưa hỏi mã lần nào, ghép đôi thật vẫn được.
+    assert!(codes.lock().unwrap().is_empty());
+    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    sink.finish().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn junk_from_fake_receiver_is_reported_not_panicked() {
+    let addr = fake_receiver(|rt, s| {
+        let m = Msg::Reject {
+            msg: long_vietnamese(),
+        };
+        rt.block_on(send(s, &m, quick().io)).unwrap();
+    });
+    let e = sender().connect(addr, "p", &mut no_prompt).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    let text = e.to_string();
+    assert!(text.contains("máy bên kia báo"), "{text}");
+    assert!(text.chars().count() < 300, "phải cắt bớt: {}", text.len());
+
+    let addr = fake_receiver(|rt, s| {
+        let m = Msg::Ack {
+            name: long_vietnamese(),
+        };
+        rt.block_on(send(s, &m, quick().io)).unwrap();
+    });
+    let e = sender().connect(addr, "p", &mut no_prompt).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+}
+
+#[test]
+fn broken_commitment_is_refused_before_showing_code() {
+    let addr = fake_receiver(|rt, s| {
+        let d = quick().io;
+        rt.block_on(async {
+            let hello = Msg::Hello {
+                version: proto::VERSION,
+                commit: Some([1; 32]),
+            };
+            send(s, &hello, d).await.unwrap();
+            recv(s, SMALL, d, "test").await.unwrap(); // nonce
+            // Mở ra nonce khác với cam kết.
+            send(s, &Msg::Reveal { nonce: [2; 32] }, d).await.unwrap();
+        });
+    });
+    let mut snd = sender();
+    let e = snd.connect(addr, "p", &mut no_prompt).err().unwrap();
+    assert!(e.to_string().contains("cam kết"), "{e}");
+    assert!(!snd.is_paired());
+}
+
+#[test]
+fn resume_resends_blobs_missing_or_truncated_on_receiver() {
+    let root = tmpdir("net-lost");
+    let (addr, _, h) = receiver(&root, true, quick());
+    let mut snd = sender();
+    let blobs: Vec<(String, Vec<u8>)> = (0..3u32)
+        .map(|i| (tos_package::chunk_name(i), vec![i as u8 + 1; 1000]))
+        .collect();
+    let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
+    for (n, d) in &blobs {
+        sink.put(n, d).unwrap();
+    }
+    drop(sink);
+    // Máy nhận mất điện: khối 0 mất, khối 1 cụt, log vẫn ghi đủ.
+    fs::remove_file(root.join("p").join(&blobs[0].0)).unwrap();
+    fs::write(root.join("p").join(&blobs[1].0), b"x").unwrap();
+
+    let mut sink = snd.connect(addr, "p", &mut no_prompt).unwrap();
+    let missing: Vec<bool> = blobs
+        .iter()
+        .map(|(n, d)| !sink.has(n, &hash(d)).unwrap())
+        .collect();
+    assert_eq!(missing, [true, true, false]);
+    for (n, d) in &blobs[..2] {
+        sink.put(n, d).unwrap();
+    }
+    sink.finish().unwrap();
+    h.join().unwrap().unwrap();
+    let mut src = FileSource::open(&root, "p").unwrap();
+    for (n, d) in &blobs {
+        assert_eq!(&src.get(n).unwrap(), d);
+    }
+}
+
+#[test]
+fn disk_full_mid_blob_is_nacked_and_cleaned_up() {
+    let root = tmpdir("net-full");
+    let (addr, _, h) = receiver(&root, true, quick());
+    let mut snd = sender();
+    let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
+    let e = sink
+        .put(crate::file::FAIL_WRITE_NAME, &vec![7; 3 << 20])
+        .unwrap_err();
+    assert!(e.to_string().contains("giả lập ổ đầy"), "{e}");
+    let e = h.join().unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(fs::read_dir(root.join("p/chunks")).unwrap().count(), 0);
+}
+
+#[test]
+fn lost_accept_does_not_leave_pairing_stuck() {
+    let root = tmpdir("net-repair");
+    let (addr, codes, h) = receiver(&root, true, quick());
+    let mut snd = sender();
+    // Ghép xong rồi đứt trước blob đầu tiên: máy nhận chưa ghim → lần sau ghép lại (hỏi mã lại).
+    drop(snd.connect(addr, "p", &mut |_| true).unwrap());
+    let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
+    assert_eq!(codes.lock().unwrap().len(), 2);
+    sink.put("manifest.json", b"{}").unwrap();
+    drop(sink);
+    // Sau blob đầu tiên cả hai đã ghim: không hỏi lại; id khác hoa thường vẫn là gói đó.
+    let mut sink = snd.connect(addr, "P", &mut no_prompt).unwrap();
+    assert!(sink.has("manifest.json", &hash(b"{}")).unwrap());
+    sink.finish().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn mdns_names_are_sanitized() {
+    assert_eq!(
+        mdns_names("Máy của Tuấn.local"),
+        ("Máy của Tuấnlocal".into(), "M-y-c-a-Tu-nlocal".into())
+    );
+    let (i, h) = mdns_names(&"Đ".repeat(100));
+    assert!(i.len() <= 63 && h.len() <= 63, "{i} {h}");
+    assert_eq!(
+        mdns_names("\n..\t"),
+        ("transfer-os".into(), "transfer-os".into())
+    );
+}
