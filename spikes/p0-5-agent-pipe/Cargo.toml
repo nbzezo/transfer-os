@@ -1,0 +1,40 @@
+[package]
+name = "p0-5-agent-pipe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike P0-5: front quyền user khởi động agent admin, nói chuyện qua named pipe chỉ user hiện tại mở được"
+
+# Workspace riêng: workspace gốc loại trừ spikes/.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Không có unit test trong bin: harness test của agent sẽ thừa hưởng manifest requireAdministrator.
+[[bin]]
+name = "agent"
+test = false
+
+[[bin]]
+name = "front"
+test = false
