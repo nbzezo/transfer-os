@@ -50,7 +50,7 @@
     "drive": "Dùng ổ cứng rời",
     "driveDesc": "Chép ra ổ rời trước, rồi cắm sang máy mới để nhận.",
     "note": "Cần quyền quản trị một lần khi bắt đầu chuyển.",
-    "driveGroup": "Việc với ổ cứng rời",
+    "driveGroup": "Bạn muốn làm gì với ổ cứng rời?",
     "driveExport": "Chép dữ liệu máy này ra ổ rời",
     "driveImport": "Nhận dữ liệu từ ổ rời vào máy này",
     "driveDir": "Thư mục trên ổ rời",
