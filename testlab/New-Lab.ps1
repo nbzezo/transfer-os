@@ -2,11 +2,12 @@
 #Requires -Modules Hyper-V
 <#
 .SYNOPSIS
-  Dựng lab Hyper-V cho Transfer OS: TOS-SRC (Win10 22H2, nguồn) và TOS-DST (Win11 24H2, đích).
+  Dựng lab Hyper-V cho Transfer OS: TOS-SRC (nguồn) và TOS-DST (đích), đều Win11 24H2.
+  Hỗ trợ Win10 làm sau (P6-8): khi đó truyền -Win10Iso để TOS-SRC cài Win10 22H2.
 
 .DESCRIPTION
   Chạy 2 lượt:
-    1. .\New-Lab.ps1 -Win10Iso <iso> -Win11Iso <iso>
+    1. .\New-Lab.ps1 -Win11Iso <iso>
        Tạo switch (nếu chưa có) và 2 VM Gen2 khởi động từ ISO. VM đã tồn tại thì bỏ qua.
        Sau đó cài Windows + OOBE bằng tay theo README.md.
     2. .\New-Lab.ps1 -Checkpoint
@@ -14,7 +15,7 @@
   Chạy lại bao nhiêu lần cũng được (idempotent).
 
 .EXAMPLE
-  .\New-Lab.ps1 -Win10Iso D:\iso\Win10_22H2.iso -Win11Iso D:\iso\Win11_24H2.iso
+  .\New-Lab.ps1 -Win11Iso D:\iso\Win11_24H2.iso
   .\New-Lab.ps1 -Checkpoint
 #>
 [CmdletBinding()]
@@ -35,7 +36,8 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $vms = @(
-    @{ Name = 'TOS-SRC'; Iso = $Win10Iso; Label = 'Windows 10 22H2' },
+    $(if ($Win10Iso) { @{ Name = 'TOS-SRC'; Iso = $Win10Iso; Label = 'Windows 10 22H2' } }
+      else { @{ Name = 'TOS-SRC'; Iso = $Win11Iso; Label = 'Windows 11 24H2' } }),
     @{ Name = 'TOS-DST'; Iso = $Win11Iso; Label = 'Windows 11 24H2' }
 )
 
@@ -74,7 +76,7 @@ foreach ($v in $vms) {
         continue
     }
     if (-not $v.Iso -or -not (Test-Path -LiteralPath $v.Iso)) {
-        throw "Cần ISO $($v.Label) cho $name (tham số -Win10Iso / -Win11Iso): '$($v.Iso)'"
+        throw "Cần ISO $($v.Label) cho $name (tham số -Win11Iso, hoặc -Win10Iso cho nguồn Win10): '$($v.Iso)'"
     }
     $vhd = Join-Path $VmPath "$name\$name.vhdx"
     New-VM -Name $name -Generation 2 -MemoryStartupBytes $MemoryBytes -NewVHDPath $vhd `
