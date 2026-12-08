@@ -171,15 +171,24 @@ pub fn store_chunk(out: &Path, log: &mut File, c: &ChunkRec, zst: &[u8]) -> Resu
     fs::write(&tmp, zst)?;
     fs::rename(&tmp, &p)?;
     // shortcut: không fsync; mất điện có thể để lại dòng cho khối chưa xuống đĩa — giải gói vẫn kiểm băm lại.
-    writeln!(log, "{}", serde_json::to_string(c)?)?;
+    // Một lần ghi cho cả dòng để không bị cắt giữa JSON và "\n".
+    log.write_all(format!("{}\n", serde_json::to_string(c)?).as_bytes())?;
     Ok(())
 }
 
+/// Mở received.jsonl để ghi tiếp; cắt bỏ dòng cuối bị cụt để dòng mới không dính vào nó.
 pub fn open_log(out: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(received_path(out))?)
+    let path = received_path(out);
+    if let Ok(data) = fs::read(&path) {
+        let keep = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if keep < data.len() {
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(keep as u64)?;
+        }
+    }
+    Ok(OpenOptions::new().create(true).append(true).open(path)?)
 }
 
 type Open<'a> = (BufWriter<File>, blake3::Hasher, u64, &'a FileRec);
@@ -289,6 +298,27 @@ mod tests {
             assert!(safe_join(b, bad).is_err(), "{bad} phải bị chặn");
         }
         assert!(safe_join(b, "thư mục/tệp.txt").is_ok());
+    }
+
+    #[test]
+    fn torn_log_line_is_cut_before_append() {
+        let dir = std::env::temp_dir().join(format!("xfer-torn-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let line = |id| {
+            let c = ChunkRec {
+                id,
+                hash: "ab".into(),
+                raw_len: 1,
+            };
+            format!("{}\n", serde_json::to_string(&c).unwrap())
+        };
+        fs::write(received_path(&dir), format!("{}{{\"id\":1,\"ha", line(0))).unwrap();
+        let mut log = open_log(&dir).unwrap();
+        log.write_all(line(2).as_bytes()).unwrap();
+        drop(log);
+        let got: Vec<u32> = load_received(&dir).unwrap().into_keys().collect();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [0, 2]);
     }
 
     #[test]

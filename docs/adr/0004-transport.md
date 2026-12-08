@@ -24,7 +24,7 @@ TLS xong, trong kênh mã hóa (R = máy nhận, S = máy gửi):
 4. Cả hai tính `code = u64_le(blake3_derive_key("transfer-os xfer pairing code v1", fp_nhỏ ‖ fp_lớn ‖ nonce_s ‖ nonce_r)[..8]) mod 10^6`, với `fp = blake3(chứng chỉ DER)`, hai vân tay sắp xếp tăng dần nên hai bên ra cùng số.
 5. **Cả hai** máy hiện mã; người dùng so và gõ `y`. R trả `accept`/`reject`. S cũng phải đồng ý mới gửi dữ liệu.
 
-Vì sao có cam kết: nếu mã chỉ là băm hai chứng chỉ, kẻ đứng giữa (MITM) thấy chứng chỉ thật của hai bên rồi có thể thử hàng triệu chứng chỉ (ký lại một khóa, ~1 giây trên vài lõi) tới khi hai mã trùng nhau. Có cam kết thì ở mỗi phiên TLS, nonce của máy khách được chọn sau khi máy chủ đã khóa nonce của mình, nên kẻ đứng giữa không điều khiển được mã ở ít nhất một phía: xác suất lừa được = 10⁻⁶ mỗi lần thử, và mỗi lần thử người dùng thấy một mã lạ.
+Vì sao có cam kết: nếu mã chỉ là băm hai chứng chỉ, kẻ đứng giữa (MITM) thấy chứng chỉ thật của hai bên rồi có thể thử hàng triệu chứng chỉ (ký lại một khóa, ~1 giây trên vài lõi) tới khi hai mã trùng nhau. Có cam kết thì ở mỗi phiên TLS, nonce của máy khách được chọn sau khi máy chủ đã khóa nonce của mình, nên kẻ đứng giữa không điều khiển được mã ở ít nhất một phía: xác suất lừa được = 10⁻⁶ mỗi lần thử. **Nhưng** phía cam kết (máy chủ TLS) biết mã ngay khi có nonce của máy gửi, trước khi lộ nonce của mình: kẻ giả làm máy nhận có thể lặng lẽ ngắt mọi lần thử không trùng, máy gửi chỉ thấy "lỗi kết nối" chứ không thấy mã lạ. Spike an toàn vì máy gửi không tự kết nối lại. P1-6 bắt buộc: coi mọi lần ngắt sau khi đã gửi nonce là một lần ghép đôi thất bại, giới hạn vài lần, không tự thử lại ngầm.
 
 Vì sao máy gửi cũng phải đồng ý (thêm so với yêu cầu ban đầu "máy nhận gõ y"): dữ liệu rời khỏi máy gửi; nếu chỉ máy nhận xác nhận thì một máy lạ trong LAN (gõ nhầm IP, giả mDNS) tự "đồng ý" và nhận hết dữ liệu. Migration Assistant của macOS cũng hỏi ở máy nguồn.
 
@@ -59,7 +59,7 @@ Giới hạn khung: trước khi đồng ý 64 KB (ai trong LAN cũng kết nố
 
 - Máy nhận chạy tới khi nhận đủ: mất kết nối thì quay lại chờ kết nối mới (ghép đôi lại, mã mới).
 - Sau `accept`, máy gửi có danh sách khối máy nhận đã có. Nó vẫn đọc lại từ đầu (để tính băm từng file cho index), nhưng khối nào có **cùng id và cùng băm** thì bỏ qua, không nén, không gửi. Đọc + băm nhanh hơn mạng nhiều nên chi phí chấp nhận được.
-- Dòng cuối `received.jsonl` bị cụt (tắt ngang lúc ghi) bị bỏ qua; khối có file mà không có dòng thì gửi lại và ghi đè.
+- Mỗi dòng `received.jsonl` ghi bằng một lần `write_all`. Dòng cuối bị cụt (tắt ngang lúc ghi) bị cắt bỏ khi mở lại để ghi tiếp, nên không dính vào dòng mới (test `torn_log_line_is_cut_before_append`); khối có file mà không có dòng thì gửi lại và ghi đè. Chưa có test giết tiến trình nhận giữa chừng.
 
 ### 6. Tìm máy
 
@@ -124,3 +124,17 @@ Hai máy hiện cùng mã → gõ `y` ở cả hai. Đọc dòng `@stats ... mbp
 - Chưa có timeout/keepalive khi bên kia treo, chưa giới hạn số lần thử ghép đôi (mỗi lần sai cần người dùng thấy và từ chối).
 - Một kết nối TCP. Đủ cho 1 GbE; 10 GbE / USB4 có thể cần nhiều luồng song song (đo ở P1-6).
 - Windows hỏi tường lửa khi `recv` nghe trên `0.0.0.0` lần đầu; bản thật (P1-6) tạo luật tạm qua agent và xóa khi xong.
+
+## Từ review PR #6 (phải sửa ở P1-6)
+
+- **Ghim chứng chỉ**: sau lần ghép đôi đầu, ghim vân tay hai bên; chỉ nhận tiếp tục từ đúng chứng chỉ đó, không bắt người dùng so mã mới mỗi lần đứt.
+- **Gắn mã với phiên TLS**: đưa thêm `export_keying_material` của rustls vào hàm tính mã, không chỉ chứng chỉ + nonce.
+- **Băm dữ liệu gốc** nghĩa là phải giải nén trước khi kiểm (ADR 0001 kiểm trước khi giải nén). Giới hạn `raw_len` ≤ 64 MB đỡ được bom nén, nhưng phải ghi đánh đổi này vào đề xuất `raw_blake3`.
+- **Tên blob trên dây**: gửi tên `chunks/NNNNNN.zst` thay vì `u32` và gọi `check_blob_name` khi nhận (id 7 chữ số hiện phá `is_valid_blob_name`).
+- **Mỗi `package_id` một thư mục** cho `received.jsonl` và `files/` (ADR 0001 §5).
+- **Số từ mạng**: cộng `offset`/`size` bằng `checked_add`; đường dẫn trong index qua `LogicalPath::validate` và kiểm trùng (kể cả chỉ khác hoa thường).
+- **Đo tốc độ tới khi nhận `done`**: `mbps` hiện dừng lúc ghi xong index, còn tới ~4 khối chưa kiểm ở máy nhận, số loopback 2 GB có thể cao hơn thật tới ~12%.
+- **Timeout bắt tay**: máy nhận chỉ phục vụ một phiên, một kết nối TCP treo là chặn hết.
+- Danh sách `have` đọc với giới hạn 256 MB chỉ chấp nhận được vì đọc **sau** khi máy gửi đã xác nhận mã; giữ thứ tự này.
+- **CI chưa chạy spike** (gốc `Cargo.toml` loại `spikes/`). Làn Q thêm `cargo test --manifest-path spikes/p0-6-transport/Cargo.toml` với `XFER_TEST_MB=256`, hoặc bỏ spike khi P1-6 xong.
+- **P0-6 chưa xong** tới khi đo ≥ 90 MB/s trên 1 GbE thật (mục trên).
