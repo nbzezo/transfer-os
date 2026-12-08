@@ -5,13 +5,37 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use tos_model::{ItemId, ItemKind, Manifest, ModelError};
+
+mod read;
+mod write;
+
+pub use read::{ItemReader, PackageReader};
+pub use write::write_package;
+
+/// Nơi bên ghi gói đẩy blob tới. Cùng chữ ký và nghĩa với `tos_transport::PackageSink`:
+/// trait đó không dùng được ở đây vì `tos-transport` đã phụ thuộc `tos-package`.
+pub trait BlobSink {
+    /// Chỉ trả `Ok` khi bên nhận đã kiểm blake3 và đã flush blob xuống đĩa.
+    fn put(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
+    /// Bên nhận đã có blob này với đúng băm `blake3` (hex) → không gửi lại.
+    fn has(&mut self, name: &str, blake3: &str) -> io::Result<bool>;
+    fn finish(&mut self) -> io::Result<()>;
+}
+
+/// Nơi bên đọc gói lấy blob (cùng nghĩa `tos_transport::PackageSource::get`).
+pub trait BlobSource {
+    fn get(&mut self, name: &str) -> io::Result<Vec<u8>>;
+}
 
 pub const MANIFEST: &str = "manifest.json";
 pub const INDEX: &str = "index.json";
 /// Khối dữ liệu tối đa trước nén.
 pub const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+/// Số khối lớn nhất còn đặt tên được bằng 6 chữ số.
+pub const MAX_CHUNK: u32 = 999_999;
 
 /// Tên blob của khối thứ `n`: `chunks/000001.zst`.
 pub fn chunk_name(n: u32) -> String {
@@ -101,7 +125,7 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
     // Khối: số không trùng, kích thước trong giới hạn.
     let mut chunks = BTreeMap::new();
     for c in &index.chunks {
-        if c.raw_size > CHUNK_SIZE || !is_hex64(&c.blake3) {
+        if c.n > MAX_CHUNK || c.raw_size > CHUNK_SIZE || !is_hex64(&c.blake3) {
             return bad(format!("khối {} không hợp lệ", c.n));
         }
         if chunks.insert(c.n, c.raw_size).is_some() {
@@ -151,6 +175,9 @@ type StreamKey<'a> = (ItemId, Option<&'a str>);
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+#[cfg(test)]
+mod rw_tests;
 
 #[cfg(test)]
 mod tests {
@@ -251,6 +278,9 @@ mod tests {
         let mut other = index(vec![]);
         other.package_id = "p2".into();
         assert!(validate(&manifest(), &other).is_err());
+        let mut unnamable = index(vec![]);
+        unnamable.chunks[0].n = MAX_CHUNK + 1; // "chunks/1000000.zst" không phải tên blob hợp lệ
+        assert!(validate(&manifest(), &unnamable).is_err());
     }
 
     #[test]
