@@ -1191,6 +1191,7 @@ dependencies = [
 name = "tos-win"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "thiserror",
  "tos-model",
  "windows",

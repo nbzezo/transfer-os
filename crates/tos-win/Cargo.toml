@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 tos-model = { path = "../tos-model" }
 # Cùng bản 0.62 với spike P0-4 (ADR 0002).
