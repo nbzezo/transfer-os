@@ -205,25 +205,23 @@
     "moved": "Đã chuyển",
     "speed": "Tốc độ",
     "remaining": "Còn lại",
-    "files": "Tệp",
+    "files": "Mục",
     "now": "Đang chép",
-    "items": "Các mục ({n})",
-    "kind": {
-      "user": "Người dùng: {name}",
-      "apps": "Ứng dụng ({n})",
-      "settings": "Cài đặt Windows ({n})"
-    },
-    "state": {
-      "done": "Xong",
-      "running": "Đang chép",
-      "pending": "Chờ"
+    "waiting": "Đang chuẩn bị…",
+    "warnings": "Cảnh báo ({n})",
+    "phase": {
+      "scanning": "Đang quét",
+      "snapshot": "Đang chụp ổ đĩa",
+      "transferring": "Đang chép dữ liệu",
+      "installing": "Đang cài ứng dụng",
+      "applying": "Đang áp dụng cài đặt",
+      "verifying": "Đang kiểm tra",
+      "rolling_back": "Đang hoàn tác"
     }
   },
   "done": {
     "title": "Đã chuyển xong",
-    "summary": "{size} · {files} tệp · {apps} ứng dụng · {settings} cài đặt trong {time}",
-    "verified": "Đã kiểm tra băm toàn bộ tệp: khớp 100%.",
-    "skipped": "{n} mục không chuyển được",
+    "summary": "{done} mục xong · {skipped} bỏ qua · {failed} lỗi · {manual} cần làm tay · trong {time}",
     "todoTitle": "Việc cần làm tay",
     "todoHint": "Những việc phần mềm không tự làm được. Đánh dấu khi xong.",
     "todoProgress": "{done}/{total} việc",
@@ -232,15 +230,11 @@
     "undoTitle": "Hoàn tác lần chuyển này?",
     "undoBody": "Mọi tệp, cài đặt và ứng dụng vừa chuyển sẽ bị gỡ khỏi máy mới, đưa máy về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
     "undoConfirm": "Hoàn tác",
-    "todo": {
-      "zalo": "Đăng nhập lại Zalo bằng mã QR",
-      "office": "Kích hoạt lại Microsoft Office 2019 bằng khóa sản phẩm",
-      "photoshop": "Kích hoạt Adobe Photoshop 2024 (đã hủy trên máy cũ)",
-      "kaspersky": "Cài lại Kaspersky từ trang của hãng",
-      "wifi": "Nhập lại mật khẩu Wi‑Fi “{ssid}”",
-      "printer": "Kết nối lại máy in {name}",
-      "onedrive": "Đăng nhập OneDrive để đồng bộ lại tệp"
-    }
+    "noTransfer": "Chưa có lần chuyển nào để xem báo cáo.",
+    "undoing": "Đang hoàn tác lần chuyển…",
+    "undoCount": "{done}/{total} mục",
+    "undone": "Đã hoàn tác lần chuyển",
+    "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng."
   },
   "settings": {
     "title": "Cài đặt",
