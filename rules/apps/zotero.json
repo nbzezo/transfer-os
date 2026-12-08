@@ -1,0 +1,16 @@
+{
+  "name": "Zotero",
+  "category": "Productivity",
+  "display_match": [
+    "*Zotero*"
+  ],
+  "always": false,
+  "winget_id": "Zotero.Zotero",
+  "files": [
+    "%APPDATA%\\Zotero\\Zotero\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

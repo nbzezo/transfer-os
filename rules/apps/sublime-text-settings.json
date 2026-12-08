@@ -1,0 +1,16 @@
+{
+  "name": "Sublime Text Settings",
+  "category": "Development",
+  "display_match": [
+    "*Sublime Text*"
+  ],
+  "always": false,
+  "winget_id": "SublimeHQ.SublimeText.4",
+  "files": [
+    "%APPDATA%\\Sublime Text\\Packages\\User\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

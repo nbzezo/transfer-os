@@ -1,0 +1,16 @@
+{
+  "name": "Postman",
+  "category": "Development",
+  "display_match": [
+    "*Postman*"
+  ],
+  "always": false,
+  "winget_id": "Postman.Postman",
+  "files": [
+    "%APPDATA%\\Postman\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

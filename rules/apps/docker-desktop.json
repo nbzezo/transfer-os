@@ -1,0 +1,16 @@
+{
+  "name": "Docker Desktop",
+  "category": "Development",
+  "display_match": [
+    "*Docker*"
+  ],
+  "always": false,
+  "winget_id": "Docker.DockerDesktop",
+  "files": [
+    "%APPDATA%\\Docker\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

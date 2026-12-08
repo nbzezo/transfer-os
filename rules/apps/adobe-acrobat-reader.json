@@ -1,0 +1,20 @@
+{
+  "name": "Adobe Acrobat/Reader",
+  "category": "Productivity",
+  "display_match": [
+    "*Adobe Acrobat*",
+    "*Adobe Reader*"
+  ],
+  "always": false,
+  "winget_id": "Adobe.Acrobat.Reader.64-bit",
+  "files": [
+    "%APPDATA%\\Adobe\\Acrobat\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Adobe\\Acrobat Reader",
+    "HKCU\\SOFTWARE\\Adobe\\Adobe Acrobat"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Tableau",
+  "category": "Productivity",
+  "display_match": [
+    "*Tableau*"
+  ],
+  "always": false,
+  "winget_id": "Tableau.Desktop",
+  "files": [
+    "%APPDATA%\\Tableau\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

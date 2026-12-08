@@ -1,0 +1,17 @@
+{
+  "name": "qBittorrent Settings",
+  "category": "Utilities",
+  "display_match": [
+    "*qBittorrent*"
+  ],
+  "always": false,
+  "winget_id": "qBittorrent.qBittorrent",
+  "files": [
+    "%APPDATA%\\qBittorrent\\qBittorrent.ini",
+    "%LOCALAPPDATA%\\qBittorrent\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

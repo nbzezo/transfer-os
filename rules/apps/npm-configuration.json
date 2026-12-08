@@ -1,0 +1,17 @@
+{
+  "name": "npm Configuration",
+  "category": "Development",
+  "display_match": [
+    "*Node*",
+    "*npm*"
+  ],
+  "always": false,
+  "winget_id": "OpenJS.NodeJS.LTS",
+  "files": [
+    "%USERPROFILE%\\.npmrc"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

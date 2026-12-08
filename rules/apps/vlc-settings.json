@@ -1,0 +1,18 @@
+{
+  "name": "VLC Settings",
+  "category": "Media",
+  "display_match": [
+    "*VLC*"
+  ],
+  "always": false,
+  "winget_id": "VideoLAN.VLC",
+  "files": [
+    "%APPDATA%\\vlc\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\VideoLAN"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

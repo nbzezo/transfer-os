@@ -1,0 +1,18 @@
+{
+  "name": "GOG Galaxy",
+  "category": "Gaming",
+  "display_match": [
+    "*GOG*"
+  ],
+  "always": false,
+  "winget_id": "GOG.Galaxy",
+  "files": [
+    "%LOCALAPPDATA%\\GOG.com\\Galaxy\\Configuration\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\GOG.com"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

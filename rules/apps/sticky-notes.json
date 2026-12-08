@@ -1,0 +1,14 @@
+{
+  "name": "Sticky Notes",
+  "category": "Productivity",
+  "display_match": [],
+  "always": true,
+  "winget_id": null,
+  "files": [
+    "%LOCALAPPDATA%\\Packages\\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe\\LocalState\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

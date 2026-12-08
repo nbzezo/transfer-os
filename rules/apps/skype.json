@@ -1,0 +1,18 @@
+{
+  "name": "Skype",
+  "category": "Communication",
+  "display_match": [
+    "*Skype*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.Skype",
+  "files": [
+    "%APPDATA%\\Microsoft\\Skype for Desktop\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Skype"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Audacity",
+  "category": "Media",
+  "display_match": [
+    "*Audacity*"
+  ],
+  "always": false,
+  "winget_id": "Audacity.Audacity",
+  "files": [
+    "%APPDATA%\\audacity\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

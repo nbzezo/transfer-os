@@ -1,0 +1,19 @@
+{
+  "name": "VS Code",
+  "category": "Development",
+  "display_match": [
+    "*Visual Studio Code*",
+    "*VSCode*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.VisualStudioCode",
+  "files": [
+    "%APPDATA%\\Code\\User\\settings.json",
+    "%APPDATA%\\Code\\User\\keybindings.json",
+    "%APPDATA%\\Code\\User\\snippets\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

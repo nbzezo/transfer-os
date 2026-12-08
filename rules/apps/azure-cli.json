@@ -1,0 +1,17 @@
+{
+  "name": "Azure CLI",
+  "category": "Cloud",
+  "display_match": [
+    "*Azure CLI*",
+    "*Microsoft Azure*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.AzureCLI",
+  "files": [
+    "%USERPROFILE%\\.azure\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

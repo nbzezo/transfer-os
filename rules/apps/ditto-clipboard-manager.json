@@ -1,0 +1,16 @@
+{
+  "name": "Ditto Clipboard Manager",
+  "category": "Utilities",
+  "display_match": [
+    "*Ditto*"
+  ],
+  "always": false,
+  "winget_id": "Ditto.Ditto",
+  "files": [
+    "%APPDATA%\\Ditto\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

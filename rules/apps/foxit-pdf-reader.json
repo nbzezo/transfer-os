@@ -1,0 +1,18 @@
+{
+  "name": "Foxit PDF Reader",
+  "category": "Productivity",
+  "display_match": [
+    "*Foxit*"
+  ],
+  "always": false,
+  "winget_id": "Foxit.FoxitReader",
+  "files": [
+    "%APPDATA%\\Foxit Software\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Foxit Software"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

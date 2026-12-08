@@ -1,0 +1,16 @@
+{
+  "name": "foobar2000",
+  "category": "Media",
+  "display_match": [
+    "*foobar2000*"
+  ],
+  "always": false,
+  "winget_id": "PeterPawlowski.foobar2000",
+  "files": [
+    "%APPDATA%\\foobar2000\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

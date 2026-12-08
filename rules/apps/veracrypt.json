@@ -1,0 +1,16 @@
+{
+  "name": "VeraCrypt",
+  "category": "Security",
+  "display_match": [
+    "*VeraCrypt*"
+  ],
+  "always": false,
+  "winget_id": "IDRIX.VeraCrypt",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\VeraCrypt"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

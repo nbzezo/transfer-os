@@ -1,0 +1,19 @@
+{
+  "name": "PDF-XChange Editor",
+  "category": "Productivity",
+  "display_match": [
+    "*PDF-XChange*",
+    "*PDFXChange*"
+  ],
+  "always": false,
+  "winget_id": "TrackerSoftware.PDF-XChangeEditor",
+  "files": [
+    "%APPDATA%\\Tracker Software\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Tracker Software"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

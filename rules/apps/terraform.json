@@ -1,0 +1,17 @@
+{
+  "name": "Terraform",
+  "category": "Development",
+  "display_match": [
+    "*Terraform*"
+  ],
+  "always": false,
+  "winget_id": "Hashicorp.Terraform",
+  "files": [
+    "%USERPROFILE%\\.terraform.d\\",
+    "%APPDATA%\\terraform.rc"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

@@ -1,0 +1,19 @@
+{
+  "name": "Vim",
+  "category": "Development",
+  "display_match": [
+    "*vim*",
+    "*gVim*"
+  ],
+  "always": false,
+  "winget_id": "vim.vim",
+  "files": [
+    "%USERPROFILE%\\_vimrc",
+    "%USERPROFILE%\\.vimrc",
+    "%USERPROFILE%\\vimfiles\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

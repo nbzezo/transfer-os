@@ -1,0 +1,21 @@
+{
+  "name": "Microsoft Edge",
+  "category": "Browser",
+  "display_match": [
+    "*Microsoft Edge*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.Edge",
+  "files": [
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Bookmarks",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Preferences"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Edge"
+  ],
+  "sensitive": false,
+  "notes": [
+    "Không chép mật khẩu/cookie: mã hóa gắn với máy cũ. Hướng dẫn người dùng bật đồng bộ tài khoản trình duyệt (xem P4-8)."
+  ],
+  "source": "win11migrator@0b749eef0a7c"
+}

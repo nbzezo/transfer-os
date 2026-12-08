@@ -1,0 +1,17 @@
+{
+  "name": "Paint.NET",
+  "category": "Creative",
+  "display_match": [
+    "*paint.net*",
+    "*Paint.NET*"
+  ],
+  "always": false,
+  "winget_id": "dotPDN.PaintDotNet",
+  "files": [
+    "%LOCALAPPDATA%\\paint.net\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

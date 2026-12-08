@@ -1,0 +1,19 @@
+{
+  "name": "Zoom",
+  "category": "Communication",
+  "display_match": [
+    "*Zoom*"
+  ],
+  "always": false,
+  "winget_id": "Zoom.Zoom",
+  "files": [
+    "%APPDATA%\\Zoom\\",
+    "%APPDATA%\\Zoom\\data\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Zoom"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

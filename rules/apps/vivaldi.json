@@ -1,0 +1,19 @@
+{
+  "name": "Vivaldi",
+  "category": "Browser",
+  "display_match": [
+    "*Vivaldi*"
+  ],
+  "always": false,
+  "winget_id": "Vivaldi.Vivaldi",
+  "files": [
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Bookmarks",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Preferences"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Vivaldi"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

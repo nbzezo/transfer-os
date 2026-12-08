@@ -1,0 +1,19 @@
+{
+  "name": "Cisco WebEx",
+  "category": "Communication",
+  "display_match": [
+    "*WebEx*",
+    "*Webex*"
+  ],
+  "always": false,
+  "winget_id": "Cisco.WebexTeams",
+  "files": [
+    "%LOCALAPPDATA%\\WebEx\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\WebEx"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

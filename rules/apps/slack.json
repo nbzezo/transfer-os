@@ -1,0 +1,16 @@
+{
+  "name": "Slack",
+  "category": "Communication",
+  "display_match": [
+    "*Slack*"
+  ],
+  "always": false,
+  "winget_id": "SlackTechnologies.Slack",
+  "files": [
+    "%APPDATA%\\Slack\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

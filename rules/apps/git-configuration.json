@@ -1,0 +1,17 @@
+{
+  "name": "Git Configuration",
+  "category": "Development",
+  "display_match": [
+    "*Git*"
+  ],
+  "always": false,
+  "winget_id": "Git.Git",
+  "files": [
+    "%USERPROFILE%\\.gitconfig",
+    "%USERPROFILE%\\.gitignore_global"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

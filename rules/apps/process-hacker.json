@@ -1,0 +1,17 @@
+{
+  "name": "Process Hacker",
+  "category": "Utilities",
+  "display_match": [
+    "*Process Hacker*",
+    "*SystemInformer*"
+  ],
+  "always": false,
+  "winget_id": "dmex.ProcessHacker",
+  "files": [
+    "%APPDATA%\\Process Hacker 2\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

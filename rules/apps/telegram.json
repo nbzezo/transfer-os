@@ -1,0 +1,16 @@
+{
+  "name": "Telegram",
+  "category": "Communication",
+  "display_match": [
+    "*Telegram*"
+  ],
+  "always": false,
+  "winget_id": "Telegram.TelegramDesktop",
+  "files": [
+    "%APPDATA%\\Telegram Desktop\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

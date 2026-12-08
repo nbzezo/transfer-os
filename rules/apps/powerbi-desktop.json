@@ -1,0 +1,17 @@
+{
+  "name": "PowerBI Desktop",
+  "category": "Productivity",
+  "display_match": [
+    "*Power BI*",
+    "*PowerBI*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.PowerBI",
+  "files": [
+    "%LOCALAPPDATA%\\Microsoft\\Power BI Desktop\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

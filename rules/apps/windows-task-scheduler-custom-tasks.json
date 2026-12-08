@@ -1,0 +1,16 @@
+{
+  "name": "Windows Task Scheduler Custom Tasks",
+  "category": "System",
+  "display_match": [],
+  "always": true,
+  "winget_id": null,
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\TaskManager"
+  ],
+  "sensitive": false,
+  "notes": [
+    "User-created scheduled tasks only"
+  ],
+  "source": "win11migrator@0b749eef0a7c"
+}

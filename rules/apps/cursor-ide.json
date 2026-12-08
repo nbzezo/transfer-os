@@ -1,0 +1,18 @@
+{
+  "name": "Cursor IDE",
+  "category": "Development",
+  "display_match": [
+    "*Cursor*"
+  ],
+  "always": false,
+  "winget_id": "Anysphere.Cursor",
+  "files": [
+    "%APPDATA%\\Cursor\\User\\settings.json",
+    "%APPDATA%\\Cursor\\User\\keybindings.json",
+    "%APPDATA%\\Cursor\\User\\snippets\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

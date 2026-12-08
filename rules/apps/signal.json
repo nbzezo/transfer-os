@@ -1,0 +1,16 @@
+{
+  "name": "Signal",
+  "category": "Communication",
+  "display_match": [
+    "*Signal*"
+  ],
+  "always": false,
+  "winget_id": "OpenWhisperSystems.Signal",
+  "files": [
+    "%APPDATA%\\Signal\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

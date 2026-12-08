@@ -1,0 +1,17 @@
+{
+  "name": "Yarn Configuration",
+  "category": "Development",
+  "display_match": [
+    "*yarn*"
+  ],
+  "always": false,
+  "winget_id": "Yarn.Yarn",
+  "files": [
+    "%USERPROFILE%\\.yarnrc",
+    "%USERPROFILE%\\.yarnrc.yml"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

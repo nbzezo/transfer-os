@@ -1,0 +1,18 @@
+{
+  "name": "WinRAR",
+  "category": "Utilities",
+  "display_match": [
+    "*WinRAR*"
+  ],
+  "always": false,
+  "winget_id": "RARLab.WinRAR",
+  "files": [
+    "%APPDATA%\\WinRAR\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\WinRAR"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

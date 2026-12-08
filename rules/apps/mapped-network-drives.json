@@ -1,0 +1,14 @@
+{
+  "name": "Mapped Network Drives",
+  "category": "System",
+  "display_match": [],
+  "always": true,
+  "winget_id": null,
+  "files": [],
+  "registry": [
+    "HKCU\\Network"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

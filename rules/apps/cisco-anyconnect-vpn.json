@@ -1,0 +1,19 @@
+{
+  "name": "Cisco AnyConnect VPN",
+  "category": "Network",
+  "display_match": [
+    "*Cisco AnyConnect*",
+    "*AnyConnect*"
+  ],
+  "always": false,
+  "winget_id": "Cisco.AnyConnect",
+  "files": [
+    "%LOCALAPPDATA%\\Cisco\\Cisco AnyConnect\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Cisco\\Cisco AnyConnect"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

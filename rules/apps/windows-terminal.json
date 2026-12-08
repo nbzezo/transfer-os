@@ -1,0 +1,16 @@
+{
+  "name": "Windows Terminal",
+  "category": "Utilities",
+  "display_match": [
+    "*Windows Terminal*"
+  ],
+  "always": false,
+  "winget_id": "Microsoft.WindowsTerminal",
+  "files": [
+    "%LOCALAPPDATA%\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

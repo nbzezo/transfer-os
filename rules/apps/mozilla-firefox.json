@@ -1,0 +1,18 @@
+{
+  "name": "Mozilla Firefox",
+  "category": "Browser",
+  "display_match": [
+    "*Firefox*"
+  ],
+  "always": false,
+  "winget_id": "Mozilla.Firefox",
+  "files": [
+    "%APPDATA%\\Mozilla\\Firefox\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Mozilla"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

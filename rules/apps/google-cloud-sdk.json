@@ -1,0 +1,17 @@
+{
+  "name": "Google Cloud SDK",
+  "category": "Cloud",
+  "display_match": [
+    "*gcloud*",
+    "*Google Cloud*"
+  ],
+  "always": false,
+  "winget_id": "Google.CloudSDK",
+  "files": [
+    "%APPDATA%\\gcloud\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

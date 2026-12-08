@@ -1,0 +1,17 @@
+{
+  "name": "f.lux",
+  "category": "Utilities",
+  "display_match": [
+    "*f.lux*",
+    "*flux*"
+  ],
+  "always": false,
+  "winget_id": "flux.flux",
+  "files": [
+    "%LOCALAPPDATA%\\FluxSoftware\\Flux\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

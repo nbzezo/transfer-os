@@ -1,0 +1,20 @@
+{
+  "name": "AutoCAD",
+  "category": "Productivity",
+  "display_match": [
+    "*AutoCAD*",
+    "*Autodesk*"
+  ],
+  "always": false,
+  "winget_id": "Autodesk.AutoCAD",
+  "files": [
+    "%APPDATA%\\Autodesk\\",
+    "%LOCALAPPDATA%\\Autodesk\\"
+  ],
+  "registry": [
+    "HKCU\\SOFTWARE\\Autodesk"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

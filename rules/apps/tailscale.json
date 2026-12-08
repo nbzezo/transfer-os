@@ -1,0 +1,16 @@
+{
+  "name": "Tailscale",
+  "category": "Network",
+  "display_match": [
+    "*Tailscale*"
+  ],
+  "always": false,
+  "winget_id": "tailscale.tailscale",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\Tailscale IPN"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

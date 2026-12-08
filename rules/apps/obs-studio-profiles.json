@@ -1,0 +1,17 @@
+{
+  "name": "OBS Studio Profiles",
+  "category": "Creative",
+  "display_match": [
+    "*OBS*"
+  ],
+  "always": false,
+  "winget_id": "OBSProject.OBSStudio",
+  "files": [
+    "%APPDATA%\\obs-studio\\basic\\profiles\\",
+    "%APPDATA%\\obs-studio\\basic\\scenes\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

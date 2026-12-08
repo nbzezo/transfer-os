@@ -1,0 +1,16 @@
+{
+  "name": "Notepad++ Settings",
+  "category": "Development",
+  "display_match": [
+    "*Notepad++*"
+  ],
+  "always": false,
+  "winget_id": "Notepad++.Notepad++",
+  "files": [
+    "%APPDATA%\\Notepad++\\"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}

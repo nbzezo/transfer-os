@@ -1,0 +1,16 @@
+{
+  "name": "TreeSize",
+  "category": "Utilities",
+  "display_match": [
+    "*TreeSize*"
+  ],
+  "always": false,
+  "winget_id": "JAMSoftware.TreeSize.Free",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\JAM Software\\TreeSize"
+  ],
+  "sensitive": false,
+  "notes": [],
+  "source": "win11migrator@0b749eef0a7c"
+}
