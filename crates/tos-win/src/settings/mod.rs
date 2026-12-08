@@ -20,3 +20,4 @@
 //!   `HKCU\Software\TransferOS-test\<tên duy nhất>` (xóa khi xong); test không đụng cài đặt thật.
 
 pub mod env;
+pub mod wifi;

@@ -16,6 +16,7 @@ tos-model = { path = "../tos-model" }
 # Cùng bản 0.62 với spike P0-4 (ADR 0002).
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
