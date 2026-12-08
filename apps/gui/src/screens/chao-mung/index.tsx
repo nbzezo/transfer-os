@@ -1,9 +1,13 @@
-import { useState } from "react";
-import { HardDrive, Laptop, MonitorSmartphone, ShieldCheck } from "lucide-react";
+import { useEffect, useState } from "react";
+import { HardDrive, Laptop, LoaderCircle, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import { t } from "../../i18n";
-import { step } from "../../nav";
+import { call, expect, IpcFailure } from "../../ipc";
+import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
+import { setMachineRole } from "./role";
 import "./style.css";
+
+const PROTOCOL = 1; // tos_ipc::PROTOCOL_VERSION
 
 const ROLES = [
   { id: "old", icon: Laptop },
@@ -11,20 +15,76 @@ const ROLES = [
   { id: "drive", icon: HardDrive },
 ] as const;
 
+/** Text for a failed call: our own wording for a version mismatch, the agent's Vietnamese message otherwise. */
+function failureText(e: unknown) {
+  if (e instanceof IpcFailure) return e.code === "protocol_mismatch" ? t("welcome.protocolMismatch") : e.message;
+  return t("welcome.agentError");
+}
+
 export function Welcome() {
   const [role, setRole] = useState<(typeof ROLES)[number]["id"]>("new");
+  const [job, setJob] = useState<"export" | "import">("export");
+  const [dir, setDir] = useState("");
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    call({ method: "hello", params: { protocol: PROTOCOL } })
+      .then((r) => {
+        expect(r, "hello");
+        if (live) setReady(true);
+      })
+      .catch((e) => live && setError(failureText(e)));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  async function next() {
+    setError(null);
+    if (role !== "drive") {
+      setMachineRole(role === "old" ? "source" : "target");
+      step("chao-mung", 1);
+      return;
+    }
+    setBusy(true);
+    try {
+      const params = { dir: dir.trim() };
+      expect(await call(job === "export" ? { method: "export_to", params } : { method: "import_from", params }), "ok");
+      setMachineRole(job === "export" ? "source" : "target");
+      go("quet"); // the drive replaces the network link, so there is nothing to pair
+    } catch (e) {
+      setError(failureText(e));
+      setBusy(false);
+    }
+  }
 
   return (
     <Panel
       className="welcome"
       footer={
         <>
-          <p className="panel__footer-info">
-            <span>
-              <ShieldCheck size={16} strokeWidth={1.75} className="welcome__note-icon" /> {t("welcome.note")}
-            </span>
+          <p className="panel__footer-info" aria-live="polite">
+            {ready ? (
+              <span>
+                <ShieldCheck size={16} strokeWidth={1.75} className="welcome__note-icon" /> {t("welcome.note")}
+              </span>
+            ) : (
+              !error && (
+                <span>
+                  <LoaderCircle size={16} className="spin welcome__note-icon" aria-hidden="true" />{" "}
+                  {t("welcome.checking")}
+                </span>
+              )
+            )}
           </p>
-          <button className="btn btn--primary" onClick={() => step("chao-mung", 1)}>
+          <button
+            className="btn btn--primary"
+            disabled={!ready || busy || (role === "drive" && !dir.trim())}
+            onClick={next}
+          >
             {t("common.continue")}
           </button>
         </>
@@ -41,13 +101,7 @@ export function Welcome() {
       <div className="welcome__roles" role="radiogroup" aria-label={t("welcome.roleGroup")}>
         {ROLES.map(({ id, icon: Icon }) => (
           <label key={id} className="choice welcome__role">
-            <input
-              type="radio"
-              name="role"
-              value={id}
-              checked={role === id}
-              onChange={() => setRole(id)}
-            />
+            <input type="radio" name="role" value={id} checked={role === id} onChange={() => setRole(id)} />
             <span className="welcome__role-icon">
               <Icon size={40} strokeWidth={1.25} />
             </span>
@@ -56,6 +110,34 @@ export function Welcome() {
           </label>
         ))}
       </div>
+
+      {role === "drive" && (
+        <fieldset className="welcome__drive">
+          <legend className="section-title">{t("welcome.driveGroup")}</legend>
+          {(["export", "import"] as const).map((id) => (
+            <label key={id} className="welcome__drive-job">
+              <input type="radio" name="drive-job" checked={job === id} onChange={() => setJob(id)} />
+              {t(id === "export" ? "welcome.driveExport" : "welcome.driveImport")}
+            </label>
+          ))}
+          <label htmlFor="drive-dir" className="welcome__drive-label">
+            {t("welcome.driveDir")}
+          </label>
+          <input
+            id="drive-dir"
+            className="input mono"
+            value={dir}
+            onChange={(e) => setDir(e.target.value)}
+            placeholder={t("welcome.driveDirPlaceholder")}
+          />
+        </fieldset>
+      )}
+
+      {error && (
+        <p className="welcome__error" role="alert">
+          {error}
+        </p>
+      )}
     </Panel>
   );
 }

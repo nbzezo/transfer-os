@@ -1,22 +1,71 @@
-import { useState } from "react";
-import { Cable, EthernetPort, LoaderCircle, Monitor, Wifi } from "lucide-react";
-import { formatSpeed, t } from "../../i18n";
+import { useEffect, useState } from "react";
+import { Cable, EthernetPort, LoaderCircle, Monitor, Network, Wifi } from "lucide-react";
+import { t } from "../../i18n";
+import { call, expect, IpcFailure, useIpcEvent, type Event } from "../../ipc";
 import { step } from "../../nav";
 import { Panel } from "../../ui/Panel";
-import mock from "./mock.json";
+import { machineRole } from "../chao-mung/role";
 import "./style.css";
 
-const VIA_ICON = { wifi: Wifi, ethernet: EthernetPort, usb: Cable } as const;
-type Via = keyof typeof VIA_ICON;
+const LINK_ICON = { wifi: Wifi, ethernet: EthernetPort, cable: Cable, other: Network } as const;
+type Peer = Extract<Event, { event: "peer_found" }>["data"];
 
+const failureText = (e: unknown) => (e instanceof IpcFailure ? e.message : t("welcome.agentError"));
+
+/** The source machine searches and picks a peer; the target waits to be found. Both compare the 6-digit code. */
 export function Connect() {
+  const [role] = useState(machineRole);
+  const [peers, setPeers] = useState<Peer[]>([]);
   const [picked, setPicked] = useState<string | null>(null);
-  const device = mock.devices.find((d) => d.id === picked);
+  const [manual, setManual] = useState("");
+  const [code, setCode] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  function pair(peer?: string) {
+    call({ method: "pair", params: { role, peer } })
+      .then((r) => expect(r, "ok"))
+      .catch((e) => setNotice(failureText(e)));
+  }
+
+  useEffect(() => pair(), []); // once on open: source starts searching, target starts waiting
+
+  useIpcEvent((e) => {
+    if (e.event === "peer_found") setPeers((ps) => (ps.some((p) => p.addr === e.data.addr) ? ps : [...ps, e.data]));
+    else if (e.event === "pairing_code") setCode(e.data.code);
+    else if (e.event === "paired") step("ket-noi", 1);
+  });
+
+  function pick(addr: string) {
+    setPicked(addr);
+    setCode(null); // a code from before the pick belongs to no chosen peer
+    setNotice(null);
+    pair(addr);
+  }
+
+  async function confirm(matches: boolean) {
+    setNotice(null);
+    setConfirmed(matches);
+    try {
+      expect(await call({ method: "confirm_code", params: { matches } }), "ok");
+      if (matches) return; // `paired` moves on
+      setCode(null);
+      setPicked(null);
+      setNotice(t("connect.pairRejected"));
+      if (role === "target") pair(); // wait for the old machine again
+    } catch (e) {
+      setConfirmed(false);
+      setNotice(failureText(e));
+    }
+  }
+
+  const showCode = code && (role === "target" || picked);
+  const name = peers.find((p) => p.addr === picked)?.name ?? picked;
 
   return (
     <Panel
-      title={t("connect.title")}
-      subtitle={t("connect.subtitle")}
+      title={t(`connect.${role}.title`)}
+      subtitle={t(`connect.${role}.subtitle`)}
       footer={
         <>
           <span className="panel__footer-info" />
@@ -27,86 +76,101 @@ export function Connect() {
       }
     >
       <div className="connect">
-        <div>
-          <h2 className="section-title connect__found">
-            {t("connect.found")}
-            <span className="faint connect__searching">
-              <LoaderCircle size={14} className="spin" aria-hidden="true" /> {t("connect.searching")}
-            </span>
-          </h2>
-          <div className="connect__devices" role="radiogroup" aria-label={t("connect.found")}>
-            {mock.devices.map((d) => {
-              const Icon = VIA_ICON[d.via as Via];
-              return (
-                <label key={d.id} className="choice connect__device">
-                  <input
-                    type="radio"
-                    name="device"
-                    checked={picked === d.id}
-                    onChange={() => setPicked(d.id)}
-                  />
-                  <span className="tile connect__tile">
-                    <Monitor size={20} strokeWidth={1.5} />
-                  </span>
-                  <span className="row__main">
-                    <span className="row__title">{d.name}</span>
-                    <span className="row__sub">
-                      {d.os} · {d.ip}
+        {role === "source" ? (
+          <div>
+            <h2 className="section-title connect__found">
+              {t("connect.found")}
+              <span className="faint connect__searching">
+                <LoaderCircle size={14} className="spin" aria-hidden="true" /> {t("connect.searching")}
+              </span>
+            </h2>
+            <div className="connect__devices" role="radiogroup" aria-label={t("connect.found")}>
+              {peers.map((p) => {
+                const Icon = LINK_ICON[p.link];
+                return (
+                  <label key={p.addr} className="choice connect__device">
+                    <input type="radio" name="device" checked={picked === p.addr} onChange={() => pick(p.addr)} />
+                    <span className="tile connect__tile">
+                      <Monitor size={20} strokeWidth={1.5} />
                     </span>
-                  </span>
-                  <span className="connect__via">
-                    <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
-                    {t(`connect.via.${d.via as Via}`)}
-                    <span className="faint">{t("connect.speed", { speed: formatSpeed(d.bytesPerSec) })}</span>
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-
-          <form className="connect__manual" onSubmit={(e) => e.preventDefault()}>
-            <label htmlFor="manual-ip" className="section-title">
-              {t("connect.manual")}
-            </label>
-            <div className="connect__manual-row">
-              <input
-                id="manual-ip"
-                className="input mono"
-                inputMode="decimal"
-                placeholder={t("connect.manualPlaceholder")}
-              />
-              <button className="btn" type="submit">
-                {t("connect.manualConnect")}
-              </button>
+                    <span className="row__main">
+                      <span className="row__title">{p.name}</span>
+                      <span className="row__sub mono">{p.addr}</span>
+                    </span>
+                    <span className="connect__via">
+                      <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+                      {t(`connect.via.${p.link}`)}
+                    </span>
+                  </label>
+                );
+              })}
             </div>
-          </form>
-        </div>
+
+            <form
+              className="connect__manual"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (manual.trim()) pick(manual.trim());
+              }}
+            >
+              <label htmlFor="manual-ip" className="section-title">
+                {t("connect.manual")}
+              </label>
+              <div className="connect__manual-row">
+                <input
+                  id="manual-ip"
+                  className="input mono"
+                  inputMode="decimal"
+                  required
+                  value={manual}
+                  onChange={(e) => setManual(e.target.value)}
+                  placeholder={t("connect.manualPlaceholder")}
+                />
+                <button className="btn" type="submit">
+                  {t("connect.manualConnect")}
+                </button>
+              </div>
+            </form>
+          </div>
+        ) : (
+          <div>
+            {!code && (
+              <p className="muted connect__waiting">
+                <LoaderCircle size={16} className="spin" aria-hidden="true" /> {t("connect.target.waiting")}
+              </p>
+            )}
+          </div>
+        )}
 
         <aside className="card connect__pair" aria-live="polite">
-          {device ? (
+          {showCode ? (
             <>
               <h2 className="card__title">{t("connect.pairTitle")}</h2>
-              <p className="muted">{t("connect.pairWith", { name: device.name })}</p>
-              <p className="connect__code mono" aria-label={mock.code.split("").join(" ")}>
-                {mock.code.split("").map((c, i) => (
-                  <span key={i} aria-hidden="true">
-                    {c}
-                  </span>
+              {role === "source" && <p className="muted">{t("connect.pairWith", { name: name! })}</p>}
+              {/* read digit by digit, not as one big number */}
+              <p className="sr-only">{code.split("").join(" ")}</p>
+              <p className="connect__code mono" aria-hidden="true">
+                {code.split("").map((c, i) => (
+                  <span key={i}>{c}</span>
                 ))}
               </p>
-              <p className="muted connect__hint">{t("connect.pairHint")}</p>
+              <p className="muted connect__hint">{t(`connect.${role}.pairHint`)}</p>
+              {confirmed && <p className="faint">{t("connect.pairWaitPeer")}</p>}
               <div className="connect__pair-actions">
-                <button className="btn" onClick={() => setPicked(null)}>
+                <button className="btn" disabled={confirmed} onClick={() => confirm(false)}>
                   {t("connect.noMatch")}
                 </button>
-                <button className="btn btn--primary" onClick={() => step("ket-noi", 1)}>
+                <button className="btn btn--primary" disabled={confirmed} onClick={() => confirm(true)}>
                   {t("connect.match")}
                 </button>
               </div>
             </>
           ) : (
-            <p className="faint connect__empty">{t("connect.pairEmpty")}</p>
+            <p className="faint connect__empty">
+              {role === "target" || picked ? t("connect.pairWaitCode") : t("connect.pairEmpty")}
+            </p>
           )}
+          {notice && <p className="connect__notice">{notice}</p>}
         </aside>
       </div>
     </Panel>

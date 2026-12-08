@@ -60,3 +60,30 @@
   vertical-align: -3px;
   color: var(--green);
 }
+.welcome__drive {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(100%, 520px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.welcome__drive-job {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.welcome__drive-job input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.welcome__drive-label {
+  margin-top: var(--space-2);
+  font-weight: var(--weight-semibold);
+}
+.welcome__error {
+  max-width: 560px;
+  color: var(--red);
+  text-align: center;
+}

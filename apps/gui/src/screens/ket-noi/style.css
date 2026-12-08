@@ -95,3 +95,13 @@
   margin-top: auto;
   padding-top: var(--space-4);
 }
+.connect__waiting {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+.connect__notice {
+  color: var(--red);
+  font-size: var(--text-sm);
+}
