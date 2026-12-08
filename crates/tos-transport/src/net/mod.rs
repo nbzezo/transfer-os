@@ -6,8 +6,9 @@
 //!   Từ đó hai bên **ghim** vân tay chứng chỉ của nhau.
 //! - **Tiếp tục** (sau khi đứt): chứng chỉ bên kia phải đúng vân tay đã ghim, không hỏi mã lại:
 //!   R `hello{commit: None}` → S `open` → R `accept{have}`.
-//! - **Blob**: S `put{name, blake3, len}` + `len` byte → R kiểm tên, vừa nhận vừa băm vào file tạm,
-//!   fsync, đổi tên, ghi `received.jsonl` (qua [`FileSink`]) rồi mới `ack`. Hết: `finish` → `done`.
+//! - **Blob**: S `put{name, len}` + `len` byte + `seal{blake3}` → R kiểm tên, vừa nhận vừa băm vào
+//!   file tạm, so băm, fsync, đổi tên, ghi `received.jsonl` (qua [`FileSink`]) rồi mới `ack`.
+//!   Hết: `finish` → `done`.
 //!
 //! Tường lửa (việc của agent): mở TCP vào cổng [`NetReceiver::local_addr`] và UDP 5353 (mDNS)
 //! cho `tos-agent.exe` khi bắt đầu nhận, gỡ khi xong.
@@ -211,18 +212,24 @@ impl PackageSink for NetSink {
                 format!("blob {name} quá lớn"),
             ));
         }
-        let hash = blake3::hash(data).to_hex().to_string();
         let (t, s) = (self.t, &mut self.s);
         let put = Msg::Put {
             name: name.into(),
-            blake3: hash.clone(),
             len: data.len() as u64,
         };
-        self.rt.block_on(async {
+        let hash = self.rt.block_on(async {
             send(s, &put, t.io).await?;
-            proto::write_data(s, data, t.io).await?;
+            let blake3 = proto::write_data(s, data, t.io).await?;
+            send(
+                s,
+                &Msg::Seal {
+                    blake3: blake3.clone(),
+                },
+                t.io,
+            )
+            .await?;
             match recv(s, SMALL, t.io, "máy nhận xác nhận blob").await? {
-                Msg::Ack { name: n } if n == name => Ok(()),
+                Msg::Ack { name: n } if n == name => Ok(blake3),
                 Msg::Nack { msg, .. } => Err(Error::Remote(msg).into()),
                 m => Err(unexpected(&m)),
             }
@@ -385,7 +392,7 @@ impl NetReceiver {
                 .block_on(recv(&mut s, SMALL, t.idle, "chờ máy gửi"))
                 .map_err(retry)?
             {
-                Msg::Put { name, blake3, len } => {
+                Msg::Put { name, len } => {
                     // Tên xấu, quá lớn, ổ đầy: máy đã ghép mà gửi vậy thì dừng hẳn.
                     let mut w = match sink.begin(&name, len) {
                         Ok(w) => w,
@@ -399,7 +406,7 @@ impl NetReceiver {
                         }
                     };
                     // Lỗi mạng (ngoài) → chờ nối lại; lỗi ghi đĩa (trong) → dừng hẳn.
-                    let wrote = self
+                    let (wrote, blake3) = self
                         .rt
                         .block_on(async {
                             let mut left = len;
@@ -407,11 +414,14 @@ impl NetReceiver {
                                 let n = left.min(PIECE as u64) as usize;
                                 timed(t.io, "nhận dữ liệu", s.read_exact(&mut buf[..n])).await?;
                                 if let Err(e) = w.write(&buf[..n]) {
-                                    return Ok(Err(e));
+                                    return Ok((Err(e), String::new()));
                                 }
                                 left -= n as u64;
                             }
-                            Ok::<_, io::Error>(Ok(()))
+                            match recv(&mut s, SMALL, t.io, "băm blob").await? {
+                                Msg::Seal { blake3 } => Ok((Ok(()), blake3)),
+                                m => Err(unexpected(&m)),
+                            }
                         })
                         .map_err(retry)?;
                     wrote.map_err(Stop::Fatal)?;

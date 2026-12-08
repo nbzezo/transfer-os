@@ -66,17 +66,23 @@ fn kind(r: io::Result<impl Sized>) -> io::ErrorKind {
 }
 
 /// Gửi `put` với tên/băm tùy ý, bỏ qua kiểm tra phía gửi (giả máy gửi xấu hoặc đứt giữa blob).
+/// Gửi đủ dữ liệu thì gửi kèm `seal`.
 fn raw_put(sink: &mut NetSink, name: &str, blake3: &str, data: &[u8], send_bytes: usize) {
     let (t, s) = (sink.t, &mut sink.s);
     let put = Msg::Put {
         name: name.into(),
-        blake3: blake3.into(),
         len: data.len() as u64,
     };
     sink.rt.block_on(async {
         send(s, &put, t.io).await.unwrap();
         s.write_all(&data[..send_bytes]).await.unwrap();
         s.flush().await.unwrap();
+        if send_bytes == data.len() {
+            let seal = Msg::Seal {
+                blake3: blake3.into(),
+            };
+            send(s, &seal, t.io).await.unwrap();
+        }
     });
 }
 

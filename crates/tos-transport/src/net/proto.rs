@@ -45,12 +45,10 @@ pub(crate) enum Msg {
     Accept { have: Vec<Have> },
     /// R→S
     Reject { msg: String },
-    /// S→R, ngay sau là đúng `len` byte dữ liệu.
-    Put {
-        name: String,
-        blake3: String,
-        len: u64,
-    },
+    /// S→R, ngay sau là đúng `len` byte dữ liệu rồi `seal`.
+    Put { name: String, len: u64 },
+    /// S→R: băm của dữ liệu vừa gửi (máy gửi băm trong lúc gửi, không chờ băm trước).
+    Seal { blake3: String },
     /// R→S: đã kiểm băm, fsync, đổi tên, ghi `received.jsonl`.
     Ack { name: String },
     /// R→S: không nhận blob này (sai băm, ổ đầy...).
@@ -106,15 +104,18 @@ pub(crate) async fn recv<S: AsyncRead + Unpin>(
     .await
 }
 
+/// Gửi dữ liệu theo mẩu, băm từng mẩu ngay trước khi gửi; trả băm hex.
 pub(crate) async fn write_data<S: AsyncWrite + Unpin>(
     s: &mut S,
     data: &[u8],
     t: Duration,
-) -> io::Result<()> {
+) -> io::Result<String> {
+    let mut h = blake3::Hasher::new();
     for p in data.chunks(PIECE) {
+        h.update(p);
         timed(t, "gửi dữ liệu", s.write_all(p)).await?;
     }
-    timed(t, "gửi dữ liệu", s.flush()).await
+    Ok(h.finalize().to_hex().to_string())
 }
 
 pub(crate) fn unexpected(m: &Msg) -> io::Error {
