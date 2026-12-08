@@ -49,26 +49,45 @@
     "newDesc": "Nhận dữ liệu từ máy cũ qua mạng hoặc cáp.",
     "drive": "Dùng ổ cứng rời",
     "driveDesc": "Chép ra ổ rời trước, rồi cắm sang máy mới để nhận.",
-    "note": "Cần quyền quản trị một lần khi bắt đầu chuyển."
+    "note": "Cần quyền quản trị một lần khi bắt đầu chuyển.",
+    "driveGroup": "Việc với ổ cứng rời",
+    "driveExport": "Chép dữ liệu máy này ra ổ rời",
+    "driveImport": "Nhận dữ liệu từ ổ rời vào máy này",
+    "driveDir": "Thư mục trên ổ rời",
+    "driveDirPlaceholder": "Ví dụ E:\\TransferOS",
+    "checking": "Đang kiểm tra Transfer OS…",
+    "protocolMismatch": "Phiên bản giao diện và dịch vụ Transfer OS không khớp nhau. Hãy cài lại Transfer OS rồi mở lại.",
+    "agentError": "Không liên lạc được với dịch vụ Transfer OS. Hãy mở lại ứng dụng."
   },
   "connect": {
-    "title": "Tìm máy cũ",
-    "subtitle": "Mở Transfer OS trên máy cũ và chọn “Đây là máy cũ”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+    "source": {
+      "title": "Tìm máy mới",
+      "subtitle": "Mở Transfer OS trên máy mới và chọn “Đây là máy mới”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+      "pairHint": "Kiểm tra máy mới đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo."
+    },
+    "target": {
+      "title": "Chờ máy cũ",
+      "subtitle": "Mở Transfer OS trên máy cũ và chọn “Đây là máy cũ”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+      "pairHint": "Kiểm tra máy cũ đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo.",
+      "waiting": "Đang chờ máy cũ tìm thấy máy này…"
+    },
     "found": "Máy tìm thấy",
     "searching": "Đang tìm…",
     "via": {
       "wifi": "Wi‑Fi",
       "ethernet": "Dây mạng",
-      "usb": "Cáp USB‑C / Thunderbolt"
+      "cable": "Cáp USB‑C / Thunderbolt",
+      "other": "Mạng khác"
     },
-    "speed": "khoảng {speed}",
     "manual": "Nhập địa chỉ IP",
     "manualPlaceholder": "Ví dụ 192.168.1.24",
     "manualConnect": "Kết nối",
     "pairTitle": "Mã ghép đôi",
-    "pairHint": "Kiểm tra máy cũ đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo.",
     "pairEmpty": "Chọn một máy bên trái để ghép đôi.",
     "pairWith": "Ghép đôi với {name}",
+    "pairWaitCode": "Đang chờ mã ghép đôi…",
+    "pairWaitPeer": "Đang chờ máy kia xác nhận…",
+    "pairRejected": "Đã hủy ghép đôi vì mã không khớp.",
     "match": "Khớp",
     "noMatch": "Không khớp"
   },
