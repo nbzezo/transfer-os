@@ -139,3 +139,15 @@ Chưa kiểm:
 - Bấm "Không" ở UAC → mong đợi thông báo tiếng Việt, `exit=2` (mã đã có, chưa chạy thử).
 - Tiến trình của user khác bị từ chối theo SID (cần tài khoản thứ hai).
 - UAC over-the-shoulder: user thường nhập mật khẩu admin khác (làm trên testlab).
+
+## Từ review PR #3 (phải sửa khi chuyển vào `tos-agent`/`tos-ipc`)
+
+Spike đủ cho mục tiêu P0-5. Trước khi đưa vào sản phẩm:
+
+- **Không tin tham số dòng lệnh**: agent lấy SID của user từ token của tiến trình gọi (client pipe), không từ `--user-sid`; dùng `EqualSid`, chỉ nhận SID user (`S-1-5-21-…`), không nhận SID nhóm. Kiểm PID client bằng cả thời điểm tạo tiến trình (chống tái dùng PID) và kiểm lỗi `GetProcessId`.
+- **Chống thay exe**: cài `tos-agent.exe` dưới Program Files (user thường không ghi được); front kiểm đường dẫn ảnh của agent trước khi `runas`, agent kiểm đường dẫn ảnh của client; gọi `SetDefaultDllDirectories` sớm để chống DLL hijack.
+- **Over-the-shoulder UAC** (user thường, admin khác nhập mật khẩu): `OpenProcess` tới tiến trình của user khác có thể cần thêm quyền; chưa thử, phải thử trên testlab.
+- **DoS**: xử lý `ERROR_NO_DATA`/client ngắt sớm không làm chết vòng nghe; thêm nhãn toàn vẹn `(ML;;NWNR;;;ME)` vào SDDL.
+- **Test còn thiếu**: chiếm tên pipe trước (squatting), kiểm PID server, từ chối client lạ, user bấm "No" ở UAC.
+- `--no-elevate` và `--connect` chỉ cho test: đặt sau `#[cfg(test)]`/feature, không có trong bản phát hành.
+- Watcher gọi `exit(0)` khi front chết sẽ cắt ngang thao tác đang ghi: đổi sang hủy có trật tự (journal đóng xong mới thoát).
