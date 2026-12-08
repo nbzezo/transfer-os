@@ -50,7 +50,7 @@ Mở Hyper-V Manager → Connect từng VM, bấm phím bất kỳ khi hiện "P
    chọn "I don't have internet".)
 3. Tạo tài khoản cục bộ **`newuser`** (kịch bản khác tên user).
 4. Đăng nhập, tạo thêm tài khoản cục bộ **`olduser`** (kịch bản cùng tên user):
-   `net user olduser <mật-khẩu> /add` trong PowerShell admin. Đăng nhập `olduser` một lần để Windows
+   `net user olduser * /add` (lệnh tự hỏi mật khẩu, không lưu vào lịch sử shell) trong PowerShell admin. Đăng nhập `olduser` một lần để Windows
    tạo hồ sơ `C:\Users\olduser`.
 
 **Cả hai VM**
@@ -89,9 +89,10 @@ Invoke-Command -VMName TOS-SRC -Credential $src { powershell -ExecutionPolicy By
 # Kiểm tra trên đích (newuser cho kịch bản khác tên, olduser cho kịch bản cùng tên)
 $dst = Get-Credential TOS-DST\newuser
 $s = New-PSSession -VMName TOS-DST -Credential $dst
-Invoke-Command $s { powershell -ExecutionPolicy Bypass -File C:\TOS\verify-target.ps1; $LASTEXITCODE }
+$code = Invoke-Command $s { powershell -ExecutionPolicy Bypass -File C:\TOS\verify-target.ps1; $LASTEXITCODE }
 Copy-Item -FromSession $s -Path 'C:\Users\newuser\Desktop\verify-result.json' -Destination .\verify-result.json
 Remove-PSSession $s
+if ($code -ne 0) { throw "verify-target báo lỗi (mã $code), xem verify-result.json" }
 ```
 
 `seed-source.ps1` mặc định tạo file 2 GB (`-BigFileSizeMB` để đổi). `verify-target.ps1` mặc định đọc
