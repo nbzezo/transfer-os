@@ -54,23 +54,8 @@ impl From<Error> for io::Error {
     }
 }
 
-/// Phía gửi ghi blob vào đây (thư mục trên ổ rời, hoặc kết nối mạng tới máy đích).
-pub trait PackageSink {
-    /// Chỉ trả `Ok` khi bên nhận đã kiểm blake3 và đã flush blob xuống đĩa.
-    fn put(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
-    /// Bên nhận đã có blob này **với đúng băm** `blake3` (hex) → bỏ qua khi gửi lại.
-    /// Cùng tên mà khác băm (lần đóng gói trước) = chưa có.
-    fn has(&mut self, name: &str, blake3: &str) -> io::Result<bool>;
-    /// Báo đã gửi đủ.
-    fn finish(&mut self) -> io::Result<()>;
-}
-
-/// Phía nhận/áp đọc blob từ đây.
-pub trait PackageSource {
-    fn list(&mut self) -> io::Result<Vec<String>>;
-    /// Bên gọi tự kiểm băm theo index trước khi giải nén.
-    fn get(&mut self, name: &str) -> io::Result<Vec<u8>>;
-}
+/// Trait nằm ở `tos-package` để writer/reader dùng thẳng (ADR 0006); đường dẫn này vẫn dùng được.
+pub use tos_package::{PackageSink, PackageSource};
 
 /// Kiểm tên blob ở ranh giới tin cậy; mọi implementation gọi hàm này trước khi đụng đĩa.
 pub fn check_blob_name(name: &str) -> io::Result<()> {

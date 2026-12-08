@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot, RegHive, RegView, RunContext,
-    SettingKind, Sid, UserProfile,
+    ConflictPolicy, Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot, RegHive,
+    RegView, RunContext, SettingKind, Sid, UserProfile,
 };
 
 /// Một mục do collector tìm thấy; `tos-core` gán `ItemId`, nhóm và `context` của collector.
@@ -59,6 +59,9 @@ pub trait Applier {
 /// theo thứ tự ngược, và bước chưa thực sự xảy ra phải hoàn tác vô hại.
 pub trait Journal {
     fn record(&mut self, entry: JournalEntry) -> Result<(), ModelError>;
+    /// Giữ chỗ một file sao lưu mới (rỗng, tên chưa dùng) cạnh journal, còn nguyên qua các lần
+    /// chạy sau và lúc hoàn tác. Applier chép bản gốc vào đó và flush, rồi mới `record`.
+    fn reserve_backup(&mut self) -> Result<PathBuf, ModelError>;
 }
 
 /// Môi trường máy đích, do `tos-core` dựng từ Plan.
@@ -70,6 +73,8 @@ pub struct ApplyContext {
     pub sid_map: BTreeMap<Sid, Sid>,
     /// Đổi chuỗi đường dẫn trong file cấu hình/registry, ví dụ `C:\Users\olduser` → `C:\Users\newuser`.
     pub path_rewrites: Vec<(String, String)>,
+    /// Trùng tên file trên máy đích; lấy từ `Plan::on_conflict`.
+    pub on_conflict: ConflictPolicy,
 }
 
 impl ApplyContext {
