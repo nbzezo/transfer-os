@@ -1,0 +1,307 @@
+//! Khung tin, thông điệp, TLS tự ký và mã ghép đôi (từ spike P0-6, ADR 0004).
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::Error;
+
+/// Spike P0-6 là 1; bản blob khác thông điệp.
+pub(crate) const VERSION: u32 = 2;
+/// Trước khi hai bên đồng ý chỉ nhận khung nhỏ (ai trong LAN cũng kết nối được).
+pub(crate) const SMALL: usize = 64 * 1024;
+/// Danh sách blob đã có: chỉ đọc **sau khi** máy gửi đã đồng ý mã.
+pub(crate) const BIG: usize = 256 * 1024 * 1024;
+/// Dữ liệu blob đi theo từng mẩu; mỗi mẩu có timeout riêng (phát hiện treo, không giới hạn cỡ blob).
+pub(crate) const PIECE: usize = 1 << 20;
+
+pub(crate) type Fingerprint = [u8; 32];
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub(crate) enum Msg {
+    /// R→S. `commit = blake3(nonce_r)`: ghép đôi mới; `None`: tiếp tục với máy đã ghim.
+    Hello {
+        version: u32,
+        commit: Option<[u8; 32]>,
+    },
+    /// S→R
+    Nonce { nonce: [u8; 32] },
+    /// R→S: mở cam kết.
+    Reveal { nonce: [u8; 32] },
+    /// S→R: người dùng máy gửi đã đồng ý (hoặc đang tiếp tục).
+    Open { package_id: String },
+    /// R→S: người dùng máy nhận đã đồng ý; kèm blob đã có của gói này.
+    Accept { have: Vec<Have> },
+    /// R→S
+    Reject { msg: String },
+    /// S→R, ngay sau là đúng `len` byte dữ liệu.
+    Put {
+        name: String,
+        blake3: String,
+        len: u64,
+    },
+    /// R→S: đã kiểm băm, fsync, đổi tên, ghi `received.jsonl`.
+    Ack { name: String },
+    /// R→S: không nhận blob này (sai băm, ổ đầy...).
+    Nack { name: String, msg: String },
+    /// S→R
+    Finish,
+    /// R→S
+    Done,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct Have {
+    pub name: String,
+    pub blake3: String,
+}
+
+pub(crate) async fn timed<T>(
+    t: Duration,
+    what: &'static str,
+    f: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(t, f)
+        .await
+        .map_err(|_| io::Error::from(Error::Timeout(what)))?
+}
+
+pub(crate) async fn send<S: AsyncWrite + Unpin>(s: &mut S, m: &Msg, t: Duration) -> io::Result<()> {
+    let b = serde_json::to_vec(m)?;
+    let len = u32::try_from(b.len()).map_err(io::Error::other)?;
+    timed(t, "gửi", async {
+        s.write_all(&len.to_le_bytes()).await?;
+        s.write_all(&b).await?;
+        s.flush().await
+    })
+    .await
+}
+
+pub(crate) async fn recv<S: AsyncRead + Unpin>(
+    s: &mut S,
+    max: usize,
+    t: Duration,
+    what: &'static str,
+) -> io::Result<Msg> {
+    timed(t, what, async {
+        let len = s.read_u32_le().await? as usize;
+        if len > max {
+            return Err(Error::Protocol(format!("khung quá lớn: {len} byte")).into());
+        }
+        let mut b = vec![0; len];
+        s.read_exact(&mut b).await?;
+        serde_json::from_slice(&b).map_err(|e| Error::Protocol(e.to_string()).into())
+    })
+    .await
+}
+
+pub(crate) async fn write_data<S: AsyncWrite + Unpin>(
+    s: &mut S,
+    data: &[u8],
+    t: Duration,
+) -> io::Result<()> {
+    for p in data.chunks(PIECE) {
+        timed(t, "gửi dữ liệu", s.write_all(p)).await?;
+    }
+    timed(t, "gửi dữ liệu", s.flush()).await
+}
+
+pub(crate) fn unexpected(m: &Msg) -> io::Error {
+    let m = format!("{m:?}");
+    Error::Protocol(format!(
+        "thông điệp không mong đợi: {}",
+        &m[..m.len().min(200)]
+    ))
+    .into()
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+pub(crate) fn random32() -> io::Result<[u8; 32]> {
+    let mut b = [0; 32];
+    provider()
+        .secure_random
+        .fill(&mut b)
+        .map_err(|_| io::Error::other("không lấy được số ngẫu nhiên"))?;
+    Ok(b)
+}
+
+/// Chứng chỉ tự ký (ECDSA P-256), tạo mới cho mỗi `NetSender`/`NetReceiver`.
+pub(crate) struct Identity {
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    pub fp: Fingerprint,
+}
+
+impl Identity {
+    pub fn new() -> io::Result<Self> {
+        let ck = rcgen::generate_simple_self_signed(vec!["transfer-os".to_string()])
+            .map_err(io::Error::other)?;
+        let key = PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()).into();
+        let cert = ck.cert.der().clone();
+        Ok(Self {
+            fp: *blake3::hash(&cert).as_bytes(),
+            cert,
+            key,
+        })
+    }
+
+    pub fn server_config(&self) -> io::Result<Arc<ServerConfig>> {
+        let p = provider();
+        let cfg = ServerConfig::builder_with_provider(p.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_client_cert_verifier(Arc::new(AnyPeer(p)))
+            .with_single_cert(vec![self.cert.clone()], self.key.clone_key())
+            .map_err(io::Error::other)?;
+        Ok(Arc::new(cfg))
+    }
+
+    pub fn client_config(&self) -> io::Result<Arc<ClientConfig>> {
+        let p = provider();
+        let cfg = ClientConfig::builder_with_provider(p.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyPeer(p)))
+            .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())
+            .map_err(io::Error::other)?;
+        Ok(Arc::new(cfg))
+    }
+}
+
+pub(crate) fn server_name() -> ServerName<'static> {
+    ServerName::DnsName("transfer-os".try_into().expect("tên hợp lệ"))
+}
+
+pub(crate) fn peer_fp(certs: Option<&[CertificateDer<'static>]>) -> io::Result<Fingerprint> {
+    let c = certs
+        .and_then(|c| c.first())
+        .ok_or_else(|| io::Error::from(Error::Protocol("bên kia không gửi chứng chỉ".into())))?;
+    Ok(*blake3::hash(c).as_bytes())
+}
+
+/// Khóa riêng của phiên TLS này (RFC 5705): kẻ đứng giữa có hai phiên khác nhau → hai mã khác nhau.
+pub(crate) fn exporter<D>(c: &rustls::ConnectionCommon<D>) -> io::Result<[u8; 32]> {
+    c.export_keying_material([0; 32], b"EXPORTER-transfer-os-pairing-v2", None)
+        .map_err(io::Error::other)
+}
+
+/// Mã 6 số = băm(vân tay hai chứng chỉ đã sắp xếp, khóa phiên TLS, nonce gửi, nonce nhận).
+pub(crate) fn pair_code(
+    a: &Fingerprint,
+    b: &Fingerprint,
+    ekm: &[u8; 32],
+    nonce_s: &[u8; 32],
+    nonce_r: &[u8; 32],
+) -> String {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut h = blake3::Hasher::new_derive_key("transfer-os pairing code v2");
+    h.update(lo)
+        .update(hi)
+        .update(ekm)
+        .update(nonce_s)
+        .update(nonce_r);
+    let n = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 byte"));
+    format!("{:06}", n % 1_000_000)
+}
+
+/// Nhận mọi chứng chỉ (không có CA) nhưng vẫn kiểm chữ ký bắt tay: bên kia phải giữ khóa riêng.
+/// Danh tính do người dùng xác nhận bằng mã 6 số, sau đó ghim vân tay.
+#[derive(Debug)]
+struct AnyPeer(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyPeer {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+impl ClientCertVerifier for AnyPeer {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_is_symmetric_and_binds_every_input() {
+        let (a, b, k, n1, n2) = ([1; 32], [2; 32], [9; 32], [3; 32], [4; 32]);
+        let c = pair_code(&a, &b, &k, &n1, &n2);
+        assert_eq!(c.len(), 6);
+        assert_eq!(c, pair_code(&b, &a, &k, &n1, &n2), "hai phía cùng mã");
+        assert_ne!(c, pair_code(&a, &[5; 32], &k, &n1, &n2), "đổi chứng chỉ");
+        assert_ne!(c, pair_code(&a, &b, &[8; 32], &n1, &n2), "đổi phiên TLS");
+        assert_ne!(c, pair_code(&a, &b, &k, &[5; 32], &n2), "đổi nonce gửi");
+        assert_ne!(c, pair_code(&a, &b, &k, &n1, &[5; 32]), "đổi nonce nhận");
+    }
+}
