@@ -300,3 +300,57 @@ fn vss_export_then_import() {
     target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
     check_transferred(&lab);
 }
+
+/// Manifest không tin cậy: mã gói lạ (đường dẫn tuyệt đối) hoặc khác tên thư mục gói → từ chối,
+/// không ghi báo cáo ra ngoài, không đụng máy.
+#[test]
+fn tampered_package_id_is_refused() {
+    let lab = lab("olduser");
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+    let id = pkg.file_name().unwrap().to_str().unwrap().to_string();
+    let evil = lab.root.join("EVIL");
+    // Trong JSON, `\` được viết thành `\\`.
+    let evil_json = evil.to_str().unwrap().replace('\\', r"\\");
+    for bad in [evil_json, "goi-khac".to_string()] {
+        for f in ["manifest.json", "index.json"] {
+            let p = pkg.join(f);
+            let s = fs::read_to_string(&p).unwrap();
+            fs::write(&p, s.replace(&format!("\"{id}\""), &format!("\"{bad}\""))).unwrap();
+        }
+        assert!(target::import(&mut e, &usb, None, &ApplyOpts::default()).is_err());
+        assert!(!evil.exists());
+        assert_eq!(tree(&lab.dst), before);
+        let restored = |s: String| s.replace(&format!("\"{bad}\""), &format!("\"{id}\""));
+        for f in ["manifest.json", "index.json"] {
+            let p = pkg.join(f);
+            fs::write(&p, restored(fs::read_to_string(&p).unwrap())).unwrap();
+        }
+    }
+}
+
+/// Hai user cũ cùng tên ngắn (khác máy/domain) không được dồn vào một hồ sơ.
+#[test]
+fn two_source_users_into_one_account_is_blocked() {
+    let mut lab = lab("olduser");
+    let src2 = lab.root.join("src2").join("olduser");
+    fs::create_dir_all(src2.join("Documents")).unwrap();
+    fs::write(src2.join(r"Documents\a.txt"), "user thứ hai").unwrap();
+    lab.machine.source_users.push(UserProfile {
+        sid: Sid("S-1-5-21-1-2-3-1001".into()),
+        account: r"CORP\olduser".into(),
+        profile_dir: src2.to_string_lossy().into_owned(),
+        is_domain: true,
+    });
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let err = target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_BLOCKED, "{err:#}");
+    assert!(format!("{err:#}").contains("cùng vào tài khoản"), "{err:#}");
+    assert_eq!(tree(&lab.dst), before);
+}

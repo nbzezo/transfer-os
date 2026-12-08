@@ -256,10 +256,11 @@ fn unfinished_package(to: &Path) -> Option<String> {
 /// `export --to`: đóng gói vào thư mục trên ổ rời. Chạy lại sau khi đứt (rút ổ, tắt máy) thì
 /// tiếp tục gói dở: khối đã ghi đúng băm không ghi lại.
 pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
-    fs::create_dir_all(to).with_context(|| format!("tạo {}", to.display()))?;
+    // Kiểm tra trước khi tạo thư mục: không được ghi gì lên ổ của máy cũ.
     if env.test.is_none() {
         check_export_target(to)?;
     }
+    fs::create_dir_all(to).with_context(|| format!("tạo {}", to.display()))?;
     let id = match unfinished_package(to) {
         Some(id) => {
             println!("Tiếp tục gói dở {id} trong {}.", to.display());

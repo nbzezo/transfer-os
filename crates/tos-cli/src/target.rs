@@ -36,7 +36,7 @@ pub struct ApplyOpts {
 pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpts) -> Result<()> {
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
-    apply(env, source, opts)
+    apply(env, &id, source, opts)
 }
 
 fn find_package(from: &Path, package: Option<&str>) -> Result<(PathBuf, String)> {
@@ -99,6 +99,16 @@ pub fn receive(
     ready: &mut dyn FnMut(SocketAddr),
 ) -> Result<()> {
     let incoming = env.incoming_dir();
+    // Báo sớm, trước khi nhận cả gói qua mạng.
+    if let Some((_, open)) = open_pending(env)? {
+        return Err(fail(
+            EXIT_BLOCKED,
+            format!(
+                "máy này còn một lần chuyển chưa xong (gói {open}). Chạy `tos-cli import --from \"{}\"` để làm tiếp, `tos-cli rollback` để hoàn tác hoặc `tos-cli accept` để giữ kết quả, rồi chạy lại",
+                incoming.display()
+            ),
+        ));
+    }
     fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
     let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
     let local = receiver.local_addr()?;
@@ -126,7 +136,7 @@ pub fn receive(
         let ok = ask(&format!(
             "Mã ghép đôi: {code}. Máy cũ có hiện đúng mã này không?"
         ));
-        declined |= !ok;
+        declined = !ok; // theo lần hỏi cuối: lỗi sau khi đã đồng ý lại không bị báo là "từ chối"
         ok
     };
     let dir = match receiver.serve(&incoming, &mut confirm) {
@@ -143,12 +153,23 @@ pub fn receive(
         .context("thư mục gói không hợp lệ")?
         .to_string();
     println!("Đã nhận đủ gói {id}.");
-    apply(env, FileSource::open(&incoming, &id)?, opts)
+    apply(env, &id, FileSource::open(&incoming, &id)?, opts)
 }
 
-/// Áp một gói lên máy này.
-pub fn apply(env: &mut Env, source: impl PackageSource, opts: &ApplyOpts) -> Result<()> {
+/// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
+pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOpts) -> Result<()> {
     let (manifest, mut reader) = PackageReader::open(source).context("đọc gói")?;
+    // Manifest không tin cậy: mã gói được nối vào đường dẫn báo cáo và journal.
+    tos_transport::file::check_package_id(&manifest.package_id)?;
+    if manifest.package_id != id {
+        return Err(fail(
+            EXIT_ERROR,
+            format!(
+                "gói {id} mang mã khác trong manifest ({}); gói hỏng hoặc bị sửa",
+                manifest.package_id
+            ),
+        ));
+    }
     println!(
         "Gói {} từ máy {} ({}), {} mục.",
         manifest.package_id,
@@ -180,6 +201,30 @@ pub fn apply(env: &mut Env, source: impl PackageSource, opts: &ApplyOpts) -> Res
                 ),
         })
         .collect();
+    // Hai user cũ (vd. "PC\an" và "CORP\an") vào cùng một hồ sơ mới sẽ trộn file của nhau.
+    for (i, a) in user_map.iter().enumerate() {
+        if let Some(b) = user_map[i + 1..]
+            .iter()
+            .find(|b| same_name(&a.target_account, &b.target_account))
+        {
+            let name = |sid: &tos_model::Sid| {
+                manifest
+                    .users
+                    .iter()
+                    .find(|u| &u.sid == sid)
+                    .map_or(sid.0.clone(), |u| u.account.clone())
+            };
+            return Err(fail(
+                EXIT_BLOCKED,
+                format!(
+                    "{} và {} cùng vào tài khoản {} trên máy mới; chọn tài khoản riêng bằng --map <user cũ>=<user mới>",
+                    name(&a.source),
+                    name(&b.source),
+                    a.target_account
+                ),
+            ));
+        }
+    }
     for m in &user_map {
         let src = manifest.users.iter().find(|u| u.sid == m.source);
         println!(
@@ -231,6 +276,8 @@ pub fn apply(env: &mut Env, source: impl PackageSource, opts: &ApplyOpts) -> Res
             "kiểm tra trước không đạt; chưa thay đổi gì trên máy này",
         ));
     }
+    // Trước khi hỏi và tạo hồ sơ: còn lần chuyển dở của gói khác thì dừng khi chưa đổi gì.
+    let mut journal = open_journal(&journal_dir, &manifest.package_id)?;
     println!(
         "Sẽ chép {} mục ({}), ước tính {} phút.",
         job.items.len(),
@@ -265,7 +312,6 @@ pub fn apply(env: &mut Env, source: impl PackageSource, opts: &ApplyOpts) -> Res
         }
     }
 
-    let mut journal = open_journal(&journal_dir, &manifest.package_id)?;
     let fs_ops = WinFs;
     let applier = FileApplier::new(&fs_ops);
     let _awake = AwakeGuard::new(&WinSleep)?;
