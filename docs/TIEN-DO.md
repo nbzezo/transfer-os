@@ -4,27 +4,26 @@ File này do agent **PM** (`.claude/agents/pm.md`) cập nhật. Người và ag
 muốn ghi tiến độ thì gọi PM (xem `AGENTS.md`, mục "Báo cáo tiến độ"). Trạng thái task lấy từ PR/CI,
 không lấy từ lời tự khai.
 
-Cập nhật lần cuối: 2026-12-09 02:03 (tong-hop, lần khởi tạo)
+Cập nhật lần cuối: 2026-12-09 02:40 (lead, sau khi gộp #15, #16; #19 đã gộp 02:05)
 
 ## Tổng quan
 
-- **24/69 task Xong (34,8%)**; 6 task đang Review (4 PR mở + P1-11 hai PR); 3 Chặn; 36 Chờ.
-- Phase hiện tại: **Phase 1 (gần xong, còn P1-11, P1-12)**, chạy song song Phase 2 (vòng 1 đang review) và Phase 3 (P3-1..P3-4 đã gộp).
-- PR mở: #15, #16 (P1-11), #18 (P2), #19 (P3-5), #21 (ADR 0008).
-- Lưu ý: `main` local (24b8da5) đang **chậm hơn origin/main** (thiếu #14, #17, #20, #22); số liệu theo GitHub.
+- **26/69 task Xong (37,7%)**; 4 task đang Review (#18 P2 vòng 1); 0 Chặn; 39 Chờ.
+- Phase hiện tại: **Phase 1 xong phần mã, còn P1-12 (E2E trên testlab, người dùng chạy trên VM)**; song song Phase 2 (vòng 1 đang review) và Phase 3 (P3-1..P3-5 đã gộp).
+- PR mở: #18 (P2), #21 (ADR 0008), #23 (agent PM, chứa file này).
 
 ## Theo phase
 
 | Phase | Tổng task | Xong | Review | Đang làm | Chờ/Chặn | % xong |
 |---|---|---|---|---|---|---|
 | P0 | 10 | 10 | 0 | 0 | 0 | 100% |
-| P1 | 12 | 10 | 1 | 0 | 1 | 83% |
+| P1 | 12 | 11 | 0 | 0 | 1 | 92% |
 | P2 | 14 | 0 | 4 | 0 | 10 | 0% |
-| P3 | 7 | 4 | 1 | 0 | 2 | 57% |
+| P3 | 7 | 5 | 0 | 0 | 2 | 71% |
 | P4 | 11 | 0 | 0 | 0 | 11 | 0% |
 | P5 | 7 | 0 | 0 | 0 | 7 | 0% |
 | P6 | 8 | 0 | 0 | 0 | 8 | 0% |
-| **Tổng** | **69** | **24** | **6** | **0** | **39** | **34,8%** |
+| **Tổng** | **69** | **26** | **4** | **0** | **39** | **37,7%** |
 
 ## Bảng task
 
@@ -50,8 +49,8 @@ Cập nhật lần cuối: 2026-12-09 02:03 (tong-hop, lần khởi tạo)
 | P1-8 | Applier | C | Xong | #11 | ADR 0007 (ReserveBackup) ở #14 |
 | P1-9 | Journal hoàn tác | C | Xong | #10 | |
 | P1-10 | Chống ngủ, tracing, báo cáo | C | Xong | #11 | |
-| P1-11 | tos-cli + nối API Windows thật | C | Review | #15 `lane/w-p1-glue` (phần 1), #16 `lane/c-p1-cli` (phần 2) | Cả hai CI xanh, mergeable. Gộp #15 trước #16 |
-| P1-12 | E2E testlab Win11→Win11 | Q | Chặn | — | Chờ P1-11 gộp; cần máy/VM thật |
+| P1-11 | tos-cli + nối API Windows thật | C | Xong | #15, #16 | Gộp 2026-12-09; review #16 sửa 4 lỗi chặn trước khi gộp. Việc còn để sau: `docs/TON-DONG.md` |
+| P1-12 | E2E testlab Win11→Win11 | Q | Chờ | — | Hết phụ thuộc mã; cần testlab (T0-7) trên máy thật, hướng dẫn ở `testlab/README.md` |
 | P2-1 | Wi-Fi | W | Review | #18 `lane/w-p2-round1` | CI xanh. Làm mẫu cho Codex |
 | P2-2 | Máy in mạng | W | Chờ | — | Nên giao Codex theo mẫu sau khi P2-1 gộp |
 | P2-3 | Ổ mạng map | W | Chờ | — | Như P2-2 |
@@ -70,9 +69,9 @@ Cập nhật lần cuối: 2026-12-09 02:03 (tong-hop, lần khởi tạo)
 | P3-2 | Lớp IPC + mock | U | Xong | #17 | |
 | P3-3 | Màn Chào mừng + Kết nối | U | Xong | #20 | Đã gộp 2026-12-08 19:02 (phiên báo còn mở: lệch). Worktree `trusting-lumiere-4882f4` dọn được |
 | P3-4 | Màn Quét + Chọn | U | Xong | #22 | Đã gộp 2026-12-08 19:02 (phiên báo còn mở: lệch). Worktree `magical-saha-b06cc6` dọn được |
-| P3-5 | Kiểm tra trước, Đang chuyển, Hoàn tất, Hoàn tác | U | Review | #19 `lane/u-p3-5-chuyen-hoan-tac` | CI chưa có kết quả (check `rust` chưa kết luận) |
-| P3-6 | Nối GUI với agent thật | U | Chặn | — | Chờ P1-11 gộp |
-| P3-7 | Test Playwright chế độ mock | U | Chặn | — | Chờ P3-5 (P3-3, P3-4 đã xong) |
+| P3-5 | Kiểm tra trước, Đang chuyển, Hoàn tất, Hoàn tác | U | Xong | #19 | Gộp 2026-12-09 02:05 |
+| P3-6 | Nối GUI với agent thật | U | Chờ | — | P1-11 đã gộp: làm được |
+| P3-7 | Test Playwright chế độ mock | U | Chờ | — | P3-3..P3-5 đã gộp: làm được |
 | P4-1 | Quét ứng dụng | A | Chờ | — | Phụ thuộc đủ (P0-3 xong); có thể bắt đầu |
 | P4-2 | Tìm mã winget | A | Chờ | — | Sau P4-1 |
 | P4-3 | Engine quy tắc | A | Chờ | — | Sau P4-1 |
@@ -110,10 +109,10 @@ Cập nhật lần cuối: 2026-12-09 02:03 (tong-hop, lần khởi tạo)
 | Ứng dụng sao chép dữ liệu giữa hai máy (lead P0–P1) | lead | điều phối P0, P1 | checkout chính | — | Idle |
 | Thứ tự ưu tiên Phase 2 | M | ADR 0008 | `lane/m-adr-0008-bi-mat` / `m-adr-0008` | #21 | Idle (CI xanh) |
 | Thư mục share trên 10.10.10.41 | — | chưa rõ (không thuộc task nào) | checkout chính | — | Chờ người dùng trả lời |
-| P3-5: Kiểm tra trước, Đang chuyển, Hoàn tất, Hoàn tác | U | P3-5 | `lane/u-p3-5-chuyen-hoan-tac` / `sad-cartwright-ba20e2` | #19 | Idle (CI chưa kết luận) |
+| P3-5: Kiểm tra trước, Đang chuyển, Hoàn tất, Hoàn tác | U | P3-5 | `lane/u-p3-5-chuyen-hoan-tac` / `sad-cartwright-ba20e2` | #19 (đã gộp) | Idle, có thể đóng |
 | P3-4: màn Quét + Chọn | U | P3-4 | `lane/u-p3-4-quet-chon` / `magical-saha-b06cc6` | #22 (đã gộp) | Idle, có thể đóng |
 | P3-3: màn Chào mừng + Kết nối | U | P3-3 | `lane/u-p3-3-chao-mung-ket-noi` / `trusting-lumiere-4882f4` | #20 (đã gộp) | Idle, có thể đóng |
-| P1-11: tos-cli + nối API Windows thật | C | P1-11 | `lane/c-p1-cli` / `modest-proskuriakova-71cf82` | #16 (và #15 phần 1) | Idle (CI xanh) |
+| P1-11: tos-cli + nối API Windows thật | C | P1-11 | `lane/c-p1-cli` / `modest-proskuriakova-71cf82` | #16, #15 (đã gộp) | Idle, có thể đóng |
 | (không có phiên riêng) | W | P2-1, P2-4, P2-12, P2-14 | `lane/w-p2-round1` / `w-p2-round1` | #18 | CI xanh |
 | Các phiên đã gộp xong (P1-5/6, P1-7..10, P1-1..3, P1-4, P0-6, P0-9, P0-7/8, P0-5) | — | — | — | #13, #10, #11, #12, #9, #6, #7, #5, #3 | Idle |
 
@@ -121,24 +120,29 @@ Cập nhật lần cuối: 2026-12-09 02:03 (tong-hop, lần khởi tạo)
 
 **PR chờ gộp (gợi ý thứ tự):**
 1. #21 ADR 0008 (hợp đồng làn M, CI xanh) gộp trước.
-2. #15 P1-11 phần 1 (CI xanh), rồi #16 P1-11 phần 2 (CI xanh). Gộp xong thì mở được P1-12, P3-6.
-3. #18 P2 vòng 1 (CI xanh).
-4. #19 P3-5: CI chưa kết luận, chờ xanh rồi mới gộp.
+2. #18 P2 vòng 1 (CI xanh).
+3. #23 agent PM (file này).
+
+(#15, #16, #19 đã gộp 2026-12-09.)
 
 **Lệch lời tự khai / thông tin:**
 - Danh sách phiên báo PR #20 (P3-3) và #22 (P3-4) "mở", nhưng GitHub ghi cả hai **đã gộp** 2026-12-08 19:02. Đã ghi task Xong theo GitHub.
-- `main` local ở 24b8da5, chậm hơn origin/main (thiếu #14, #17, #20, #22): cần `git pull` trước khi tạo nhánh mới.
-- `AGENTS.md`, `CLAUDE.md` đang sửa chưa commit; `.claude/` và `docs/TIEN-DO.md` chưa được theo dõi.
 
-**Worktree có thể dọn (nhánh đã gộp):** `trusting-lumiere-4882f4` (#20), `magical-saha-b06cc6` (#22). Các worktree của #15, #16, #18, #19, #21 còn PR mở, giữ lại. Nhánh `lane/c-p1-core`, `lane/m-p1-package`, `lane/t-p1-transport`, `lane/w-p1-profile-walk-backup`, `claude/lane-*` là nhánh cũ đã gộp, có thể xóa.
+**Worktree có thể dọn (nhánh đã gộp):** `trusting-lumiere-4882f4` (#20), `magical-saha-b06cc6` (#22), `sad-cartwright-ba20e2` (#19), `modest-proskuriakova-71cf82` (#16). Các worktree của #18, #21 còn PR mở, giữ lại. Nhánh `lane/c-p1-core`, `lane/m-p1-package`, `lane/t-p1-transport`, `lane/w-p1-profile-walk-backup`, `claude/lane-*` là nhánh cũ đã gộp, có thể xóa.
 
 **Tồn đọng máy thật** (`docs/TON-DONG.md`): T0-1, T0-3, T0-4, T0-6, T0-7, T0-8 đều **chưa có kết quả**; T0-2, T0-5 hoãn tới P6-8.
 
-**Việc kỹ thuật còn mở:** CI chưa chạy `spikes/` và `apps/gui` (làn Q), chưa xếp lịch.
+**Việc kỹ thuật còn mở:** CI chưa chạy `spikes/` và `apps/gui` (làn Q), chưa xếp lịch. Việc để sau của P1-11 (log trên máy cũ, Ctrl+C khi `receive`, dọn `incoming`, test SID khác, ...) ghi ở `docs/TON-DONG.md`.
 
 ## Nhật ký phiên
 
 (Mục mới nhất ở trên cùng)
+
+### 2026-12-09 02:40 · lead P0–P1 · review và gộp P1-11
+- #15 (nối API Windows thật): review không có lỗi chặn, gộp `b6a7809`.
+- #16 (tos-cli): review tìm 4 lỗi chặn (mã gói trong manifest không kiểm → ghi báo cáo ra ngoài; hai user cũ cùng tên ngắn dồn vào một hồ sơ; `export` tạo thư mục trên ổ máy cũ trước khi kiểm; journal mở sau khi đã tạo hồ sơ/nhận gói). Lead sửa kèm 2 test, CI xanh, gộp `27a2c15`.
+- #19 (P3-5) đã gộp 02:05 (không qua phiên này).
+- P1-12, P3-6, P3-7 hết bị chặn.
 
 ### 2026-12-09 02:03 · PM · tong-hop · khởi tạo bảng tiến độ
 - Điền đầy đủ Tổng quan, Theo phase, Bảng task (69 task P0..P6), Phiên đang chạy, Cần lead chú ý.
