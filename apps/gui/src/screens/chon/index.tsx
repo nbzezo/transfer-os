@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AppWindow,
+  ChevronDown,
   ChevronRight,
+  FileText,
   FolderOpen,
   KeyRound,
   Search,
@@ -10,16 +12,18 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
-import { formatBytes, formatNumber, t, type Key } from "../../i18n";
+import { call, IpcFailure, type AppRecord, type Item, type ItemId, type Manifest, type Sid } from "../../ipc";
+import { formatBytes, formatNumber, t } from "../../i18n";
 import { step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
-import { Tag, type TagColor } from "../../ui/Tag";
-import mock from "./mock.json";
+import { Tag } from "../../ui/Tag";
+import { scan, scanned } from "../quet/scan";
+import { accountName, buildPlan, fileSize, groups, initial, itemLabel, movable, withIds, type Group } from "./model";
+import { VirtualList } from "./VirtualList";
 import "./style.css";
 
 type Section = "users" | "apps" | "files" | "settings";
-type App = (typeof mock.apps)[number];
 
 const SECTIONS: { id: Section; icon: LucideIcon }[] = [
   { id: "users", icon: Users },
@@ -28,55 +32,295 @@ const SECTIONS: { id: Section; icon: LucideIcon }[] = [
   { id: "settings", icon: SlidersHorizontal },
 ];
 
-/** Initial check state for every selectable thing, keyed `section:id` or `app:id:folder|reg:index`. */
-function initialChecks() {
-  const c: Record<string, boolean> = {};
-  mock.users.forEach((u) => (c[`users:${u.id}`] = u.checked));
-  mock.files.forEach((f) => (c[`files:${f.id}`] = f.checked));
-  mock.settings.forEach((s) => (c[`settings:${s.id}`] = s.checked));
-  mock.apps.forEach((a) => {
-    a.folders.forEach((f, i) => (c[`app:${a.id}:folder:${i}`] = f.checked));
-    a.registry.forEach((r, i) => (c[`app:${a.id}:reg:${i}`] = r.checked));
-  });
-  return c;
+const KIND_ICON: Record<Item["kind"]["type"], LucideIcon> = {
+  file: FileText,
+  directory: FolderOpen,
+  registry_key: KeyRound,
+  setting: SlidersHorizontal,
+};
+
+/** Waits for the scan (also when opened straight from #/chon), then shows the chooser. */
+export function Select() {
+  const [manifest, setManifest] = useState(scanned);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (manifest) return;
+    let live = true;
+    scan().then(
+      (m) => live && setManifest(m),
+      (e) => {
+        if (!(e instanceof IpcFailure)) throw e;
+        if (live) setError(e.message);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [manifest]);
+
+  if (manifest) return <Chooser m={manifest} />;
+  return (
+    <Panel title={t("select.title")}>
+      <p className={error ? "select__error" : "muted"} role={error ? "alert" : "status"}>
+        {error ?? t("select.loading")}
+      </p>
+    </Panel>
+  );
 }
 
-const appParts = (a: App) => [
-  ...a.folders.map((_, i) => `app:${a.id}:folder:${i}`),
-  ...a.registry.map((_, i) => `app:${a.id}:reg:${i}`),
-];
+type Row = { user: Sid } | { app: AppRecord } | { group: Group; expanded: boolean } | { item: Item };
 
-export function Select() {
+function Chooser({ m }: { m: Manifest }) {
+  const [start] = useState(() => initial(m));
+  const [selected, setSelected] = useState(start.selected);
+  const [apps, setApps] = useState(start.apps);
+  const [targets, setTargets] = useState(start.targets);
   const [section, setSection] = useState<Section>("apps");
-  const [checks, setChecks] = useState(initialChecks);
   const [query, setQuery] = useState("");
-  const [openApp, setOpenApp] = useState<App | null>(null);
+  const [open, setOpen] = useState(new Set<string>());
+  const [openApp, setOpenApp] = useState<AppRecord | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const set = (keys: string[], value: boolean) =>
-    setChecks((c) => ({ ...c, ...Object.fromEntries(keys.map((k) => [k, value])) }));
+  const data = useMemo(() => {
+    const owned = new Map<Sid, ItemId[]>();
+    const userBytes = new Map<Sid, number>();
+    for (const i of m.items) {
+      if (!i.owner) continue;
+      if (!owned.has(i.owner)) owned.set(i.owner, []);
+      owned.get(i.owner)!.push(i.id);
+      userBytes.set(i.owner, (userBytes.get(i.owner) ?? 0) + fileSize(i));
+    }
+    return {
+      byId: new Map(m.items.map((i) => [i.id, i])),
+      labels: new Map(m.items.map((i) => [i.id, itemLabel(i, m.users)])),
+      lower: new Map(m.items.map((i) => [i.id, itemLabel(i, m.users).toLowerCase()])),
+      users: new Map(m.users.map((u) => [u.sid, u])),
+      owned,
+      userBytes,
+      ...groups(m),
+    };
+  }, [m]);
 
-  const appBytes = (a: App) => a.folders.reduce((s, f, i) => s + (checks[`app:${a.id}:folder:${i}`] ? f.bytes : 0), 0);
-  const appState = (a: App) => {
-    const parts = appParts(a).map((k) => checks[k]);
-    return { all: parts.length > 0 && parts.every(Boolean), some: parts.some(Boolean) };
+  // Parts of apps that stay behind: a user's checkbox must not pull them back in.
+  const offParts = useMemo(
+    () => new Set(m.apps.filter((a) => !apps.has(a.id)).flatMap((a) => a.components)),
+    [m, apps],
+  );
+  const userIds = (sid: Sid) => (data.owned.get(sid) ?? []).filter((id) => !offParts.has(id));
+
+  const total = useMemo(() => m.items.reduce((s, i) => s + (selected.has(i.id) ? fileSize(i) : 0), 0), [m, selected]);
+  const counts = useMemo(() => {
+    const n = (gs: Group[]) => gs.reduce((s, g) => s + g.items.filter((i) => selected.has(i.id)).length, 0);
+    return {
+      users: m.users.filter((u) => data.owned.get(u.sid)?.some((id) => selected.has(id))).length,
+      apps: apps.size,
+      files: n(data.files),
+      settings: n(data.settings),
+    };
+  }, [m, data, selected, apps]);
+
+  const q = query.trim().toLowerCase();
+  const rows = useMemo((): Row[] => {
+    const hit = (text: string) => text.toLowerCase().includes(q);
+    switch (section) {
+      case "users":
+        return m.users.filter((u) => hit(u.account + u.profile_dir)).map((u) => ({ user: u.sid }));
+      case "apps":
+        return m.apps.filter((a) => hit(a.name + (a.publisher ?? ""))).map((app) => ({ app }));
+      case "files":
+      case "settings":
+        // A matching group shows all its items; otherwise only matching items, under their open group.
+        return data[section].flatMap((g) => {
+          const all = !q || hit(g.name);
+          const items = all ? g.items : g.items.filter((i) => data.lower.get(i.id)!.includes(q));
+          if (items.length === 0) return [];
+          const expanded = open.has(g.key) || !all;
+          return [{ group: g, expanded }, ...(expanded ? items.map((item) => ({ item })) : [])];
+        });
+    }
+  }, [m, data, section, q, open]);
+
+  const set = (ids: ItemId[], on: boolean) => setSelected((s) => withIds(s, ids, on));
+  const setApp = (a: AppRecord, on: boolean) => {
+    setApps((s) => withIds(s, [a.id], on));
+    set(a.components, on);
   };
 
-  // shortcut: user profile bytes overlap with files, so only files + apps count toward the total; the planner computes the real number.
-  const total =
-    mock.files.reduce((s, f) => s + (checks[`files:${f.id}`] ? f.bytes : 0), 0) +
-    mock.apps.reduce((s, a) => s + appBytes(a), 0);
-  const minutes = Math.ceil(total / mock.bytesPerSecond / 60);
+  function box(ids: ItemId[], { id, label, disabled }: { id?: string; label?: string; disabled?: boolean }) {
+    const n = ids.filter((i) => selected.has(i)).length;
+    return (
+      <input
+        type="checkbox"
+        id={id}
+        aria-label={label}
+        checked={n > 0 && n === ids.length}
+        ref={(el) => {
+          if (el) el.indeterminate = n > 0 && n < ids.length;
+        }}
+        disabled={disabled || ids.length === 0}
+        onChange={(e) => set(ids, e.target.checked)}
+      />
+    );
+  }
 
-  const match = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
-  const count = (s: Section) => {
-    const keys =
-      s === "apps"
-        ? mock.apps.map((a) => appState(a).some)
-        : Object.entries(checks)
-            .filter(([k]) => k.startsWith(`${s}:`))
-            .map(([, v]) => v);
-    return keys.filter(Boolean).length;
-  };
+  const owner = (sid: Sid | null) => (sid ? accountName(data.users.get(sid)?.account ?? sid) : t("select.machine"));
+  const appBytes = (a: AppRecord) =>
+    a.components.reduce((s, id) => s + (selected.has(id) ? fileSize(data.byId.get(id)!) : 0), 0);
+
+  function itemRow(i: Item, disabled = false) {
+    const k = i.kind;
+    const Icon = KIND_ICON[k.type];
+    const label = data.labels.get(i.id)!;
+    return (
+      <>
+        {box([i.id], { id: `chk-${i.id}`, disabled })}
+        <Icon size={16} className="faint" aria-hidden="true" />
+        <label className="row__main" htmlFor={`chk-${i.id}`}>
+          <span className="row__title select__line">{k.type === "setting" ? k.name : label.split("\\").pop()}</span>
+          <span className={`row__sub ${k.type === "setting" ? "" : "mono"}`} title={label}>
+            {k.type === "setting" ? t(`setting.${k.kind}`) : label}
+          </span>
+        </label>
+        {k.type === "file" && <span className="row__meta select__size">{formatBytes(k.size)}</span>}
+      </>
+    );
+  }
+
+  function render(row: Row) {
+    if ("user" in row) {
+      const u = data.users.get(row.user)!;
+      const id = `chk-${u.sid}`;
+      const target = targets[u.sid] ?? "";
+      return (
+        <>
+          {box(userIds(u.sid), { id })}
+          <span className="tile">
+            <User size={18} strokeWidth={1.75} />
+          </span>
+          <label className="row__main" htmlFor={id}>
+            <span className="row__title">{accountName(u.account)}</span>
+            <span className="row__sub">{u.profile_dir}</span>
+          </label>
+          <label className="select__map">
+            <span className="faint">{t("select.mapTo")}</span>
+            <input
+              className="input"
+              value={target}
+              aria-invalid={!target.trim()}
+              title={t("select.mapHint")}
+              onChange={(e) => setTargets((x) => ({ ...x, [u.sid]: e.target.value }))}
+            />
+          </label>
+          <span className="row__meta select__size">{formatBytes(data.userBytes.get(u.sid) ?? 0)}</span>
+        </>
+      );
+    }
+    if ("app" in row) {
+      const a = row.app;
+      const on = apps.has(a.id);
+      const parts = a.components.filter((id) => selected.has(id)).length;
+      return (
+        <>
+          <input
+            type="checkbox"
+            aria-label={a.name}
+            checked={on}
+            ref={(el) => {
+              if (el) el.indeterminate = on && parts < a.components.length;
+            }}
+            disabled={!movable(a)}
+            onChange={(e) => setApp(a, e.target.checked)}
+          />
+          <button
+            className="row--button select__app"
+            aria-label={t("select.details", { name: a.name })}
+            aria-describedby={`tag-${a.id} why-${a.id}`}
+            title={a.reasons.join("\n")}
+            onClick={() => setOpenApp(a)}
+          >
+            <span className="tile">{a.name.charAt(0)}</span>
+            <span className="row__main">
+              <span className="row__title select__line">{a.name}</span>
+              <span className="row__sub">{[a.publisher, a.version].filter(Boolean).join(" · ")}</span>
+            </span>
+            <span id={`why-${a.id}`} className="sr-only">
+              {a.reasons.join(". ")}
+            </span>
+            <Tag id={`tag-${a.id}`} color={a.tier} />
+            <span className="row__meta select__size">{appBytes(a) ? formatBytes(appBytes(a)) : "—"}</span>
+            <ChevronRight size={16} className="faint" aria-hidden="true" />
+          </button>
+        </>
+      );
+    }
+    if ("group" in row) {
+      const g = row.group;
+      const Chevron = row.expanded ? ChevronDown : ChevronRight;
+      return (
+        <>
+          {box(
+            g.items.map((i) => i.id),
+            { label: g.name },
+          )}
+          <button
+            className="row--button select__group"
+            aria-expanded={row.expanded}
+            onClick={() => setOpen((s) => withIds(s, [g.key], !s.has(g.key)))}
+          >
+            <Chevron size={16} className="faint" aria-hidden="true" />
+            <span className="tile">
+              {section === "files" ? (
+                <FolderOpen size={18} strokeWidth={1.75} />
+              ) : (
+                <SlidersHorizontal size={18} strokeWidth={1.75} />
+              )}
+            </span>
+            <span className="row__main">
+              <span className="row__title select__line">{g.name}</span>
+              <span className="row__sub">{owner(g.owner)}</span>
+            </span>
+            <span className="row__meta">
+              {section === "files"
+                ? t("select.fileCount", { n: formatNumber(g.files) })
+                : t("select.itemCount", { n: formatNumber(g.items.length) })}
+            </span>
+            {section === "files" && <span className="row__meta select__size">{formatBytes(g.bytes)}</span>}
+          </button>
+        </>
+      );
+    }
+    return (
+      <>
+        <span className="select__indent" />
+        {itemRow(row.item)}
+      </>
+    );
+  }
+
+  const rowKey = (row: Row) =>
+    "user" in row ? row.user : "app" in row ? `a${row.app.id}` : "group" in row ? row.group.key : row.item.id;
+
+  async function next() {
+    const plan = buildPlan(m, selected, apps, targets);
+    const missing = plan.user_map.find((u) => !u.target_account);
+    if (missing) {
+      setError(t("select.targetRequired", { name: accountName(data.users.get(missing.source)!.account) }));
+      setSection("users");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await call({ method: "set_plan", params: { plan } });
+      step("chon", 1);
+    } catch (e) {
+      if (!(e instanceof IpcFailure)) throw e;
+      setError(e.message);
+      setBusy(false);
+    }
+  }
 
   return (
     <>
@@ -94,13 +338,13 @@ export function Select() {
               >
                 <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
                 <span className="sidebar__label">{t(`select.section.${id}`)}</span>
-                <span className="sidebar__count">{count(id)}</span>
+                <span className="sidebar__count">{formatNumber(counts[id])}</span>
               </button>
             </li>
           ))}
         </ul>
         <div className="sidebar__route">
-          <span className="faint">{t("select.from")}</span> {mock.source}
+          <span className="faint">{t("select.from")}</span> {m.source.hostname}
           <br />
           <span className="faint">{t("select.to")}</span> {t("select.thisPc")}
         </div>
@@ -115,23 +359,20 @@ export function Select() {
               <span>
                 {t("select.total")} <strong>{formatBytes(total)}</strong>
               </span>
-              <span>
-                {t("select.free")} <strong>{formatBytes(mock.freeBytes)}</strong>
-              </span>
-              <span>
-                {t("select.eta")}{" "}
-                <strong>
-                  {t("select.etaVia", {
-                    time: t("select.minutes", { n: minutes }),
-                    via: t(`connect.via.${mock.via}` as Key).toLowerCase(),
-                  })}
-                </strong>
-              </span>
+              {error && (
+                <span role="alert" className="select__error">
+                  {error}
+                </span>
+              )}
             </p>
             <button className="btn" onClick={() => step("chon", -1)}>
               {t("common.back")}
             </button>
-            <button className="btn btn--primary" onClick={() => step("chon", 1)}>
+            <button
+              className="btn btn--primary"
+              disabled={busy || (selected.size === 0 && apps.size === 0)}
+              onClick={next}
+            >
               {t("common.continue")}
             </button>
           </>
@@ -151,212 +392,58 @@ export function Select() {
           </label>
         </div>
 
-        <ul className="list">
-          {section === "users" &&
-            mock.users
-              .filter((u) => match(u.account + u.fullName))
-              .map((u) => (
-                <li key={u.id} className="row">
-                  <input
-                    type="checkbox"
-                    id={`chk-${u.id}`}
-                    checked={checks[`users:${u.id}`]}
-                    onChange={(e) => set([`users:${u.id}`], e.target.checked)}
-                  />
-                  <span className="tile">
-                    <User size={18} strokeWidth={1.75} />
-                  </span>
-                  <label className="row__main" htmlFor={`chk-${u.id}`}>
-                    <span className="row__title">{u.fullName}</span>
-                    <span className="row__sub">{u.account}</span>
-                  </label>
-                  <label className="select__map">
-                    <span className="faint">{t("select.mapTo")}</span>
-                    <select className="input" defaultValue={u.mapTo}>
-                      <option value="">{t("select.newUser")}</option>
-                      {mock.targets.map((a) => (
-                        <option key={a}>{a}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <span className="row__meta">{formatBytes(u.bytes)}</span>
-                </li>
-              ))}
-
-          {section === "apps" &&
-            mock.apps
-              .filter((a) => match(a.name + a.publisher))
-              .map((a) => {
-                const st = appState(a);
-                const manual = a.method === "manual";
-                return (
-                  <li key={a.id} className="row">
-                    <input
-                      type="checkbox"
-                      aria-label={a.name}
-                      checked={st.all}
-                      ref={(el) => {
-                        if (el) el.indeterminate = st.some && !st.all;
-                      }}
-                      disabled={manual}
-                      onChange={(e) => set(appParts(a), e.target.checked)}
-                    />
-                    <button
-                      className="row--button select__app"
-                      aria-label={t("select.details", { name: a.name })}
-                      aria-describedby={`tag-${a.id}`}
-                      onClick={() => setOpenApp(a)}
-                    >
-                      <span className="tile">{a.name.charAt(0)}</span>
-                      <span className="row__main">
-                        <span className="row__title">{a.name}</span>
-                        <span className="row__sub">
-                          {a.publisher} · {a.version}
-                        </span>
-                      </span>
-                      <Tag id={`tag-${a.id}`} color={a.tag as TagColor} reason={a.reason} />
-                      <span className="row__meta select__size">{a.folders.length ? formatBytes(appBytes(a)) : "—"}</span>
-                      <ChevronRight size={16} className="faint" aria-hidden="true" />
-                    </button>
-                  </li>
-                );
-              })}
-
-          {section === "files" &&
-            mock.files
-              .filter((f) => match(f.path))
-              .map((f) => (
-                <li key={f.id} className="row">
-                  <input
-                    type="checkbox"
-                    id={`chk-${f.id}`}
-                    checked={checks[`files:${f.id}`]}
-                    onChange={(e) => set([`files:${f.id}`], e.target.checked)}
-                  />
-                  <span className="tile">
-                    <FolderOpen size={18} strokeWidth={1.75} />
-                  </span>
-                  <label className="row__main" htmlFor={`chk-${f.id}`}>
-                    <span className="row__title">
-                      {f.known ? t(`select.folder.${f.known}` as Key) : f.path.split("\\").pop()}
-                    </span>
-                    <span className="row__sub mono">{f.path}</span>
-                  </label>
-                  <span className="row__meta">{t("select.fileCount", { n: formatNumber(f.count) })}</span>
-                  <span className="row__meta select__size">{formatBytes(f.bytes)}</span>
-                </li>
-              ))}
-
-          {section === "settings" &&
-            mock.settings
-              .filter((s) => match(t(`select.setting.${s.id}` as Key) + s.detail))
-              .map((s) => (
-                <li key={s.id} className="row">
-                  <input
-                    type="checkbox"
-                    id={`chk-${s.id}`}
-                    checked={checks[`settings:${s.id}`]}
-                    onChange={(e) => set([`settings:${s.id}`], e.target.checked)}
-                  />
-                  <span className="tile">
-                    <SlidersHorizontal size={18} strokeWidth={1.75} />
-                  </span>
-                  <label className="row__main" htmlFor={`chk-${s.id}`}>
-                    <span className="row__title">{t(`select.setting.${s.id}` as Key)}</span>
-                    {s.detail && <span className="row__sub">{s.detail}</span>}
-                  </label>
-                </li>
-              ))}
-        </ul>
+        {rows.length === 0 ? (
+          <p className="muted">{t("select.noResults")}</p>
+        ) : (
+          <VirtualList key={section} rows={rows} rowKey={rowKey} label={t(`select.section.${section}`)}>
+            {render}
+          </VirtualList>
+        )}
       </Panel>
 
       <Sheet open={openApp !== null} onClose={() => setOpenApp(null)} label={openApp?.name ?? ""}>
         {openApp && (
-          <AppSheet app={openApp} checks={checks} set={set} onDone={() => setOpenApp(null)} />
+          <>
+            <div className="sheet__header">
+              <span className="tile select__sheet-tile">{openApp.name.charAt(0)}</span>
+              <div className="row__main">
+                <h2 className="card__title">{openApp.name}</h2>
+                <p className="muted">{[openApp.publisher, openApp.version].filter(Boolean).join(" · ")}</p>
+              </div>
+              <Tag color={openApp.tier} />
+            </div>
+            <div className="sheet__body">
+              <h3 className="section-title">{t("select.sheet.method")}</h3>
+              <p className="select__method">
+                {t(`select.method.${openApp.strategy}`, { id: openApp.winget_id ?? openApp.name })}
+                {openApp.reasons.map((r) => (
+                  <span key={r} className="faint">
+                    <br />
+                    {r}
+                  </span>
+                ))}
+              </p>
+              <h3 className="section-title">{t("select.sheet.components")}</h3>
+              {openApp.components.length > 0 ? (
+                <ul className="list">
+                  {openApp.components.map((id) => (
+                    <li key={id} className="row">
+                      {itemRow(data.byId.get(id)!, !apps.has(openApp.id))}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="muted">{t("select.sheet.noComponents")}</p>
+              )}
+            </div>
+            <div className="sheet__footer">
+              <button className="btn btn--primary" onClick={() => setOpenApp(null)}>
+                {t("common.done")}
+              </button>
+            </div>
+          </>
         )}
       </Sheet>
-    </>
-  );
-}
-
-function AppSheet({
-  app,
-  checks,
-  set,
-  onDone,
-}: {
-  app: App;
-  checks: Record<string, boolean>;
-  set: (keys: string[], v: boolean) => void;
-  onDone: () => void;
-}) {
-  return (
-    <>
-      <div className="sheet__header">
-        <span className="tile select__sheet-tile">{app.name.charAt(0)}</span>
-        <div className="row__main">
-          <h2 className="card__title">{app.name}</h2>
-          <p className="muted">
-            {app.publisher} · {app.version}
-          </p>
-        </div>
-        <Tag color={app.tag as TagColor} reason={app.reason} />
-      </div>
-      <div className="sheet__body">
-        <h3 className="section-title">{t("select.sheet.method")}</h3>
-        <p className="select__method">
-          {t(`select.method.${app.method}` as Key, { id: app.winget })}
-          <br />
-          <span className="faint">{t(`tags.reason.${app.reason}` as Key)}</span>
-        </p>
-
-        {app.folders.length > 0 && (
-          <>
-            <h3 className="section-title">{t("select.sheet.folders")}</h3>
-            <ul className="list">
-              {app.folders.map((f, i) => {
-                const k = `app:${app.id}:folder:${i}`;
-                return (
-                  <li key={k} className="row">
-                    <input type="checkbox" id={k} checked={checks[k]} onChange={(e) => set([k], e.target.checked)} />
-                    <FolderOpen size={16} className="faint" aria-hidden="true" />
-                    <label htmlFor={k} className="row__main mono select__path">
-                      {f.path}
-                    </label>
-                    <span className="row__meta">{formatBytes(f.bytes)}</span>
-                  </li>
-                );
-              })}
-            </ul>
-          </>
-        )}
-
-        {app.registry.length > 0 && (
-          <>
-            <h3 className="section-title">{t("select.sheet.registry")}</h3>
-            <ul className="list">
-              {app.registry.map((r, i) => {
-                const k = `app:${app.id}:reg:${i}`;
-                return (
-                  <li key={k} className="row">
-                    <input type="checkbox" id={k} checked={checks[k]} onChange={(e) => set([k], e.target.checked)} />
-                    <KeyRound size={16} className="faint" aria-hidden="true" />
-                    <label htmlFor={k} className="row__main mono select__path">
-                      {r.key}
-                    </label>
-                    <span className="row__meta">{t("select.sheet.values", { n: r.values })}</span>
-                  </li>
-                );
-              })}
-            </ul>
-          </>
-        )}
-      </div>
-      <div className="sheet__footer">
-        <button className="btn btn--primary" onClick={onDone}>
-          {t("common.done")}
-        </button>
-      </div>
     </>
   );
 }

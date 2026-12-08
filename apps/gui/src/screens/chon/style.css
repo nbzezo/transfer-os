@@ -81,11 +81,45 @@
   background: var(--surface-2);
   border-color: transparent;
 }
-.select .row__main {
+.select .panel__body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.select .row__main,
+.sheet .row__main {
   display: flex;
   flex-direction: column;
 }
-.select__app {
+/* Virtual list: fixed 56px rows (ROW in VirtualList.tsx). */
+.vlist {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.vlist .list {
+  position: relative;
+}
+.vlist .row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 56px;
+}
+.select__line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.select__indent {
+  width: var(--space-6);
+  flex: none;
+}
+.select__error {
+  color: var(--red);
+}
+.select__app,
+.select__group {
   flex: 1;
   min-width: 0;
   display: flex;
@@ -112,6 +146,7 @@
 }
 .select__map .input {
   height: 32px;
+  width: 140px;
 }
 .select__sheet-tile {
   width: 48px;
@@ -126,10 +161,6 @@
 }
 .select__method {
   line-height: 1.5;
-}
-.select__path {
-  font-size: var(--text-xs);
-  overflow-wrap: anywhere;
 }
 .sheet .section-title:first-child {
   margin-top: 0;

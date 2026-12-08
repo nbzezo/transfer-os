@@ -77,26 +77,27 @@
     "subtitle": "Đang tìm người dùng, tệp, ứng dụng và cài đặt có thể chuyển. Máy cũ chỉ được đọc.",
     "remaining": "Còn khoảng {time}",
     "now": "Đang đọc",
+    "retry": "Quét lại",
     "detail": {
       "users": "{n} người dùng",
       "files": "{size} · {n} tệp",
-      "progress": "{done}/{total}"
+      "apps": "{n} ứng dụng",
+      "settings": "{n} mục"
     },
     "state": {
       "done": "Xong",
-      "running": "Đang quét",
-      "pending": "Chờ"
+      "running": "Đang quét"
     },
     "cat": {
       "users": "Người dùng",
       "files": "Tệp & thư mục",
       "apps": "Ứng dụng",
-      "settings": "Cài đặt Windows",
-      "network": "Mạng & máy in"
+      "settings": "Cài đặt Windows"
     }
   },
   "select": {
     "title": "Chọn những gì cần chuyển",
+    "loading": "Đang chờ kết quả quét…",
     "sections": "Danh mục",
     "section": {
       "users": "Người dùng",
@@ -105,19 +106,18 @@
       "settings": "Cài đặt"
     },
     "search": "Tìm trong danh sách",
-    "selectAll": "Chọn tất cả",
     "mapTo": "Sang người dùng",
-    "newUser": "Tạo người dùng mới",
+    "mapHint": "Tên tài khoản trên máy này; chưa có thì sẽ được tạo.",
+    "targetRequired": "Nhập tên người dùng trên máy này cho {name}.",
+    "machine": "Cả máy",
     "details": "Xem chi tiết {name}",
     "total": "Đã chọn",
-    "free": "Máy mới còn trống",
-    "eta": "Ước tính",
-    "etaVia": "{time} qua {via}",
     "from": "Từ",
     "to": "Sang",
     "thisPc": "máy này",
     "minutes": "{n} phút",
     "fileCount": "{n} tệp",
+    "itemCount": "{n} mục",
     "noResults": "Không có mục nào khớp.",
     "folder": {
       "desktop": "Màn hình nền",
@@ -128,27 +128,32 @@
       "downloads": "Tải xuống",
       "onedrive": "OneDrive (tự đồng bộ lại sau khi đăng nhập)"
     },
-    "setting": {
-      "wifi": "Mạng Wi‑Fi đã lưu",
-      "printers": "Máy in",
-      "drives": "Ổ mạng đã ánh xạ",
-      "wallpaper": "Hình nền, màu và giao diện",
-      "fileAssoc": "Ứng dụng mặc định mở tệp",
-      "env": "Biến môi trường",
-      "certs": "Chứng chỉ người dùng",
-      "fonts": "Phông chữ đã cài"
-    },
     "sheet": {
       "method": "Cách chuyển",
-      "folders": "Thư mục",
-      "registry": "Khóa registry",
-      "values": "{n} giá trị"
+      "components": "Thư mục, khóa registry và cài đặt",
+      "noComponents": "Ứng dụng này không có thư mục hay cài đặt riêng để chọn."
     },
     "method": {
       "reinstall": "Cài lại bằng winget ({id}), rồi chép cài đặt bên dưới.",
-      "wholesale": "Chép nguyên khối chương trình, registry và đăng ký lại dịch vụ.",
-      "manual": "Không chuyển được. Sẽ có hướng dẫn trong danh sách việc cần làm tay."
+      "copy_whole": "Chép nguyên khối chương trình, registry và đăng ký lại dịch vụ.",
+      "manual_only": "Không chuyển được. Sẽ có hướng dẫn trong danh sách việc cần làm tay.",
+      "skip": "Không chuyển ứng dụng này."
     }
+  },
+  "setting": {
+    "wifi_profile": "Mạng Wi‑Fi đã lưu",
+    "printer": "Máy in",
+    "mapped_drive": "Ổ mạng đã ánh xạ",
+    "env_var": "Biến môi trường",
+    "personalization": "Hình nền, màu và giao diện",
+    "regional": "Vùng, ngôn ngữ và bộ gõ",
+    "power_plan": "Gói điện năng",
+    "font": "Phông chữ",
+    "hosts": "Tệp hosts",
+    "proxy": "Proxy",
+    "vpn": "Kết nối VPN",
+    "certificate": "Chứng chỉ",
+    "credential": "Thông tin đăng nhập đã lưu"
   },
   "preflight": {
     "title": "Kiểm tra trước khi chuyển",
