@@ -1,0 +1,18 @@
+{
+  "doneBytes": 76879914598,
+  "totalBytes": 163638806937,
+  "speed": "112 MB/s",
+  "remainingMinutes": 12,
+  "doneFiles": 148203,
+  "totalFiles": 312450,
+  "current": "C:\\Users\\lan\\Pictures\\2024\\Da Lat\\IMG_4821.HEIC",
+  "items": [
+    { "id": "u1", "kind": "user", "name": "Nguyễn Thị Lan", "state": "done", "percent": 100 },
+    { "id": "f2", "kind": "folder", "known": "documents", "state": "done", "percent": 100 },
+    { "id": "f1", "kind": "folder", "known": "desktop", "state": "done", "percent": 100 },
+    { "id": "f3", "kind": "folder", "known": "pictures", "state": "running", "percent": 64 },
+    { "id": "f7", "kind": "folder", "name": "D:\\DuAn", "state": "pending", "percent": 0 },
+    { "id": "apps", "kind": "apps", "n": 7, "state": "pending", "percent": 0 },
+    { "id": "settings", "kind": "settings", "n": 7, "state": "pending", "percent": 0 }
+  ]
+}

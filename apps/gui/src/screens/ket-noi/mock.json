@@ -1,0 +1,8 @@
+{
+  "devices": [
+    { "id": "a1", "name": "LAPTOP-KETOAN", "os": "Windows 10 Pro 22H2", "ip": "192.168.1.24", "via": "ethernet", "speed": "110 MB/s" },
+    { "id": "a2", "name": "DESKTOP-LAN", "os": "Windows 11 Home 23H2", "ip": "192.168.1.57", "via": "wifi", "speed": "35 MB/s" },
+    { "id": "a3", "name": "THINKPAD-X1", "os": "Windows 10 Pro 22H2", "ip": "169.254.12.8", "via": "usb", "speed": "900 MB/s" }
+  ],
+  "code": "482913"
+}

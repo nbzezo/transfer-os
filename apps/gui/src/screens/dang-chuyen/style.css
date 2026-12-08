@@ -1,0 +1,70 @@
+.transfer {
+  max-width: 760px;
+}
+.transfer__percent {
+  font-family: var(--font-display);
+  font-size: 64px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  margin-bottom: var(--space-4);
+}
+.transfer__bar {
+  height: 12px;
+}
+.transfer[data-paused="true"] .progress__bar {
+  background: var(--text-3);
+}
+.transfer__stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-4);
+  margin: var(--space-5) 0 var(--space-4);
+}
+.transfer__stats dt {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.transfer__stats dd {
+  margin: 2px 0 0;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.transfer__now {
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer__details {
+  margin-top: var(--space-5);
+}
+.transfer__details summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  list-style: none;
+  font-weight: var(--weight-medium);
+  padding: var(--space-1) var(--space-2);
+  margin: 0 0 var(--space-2) calc(-1 * var(--space-2));
+  border-radius: var(--radius-control);
+}
+.transfer__details summary::-webkit-details-marker {
+  display: none;
+}
+.transfer__chevron {
+  transform: rotate(-90deg);
+  transition: transform var(--dur-medium) var(--ease-spring);
+}
+.transfer__details[open] .transfer__chevron {
+  transform: none;
+}
+.transfer__ok {
+  color: var(--green);
+}
+.transfer__mini {
+  width: 120px;
+  height: 6px;
+}

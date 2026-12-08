@@ -1,0 +1,136 @@
+.sidebar {
+  width: var(--sidebar-width);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-window);
+  padding: var(--inset);
+  animation: panel-in var(--dur-slow) var(--ease-spring);
+}
+.sidebar ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* 28 - 8 inset = 20: concentric with the sidebar. */
+.sidebar__item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 40px;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-card);
+  background: transparent;
+  text-align: left;
+}
+.sidebar__item:hover {
+  background: var(--surface-hover);
+}
+.sidebar__item[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: var(--weight-semibold);
+}
+@media (forced-colors: active) {
+  .sidebar__item[aria-current="page"] {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+}
+.sidebar__label {
+  flex: 1;
+}
+.sidebar__count {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.sidebar__route {
+  margin-top: auto;
+  padding: var(--space-3);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.select__toolbar {
+  display: flex;
+  margin-bottom: var(--space-3);
+}
+.select__search {
+  position: relative;
+  flex: 1;
+  max-width: 320px;
+  display: flex;
+  align-items: center;
+}
+.select__search svg {
+  position: absolute;
+  left: var(--space-3);
+  color: var(--text-3);
+  pointer-events: none;
+}
+.select__search .input {
+  width: 100%;
+  padding-left: 36px;
+  background: var(--surface-2);
+  border-color: transparent;
+}
+.select .row__main {
+  display: flex;
+  flex-direction: column;
+}
+.select__app {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  align-self: stretch;
+  margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-4)) calc(-1 * var(--space-2)) 0;
+  padding: var(--space-2) var(--space-4) var(--space-2) 0;
+  border-radius: 0;
+}
+.select__app .tile,
+.select__sheet-tile {
+  font-weight: var(--weight-semibold);
+}
+.select__size {
+  min-width: 72px;
+  text-align: right;
+}
+.select__map {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+.select__map .input {
+  height: 32px;
+}
+.select__sheet-tile {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-control);
+  font-size: var(--text-xl);
+}
+.sheet__header .row__main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.select__method {
+  line-height: 1.5;
+}
+.select__path {
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.sheet .section-title:first-child {
+  margin-top: 0;
+}

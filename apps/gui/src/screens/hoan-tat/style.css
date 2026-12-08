@@ -1,0 +1,76 @@
+.done {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 420px);
+  gap: var(--space-6);
+  align-items: center;
+  min-height: 100%;
+  padding-top: var(--space-5);
+}
+.done__hero {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+.done__icon {
+  color: var(--green);
+}
+.done__verified {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--green);
+}
+.done__skipped {
+  margin-left: calc(-1 * var(--space-4));
+  color: var(--accent-text);
+}
+.done__todo-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+.done__todo-hint {
+  font-size: var(--text-sm);
+  margin: var(--space-1) 0 var(--space-3);
+}
+.done__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.done__check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  line-height: 1.4;
+}
+.done__check input {
+  margin-top: 1px;
+}
+.done__check:has(input:checked) span {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+.done__undo-icon {
+  color: var(--red);
+  flex: none;
+}
+.done__undo-body {
+  margin-top: var(--space-2);
+  line-height: 1.5;
+}
+.btn--destructive {
+  background: var(--red);
+}
+.btn--destructive:hover {
+  background: color-mix(in srgb, var(--red) 85%, black);
+}
+@media (prefers-color-scheme: dark) {
+  .btn--destructive {
+    background: #c42b1c;
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "port": 47821,
+  "discoverable": true,
+  "excluded": ["%TEMP%", "C:\\Users\\*\\AppData\\Local\\Temp", "*.tmp", "**\\node_modules", "C:\\Users\\*\\AppData\\Local\\Microsoft\\Windows\\INetCache"],
+  "log": [
+    { "time": "14:02:11", "level": "info", "message": "session started: role=target, transport=net, peer=192.168.1.24:47821" },
+    { "time": "14:02:12", "level": "info", "message": "tls handshake ok, pairing code confirmed by user" },
+    { "time": "14:02:15", "level": "info", "message": "scan: 2 users, 112 apps, 312450 files (184.2 GiB)" },
+    { "time": "14:03:40", "level": "warn", "message": "preflight: low_space need=13314398618 free=442381631488" },
+    { "time": "14:04:02", "level": "info", "message": "vss snapshot created on source: C:\\ id={4c1e...}" },
+    { "time": "14:04:03", "level": "info", "message": "transfer started: 163638806937 bytes in 2497 chunks" },
+    { "time": "14:21:47", "level": "warn", "message": "chunk 001183 hash mismatch, retrying (1/3)" },
+    { "time": "14:21:48", "level": "info", "message": "chunk 001183 ok after retry" },
+    { "time": "14:29:05", "level": "error", "message": "apply: HKLM\\SOFTWARE\\ChamCong access denied (0x80070005), queued for agent retry" },
+    { "time": "14:29:06", "level": "info", "message": "apply: HKLM\\SOFTWARE\\ChamCong ok via agent" }
+  ]
+}
