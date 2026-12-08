@@ -24,3 +24,5 @@ jobs:
         run: cargo test -p tos-win -- --ignored --test-threads=1 --nocapture snapshot_ denied_file firewall_
       - name: tos-core admin tests
         run: cargo test -p tos-core -- --ignored --nocapture win_fs_
+      - name: tos-cli admin tests
+        run: cargo test -p tos-cli -- --ignored --nocapture vss_
