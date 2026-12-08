@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { CircleCheck, CircleX, Info, TriangleAlert } from "lucide-react";
-import { t, type Key } from "../../i18n";
+import { formatBytes, t, type Key } from "../../i18n";
 import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import mock from "./mock.json";
@@ -9,10 +9,18 @@ import "./style.css";
 type Severity = "error" | "warning" | "info" | "ok";
 const ICON = { error: CircleX, warning: TriangleAlert, info: Info, ok: CircleCheck };
 
+// Params holding byte counts; every other param is shown as is.
+const BYTE_PARAMS = new Set(["need", "selected", "free"]);
+const withBytes = (params: Record<string, string | number | undefined>) =>
+  Object.fromEntries(
+    Object.entries(params).map(([k, v]) => [k, BYTE_PARAMS.has(k) && typeof v === "number" ? formatBytes(v) : v]),
+  );
+
 export function Preflight() {
   const [resolved, setResolved] = useState<string[]>([]);
   const items = mock.items.map((i) => ({
     ...i,
+    params: withBytes(i.params),
     severity: (resolved.includes(i.code) ? "ok" : i.severity) as Severity,
   }));
   const n = (s: Severity) => items.filter((i) => i.severity === s).length;

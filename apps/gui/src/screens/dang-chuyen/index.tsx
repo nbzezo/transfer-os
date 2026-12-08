@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, Circle, CircleCheck, LoaderCircle, Pause, Play } from "lucide-react";
-import { formatBytes, formatNumber, t, type Key } from "../../i18n";
+import { formatBytes, formatNumber, formatSpeed, t, type Key } from "../../i18n";
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import mock from "./mock.json";
@@ -64,7 +64,7 @@ export function Transfer() {
           </div>
           <div>
             <dt>{t("transfer.speed")}</dt>
-            <dd>{paused ? "—" : mock.speed}</dd>
+            <dd>{paused ? "—" : formatSpeed(mock.bytesPerSec)}</dd>
           </div>
           <div>
             <dt>{t("transfer.remaining")}</dt>

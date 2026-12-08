@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Cable, EthernetPort, LoaderCircle, Monitor, Wifi } from "lucide-react";
-import { t } from "../../i18n";
+import { formatSpeed, t } from "../../i18n";
 import { step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import mock from "./mock.json";
@@ -57,7 +57,7 @@ export function Connect() {
                   <span className="connect__via">
                     <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
                     {t(`connect.via.${d.via as Via}`)}
-                    <span className="faint">{t("connect.speed", { speed: d.speed })}</span>
+                    <span className="faint">{t("connect.speed", { speed: formatSpeed(d.bytesPerSec) })}</span>
                   </span>
                 </label>
               );

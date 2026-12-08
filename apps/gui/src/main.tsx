@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import { App } from "./App";
@@ -18,9 +19,16 @@ async function applyAppearance() {
   }
   // Solid until Windows says glass is on, so a failed call never leaves a see-through window.
   root.dataset.glass = "off";
-  const a = await invoke<Appearance>("appearance");
+  // Windows Settings changed while the app is open (src-tauri watches them).
+  await listen<Appearance>("appearance", (e) => show(e.payload));
+  show(await invoke<Appearance>("appearance"));
+}
+
+function show(a: Appearance) {
+  const root = document.documentElement;
   root.dataset.glass = a.glass ? "on" : "off";
   if (a.accent) root.style.setProperty("--accent", a.accent);
+  else root.style.removeProperty("--accent");
 }
 
 // Render even if the appearance call fails: defaults in tokens.css still work.
