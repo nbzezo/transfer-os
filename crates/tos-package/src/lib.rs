@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use tos_model::{ItemId, ItemKind, Manifest, ModelError};
+use tos_model::{ItemId, ItemKind, LogicalPath, Manifest, ModelError};
 
 mod read;
 mod write;
@@ -15,18 +15,23 @@ mod write;
 pub use read::{ItemReader, PackageReader};
 pub use write::write_package;
 
-/// Nơi bên ghi gói đẩy blob tới. Cùng chữ ký và nghĩa với `tos_transport::PackageSink`:
-/// trait đó không dùng được ở đây vì `tos-transport` đã phụ thuộc `tos-package`.
-pub trait BlobSink {
+/// Phía gửi ghi blob vào đây (thư mục trên ổ rời, hoặc kết nối mạng tới máy đích).
+/// Hợp đồng ADR 0001 §5; implementation ở `tos-transport` (dùng lại qua `tos_transport::PackageSink`).
+/// Mỗi sink gắn với **một** `package_id` khi tạo; blob của gói khác không bao giờ được tính.
+pub trait PackageSink {
     /// Chỉ trả `Ok` khi bên nhận đã kiểm blake3 và đã flush blob xuống đĩa.
     fn put(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
-    /// Bên nhận đã có blob này với đúng băm `blake3` (hex) → không gửi lại.
+    /// Bên nhận đã có blob này **với đúng băm** `blake3` (hex) → bỏ qua khi gửi lại.
+    /// Cùng tên mà khác băm (lần đóng gói trước) = chưa có.
     fn has(&mut self, name: &str, blake3: &str) -> io::Result<bool>;
+    /// Báo đã gửi đủ.
     fn finish(&mut self) -> io::Result<()>;
 }
 
-/// Nơi bên đọc gói lấy blob (cùng nghĩa `tos_transport::PackageSource::get`).
-pub trait BlobSource {
+/// Phía nhận/áp đọc blob từ đây.
+pub trait PackageSource {
+    fn list(&mut self) -> io::Result<Vec<String>>;
+    /// Bên gọi tự kiểm băm theo index trước khi giải nén.
     fn get(&mut self, name: &str) -> io::Result<Vec<u8>>;
 }
 
@@ -94,16 +99,29 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
         return bad("index không thuộc gói này".into());
     }
 
-    // Mục: id không trùng, đường dẫn và tên luồng hợp lệ; ghi nhớ kích thước từng luồng.
+    // Mục: id không trùng, đường dẫn và tên luồng hợp lệ, không trùng; ghi nhớ kích thước từng luồng.
     let mut ids = BTreeSet::new();
     let mut streams: BTreeMap<StreamKey, u64> = BTreeMap::new();
+    // NTFS không phân biệt hoa thường: hai mục `A.txt` và `a.txt` sẽ ghi đè nhau ở máy đích.
+    let mut paths = BTreeSet::new();
+    let mut unique_path = |p: &LogicalPath| {
+        p.validate()?;
+        if !paths.insert((p.root.clone(), p.rel.to_lowercase())) {
+            return Err(ModelError::InvalidPackage(format!(
+                "trùng đường dẫn {:?}",
+                p.rel
+            )));
+        }
+        Ok(())
+    };
     for item in &manifest.items {
         if !ids.insert(item.id) {
             return bad(format!("trùng mục {:?}", item.id));
         }
         match &item.kind {
             ItemKind::File(f) => {
-                f.path.validate()?;
+                unique_path(&f.path)?;
+                let mut ads = BTreeSet::new();
                 if f.blake3.as_deref().is_some_and(|h| !is_hex64(h)) {
                     return bad(format!("băm không hợp lệ ở {:?}", item.id));
                 }
@@ -112,12 +130,13 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
                     if s.name.is_empty() || s.name.chars().any(|c| c < ' ' || "\\/:".contains(c)) {
                         return bad(format!("tên luồng ADS không hợp lệ: {:?}", s.name));
                     }
-                    if streams.insert((item.id, Some(&s.name)), s.size).is_some() {
+                    if !ads.insert(s.name.to_lowercase()) {
                         return bad(format!("trùng luồng ADS {:?}", s.name));
                     }
+                    streams.insert((item.id, Some(&s.name)), s.size);
                 }
             }
-            ItemKind::Directory(d) => d.path.validate()?,
+            ItemKind::Directory(d) => unique_path(&d.path)?,
             ItemKind::RegistryKey(_) | ItemKind::Setting(_) => {}
         }
     }
@@ -288,6 +307,45 @@ mod tests {
         let mut m = manifest();
         if let ItemKind::File(f) = &mut m.items[0].kind {
             f.path.rel = r"..\..\Windows\x".into();
+        }
+        assert!(validate(&m, &index(vec![])).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_paths_and_streams_ignoring_case() {
+        let mut m = manifest();
+        let mut dup = m.items[0].clone();
+        dup.id = ItemId(2);
+        if let ItemKind::File(f) = &mut dup.kind {
+            f.path.rel = r"A\B.TXT".into();
+            f.alt_streams.clear();
+        }
+        m.items.push(dup);
+        assert!(validate(&m, &index(vec![])).is_err());
+
+        // Thư mục trùng đường dẫn với file cũng không được.
+        m.items[1].kind = ItemKind::Directory(DirItem {
+            path: LogicalPath::new(PathRoot::ProgramData, r"a\B.txt").unwrap(),
+            attributes: 0,
+            sddl: None,
+        });
+        assert!(validate(&m, &index(vec![])).is_err());
+
+        // Cùng tên nhưng khác gốc thì được.
+        m.items[1].kind = ItemKind::Directory(DirItem {
+            path: LogicalPath::new(PathRoot::ProgramFiles, r"a\b.txt").unwrap(),
+            attributes: 0,
+            sddl: None,
+        });
+        validate(&m, &index(vec![])).unwrap();
+
+        let mut m = manifest();
+        if let ItemKind::File(f) = &mut m.items[0].kind {
+            let again = AltStream {
+                name: "zone.identifier".into(),
+                size: 3,
+            };
+            f.alt_streams.push(again);
         }
         assert!(validate(&m, &index(vec![])).is_err());
     }

@@ -6,7 +6,7 @@ use std::io::{self, Read};
 
 use tos_model::{ItemData, ItemId, ItemKind, Manifest, ModelError};
 
-use crate::{BlobSource, INDEX, MANIFEST, PackageIndex, chunk_name, validate};
+use crate::{INDEX, MANIFEST, PackageIndex, PackageSource, chunk_name, validate};
 
 pub struct PackageReader<S> {
     source: S,
@@ -24,7 +24,7 @@ struct Stream {
     segments: Vec<usize>,
 }
 
-impl<S: BlobSource> PackageReader<S> {
+impl<S: PackageSource> PackageReader<S> {
     /// Đọc và kiểm manifest + index. Trả manifest riêng để bên gọi duyệt mục trong lúc đọc dữ liệu.
     pub fn open(mut source: S) -> Result<(Manifest, Self), ModelError> {
         let manifest: Manifest = parse(&source.get(MANIFEST)?, MANIFEST)?;
@@ -104,7 +104,7 @@ pub struct ItemReader<'a, S> {
     id: ItemId,
 }
 
-impl<S: BlobSource> ItemData for ItemReader<'_, S> {
+impl<S: PackageSource> ItemData for ItemReader<'_, S> {
     fn stream(&mut self, name: Option<&str>) -> Result<Box<dyn Read + '_>, ModelError> {
         let id = self.id;
         let st = self
@@ -135,7 +135,7 @@ struct StreamReader<'a, S> {
     pos: u64,
 }
 
-impl<S: BlobSource> Read for StreamReader<'_, S> {
+impl<S: PackageSource> Read for StreamReader<'_, S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while let Some(&i) = self.segments.get(self.next) {
             let s = &self.pkg.index.segments[i];

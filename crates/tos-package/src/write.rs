@@ -8,8 +8,8 @@ use std::thread;
 use tos_model::{FileItem, Item, ItemData, ItemKind, Manifest, ModelError};
 
 use crate::{
-    BlobSink, CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, PackageIndex, Segment, chunk_name,
-    validate,
+    CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, PackageIndex, PackageSink, Segment,
+    chunk_name, validate,
 };
 
 /// Mức zstd. Đổi mức (hoặc phiên bản zstd) làm blob khác băm → lần tiếp tục sau đó gửi lại hết.
@@ -27,7 +27,7 @@ type Blob = (String, String, Vec<u8>);
 pub fn write_package<D: ItemData>(
     manifest: &Manifest,
     open: impl FnMut(&Item) -> Result<D, ModelError>,
-    sink: &mut (impl BlobSink + Send),
+    sink: &mut (impl PackageSink + Send),
 ) -> Result<PackageIndex, ModelError> {
     write_with(manifest, open, sink, CHUNK_SIZE as usize)
 }
@@ -35,7 +35,7 @@ pub fn write_package<D: ItemData>(
 pub(crate) fn write_with<D: ItemData>(
     manifest: &Manifest,
     mut open: impl FnMut(&Item) -> Result<D, ModelError>,
-    sink: &mut (impl BlobSink + Send),
+    sink: &mut (impl PackageSink + Send),
     chunk_size: usize,
 ) -> Result<PackageIndex, ModelError> {
     // Hỏng manifest (đường dẫn, trùng id...) thì dừng trước khi đọc file nào.
@@ -89,11 +89,9 @@ struct Packer {
 
 impl Packer {
     fn new(chunk_size: usize, tx: SyncSender<Blob>) -> io::Result<Self> {
-        let mut zstd = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
         // Một lõi nén không theo kịp 1 GbE khi máy bận (đo ở ADR 0004); chừa lõi cho đọc và gửi.
-        // Kết quả nén không phụ thuộc số luồng (test `compression_is_deterministic`).
         let workers = thread::available_parallelism().map_or(1, |n| n.get() / 2);
-        zstd.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(workers.max(1) as u32))?;
+        let zstd = compressor(workers as u32)?;
         Ok(Self {
             buf: Vec::with_capacity(chunk_size),
             chunk_size,
@@ -175,6 +173,14 @@ impl Packer {
             .send((chunk_name(n), hash, stored))
             .map_err(|_| ModelError::Other("luồng gửi đã dừng".into()))
     }
+}
+
+/// Bộ nén của writer. Kết quả không phụ thuộc số luồng, miễn là ≥ 1
+/// (test `compression_is_deterministic`); 0 = chế độ một luồng, ra byte khác.
+pub(crate) fn compressor(workers: u32) -> io::Result<zstd::bulk::Compressor<'static>> {
+    let mut z = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+    z.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(workers.max(1)))?;
+    Ok(z)
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, ModelError> {

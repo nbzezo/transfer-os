@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use proptest::prelude::*;
 use tos_model::*;
 
-use crate::write::write_with;
+use crate::write::{compressor, write_with};
 use crate::*;
 
 /// Gói trong bộ nhớ, đóng vai cả sink lẫn source.
@@ -19,7 +19,7 @@ struct Mem {
     finished: bool,
 }
 
-impl BlobSink for Mem {
+impl PackageSink for Mem {
     fn put(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         if self.fail_at == Some(self.puts.len()) {
             return Err(io::Error::other("đứt kết nối"));
@@ -40,7 +40,10 @@ impl BlobSink for Mem {
     }
 }
 
-impl BlobSource for Mem {
+impl PackageSource for Mem {
+    fn list(&mut self) -> io::Result<Vec<String>> {
+        Ok(self.blobs.keys().cloned().collect())
+    }
     fn get(&mut self, name: &str) -> io::Result<Vec<u8>> {
         self.blobs
             .get(name)
@@ -203,7 +206,11 @@ fn resume_does_not_resend_chunks_already_there() {
         fail_at: Some(4),
         ..Mem::default()
     };
-    assert!(write(&m, &data, &mut mem, 256).is_err());
+    let err = write(&m, &data, &mut mem, 256).unwrap_err();
+    assert!(
+        err.to_string().contains("đứt kết nối"),
+        "phải báo lỗi gốc của sink: {err}"
+    );
     assert_eq!(mem.puts.len(), 4);
     assert!(
         !mem.blobs.contains_key(MANIFEST),
@@ -285,22 +292,27 @@ fn missing_data_for_an_item_is_an_error_not_an_empty_file() {
     assert!(reader.item_data(ItemId(1)).unwrap().stream(None).is_err());
 }
 
-#[test]
-fn compression_is_deterministic() {
-    // Tiếp tục khi đứt dựa vào việc nén lại cùng dữ liệu ra cùng băm, dù máy có bao nhiêu lõi.
-    let data: Vec<u8> = (0..3_000_000u32)
+/// Nén cùng dữ liệu bằng bộ nén của writer với 1, 2, 4 luồng: phải ra cùng byte.
+fn assert_deterministic(len: u32) {
+    let data: Vec<u8> = (0..len)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 & 0x3f)
         .collect();
     let out: Vec<Vec<u8>> = [1, 2, 4, 1]
         .into_iter()
-        .map(|workers| {
-            let mut z = zstd::bulk::Compressor::new(1).unwrap();
-            let p = zstd::zstd_safe::CParameter::NbWorkers(workers);
-            z.set_parameter(p).unwrap();
-            z.compress(&data).unwrap()
-        })
+        .map(|workers| compressor(workers).unwrap().compress(&data).unwrap())
         .collect();
     assert!(out.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn compression_is_deterministic() {
+    // Tiếp tục khi đứt dựa vào việc nén lại cùng dữ liệu ra cùng băm, dù máy có bao nhiêu lõi.
+    assert_deterministic(3_000_000);
+}
+
+#[test]
+fn compression_is_deterministic_for_a_full_chunk() {
+    assert_deterministic(CHUNK_SIZE as u32 - 1);
 }
 
 /// Đo pipeline: `cargo test -p tos-package --release -- --ignored --nocapture measure`.
@@ -337,7 +349,7 @@ fn measure_pipeline() {
     }
     /// Sink giả lập đường truyền `mbps` (None = vô hạn).
     struct Wire(Option<f64>);
-    impl BlobSink for Wire {
+    impl PackageSink for Wire {
         fn put(&mut self, _: &str, data: &[u8]) -> io::Result<()> {
             if let Some(mbps) = self.0 {
                 let secs = data.len() as f64 / (mbps * 1e6);
