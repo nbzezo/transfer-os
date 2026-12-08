@@ -355,6 +355,58 @@ fn existing_dir_metadata_change_is_undone() {
     assert_eq!(e.ops.meta.borrow()[&e.root.join("Docs")], old);
 }
 
+/// Dữ liệu đứt giữa chừng (mất kết nối, gói hỏng).
+struct Broken;
+
+impl ItemData for Broken {
+    fn stream(&mut self, _: Option<&str>) -> Result<Box<dyn Read + '_>, ModelError> {
+        struct Half(bool);
+        impl Read for Half {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("đứt"));
+                }
+                buf[..3].copy_from_slice(b"dod");
+                Ok(3)
+            }
+        }
+        Ok(Box::new(Half(false)))
+    }
+}
+
+/// Ghi dở không để lại file mang tên thật; chạy lại ghi đúng tên, không đẻ bản "(máy cũ)".
+#[test]
+fn partial_write_never_takes_final_name() {
+    let e = env();
+    let item = file_item(1, "a.txt", "day du");
+    let mut j = FileJournal::open(&e.jdir).unwrap();
+    let a = FileApplier::new(&e.ops, j.backup_dir(), ConflictPolicy::KeepBoth);
+    let r = a.apply(&item, Some(&mut Broken), &ctx(&e.root), &mut j);
+    assert_eq!(r.status, ItemStatus::Failed);
+    assert!(!e.root.join("a.txt").exists());
+    assert!(e.root.join("a.txt.tos-part").exists());
+
+    let r = a.apply(&item, Some(&mut data("day du")), &ctx(&e.root), &mut j);
+    assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    assert_eq!(
+        snapshot(&e).keys().collect::<Vec<_>>(),
+        ["a.txt"],
+        "không còn file tạm hay bản trùng"
+    );
+    let r = a.apply(&item, Some(&mut data("day du")), &ctx(&e.root), &mut j);
+    assert_eq!(r.status, ItemStatus::Skipped);
+
+    a.apply(
+        &file_item(2, "b.txt", "x"),
+        Some(&mut Broken),
+        &ctx(&e.root),
+        &mut j,
+    );
+    drop(j);
+    assert!(rollback(&e).is_empty());
+    assert!(snapshot(&e).is_empty(), "{:?}", snapshot(&e));
+}
+
 /// Junction có sẵn trên máy đích không được đi theo: không ghi gì ra ngoài gốc.
 #[cfg(windows)]
 #[test]

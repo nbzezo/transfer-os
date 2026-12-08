@@ -151,7 +151,12 @@ impl<'a> FileApplier<'a> {
                 },
             )?;
         }
-        write_file(&dest, f, data, ctx, rewritable)?;
+        // Ghi vào file tạm rồi mới đổi tên: chết giữa chừng thì tên thật không bao giờ chứa bản dở.
+        // ACL đặt sau khi đổi tên; chết đúng khe đó thì lần chạy lại coi file là đã có (thiếu ACL).
+        let part = part_path(&dest);
+        remove_file_force(&part)?;
+        write_file(&part, f, data, ctx, rewritable)?;
+        fs::rename(&part, &dest)?;
         self.ops.write_meta(
             &dest,
             f.sddl
@@ -254,7 +259,10 @@ impl Applier for FileApplier<'_> {
 
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         match &entry.action {
-            JournalAction::FileCreated { path } => remove_file_force(Path::new(path)),
+            JournalAction::FileCreated { path } => {
+                remove_file_force(&part_path(Path::new(path)))?;
+                remove_file_force(Path::new(path))
+            }
             JournalAction::FileReplaced { path, backup } => {
                 let (path, backup) = (Path::new(path), Path::new(backup));
                 if !backup.is_file() {
@@ -265,6 +273,7 @@ impl Applier for FileApplier<'_> {
                     )));
                 }
                 // Xóa trước để không ghi xuyên qua một liên kết đặt vào chỗ file.
+                remove_file_force(&part_path(path))?;
                 remove_file_force(path)?;
                 self.ops.copy_full(backup, path)
             }
@@ -390,12 +399,19 @@ fn record(
     })
 }
 
+/// File tạm cạnh file đích trong lúc ghi.
+fn part_path(dest: &Path) -> PathBuf {
+    let mut p = dest.as_os_str().to_owned();
+    p.push(".tos-part");
+    PathBuf::from(p)
+}
+
 fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
 /// Ghi luồng chính (đổi đường dẫn nếu là file cấu hình), từng ADS, rồi thời gian của file.
-/// `dest` chưa tồn tại: `create_new` không ghi xuyên liên kết.
+/// `dest` vừa được xóa: `create_new` không ghi xuyên liên kết.
 fn write_file(
     dest: &Path,
     f: &FileItem,
