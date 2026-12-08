@@ -1,11 +1,18 @@
 //! Journal hoàn tác bền trên đĩa (P1-9), theo thứ tự ghi trước của ADR 0001:
 //! sao lưu + flush → `record` (ghi một dòng JSON + fsync) → mới sửa máy.
 //!
-//! Bố cục thư mục journal: `journal.jsonl` (mỗi dòng một `JournalEntry`) và `backup/` (bản gốc
-//! của file bị ghi đè, do applier tự đặt tên trong đó).
+//! Bố cục thư mục journal: `journal.jsonl` (lần chuyển hiện tại, mỗi dòng một `JournalEntry`),
+//! `backup/` (bản gốc của file bị ghi đè) và `journal.<trạng thái>.<n>.jsonl` (lần đã xong).
+//!
+//! Vòng đời: `start` (lần mới; từ chối nếu còn lần cũ chưa xong) → `record`... →
+//! `finish` (người dùng chấp nhận) hoặc `rollback`. `resume` mở lại lần đang dở để làm tiếp
+//! hoặc hoàn tác. Lần đã xong được đổi tên nên không bao giờ bị hoàn tác lại.
+//!
+//! shortcut: đổi tên/tạo file chưa fsync thư mục chứa nó; cần `FlushFileBuffers` trên handle
+//! thư mục (tos-win) để mục thư mục chắc chắn xuống đĩa khi mất điện.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use tos_model::{Applier, Journal, JournalEntry, ModelError};
@@ -13,25 +20,56 @@ use tos_model::{Applier, Journal, JournalEntry, ModelError};
 const JOURNAL_FILE: &str = "journal.jsonl";
 const BACKUP_DIR: &str = "backup";
 
+/// Lỗi nhập/xuất kèm đường dẫn, cho người dùng biết file nào.
+pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ModelError + '_ {
+    move |e| ModelError::Other(format!("lỗi nhập/xuất ở {}: {e}", path.display()))
+}
+
 pub struct FileJournal {
     dir: PathBuf,
     file: File,
     entries: Vec<JournalEntry>,
+    /// Độ dài phần đã ghi trọn vẹn.
+    good_len: u64,
+    /// Một lần ghi đã lỗi: từ chối mọi `record` sau, chỉ còn hoàn tác được.
+    broken: bool,
+    next_backup: u64,
+    /// Test: lần `record` kế tiếp chỉ ghi được chừng này byte rồi lỗi (giả lập đĩa đầy).
+    #[cfg(test)]
+    fail_write_at: Option<usize>,
 }
 
 impl FileJournal {
-    /// Mở (hoặc tạo) journal trong `dir`. Dòng cuối bị cụt do mất điện (thiếu `\n`, không đọc
-    /// được, hoặc toàn byte 0) bị cắt bỏ; dòng hỏng ở giữa file là lỗi vì không thể là ghi dở.
-    pub fn open(dir: &Path) -> Result<Self, ModelError> {
-        fs::create_dir_all(dir.join(BACKUP_DIR))?;
+    /// Bắt đầu một lần chuyển mới. Còn journal của lần trước chưa xong thì từ chối:
+    /// ghi tiếp vào đó sẽ làm lần hoàn tác sau chạy lại cả các bước cũ.
+    pub fn start(dir: &Path) -> Result<Self, ModelError> {
+        let j = Self::resume(dir)?;
+        if !j.entries.is_empty() {
+            return Err(ModelError::Other(format!(
+                "còn một lần chuyển chưa xong ({} bước) trong {}; hãy tiếp tục hoặc hoàn tác lần đó trước",
+                j.entries.len(),
+                dir.display()
+            )));
+        }
+        Ok(j)
+    }
+
+    /// Mở lại lần chuyển đang dở (để làm tiếp hoặc hoàn tác); chưa có thì tạo rỗng.
+    /// Dòng cuối bị cụt do mất điện (thiếu `\n`, không đọc được, hoặc toàn byte 0) bị cắt bỏ;
+    /// dòng hỏng ở giữa file là lỗi vì không thể là ghi dở.
+    pub fn resume(dir: &Path) -> Result<Self, ModelError> {
+        let backup = dir.join(BACKUP_DIR);
+        fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+        let path = dir.join(JOURNAL_FILE);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join(JOURNAL_FILE))?;
+            .open(&path)
+            .map_err(io_at(&path))?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.read_to_end(&mut bytes).map_err(io_at(&path))?;
 
         let mut entries = Vec::new();
         let mut good_len = 0;
@@ -43,7 +81,8 @@ impl FileJournal {
                 Err(_) if rest[nl + 1..].iter().all(|&b| b == 0 || b == b'\n') => break,
                 Err(e) => {
                     return Err(ModelError::Other(format!(
-                        "journal hỏng ở byte {good_len}: {e}; không hoàn tác tự động được"
+                        "journal {} hỏng ở byte {good_len}: {e}; không hoàn tác tự động được",
+                        path.display()
                     )));
                 }
             }
@@ -55,20 +94,21 @@ impl FileJournal {
                 dropped = bytes.len() - good_len,
                 "journal: cắt dòng cuối ghi dở"
             );
-            file.set_len(good_len as u64)?;
-            file.sync_all()?;
+            file.set_len(good_len as u64).map_err(io_at(&path))?;
+            file.sync_all().map_err(io_at(&path))?;
         }
-        file.seek(SeekFrom::Start(good_len as u64))?;
+        file.seek(SeekFrom::Start(good_len as u64))
+            .map_err(io_at(&path))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             file,
             entries,
+            good_len: good_len as u64,
+            broken: false,
+            next_backup: 0,
+            #[cfg(test)]
+            fail_write_at: None,
         })
-    }
-
-    /// Thư mục cho bản sao lưu; applier tự đặt tên file (không trùng) trong đó.
-    pub fn backup_dir(&self) -> PathBuf {
-        self.dir.join(BACKUP_DIR)
     }
 
     pub fn entries(&self) -> &[JournalEntry] {
@@ -76,9 +116,10 @@ impl FileJournal {
     }
 
     /// Hoàn tác mọi bước theo thứ tự ngược. Không dừng ở bước lỗi: làm tiếp các bước còn lại,
-    /// trả danh sách lỗi (tiếng Việt). Không sửa journal, nên chạy lại bao nhiêu lần cũng được
-    /// (mỗi `Applier::undo` phải lặp lại được); mất điện giữa chừng thì chạy lại từ đầu.
-    pub fn rollback(&self, appliers: &[&dyn Applier]) -> Vec<String> {
+    /// trả danh sách lỗi (tiếng Việt). Có lỗi thì journal giữ nguyên để chạy lại (mỗi
+    /// `Applier::undo` lặp lại được; mất điện giữa chừng cũng chạy lại từ đầu). Không lỗi thì
+    /// journal được lưu trữ là "rolled-back" và không bao giờ bị hoàn tác lần nữa.
+    pub fn rollback(self, appliers: &[&dyn Applier]) -> Result<Vec<String>, ModelError> {
         let mut failures = Vec::new();
         for (i, entry) in self.entries.iter().enumerate().rev() {
             let Some(applier) = appliers.iter().find(|a| a.name() == entry.owner) else {
@@ -93,18 +134,81 @@ impl FileJournal {
                 failures.push(format!("bước {i}: {e}"));
             }
         }
-        failures
+        if failures.is_empty() {
+            self.archive("rolled-back")?;
+        }
+        Ok(failures)
+    }
+
+    /// Người dùng chấp nhận kết quả: lưu trữ journal, lần chuyển này không hoàn tác được nữa.
+    /// Bản sao lưu trong `backup/` được giữ lại. Trả đường dẫn journal đã lưu trữ.
+    pub fn finish(self) -> Result<PathBuf, ModelError> {
+        self.archive("finished")
+    }
+
+    fn archive(self, state: &str) -> Result<PathBuf, ModelError> {
+        let Self { dir, file, .. } = self;
+        drop(file); // Windows không đổi tên được file đang mở
+        let from = dir.join(JOURNAL_FILE);
+        let mut n = 0;
+        loop {
+            let to = dir.join(format!("journal.{state}.{n}.jsonl"));
+            if fs::symlink_metadata(&to).is_err() {
+                fs::rename(&from, &to).map_err(io_at(&from))?;
+                return Ok(to);
+            }
+            n += 1;
+        }
+    }
+
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(n) = self.fail_write_at.take() {
+            self.file.write_all(&line[..n.min(line.len())])?;
+            return Err(io::Error::other("đĩa đầy (giả lập)"));
+        }
+        self.file.write_all(line)?;
+        self.file.sync_data()
     }
 }
 
 impl Journal for FileJournal {
     fn record(&mut self, entry: JournalEntry) -> Result<(), ModelError> {
+        if self.broken {
+            return Err(ModelError::Other(
+                "journal đã lỗi ghi; không làm thêm bước nào, chỉ còn hoàn tác được".into(),
+            ));
+        }
         let mut line = serde_json::to_vec(&entry).map_err(|e| ModelError::Other(e.to_string()))?;
         line.push(b'\n');
-        self.file.write_all(&line)?;
-        self.file.sync_data()?;
+        if let Err(e) = self.append(&line) {
+            // Cắt nửa dòng (nếu có) để journal vẫn đọc lại được. Dù cắt không được, dòng dở
+            // vẫn nằm cuối file vì không ghi gì thêm, và `resume` sẽ cắt nó.
+            self.broken = true;
+            let _ = self.file.set_len(self.good_len);
+            let _ = self.file.seek(SeekFrom::Start(self.good_len));
+            let _ = self.file.sync_all();
+            return Err(io_at(&self.dir.join(JOURNAL_FILE))(e));
+        }
+        self.good_len += line.len() as u64;
         self.entries.push(entry);
         Ok(())
+    }
+
+    fn reserve_backup(&mut self) -> Result<PathBuf, ModelError> {
+        let dir = self.dir.join(BACKUP_DIR);
+        let mut n = self.next_backup;
+        loop {
+            let path = dir.join(format!("{n:08}"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => {
+                    self.next_backup = n + 1;
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(io_at(&path)(e)),
+            }
+        }
     }
 }
 
@@ -161,15 +265,15 @@ mod tests {
     #[test]
     fn persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let mut j = FileJournal::open(dir.path()).unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
         j.record(entry("rec", "a")).unwrap();
         j.record(entry("rec", "b")).unwrap();
         drop(j);
-        let mut j = FileJournal::open(dir.path()).unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
         assert_eq!(j.entries(), &[entry("rec", "a"), entry("rec", "b")]);
         j.record(entry("rec", "c")).unwrap();
         drop(j);
-        assert_eq!(FileJournal::open(dir.path()).unwrap().entries().len(), 3);
+        assert_eq!(FileJournal::resume(dir.path()).unwrap().entries().len(), 3);
         assert!(dir.path().join(BACKUP_DIR).is_dir());
     }
 
@@ -182,7 +286,7 @@ mod tests {
             b"\0\0\0\n\0\0",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let mut j = FileJournal::open(dir.path()).unwrap();
+            let mut j = FileJournal::resume(dir.path()).unwrap();
             j.record(entry("rec", "a")).unwrap();
             drop(j);
             let path = dir.path().join(JOURNAL_FILE);
@@ -190,11 +294,11 @@ mod tests {
             f.write_all(tail).unwrap();
             drop(f);
 
-            let mut j = FileJournal::open(dir.path()).unwrap();
+            let mut j = FileJournal::resume(dir.path()).unwrap();
             assert_eq!(j.entries(), &[entry("rec", "a")], "{tail:?}");
             j.record(entry("rec", "b")).unwrap();
             drop(j);
-            let j = FileJournal::open(dir.path()).unwrap();
+            let j = FileJournal::resume(dir.path()).unwrap();
             assert_eq!(j.entries(), &[entry("rec", "a"), entry("rec", "b")]);
         }
     }
@@ -202,7 +306,7 @@ mod tests {
     #[test]
     fn corrupt_middle_line_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut j = FileJournal::open(dir.path()).unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
         j.record(entry("rec", "a")).unwrap();
         drop(j);
         let path = dir.path().join(JOURNAL_FILE);
@@ -210,7 +314,7 @@ mod tests {
         let mut bad = b"rac\n".to_vec();
         bad.extend_from_slice(&good);
         fs::write(&path, &bad).unwrap();
-        assert!(FileJournal::open(dir.path()).is_err());
+        assert!(FileJournal::resume(dir.path()).is_err());
         assert_eq!(
             fs::read(&path).unwrap(),
             bad,
@@ -221,7 +325,7 @@ mod tests {
     #[test]
     fn rollback_reverse_order_continues_after_failure_and_repeats() {
         let dir = tempfile::tempdir().unwrap();
-        let mut j = FileJournal::open(dir.path()).unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
         for p in ["a", "b", "c"] {
             j.record(entry("rec", p)).unwrap();
         }
@@ -230,16 +334,81 @@ mod tests {
             undone: RefCell::new(vec![]),
             fail: vec!["b"],
         };
-        let failures = j.rollback(&[&rec]);
+        let failures = j.rollback(&[&rec]).unwrap();
         assert_eq!(*rec.undone.borrow(), ["c", "b", "a"]);
         assert_eq!(failures.len(), 2, "{failures:?}");
         assert!(failures[0].contains("khac"));
 
-        // Chạy lại (sau mất điện giữa lúc hoàn tác): làm lại toàn bộ, cùng thứ tự.
+        // Có lỗi: journal giữ nguyên; chạy lại làm lại toàn bộ, cùng thứ tự.
         rec.undone.borrow_mut().clear();
-        drop(j);
-        let j = FileJournal::open(dir.path()).unwrap();
-        j.rollback(&[&rec]);
+        let j = FileJournal::resume(dir.path()).unwrap();
+        assert_eq!(j.entries().len(), 4);
+        j.rollback(&[&rec]).unwrap();
         assert_eq!(*rec.undone.borrow(), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn lifecycle_start_refuses_unfinished_and_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::start(dir.path()).unwrap();
+        j.record(entry("rec", "a")).unwrap();
+        drop(j);
+        let err = FileJournal::start(dir.path()).err().unwrap();
+        assert!(err.to_string().contains("chưa xong"), "{err}");
+
+        // Hoàn tác xong: lưu trữ, mở lại thấy rỗng, hoàn tác lần nữa không làm gì.
+        let rec = Recorder {
+            undone: RefCell::new(vec![]),
+            fail: vec![],
+        };
+        let j = FileJournal::resume(dir.path()).unwrap();
+        assert!(j.rollback(&[&rec]).unwrap().is_empty());
+        assert!(dir.path().join("journal.rolled-back.0.jsonl").is_file());
+        let j = FileJournal::resume(dir.path()).unwrap();
+        assert!(j.entries().is_empty());
+        j.rollback(&[&rec]).unwrap();
+        assert_eq!(*rec.undone.borrow(), ["a"]);
+
+        // Lần mới rồi chấp nhận: lưu trữ thành "finished", lần sau bắt đầu được.
+        let mut j = FileJournal::start(dir.path()).unwrap();
+        j.record(entry("rec", "b")).unwrap();
+        let archived = j.finish().unwrap();
+        assert!(archived.ends_with("journal.finished.0.jsonl"));
+        assert!(FileJournal::start(dir.path()).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn failed_write_truncates_and_blocks_further_records() {
+        for cut in [0, 5, 30] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut j = FileJournal::start(dir.path()).unwrap();
+            j.record(entry("rec", "a")).unwrap();
+            j.fail_write_at = Some(cut);
+            assert!(j.record(entry("rec", "b")).is_err());
+            let err = j.record(entry("rec", "c")).err().unwrap();
+            assert!(err.to_string().contains("lỗi ghi"), "{err}");
+            assert_eq!(j.entries(), &[entry("rec", "a")]);
+            drop(j);
+            let path = dir.path().join(JOURNAL_FILE);
+            assert!(
+                fs::read(&path).unwrap().ends_with(b"}\n"),
+                "không còn nửa dòng"
+            );
+            let j = FileJournal::resume(dir.path()).unwrap();
+            assert_eq!(j.entries(), &[entry("rec", "a")], "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn backups_never_reuse_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::start(dir.path()).unwrap();
+        let a = j.reserve_backup().unwrap();
+        let b = j.reserve_backup().unwrap();
+        drop(j);
+        let mut j = FileJournal::resume(dir.path()).unwrap();
+        let c = j.reserve_backup().unwrap();
+        assert!(a != b && b != c && a != c);
+        assert!(c.is_file());
     }
 }
