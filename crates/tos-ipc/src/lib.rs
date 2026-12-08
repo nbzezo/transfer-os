@@ -72,6 +72,11 @@ pub enum Call {
         task_id: u64,
         entry: JournalEntry,
     },
+    /// GUI → agent, trong một việc phiên user đang mở: giữ chỗ file sao lưu mà user đó ghi được.
+    /// Kết quả: `Reply::BackupPath`. Chỉ dùng khi bản gốc không gói gọn trong `undo` JSON (ADR 0007).
+    ReserveBackup {
+        task_id: u64,
+    },
     /// GUI → agent: kết quả của `Event::UserTask`.
     UserTaskDone {
         task_id: u64,
@@ -133,10 +138,17 @@ impl Response {
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
-    Hello { protocol: u32, elevated: bool },
+    Hello {
+        protocol: u32,
+        elevated: bool,
+    },
     Pong,
     Manifest(Box<Manifest>),
     Report(Box<Report>),
+    /// Đường dẫn tuyệt đối tới file sao lưu rỗng; GUI dùng nguyên văn.
+    BackupPath {
+        path: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -254,6 +266,18 @@ mod tests {
         );
         assert_eq!(decode(line.trim_end()).unwrap(), f);
 
+        let reserve = decode(
+            r#"{"frame":"request","id":2,"method":"reserve_backup","params":{"task_id":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reserve,
+            Frame::Request(Request {
+                id: 2,
+                call: Call::ReserveBackup { task_id: 5 }
+            })
+        );
+
         let ping = decode(r#"{"frame":"request","id":1,"method":"ping"}"#).unwrap();
         assert_eq!(
             ping,
@@ -280,6 +304,12 @@ mod tests {
             }),
             Frame::Event(Event::PairingCode {
                 code: "482913".into(),
+            }),
+            Frame::Response(Response::Ok {
+                id: 3,
+                result: Reply::BackupPath {
+                    path: r"C:\ProgramData	osackups 00007".into(),
+                },
             }),
         ] {
             assert_eq!(decode(encode(&f).trim_end()).unwrap(), f);

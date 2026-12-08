@@ -3,7 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Settings, Square, X } from "lucide-react";
 import { t, type Key } from "../i18n";
-import { FLOW, go, type ScreenId } from "../nav";
+import { FLOW, go, leaveSettings, type ScreenId } from "../nav";
 
 const win = isTauri() ? getCurrentWindow() : null;
 
@@ -54,7 +54,7 @@ export function TitleBar({ screen }: { screen: ScreenId }) {
           aria-label={t("app.settings")}
           title={t("app.settings")}
           aria-current={screen === "cai-dat" ? "page" : undefined}
-          onClick={() => (screen === "cai-dat" ? history.back() : go("cai-dat"))}
+          onClick={() => (screen === "cai-dat" ? leaveSettings() : go("cai-dat"))}
         >
           <Settings size={18} strokeWidth={1.75} />
         </button>

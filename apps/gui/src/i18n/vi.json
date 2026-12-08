@@ -49,26 +49,45 @@
     "newDesc": "Nhận dữ liệu từ máy cũ qua mạng hoặc cáp.",
     "drive": "Dùng ổ cứng rời",
     "driveDesc": "Chép ra ổ rời trước, rồi cắm sang máy mới để nhận.",
-    "note": "Cần quyền quản trị một lần khi bắt đầu chuyển."
+    "note": "Cần quyền quản trị một lần khi bắt đầu chuyển.",
+    "driveGroup": "Bạn muốn làm gì với ổ cứng rời?",
+    "driveExport": "Chép dữ liệu máy này ra ổ rời",
+    "driveImport": "Nhận dữ liệu từ ổ rời vào máy này",
+    "driveDir": "Thư mục trên ổ rời",
+    "driveDirPlaceholder": "Ví dụ E:\\TransferOS",
+    "checking": "Đang kiểm tra Transfer OS…",
+    "protocolMismatch": "Phiên bản giao diện và dịch vụ Transfer OS không khớp nhau. Hãy cài lại Transfer OS rồi mở lại.",
+    "agentError": "Không liên lạc được với dịch vụ Transfer OS. Hãy mở lại ứng dụng."
   },
   "connect": {
-    "title": "Tìm máy cũ",
-    "subtitle": "Mở Transfer OS trên máy cũ và chọn “Đây là máy cũ”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+    "source": {
+      "title": "Tìm máy mới",
+      "subtitle": "Mở Transfer OS trên máy mới và chọn “Đây là máy mới”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+      "pairHint": "Kiểm tra máy mới đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo."
+    },
+    "target": {
+      "title": "Chờ máy cũ",
+      "subtitle": "Mở Transfer OS trên máy cũ và chọn “Đây là máy cũ”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+      "pairHint": "Kiểm tra máy cũ đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo.",
+      "waiting": "Đang chờ máy cũ tìm thấy máy này…"
+    },
     "found": "Máy tìm thấy",
     "searching": "Đang tìm…",
     "via": {
       "wifi": "Wi‑Fi",
       "ethernet": "Dây mạng",
-      "usb": "Cáp USB‑C / Thunderbolt"
+      "cable": "Cáp USB‑C / Thunderbolt",
+      "other": "Mạng khác"
     },
-    "speed": "khoảng {speed}",
     "manual": "Nhập địa chỉ IP",
     "manualPlaceholder": "Ví dụ 192.168.1.24",
     "manualConnect": "Kết nối",
     "pairTitle": "Mã ghép đôi",
-    "pairHint": "Kiểm tra máy cũ đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo.",
     "pairEmpty": "Chọn một máy bên trái để ghép đôi.",
     "pairWith": "Ghép đôi với {name}",
+    "pairWaitCode": "Đang chờ mã ghép đôi…",
+    "pairWaitPeer": "Đang chờ máy kia xác nhận…",
+    "pairRejected": "Đã hủy ghép đôi vì mã không khớp.",
     "match": "Khớp",
     "noMatch": "Không khớp"
   },
@@ -77,26 +96,27 @@
     "subtitle": "Đang tìm người dùng, tệp, ứng dụng và cài đặt có thể chuyển. Máy cũ chỉ được đọc.",
     "remaining": "Còn khoảng {time}",
     "now": "Đang đọc",
+    "retry": "Quét lại",
     "detail": {
       "users": "{n} người dùng",
       "files": "{size} · {n} tệp",
-      "progress": "{done}/{total}"
+      "apps": "{n} ứng dụng",
+      "settings": "{n} mục"
     },
     "state": {
       "done": "Xong",
-      "running": "Đang quét",
-      "pending": "Chờ"
+      "running": "Đang quét"
     },
     "cat": {
       "users": "Người dùng",
       "files": "Tệp & thư mục",
       "apps": "Ứng dụng",
-      "settings": "Cài đặt Windows",
-      "network": "Mạng & máy in"
+      "settings": "Cài đặt Windows"
     }
   },
   "select": {
     "title": "Chọn những gì cần chuyển",
+    "loading": "Đang chờ kết quả quét…",
     "sections": "Danh mục",
     "section": {
       "users": "Người dùng",
@@ -105,19 +125,18 @@
       "settings": "Cài đặt"
     },
     "search": "Tìm trong danh sách",
-    "selectAll": "Chọn tất cả",
     "mapTo": "Sang người dùng",
-    "newUser": "Tạo người dùng mới",
+    "mapHint": "Tên tài khoản trên máy này; chưa có thì sẽ được tạo.",
+    "targetRequired": "Nhập tên người dùng trên máy này cho {name}.",
+    "machine": "Cả máy",
     "details": "Xem chi tiết {name}",
     "total": "Đã chọn",
-    "free": "Máy mới còn trống",
-    "eta": "Ước tính",
-    "etaVia": "{time} qua {via}",
     "from": "Từ",
     "to": "Sang",
     "thisPc": "máy này",
     "minutes": "{n} phút",
     "fileCount": "{n} tệp",
+    "itemCount": "{n} mục",
     "noResults": "Không có mục nào khớp.",
     "folder": {
       "desktop": "Màn hình nền",
@@ -128,27 +147,32 @@
       "downloads": "Tải xuống",
       "onedrive": "OneDrive (tự đồng bộ lại sau khi đăng nhập)"
     },
-    "setting": {
-      "wifi": "Mạng Wi‑Fi đã lưu",
-      "printers": "Máy in",
-      "drives": "Ổ mạng đã ánh xạ",
-      "wallpaper": "Hình nền, màu và giao diện",
-      "fileAssoc": "Ứng dụng mặc định mở tệp",
-      "env": "Biến môi trường",
-      "certs": "Chứng chỉ người dùng",
-      "fonts": "Phông chữ đã cài"
-    },
     "sheet": {
       "method": "Cách chuyển",
-      "folders": "Thư mục",
-      "registry": "Khóa registry",
-      "values": "{n} giá trị"
+      "components": "Thư mục, khóa registry và cài đặt",
+      "noComponents": "Ứng dụng này không có thư mục hay cài đặt riêng để chọn."
     },
     "method": {
       "reinstall": "Cài lại bằng winget ({id}), rồi chép cài đặt bên dưới.",
-      "wholesale": "Chép nguyên khối chương trình, registry và đăng ký lại dịch vụ.",
-      "manual": "Không chuyển được. Sẽ có hướng dẫn trong danh sách việc cần làm tay."
+      "copy_whole": "Chép nguyên khối chương trình, registry và đăng ký lại dịch vụ.",
+      "manual_only": "Không chuyển được. Sẽ có hướng dẫn trong danh sách việc cần làm tay.",
+      "skip": "Không chuyển ứng dụng này."
     }
+  },
+  "setting": {
+    "wifi_profile": "Mạng Wi‑Fi đã lưu",
+    "printer": "Máy in",
+    "mapped_drive": "Ổ mạng đã ánh xạ",
+    "env_var": "Biến môi trường",
+    "personalization": "Hình nền, màu và giao diện",
+    "regional": "Vùng, ngôn ngữ và bộ gõ",
+    "power_plan": "Gói điện năng",
+    "font": "Phông chữ",
+    "hosts": "Tệp hosts",
+    "proxy": "Proxy",
+    "vpn": "Kết nối VPN",
+    "certificate": "Chứng chỉ",
+    "credential": "Thông tin đăng nhập đã lưu"
   },
   "preflight": {
     "title": "Kiểm tra trước khi chuyển",
@@ -205,25 +229,23 @@
     "moved": "Đã chuyển",
     "speed": "Tốc độ",
     "remaining": "Còn lại",
-    "files": "Tệp",
+    "files": "Mục đã chuyển",
     "now": "Đang chép",
-    "items": "Các mục ({n})",
-    "kind": {
-      "user": "Người dùng: {name}",
-      "apps": "Ứng dụng ({n})",
-      "settings": "Cài đặt Windows ({n})"
-    },
-    "state": {
-      "done": "Xong",
-      "running": "Đang chép",
-      "pending": "Chờ"
+    "waiting": "Đang chuẩn bị…",
+    "warnings": "Cảnh báo ({n})",
+    "phase": {
+      "scanning": "Đang quét máy cũ",
+      "snapshot": "Đang chuẩn bị dữ liệu",
+      "transferring": "Đang chép dữ liệu sang máy mới",
+      "installing": "Đang cài ứng dụng",
+      "applying": "Đang đưa tệp và cài đặt vào máy mới",
+      "verifying": "Đang kiểm tra dữ liệu đã chuyển",
+      "rolling_back": "Đang hoàn tác"
     }
   },
   "done": {
     "title": "Đã chuyển xong",
-    "summary": "{size} · {files} tệp · {apps} ứng dụng · {settings} cài đặt trong {time}",
-    "verified": "Đã kiểm tra băm toàn bộ tệp: khớp 100%.",
-    "skipped": "{n} mục không chuyển được",
+    "summary": "Đã chuyển {done} mục trong {time} · {skipped} bỏ qua · {failed} lỗi · {manual} cần làm tay",
     "todoTitle": "Việc cần làm tay",
     "todoHint": "Những việc phần mềm không tự làm được. Đánh dấu khi xong.",
     "todoProgress": "{done}/{total} việc",
@@ -232,15 +254,11 @@
     "undoTitle": "Hoàn tác lần chuyển này?",
     "undoBody": "Mọi tệp, cài đặt và ứng dụng vừa chuyển sẽ bị gỡ khỏi máy mới, đưa máy về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
     "undoConfirm": "Hoàn tác",
-    "todo": {
-      "zalo": "Đăng nhập lại Zalo bằng mã QR",
-      "office": "Kích hoạt lại Microsoft Office 2019 bằng khóa sản phẩm",
-      "photoshop": "Kích hoạt Adobe Photoshop 2024 (đã hủy trên máy cũ)",
-      "kaspersky": "Cài lại Kaspersky từ trang của hãng",
-      "wifi": "Nhập lại mật khẩu Wi‑Fi “{ssid}”",
-      "printer": "Kết nối lại máy in {name}",
-      "onedrive": "Đăng nhập OneDrive để đồng bộ lại tệp"
-    }
+    "noTransfer": "Chưa chuyển dữ liệu lần nào nên chưa có báo cáo.",
+    "undoing": "Đang hoàn tác lần chuyển…",
+    "undoCount": "{done}/{total} mục",
+    "undone": "Đã hoàn tác xong",
+    "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng."
   },
   "settings": {
     "title": "Cài đặt",

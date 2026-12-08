@@ -1,84 +1,184 @@
-import { useState } from "react";
-import { CircleCheck, FileText, ShieldCheck, Undo2 } from "lucide-react";
-import { formatBytes, formatNumber, t, type Key } from "../../i18n";
+import { useEffect, useState } from "react";
+import { CircleCheck, FileText, LoaderCircle, Undo2 } from "lucide-react";
+import { formatNumber, t } from "../../i18n";
+import { call, expect, IpcFailure, useIpcEvent, type ItemStatus, type Progress, type Report } from "../../ipc";
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
-import mock from "./mock.json";
+import { PACKAGE_KEY } from "../dang-chuyen";
 import "./style.css";
 
+const STATUSES: ItemStatus[] = ["done", "skipped", "failed", "manual"];
+const message = (e: unknown) => (e instanceof IpcFailure ? e.message : String(e));
+
 export function Done() {
-  const [doneTodos, setDoneTodos] = useState<string[]>([]);
+  const packageId = sessionStorage.getItem(PACKAGE_KEY);
+  const [report, setReport] = useState<Report>();
+  const [error, setError] = useState<string | undefined>(packageId ? undefined : t("done.noTransfer"));
+  const [doneTodos, setDoneTodos] = useState<number[]>([]);
   const [confirmUndo, setConfirmUndo] = useState(false);
-  const toggle = (code: string, on: boolean) =>
-    setDoneTodos((d) => (on ? [...d, code] : d.filter((c) => c !== code)));
+  const [undo, setUndo] = useState<"idle" | "running" | "done">("idle");
+  const [undoProgress, setUndoProgress] = useState<Progress>();
+
+  useEffect(() => {
+    if (!packageId) return;
+    call({ method: "get_report", params: { package_id: packageId } })
+      .then((r) => setReport(expect(r, "report")))
+      .catch((e) => setError(message(e)));
+  }, [packageId]);
+
+  // The transfer is over, so on this screen only a rollback emits these events.
+  useIpcEvent((e) => {
+    if (e.event === "progress" && e.data.phase === "rolling_back") setUndoProgress(e.data);
+    else if (e.event === "finished" && e.data.package_id === packageId) {
+      sessionStorage.removeItem(PACKAGE_KEY);
+      setUndo("done");
+    }
+  });
+
+  async function rollback() {
+    setConfirmUndo(false);
+    setError(undefined);
+    setUndo("running");
+    try {
+      await call({ method: "rollback", params: { package_id: packageId! } });
+    } catch (e) {
+      setError(message(e));
+      setUndo("idle");
+    }
+  }
+
+  const toggle = (i: number, on: boolean) => setDoneTodos((d) => (on ? [...d, i] : d.filter((x) => x !== i)));
+  const count = (s: ItemStatus) => report?.results.filter((r) => r.status === s).length ?? 0;
+  const notes = report?.results.filter((r) => r.status !== "done" && r.message) ?? [];
+  const minutes = report ? Math.max(1, Math.round((report.finished_unix - report.started_unix) / 60)) : 0;
+  const undoPercent = undoProgress?.total_items
+    ? Math.floor((undoProgress.done_items / undoProgress.total_items) * 100)
+    : 0;
+
+  const hero =
+    undo === "running" ? (
+      <>
+        <LoaderCircle size={64} strokeWidth={1.25} className="spin done__busy" aria-hidden="true" />
+        <h1 id="panel-title" className="panel__title" tabIndex={-1}>
+          {t("done.undoing")}
+        </h1>
+        <div
+          className="progress done__undo-bar"
+          role="progressbar"
+          aria-valuenow={undoPercent}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={t("done.undoing")}
+        >
+          <div className="progress__bar" style={{ width: `${undoPercent}%` }} />
+        </div>
+        <p className="muted" aria-live="polite">
+          {t("done.undoCount", {
+            done: formatNumber(undoProgress?.done_items ?? 0),
+            total: formatNumber(undoProgress?.total_items ?? 0),
+          })}
+        </p>
+      </>
+    ) : undo === "done" ? (
+      <>
+        <Undo2 size={64} strokeWidth={1.25} className="done__icon" aria-hidden="true" />
+        <h1 id="panel-title" className="panel__title" tabIndex={-1}>
+          {t("done.undone")}
+        </h1>
+        <p className="muted" role="status">
+          {t("done.undoneBody")}
+        </p>
+      </>
+    ) : (
+      <>
+        <CircleCheck size={64} strokeWidth={1.25} className="done__icon" aria-hidden="true" />
+        <h1 id="panel-title" className="panel__title" tabIndex={-1}>
+          {t("done.title")}
+        </h1>
+        {report && (
+          <>
+            <p className="muted">
+              {t("done.summary", {
+                ...Object.fromEntries(STATUSES.map((s) => [s, formatNumber(count(s))])),
+                time: t("select.minutes", { n: minutes }),
+              })}
+            </p>
+            {notes.length > 0 && (
+              <ul className="done__notes">
+                {notes.map((r) => (
+                  <li key={r.id} data-status={r.status}>
+                    {r.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </>
+    );
 
   return (
     <>
       <Panel
         footer={
           <>
-            <span className="panel__footer-info" />
-            <button className="btn btn--danger" onClick={() => setConfirmUndo(true)}>
-              <Undo2 size={16} aria-hidden="true" />
-              {t("done.undo")}
-            </button>
+            <p className="panel__footer-info">
+              {error && (
+                <strong className="done__error" role="alert">
+                  {error}
+                </strong>
+              )}
+            </p>
+            {undo === "idle" && report && (
+              <button className="btn btn--danger" onClick={() => setConfirmUndo(true)}>
+                <Undo2 size={16} aria-hidden="true" />
+                {t("done.undo")}
+              </button>
+            )}
             <button className="btn">
               <FileText size={16} aria-hidden="true" />
               {t("done.openReport")}
             </button>
-            <button className="btn btn--primary" onClick={() => go("chao-mung")}>
+            <button className="btn btn--primary" disabled={undo === "running"} onClick={() => go("chao-mung")}>
               {t("common.done")}
             </button>
           </>
         }
       >
         <div className="done">
-          <div className="done__hero">
-            <CircleCheck size={64} strokeWidth={1.25} className="done__icon" aria-hidden="true" />
-            <h1 id="panel-title" className="panel__title" tabIndex={-1}>
-              {t("done.title")}
-            </h1>
-            <p className="muted">
-              {t("done.summary", {
-                size: formatBytes(mock.bytes),
-                files: formatNumber(mock.files),
-                apps: mock.apps,
-                settings: mock.settings,
-                time: t("select.minutes", { n: mock.minutes }),
-              })}
-            </p>
-            <p className="done__verified">
-              <ShieldCheck size={16} aria-hidden="true" /> {t("done.verified")}
-            </p>
-            <button className="btn btn--plain done__skipped">{t("done.skipped", { n: mock.skipped })}</button>
-          </div>
+          <div className="done__hero">{hero}</div>
 
-          <section className="card done__todo" aria-labelledby="todo-title">
-            <div className="done__todo-head">
-              <h2 id="todo-title" className="card__title">
-                {t("done.todoTitle")}
-              </h2>
-              <span className="faint" aria-live="polite">
-                {t("done.todoProgress", { done: doneTodos.length, total: mock.todo.length })}
-              </span>
-            </div>
-            <p className="muted done__todo-hint">{t("done.todoHint")}</p>
-            <ul className="done__list">
-              {mock.todo.map((item) => (
-                <li key={item.code}>
-                  <label className="done__check">
-                    <input
-                      type="checkbox"
-                      checked={doneTodos.includes(item.code)}
-                      onChange={(e) => toggle(item.code, e.target.checked)}
-                    />
-                    <span>{t(`done.todo.${item.code}` as Key, item.params)}</span>
-                  </label>
-                </li>
-              ))}
-            </ul>
-          </section>
+          {undo !== "done" && report && report.manual_tasks.length > 0 && (
+            <section className="card done__todo" aria-labelledby="todo-title">
+              <div className="done__todo-head">
+                <h2 id="todo-title" className="card__title">
+                  {t("done.todoTitle")}
+                </h2>
+                <span className="faint" aria-live="polite">
+                  {t("done.todoProgress", { done: doneTodos.length, total: report.manual_tasks.length })}
+                </span>
+              </div>
+              <p className="muted done__todo-hint">{t("done.todoHint")}</p>
+              <ul className="done__list">
+                {report.manual_tasks.map((task, i) => (
+                  <li key={i}>
+                    <label className="done__check">
+                      <input
+                        type="checkbox"
+                        checked={doneTodos.includes(i)}
+                        onChange={(e) => toggle(i, e.target.checked)}
+                      />
+                      <span>
+                        <span className="done__task-title">{task.title}</span>
+                        <span className="muted done__task-detail">{task.detail}</span>
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
       </Panel>
 
@@ -94,7 +194,7 @@ export function Done() {
           <button className="btn" onClick={() => setConfirmUndo(false)} autoFocus>
             {t("common.cancel")}
           </button>
-          <button className="btn btn--primary btn--destructive" onClick={() => setConfirmUndo(false)}>
+          <button className="btn btn--primary btn--destructive" onClick={rollback}>
             {t("done.undoConfirm")}
           </button>
         </div>

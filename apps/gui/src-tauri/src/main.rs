@@ -1,8 +1,10 @@
 // Release builds run as a GUI app without a console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Mutex;
+
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// Windows appearance the webview cannot read from CSS on its own.
 /// Light/dark, High Contrast (`forced-colors`) and reduced motion come from CSS media queries.
@@ -15,13 +17,20 @@ struct Appearance {
 }
 
 #[tauri::command]
-fn appearance(state: tauri::State<'_, Appearance>) -> Appearance {
-    state.inner().clone()
+fn appearance(state: tauri::State<'_, Mutex<Appearance>>) -> Appearance {
+    state.lock().expect("appearance lock").clone()
 }
 
-// shortcut: read once at startup; re-read on WM_SETTINGCHANGE when the shell is built (P3-1).
+/// Appearance-related Windows settings, compared to spot a change.
+#[derive(PartialEq, Clone, Default)]
+struct Settings {
+    transparency: bool,
+    high_contrast: bool,
+    accent: Option<String>,
+}
+
 #[cfg(windows)]
-fn read_appearance(window: &tauri::WebviewWindow) -> Appearance {
+fn read_settings() -> Settings {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let transparency = hkcu
@@ -43,22 +52,73 @@ fn read_appearance(window: &tauri::WebviewWindow) -> Appearance {
                 .get(12..15)
                 .map(|c| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
         });
-    let glass = transparency && !high_contrast && apply_glass(window);
-    Appearance { glass, accent }
+    Settings {
+        transparency,
+        high_contrast,
+        accent,
+    }
 }
 
 #[cfg(not(windows))]
-fn read_appearance(_window: &tauri::WebviewWindow) -> Appearance {
-    Appearance::default()
+fn read_settings() -> Settings {
+    Settings::default()
+}
+
+/// Turn Mica/Acrylic on or off to match `s`; returns what the webview should show.
+fn apply(window: &tauri::WebviewWindow, s: &Settings) -> Appearance {
+    let glass = s.transparency && !s.high_contrast && set_glass(window, true);
+    if !glass {
+        set_glass(window, false);
+    }
+    Appearance {
+        glass,
+        accent: s.accent.clone(),
+    }
 }
 
 /// Mica needs Windows 11; Acrylic covers Windows 10 1809+.
 #[cfg(windows)]
-fn apply_glass(window: &tauri::WebviewWindow) -> bool {
-    use window_vibrancy::{apply_acrylic, apply_mica};
-    apply_mica(window, None)
-        .or_else(|_| apply_acrylic(window, None))
-        .is_ok()
+fn set_glass(window: &tauri::WebviewWindow, on: bool) -> bool {
+    use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
+    if on {
+        apply_mica(window, None)
+            .or_else(|_| apply_acrylic(window, None))
+            .is_ok()
+    } else {
+        // Only one of them was applied; clearing the other fails harmlessly.
+        let _ = clear_mica(window);
+        let _ = clear_acrylic(window);
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn set_glass(_window: &tauri::WebviewWindow, _on: bool) -> bool {
+    false
+}
+
+/// Follow changes made in Windows Settings while the app is open, then tell the webview ("appearance" event).
+// shortcut: polls the registry every 2 s; switch to a WM_SETTINGCHANGE hook once tos-win offers a safe
+// window-subclass wrapper (unsafe stays out of apps/, AGENTS.md).
+fn watch_settings(window: tauri::WebviewWindow, mut last: Settings) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = read_settings();
+            if now == last {
+                continue;
+            }
+            last = now.clone();
+            let w = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                let a = apply(&w, &now);
+                *w.state::<Mutex<Appearance>>()
+                    .lock()
+                    .expect("appearance lock") = a.clone();
+                let _ = w.emit("appearance", a);
+            });
+        }
+    });
 }
 
 fn main() {
@@ -67,7 +127,9 @@ fn main() {
             let window = app
                 .get_webview_window("main")
                 .expect("tauri.conf.json defines the main window");
-            app.manage(read_appearance(&window));
+            let settings = read_settings();
+            app.manage(Mutex::new(apply(&window, &settings)));
+            watch_settings(window, settings);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![appearance])
