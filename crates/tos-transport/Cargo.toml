@@ -9,3 +9,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tos-package = { version = "0.1.0", path = "../tos-package" }

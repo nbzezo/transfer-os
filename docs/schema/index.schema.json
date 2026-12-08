@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PackageIndex",
+  "description": "\"Nằm ở đâu\": vị trí dữ liệu của từng mục trong các khối.",
+  "type": "object",
+  "properties": {
+    "chunks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ChunkInfo"
+      }
+    },
+    "package_id": {
+      "type": "string"
+    },
+    "segments": {
+      "description": "File lớn trải nhiều khối: nhiều đoạn cùng `item`, theo thứ tự `file_offset`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Segment"
+      }
+    }
+  },
+  "required": [
+    "package_id",
+    "chunks",
+    "segments"
+  ],
+  "$defs": {
+    "ChunkInfo": {
+      "type": "object",
+      "properties": {
+        "blake3": {
+          "description": "blake3 hex của blob đã nén (kiểm khi nhận, trước khi giải nén).",
+          "type": "string"
+        },
+        "n": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "raw_size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stored_size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "n",
+        "blake3",
+        "raw_size",
+        "stored_size"
+      ]
+    },
+    "ItemId": {
+      "description": "Số thứ tự trong manifest (luôn < 2^53, JavaScript đọc đúng).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Segment": {
+      "type": "object",
+      "properties": {
+        "chunk": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "file_offset": {
+          "description": "Vị trí trong file gốc.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "item": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "offset": {
+          "description": "Vị trí trong khối đã giải nén.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stream": {
+          "description": "`None` = nội dung chính; `Some(\"Zone.Identifier\")` = luồng ADS.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item",
+        "chunk",
+        "offset",
+        "len",
+        "file_offset"
+      ]
+    }
+  }
+}

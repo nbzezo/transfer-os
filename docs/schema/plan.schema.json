@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Plan",
+  "description": "Lựa chọn của người dùng trên máy đích.",
+  "type": "object",
+  "properties": {
+    "apps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AppChoice"
+      }
+    },
+    "on_conflict": {
+      "$ref": "#/$defs/ConflictPolicy"
+    },
+    "package_id": {
+      "type": "string"
+    },
+    "selected": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ItemId"
+      }
+    },
+    "user_map": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UserMapping"
+      }
+    }
+  },
+  "required": [
+    "package_id",
+    "selected",
+    "user_map",
+    "apps",
+    "on_conflict"
+  ],
+  "$defs": {
+    "AppChoice": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/AppId"
+        },
+        "strategy": {
+          "$ref": "#/$defs/AppStrategy"
+        }
+      },
+      "required": [
+        "app",
+        "strategy"
+      ]
+    },
+    "AppId": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "AppStrategy": {
+      "oneOf": [
+        {
+          "description": "Tầng A: cài lại (winget) rồi chép cài đặt.",
+          "type": "string",
+          "const": "reinstall"
+        },
+        {
+          "description": "Tầng B: chép nguyên khối.",
+          "type": "string",
+          "const": "copy_whole"
+        },
+        {
+          "description": "Tầng C: chỉ đưa vào danh sách việc làm tay.",
+          "type": "string",
+          "const": "manual_only"
+        },
+        {
+          "description": "Không chuyển.",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    },
+    "ConflictPolicy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "skip"
+          ]
+        },
+        {
+          "description": "Mặc định: giữ cả hai, file chuyển sang đổi tên \"a (máy cũ).txt\".",
+          "type": "string",
+          "const": "keep_both"
+        },
+        {
+          "description": "Ghi đè (bản gốc vẫn lưu trong journal để hoàn tác).",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "ItemId": {
+      "description": "Số thứ tự trong manifest (luôn < 2^53, JavaScript đọc đúng).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Sid": {
+      "description": "SID dạng chữ, ví dụ \"S-1-5-21-…-1001\".",
+      "type": "string"
+    },
+    "UserMapping": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Sid"
+        },
+        "target_account": {
+          "description": "Tài khoản trên máy đích; tạo hồ sơ nếu chưa có.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "target_account"
+      ]
+    }
+  }
+}
