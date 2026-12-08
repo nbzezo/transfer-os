@@ -1,1 +1,292 @@
 //! Định dạng gói: manifest.json + chunks/*.zst + index.json, băm blake3. Làn M.
+//!
+//! Một gói là tập "blob" có tên. Mạng và ổ rời chỉ khác nhau ở chỗ cất blob (`tos-transport`).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use tos_model::{ItemId, ItemKind, Manifest, ModelError};
+
+pub const MANIFEST: &str = "manifest.json";
+pub const INDEX: &str = "index.json";
+/// Khối dữ liệu tối đa trước nén.
+pub const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Tên blob của khối thứ `n`: `chunks/000001.zst`.
+pub fn chunk_name(n: u32) -> String {
+    format!("chunks/{n:06}.zst")
+}
+
+/// Tên blob đến từ máy khác: chỉ cho đúng 3 dạng trên, chặn ghi ra ngoài thư mục gói.
+pub fn is_valid_blob_name(name: &str) -> bool {
+    if name == MANIFEST || name == INDEX {
+        return true;
+    }
+    name.strip_prefix("chunks/")
+        .and_then(|rest| rest.strip_suffix(".zst"))
+        .is_some_and(|n| n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// "Nằm ở đâu": vị trí dữ liệu của từng mục trong các khối.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct PackageIndex {
+    pub package_id: String,
+    pub chunks: Vec<ChunkInfo>,
+    /// File lớn trải nhiều khối: nhiều đoạn cùng `item`, theo thứ tự `file_offset`.
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct ChunkInfo {
+    pub n: u32,
+    /// blake3 hex của blob đã nén (kiểm khi nhận, trước khi giải nén).
+    pub blake3: String,
+    pub raw_size: u64,
+    pub stored_size: u64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub item: ItemId,
+    /// `None` = nội dung chính; `Some("Zone.Identifier")` = luồng ADS.
+    pub stream: Option<String>,
+    pub chunk: u32,
+    /// Vị trí trong khối đã giải nén.
+    pub offset: u64,
+    pub len: u64,
+    /// Vị trí trong file gốc.
+    pub file_offset: u64,
+}
+
+/// Kiểm manifest + index đến từ máy khác **trước khi** đọc khối hay ghi file nào.
+/// Khi giải nén, bên đọc còn phải chặn kích thước ra ở `ChunkInfo::raw_size` (≤ `CHUNK_SIZE`).
+pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelError> {
+    let bad = |why: String| Err(ModelError::InvalidPackage(why));
+    if manifest.schema_version != tos_model::SCHEMA_VERSION {
+        return bad(format!("phiên bản manifest {}", manifest.schema_version));
+    }
+    if index.package_id != manifest.package_id {
+        return bad("index không thuộc gói này".into());
+    }
+
+    // Mục: id không trùng, đường dẫn và tên luồng hợp lệ; ghi nhớ kích thước từng luồng.
+    let mut ids = BTreeSet::new();
+    let mut streams: BTreeMap<StreamKey, u64> = BTreeMap::new();
+    for item in &manifest.items {
+        if !ids.insert(item.id) {
+            return bad(format!("trùng mục {:?}", item.id));
+        }
+        match &item.kind {
+            ItemKind::File(f) => {
+                f.path.validate()?;
+                if f.blake3.as_deref().is_some_and(|h| !is_hex64(h)) {
+                    return bad(format!("băm không hợp lệ ở {:?}", item.id));
+                }
+                streams.insert((item.id, None), f.size);
+                for s in &f.alt_streams {
+                    if s.name.is_empty() || s.name.chars().any(|c| c < ' ' || "\\/:".contains(c)) {
+                        return bad(format!("tên luồng ADS không hợp lệ: {:?}", s.name));
+                    }
+                    if streams.insert((item.id, Some(&s.name)), s.size).is_some() {
+                        return bad(format!("trùng luồng ADS {:?}", s.name));
+                    }
+                }
+            }
+            ItemKind::Directory(d) => d.path.validate()?,
+            ItemKind::RegistryKey(_) | ItemKind::Setting(_) => {}
+        }
+    }
+
+    // Khối: số không trùng, kích thước trong giới hạn.
+    let mut chunks = BTreeMap::new();
+    for c in &index.chunks {
+        if c.raw_size > CHUNK_SIZE || !is_hex64(&c.blake3) {
+            return bad(format!("khối {} không hợp lệ", c.n));
+        }
+        if chunks.insert(c.n, c.raw_size).is_some() {
+            return bad(format!("trùng khối {}", c.n));
+        }
+    }
+
+    // Đoạn: nằm trong khối, thuộc luồng có thật, nối liền từ 0 đến đúng kích thước luồng.
+    let mut covered: BTreeMap<StreamKey, Vec<(u64, u64)>> = BTreeMap::new();
+    for s in &index.segments {
+        let key = (s.item, s.stream.as_deref());
+        let Some(&size) = streams.get(&key) else {
+            return bad(format!("đoạn trỏ tới luồng không có: {key:?}"));
+        };
+        let Some(&raw) = chunks.get(&s.chunk) else {
+            return bad(format!("đoạn trỏ tới khối không có: {}", s.chunk));
+        };
+        let in_chunk = s.offset.checked_add(s.len).is_some_and(|end| end <= raw);
+        let in_file = s
+            .file_offset
+            .checked_add(s.len)
+            .is_some_and(|end| end <= size);
+        if !in_chunk || !in_file {
+            return bad(format!("đoạn vượt giới hạn: {key:?}"));
+        }
+        covered.entry(key).or_default().push((s.file_offset, s.len));
+    }
+    for (key, mut parts) in covered {
+        parts.sort_unstable();
+        let mut next = 0;
+        for (off, len) in parts {
+            if off != next {
+                return bad(format!("đoạn chồng hoặc hở: {key:?}"));
+            }
+            next += len;
+        }
+        if next != streams[&key] {
+            return bad(format!("thiếu dữ liệu: {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// (mục, luồng ADS hoặc None = nội dung chính).
+type StreamKey<'a> = (ItemId, Option<&'a str>);
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tos_model::*;
+
+    const H: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn manifest() -> Manifest {
+        Manifest {
+            schema_version: SCHEMA_VERSION,
+            package_id: "p1".into(),
+            created_unix: 0,
+            source: MachineInfo {
+                hostname: "may-cu".into(),
+                os_product: "Windows 10 Pro".into(),
+                os_build: 19045,
+                os_display_version: "22H2".into(),
+                arch: Arch::X64,
+                locale: "vi-VN".into(),
+            },
+            users: vec![],
+            items: vec![Item {
+                id: ItemId(1),
+                group: "Tài liệu".into(),
+                context: RunContext::Admin,
+                owner: None,
+                kind: ItemKind::File(FileItem {
+                    path: LogicalPath::new(PathRoot::ProgramData, r"a\b.txt").unwrap(),
+                    size: 10,
+                    attributes: 0,
+                    created_ft: u64::MAX,
+                    modified_ft: 0,
+                    sddl: None,
+                    alt_streams: vec![AltStream {
+                        name: "Zone.Identifier".into(),
+                        size: 3,
+                    }],
+                    blake3: None,
+                }),
+            }],
+            apps: vec![],
+        }
+    }
+
+    fn seg(stream: Option<&str>, offset: u64, len: u64, file_offset: u64) -> Segment {
+        Segment {
+            item: ItemId(1),
+            stream: stream.map(Into::into),
+            chunk: 1,
+            offset,
+            len,
+            file_offset,
+        }
+    }
+
+    fn index(segments: Vec<Segment>) -> PackageIndex {
+        PackageIndex {
+            package_id: "p1".into(),
+            chunks: vec![ChunkInfo {
+                n: 1,
+                blake3: H.into(),
+                raw_size: 13,
+                stored_size: 5,
+            }],
+            segments,
+        }
+    }
+
+    #[test]
+    fn accepts_complete_index() {
+        let ix = index(vec![
+            seg(None, 0, 4, 0),
+            seg(None, 4, 6, 4),
+            seg(Some("Zone.Identifier"), 10, 3, 0),
+        ]);
+        validate(&manifest(), &ix).unwrap();
+        // Không có đoạn nào cho một mục = mục không có trong gói (hợp lệ).
+        validate(&manifest(), &index(vec![])).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_indexes() {
+        let cases = [
+            vec![seg(None, 0, 9, 0)],                     // thiếu 1 byte
+            vec![seg(None, 0, 6, 0), seg(None, 4, 6, 4)], // chồng nhau
+            vec![seg(None, 10, 10, 0)],                   // vượt khối
+            vec![seg(None, u64::MAX, 2, 0)],              // tràn số
+            vec![seg(Some("khong-co"), 0, 3, 0)],         // luồng không có
+            vec![Segment {
+                chunk: 2,
+                ..seg(None, 0, 10, 0)
+            }], // khối không có
+        ];
+        for (i, segs) in cases.into_iter().enumerate() {
+            assert!(validate(&manifest(), &index(segs)).is_err(), "case {i}");
+        }
+        let mut other = index(vec![]);
+        other.package_id = "p2".into();
+        assert!(validate(&manifest(), &other).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_manifest_paths() {
+        let mut m = manifest();
+        if let ItemKind::File(f) = &mut m.items[0].kind {
+            f.path.rel = r"..\..\Windows\x".into();
+        }
+        assert!(validate(&m, &index(vec![])).is_err());
+    }
+
+    #[test]
+    fn filetime_is_string_on_the_wire() {
+        let json = serde_json::to_string(&manifest()).unwrap();
+        assert!(json.contains("\"created_ft\":\"18446744073709551615\""));
+        let back: Manifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, manifest());
+    }
+
+    #[test]
+    fn blob_names() {
+        assert_eq!(chunk_name(1), "chunks/000001.zst");
+        for ok in [MANIFEST, INDEX, "chunks/000001.zst", "chunks/999999.zst"] {
+            assert!(is_valid_blob_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "../manifest.json",
+            "chunks/../../x.zst",
+            "chunks/1.zst",
+            "chunks/00000a.zst",
+            r"chunks\000001.zst",
+            "/chunks/000001.zst",
+            "chunks/000001.zst/..",
+        ] {
+            assert!(!is_valid_blob_name(bad), "{bad}");
+        }
+    }
+}

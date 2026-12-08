@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Report",
+  "type": "object",
+  "properties": {
+    "finished_unix": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "manual_tasks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ManualTask"
+      }
+    },
+    "package_id": {
+      "type": "string"
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ItemResult"
+      }
+    },
+    "started_unix": {
+      "type": "integer",
+      "format": "int64"
+    }
+  },
+  "required": [
+    "package_id",
+    "started_unix",
+    "finished_unix",
+    "results",
+    "manual_tasks"
+  ],
+  "$defs": {
+    "AppId": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ItemId": {
+      "description": "Số thứ tự trong manifest (luôn < 2^53, JavaScript đọc đúng).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ItemResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "message": {
+          "description": "Tiếng Việt, cho người dùng đọc.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ItemStatus"
+        }
+      },
+      "required": [
+        "id",
+        "status"
+      ]
+    },
+    "ItemStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "done",
+            "skipped",
+            "failed"
+          ]
+        },
+        {
+          "description": "Không tự làm được; đã thêm vào danh sách việc làm tay.",
+          "type": "string",
+          "const": "manual"
+        }
+      ]
+    },
+    "ManualTask": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "detail"
+      ]
+    }
+  }
+}

@@ -1,0 +1,841 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Manifest",
+  "description": "\"Cái gì\" được chuyển. \"Nằm ở đâu trong gói\" thuộc `tos-package` (index).",
+  "type": "object",
+  "properties": {
+    "apps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AppRecord"
+      }
+    },
+    "created_unix": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Item"
+      }
+    },
+    "package_id": {
+      "description": "Ngẫu nhiên, hex; dùng để nối lại khi đứt và để hoàn tác đúng lần chuyển.",
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "source": {
+      "$ref": "#/$defs/MachineInfo"
+    },
+    "users": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UserProfile"
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "package_id",
+    "created_unix",
+    "source",
+    "users",
+    "items",
+    "apps"
+  ],
+  "$defs": {
+    "AltStream": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Tên luồng không kèm \":$DATA\", ví dụ \"Zone.Identifier\".",
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "size"
+      ]
+    },
+    "AppId": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "AppRecord": {
+      "type": "object",
+      "properties": {
+        "components": {
+          "description": "Thư mục, khóa registry, cài đặt thuộc app này (người dùng tích từng mục).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemId"
+          }
+        },
+        "id": {
+          "$ref": "#/$defs/AppId"
+        },
+        "install_dir": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogicalPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "publisher": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasons": {
+          "description": "Lý do xếp hạng, tiếng Việt, hiển thị cho người dùng.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppSource"
+          }
+        },
+        "strategy": {
+          "description": "Cách đề xuất; người dùng đổi được trong Plan.",
+          "$ref": "#/$defs/AppStrategy"
+        },
+        "tier": {
+          "$ref": "#/$defs/Tier"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "winget_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "sources",
+        "tier",
+        "reasons",
+        "strategy",
+        "components"
+      ]
+    },
+    "AppSource": {
+      "type": "string",
+      "enum": [
+        "uninstall_key",
+        "msi",
+        "appx",
+        "winget",
+        "program_files"
+      ]
+    },
+    "AppStrategy": {
+      "oneOf": [
+        {
+          "description": "Tầng A: cài lại (winget) rồi chép cài đặt.",
+          "type": "string",
+          "const": "reinstall"
+        },
+        {
+          "description": "Tầng B: chép nguyên khối.",
+          "type": "string",
+          "const": "copy_whole"
+        },
+        {
+          "description": "Tầng C: chỉ đưa vào danh sách việc làm tay.",
+          "type": "string",
+          "const": "manual_only"
+        },
+        {
+          "description": "Không chuyển.",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    },
+    "Arch": {
+      "type": "string",
+      "enum": [
+        "x64",
+        "arm64",
+        "x86"
+      ]
+    },
+    "DirItem": {
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "path": {
+          "$ref": "#/$defs/LogicalPath"
+        },
+        "sddl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "attributes"
+      ]
+    },
+    "FileItem": {
+      "type": "object",
+      "properties": {
+        "alt_streams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AltStream"
+          }
+        },
+        "attributes": {
+          "description": "FILE_ATTRIBUTE_* gốc của Windows.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "blake3": {
+          "description": "blake3 hex của nội dung chính; có sau khi đã đọc file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_ft": {
+          "description": "FILETIME (đơn vị 100 ns từ 1601), giữ nguyên dạng Windows.\nGhi dạng chuỗi trong JSON: số này vượt 2^53 nên JavaScript (GUI) đọc số sẽ sai.",
+          "type": "string"
+        },
+        "modified_ft": {
+          "type": "string"
+        },
+        "path": {
+          "$ref": "#/$defs/LogicalPath"
+        },
+        "sddl": {
+          "description": "ACL dạng SDDL; máy đích thay SID cũ → mới trước khi áp.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "size",
+        "attributes",
+        "created_ft",
+        "modified_ft",
+        "alt_streams"
+      ]
+    },
+    "Item": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "description": "Phải chạy quyền admin (agent) hay trong phiên user (GUI).",
+          "$ref": "#/$defs/RunContext"
+        },
+        "group": {
+          "description": "Nhóm hiển thị cho người dùng, ví dụ \"Tài liệu\", \"Wi-Fi\", \"Zalo\".",
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "kind": {
+          "$ref": "#/$defs/ItemKind"
+        },
+        "owner": {
+          "description": "User nguồn sở hữu mục (máy in, chứng chỉ, HKCU, file trong hồ sơ...); `None` = mục của cả máy.\nMục `RunContext::User` luôn có owner: GUI chạy nó trong phiên của user đích tương ứng.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "group",
+        "context",
+        "kind"
+      ]
+    },
+    "ItemId": {
+      "description": "Số thứ tự trong manifest (luôn < 2^53, JavaScript đọc đúng).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ItemKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "file"
+            }
+          },
+          "$ref": "#/$defs/FileItem",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Thư mục (cần riêng để giữ thư mục rỗng và ACL của thư mục).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "directory"
+            }
+          },
+          "$ref": "#/$defs/DirItem",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Một khóa registry và các giá trị trực tiếp của nó (không gồm khóa con).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "registry_key"
+            }
+          },
+          "$ref": "#/$defs/RegistryItem",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "setting"
+            }
+          },
+          "$ref": "#/$defs/SettingItem",
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "LogicalPath": {
+      "description": "Đường dẫn không phụ thuộc máy: gốc + đường dẫn tương đối, phân cách bằng `\\`.",
+      "type": "object",
+      "properties": {
+        "rel": {
+          "description": "Tương đối với gốc, không có `\\` ở đầu; rỗng = chính thư mục gốc.",
+          "type": "string"
+        },
+        "root": {
+          "$ref": "#/$defs/PathRoot"
+        }
+      },
+      "required": [
+        "root",
+        "rel"
+      ]
+    },
+    "MachineInfo": {
+      "type": "object",
+      "properties": {
+        "arch": {
+          "$ref": "#/$defs/Arch"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "locale": {
+          "description": "Ví dụ \"vi-VN\".",
+          "type": "string"
+        },
+        "os_build": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "os_display_version": {
+          "description": "Ví dụ \"24H2\".",
+          "type": "string"
+        },
+        "os_product": {
+          "description": "Ví dụ \"Windows 11 Pro\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostname",
+        "os_product",
+        "os_build",
+        "os_display_version",
+        "arch",
+        "locale"
+      ]
+    },
+    "PathRoot": {
+      "description": "Gốc của một đường dẫn logic. Máy đích tự quyết gốc này nằm ở đâu\n(ví dụ hồ sơ `olduser` trên máy cũ → `C:\\Users\\newuser` trên máy mới).",
+      "oneOf": [
+        {
+          "description": "Thư mục hồ sơ của user có SID này (`C:\\Users\\<tên>`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "profile"
+            },
+            "value": {
+              "$ref": "#/$defs/Sid"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "program_files"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "program_files_x86"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "program_data"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Ổ dữ liệu khác, ví dụ `D`. Chỉ chữ cái A–Z.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "drive"
+            },
+            "value": {
+              "type": "string",
+              "maxLength": 1,
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        }
+      ]
+    },
+    "RegData": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sz"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "expand_sz"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "multi_sz"
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "dword"
+            },
+            "value": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Dạng chuỗi trong JSON (vượt 2^53).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "qword"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Hex chữ thường.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "binary"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Kiểu ít gặp: giữ nguyên số kiểu và byte (hex).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "other"
+            },
+            "value": {
+              "type": "object",
+              "properties": {
+                "hex": {
+                  "type": "string"
+                },
+                "reg_type": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "reg_type",
+                "hex"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        }
+      ]
+    },
+    "RegHive": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "local_machine"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "HKCU của user này (nạp từ NTUSER.DAT nếu họ không đăng nhập).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "user"
+            },
+            "sid": {
+              "$ref": "#/$defs/Sid"
+            }
+          },
+          "required": [
+            "kind",
+            "sid"
+          ]
+        }
+      ]
+    },
+    "RegValue": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/RegData"
+        },
+        "name": {
+          "description": "Rỗng = giá trị mặc định của khóa.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "data"
+      ]
+    },
+    "RegView": {
+      "oneOf": [
+        {
+          "description": "Nhánh 64-bit (bình thường).",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "Nhánh WOW6432Node của app 32-bit.",
+          "type": "string",
+          "const": "wow64_32"
+        }
+      ]
+    },
+    "RegistryItem": {
+      "type": "object",
+      "properties": {
+        "hive": {
+          "$ref": "#/$defs/RegHive"
+        },
+        "key": {
+          "description": "Đường dẫn khóa dưới hive, ví dụ `Software\\Zalo`.",
+          "type": "string"
+        },
+        "sddl": {
+          "description": "ACL của khóa dạng SDDL (app có thể đặt quyền riêng cho user); đổi SID như file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RegValue"
+          }
+        },
+        "view": {
+          "$ref": "#/$defs/RegView"
+        }
+      },
+      "required": [
+        "hive",
+        "key",
+        "view",
+        "values"
+      ]
+    },
+    "RunContext": {
+      "type": "string",
+      "enum": [
+        "admin",
+        "user"
+      ]
+    },
+    "SettingItem": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/SettingKind"
+        },
+        "name": {
+          "description": "Tên hiển thị, ví dụ tên mạng Wi-Fi.",
+          "type": "string"
+        },
+        "payload": {
+          "description": "Dữ liệu riêng của từng loại; làn W định nghĩa khi làm Phase 2."
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "payload"
+      ]
+    },
+    "SettingKind": {
+      "type": "string",
+      "enum": [
+        "wifi_profile",
+        "printer",
+        "mapped_drive",
+        "env_var",
+        "personalization",
+        "regional",
+        "power_plan",
+        "font",
+        "hosts",
+        "proxy",
+        "vpn",
+        "certificate",
+        "credential"
+      ]
+    },
+    "Sid": {
+      "description": "SID dạng chữ, ví dụ \"S-1-5-21-…-1001\".",
+      "type": "string"
+    },
+    "Tier": {
+      "oneOf": [
+        {
+          "description": "Có quy tắc sẵn hoặc có trên winget.",
+          "type": "string",
+          "const": "green"
+        },
+        {
+          "description": "Chỉ chép nguyên khối được, hoặc khác kiến trúc/phiên bản Windows.",
+          "type": "string",
+          "const": "yellow"
+        },
+        {
+          "description": "Driver, antivirus, bản quyền gắn máy: chỉ hướng dẫn.",
+          "type": "string",
+          "const": "red"
+        }
+      ]
+    },
+    "UserProfile": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "description": "\"MAY\\\\ten\" hoặc \"DOMAIN\\\\ten\".",
+          "type": "string"
+        },
+        "is_domain": {
+          "description": "User domain giữ nguyên SID khi sang máy mới; user cục bộ thì không.",
+          "type": "boolean"
+        },
+        "profile_dir": {
+          "description": "Đường dẫn thật trên máy nguồn, ví dụ `C:\\Users\\olduser`; dùng để đổi đường dẫn trong cấu hình.",
+          "type": "string"
+        },
+        "sid": {
+          "$ref": "#/$defs/Sid"
+        }
+      },
+      "required": [
+        "sid",
+        "account",
+        "profile_dir",
+        "is_domain"
+      ]
+    }
+  }
+}
