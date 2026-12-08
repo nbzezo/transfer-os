@@ -6,12 +6,14 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
-    LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO, POLICY_VIEW_LOCAL_INFORMATION,
-    PolicyAccountDomainInformation,
+    LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO, POLICY_INFORMATION_CLASS,
+    POLICY_PRIMARY_DOMAIN_INFO, POLICY_VIEW_LOCAL_INFORMATION, PolicyAccountDomainInformation,
+    PolicyPrimaryDomainInformation,
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
@@ -72,7 +74,7 @@ pub fn list_profiles() -> Result<Vec<ProfileInfo>> {
     let list = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(PROFILE_LIST, KEY_READ)
         .ctx("mở ProfileList")?;
-    let machine_sid = account_domain_sid()?;
+    let machine_sid = &machine_sids()?.account;
     let mut out = Vec::new();
     for sid in list.enum_keys() {
         let sid = sid.ctx("đọc ProfileList")?;
@@ -236,8 +238,24 @@ fn lookup_account(sid: &str) -> Result<String> {
     ))
 }
 
-/// SID của miền tài khoản cục bộ (máy này). User cục bộ = SID của máy + `-RID`.
-fn account_domain_sid() -> Result<String> {
+/// SID của máy (miền tài khoản cục bộ: user cục bộ = SID máy + `-RID`) và của domain máy
+/// tham gia (`None` khi máy ở workgroup). Không đổi trong lúc chạy nên chỉ đọc một lần.
+#[derive(Debug)]
+pub(crate) struct MachineSids {
+    pub account: String,
+    pub domain: Option<String>,
+}
+
+pub(crate) fn machine_sids() -> Result<&'static MachineSids> {
+    static CELL: OnceLock<MachineSids> = OnceLock::new();
+    if let Some(sids) = CELL.get() {
+        return Ok(sids);
+    }
+    let sids = query_machine_sids()?;
+    Ok(CELL.get_or_init(|| sids))
+}
+
+fn query_machine_sids() -> Result<MachineSids> {
     let attrs = LSA_OBJECT_ATTRIBUTES::default();
     let mut policy = LSA_HANDLE::default();
     // SAFETY: `attrs` is a zeroed LSA_OBJECT_ATTRIBUTES as documented; `policy` is an out-pointer.
@@ -251,18 +269,41 @@ fn account_domain_sid() -> Result<String> {
     }
     .ok()
     .ctx("LsaOpenPolicy")?;
-    let mut buf: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `policy` is open; `buf` receives LSA-allocated memory freed below.
-    let queried =
-        unsafe { LsaQueryInformationPolicy(policy, PolicyAccountDomainInformation, &mut buf) }.ok();
+    let account = query_policy_sid(policy, PolicyAccountDomainInformation);
+    let domain = query_policy_sid(policy, PolicyPrimaryDomainInformation);
     // SAFETY: closes the handle opened above, exactly once.
     let _ = unsafe { LsaClose(policy) };
-    queried.ctx("LsaQueryInformationPolicy")?;
-    // SAFETY: on success `buf` points to a POLICY_ACCOUNT_DOMAIN_INFO owned by LSA.
-    let sid = unsafe { sid_string((*(buf as *const POLICY_ACCOUNT_DOMAIN_INFO)).DomainSid) };
+    Ok(MachineSids {
+        account: account?
+            .ok_or_else(|| WinError::Invalid("máy không có SID miền tài khoản".into()))?,
+        domain: domain?,
+    })
+}
+
+/// `None`: thông tin không có SID (máy workgroup không có domain).
+fn query_policy_sid(policy: LSA_HANDLE, class: POLICY_INFORMATION_CLASS) -> Result<Option<String>> {
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `policy` is open; `buf` receives LSA-allocated memory freed below.
+    unsafe { LsaQueryInformationPolicy(policy, class, &mut buf) }
+        .ok()
+        .ctx("LsaQueryInformationPolicy")?;
+    // SAFETY: on success `buf` points to the struct documented for `class`, owned by LSA.
+    let sid = unsafe {
+        if class == PolicyAccountDomainInformation {
+            (*(buf as *const POLICY_ACCOUNT_DOMAIN_INFO)).DomainSid
+        } else {
+            (*(buf as *const POLICY_PRIMARY_DOMAIN_INFO)).Sid
+        }
+    };
+    let out = if sid.is_invalid() {
+        Ok(None)
+    } else {
+        // SAFETY: non-null SID inside the LSA buffer, read before it is freed.
+        unsafe { sid_string(sid) }.map(Some)
+    };
     // SAFETY: frees the LSA buffer exactly once, after the last read.
     let _ = unsafe { LsaFreeMemory(Some(buf)) };
-    sid
+    out
 }
 
 /// # Safety

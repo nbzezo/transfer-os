@@ -352,7 +352,95 @@ fn sddl_of(f: &File) -> Result<String> {
     .ctx("ConvertSecurityDescriptorToStringSecurityDescriptorW")?;
     let _s = LocalMem(s.0.cast());
     // SAFETY: `s` is a NUL-terminated UTF-16 string from the call above.
-    unsafe { s.to_string() }.map_err(|e| WinError::Invalid(e.to_string()))
+    let sddl = unsafe { s.to_string() }.map_err(|e| WinError::Invalid(e.to_string()))?;
+    let sids = crate::profile::machine_sids()?;
+    Ok(expand_sid_aliases(
+        &sddl,
+        &sids.account,
+        sids.domain.as_deref(),
+    ))
+}
+
+/// Bí danh SDDL mà Windows tự dùng cho SID gắn với máy (`LA` = Administrator cục bộ RID 500)
+/// hoặc domain của máy (`DA` = Domain Admins RID 512...). Sang máy khác chúng chỉ người khác,
+/// còn `tos_model::remap_sddl` chỉ thay chuỗi `S-1-…`, nên phải mở rộng thành SID đầy đủ.
+/// Bí danh không phụ thuộc máy (`SY`, `BA`, `BU`, `WD`, `CO`...) giữ nguyên.
+const MACHINE_ALIASES: &[(&str, u32)] = &[("LA", 500), ("LG", 501)];
+const DOMAIN_ALIASES: &[(&str, u32)] = &[
+    ("DA", 512),
+    ("DU", 513),
+    ("DG", 514),
+    ("DC", 515),
+    ("DD", 516),
+    ("CA", 517),
+    ("PA", 520),
+    ("CN", 522),
+    ("AP", 525),
+    ("KA", 526),
+    ("RS", 553),
+];
+// shortcut: bí danh của domain gốc forest (`SA`, `EA`, `RO`, `EK`) giữ nguyên; chỉ đúng khi máy
+// đích cùng forest. Mở rộng khi cần chuyển máy giữa các forest.
+
+/// Thay bí danh gắn máy/domain bằng SID đầy đủ, chỉ ở vị trí SID (sau `O:`, `G:`, trường thứ 6
+/// của ACE), vì cùng hai chữ có thể là quyền (`KA` = KEY_ALL_ACCESS, `DC` = xóa con).
+/// `account_sid`: SID của máy; `domain_sid`: SID domain máy tham gia, `None` nếu workgroup.
+pub fn expand_sid_aliases(sddl: &str, account_sid: &str, domain_sid: Option<&str>) -> String {
+    let expand = |sid: &str| -> String {
+        let lookup = |table: &[(&str, u32)], base: Option<&str>| {
+            let base = base?;
+            table
+                .iter()
+                .find(|(alias, _)| *alias == sid)
+                .map(|(_, rid)| format!("{base}-{rid}"))
+        };
+        lookup(MACHINE_ALIASES, Some(account_sid))
+            .or_else(|| lookup(DOMAIN_ALIASES, domain_sid))
+            .unwrap_or_else(|| sid.to_string())
+    };
+    let mut out = String::with_capacity(sddl.len());
+    let mut rest = sddl;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with("O:") || rest.starts_with("G:") {
+            let token = &rest[2..];
+            let len = if token.starts_with("S-") {
+                token
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                    .unwrap_or(token.len())
+            } else {
+                token.len().min(2)
+            };
+            out.push_str(&rest[..2]);
+            out.push_str(&expand(&token[..len]));
+            rest = &token[len..];
+        } else if c == '(' {
+            // ACE, có thể chứa biểu thức điều kiện lồng ngoặc.
+            let mut depth = 0;
+            let end = rest
+                .char_indices()
+                .find_map(|(i, ch)| {
+                    depth += match ch {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    (depth == 0).then_some(i)
+                })
+                .unwrap_or(rest.len() - 1);
+            let mut fields: Vec<String> = rest[1..end].splitn(7, ';').map(str::to_string).collect();
+            if let Some(sid) = fields.get_mut(5) {
+                *sid = expand(sid);
+            }
+            out.push('(');
+            out.push_str(&fields.join(";"));
+            out.push_str(&rest[end..=end]);
+            rest = &rest[end + 1..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// Luồng ADS (`:tên:$DATA`), bỏ nội dung chính `::$DATA`.
@@ -437,6 +525,60 @@ pub(crate) mod tests {
 
     fn root() -> LogicalPath {
         LogicalPath::new(PathRoot::Profile(Sid("S-1-5-21-1-2-3-1001".into())), "").unwrap()
+    }
+
+    #[test]
+    fn expands_machine_and_domain_aliases_only_in_sid_positions() {
+        let machine = "S-1-5-21-1-2-3";
+        let domain = "S-1-5-21-7-8-9";
+        let sddl = concat!(
+            "O:LAG:DUD:PAI(A;OICI;FA;;;LA)(A;;0x1200a9;;;LG)(A;;FA;;;SY)(A;;FA;;;BA)",
+            "(A;;KA;;;DA)(A;;DC;;;WD)(A;;FA;;;S-1-5-21-1-2-3-1001)",
+            "(XA;;FX;;;DC;(WIN://SYSAPPID Contains \"x\"))S:(AU;SA;FA;;;LA)",
+        );
+        let got = expand_sid_aliases(sddl, machine, Some(domain));
+        assert_eq!(
+            got,
+            concat!(
+                "O:S-1-5-21-1-2-3-500G:S-1-5-21-7-8-9-513D:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-500)",
+                "(A;;0x1200a9;;;S-1-5-21-1-2-3-501)(A;;FA;;;SY)(A;;FA;;;BA)",
+                "(A;;KA;;;S-1-5-21-7-8-9-512)(A;;DC;;;WD)(A;;FA;;;S-1-5-21-1-2-3-1001)",
+                "(XA;;FX;;;S-1-5-21-7-8-9-515;(WIN://SYSAPPID Contains \"x\"))",
+                "S:(AU;SA;FA;;;S-1-5-21-1-2-3-500)",
+            ),
+        );
+        // Workgroup: không có domain thì bí danh domain giữ nguyên; SID đầy đủ không đổi.
+        assert_eq!(
+            expand_sid_aliases("O:S-1-5-21-1-2-3-1001G:DUD:(A;;FA;;;DA)", machine, None),
+            "O:S-1-5-21-1-2-3-1001G:DUD:(A;;FA;;;DA)"
+        );
+        // Sau khi mở rộng, remap_sddl của tos-model đổi được cả Administrator cục bộ.
+        let map = [(
+            Sid(format!("{machine}-500")),
+            Sid("S-1-5-21-4-5-6-500".into()),
+        )]
+        .into();
+        let remapped = tos_model::remap_sddl(
+            &expand_sid_aliases("O:LAD:(A;;FA;;;LA)", machine, None),
+            &map,
+        );
+        assert_eq!(
+            remapped,
+            "O:S-1-5-21-4-5-6-500D:(A;;FA;;;S-1-5-21-4-5-6-500)"
+        );
+    }
+
+    /// SDDL thu thập không còn bí danh gắn máy (CI chạy bằng Administrator RID 500 → `LA`).
+    #[test]
+    fn collected_sddl_has_no_machine_aliases() {
+        let tmp = TempDir::new("tos-test-alias").unwrap();
+        let sddl = read_sddl(&tmp.0).unwrap();
+        let me = crate::profile::current_user_sid();
+        assert!(
+            sddl.starts_with(&format!("O:{me}")) || sddl.starts_with("O:BA"),
+            "{sddl}"
+        );
+        assert!(!sddl.contains(";LA)") && !sddl.contains("O:LA"), "{sddl}");
     }
 
     #[test]
