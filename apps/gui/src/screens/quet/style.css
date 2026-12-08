@@ -1,0 +1,90 @@
+.scan {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: var(--space-7);
+  align-items: center;
+  min-height: 100%;
+  padding: 0 var(--space-4);
+}
+.scan__ring {
+  position: relative;
+  width: 240px;
+  height: 240px;
+}
+.scan__ring svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.scan__ring circle {
+  fill: none;
+  stroke-width: 12;
+}
+.scan__track {
+  stroke: var(--control);
+}
+.scan__value {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--dur-slow) var(--ease-out);
+}
+@media (forced-colors: active) {
+  .scan__track {
+    stroke: GrayText;
+  }
+  .scan__value {
+    stroke: Highlight;
+  }
+}
+.scan__ring-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+}
+.scan__percent {
+  font-family: var(--font-display);
+  font-size: 52px;
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+.scan__side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.scan__side .row__main {
+  display: flex;
+  flex-direction: column;
+}
+.scan .row[data-state="pending"] .row__title {
+  color: var(--text-3);
+}
+.scan__state {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+.scan__ok {
+  color: var(--green);
+}
+.scan__now {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  min-width: 0;
+}
+.scan__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}

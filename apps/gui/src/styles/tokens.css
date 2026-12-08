@@ -1,0 +1,167 @@
+/*
+ * Transfer OS design tokens (ADR 0005).
+ * macOS 26 "Liquid Glass" look, Windows conventions: Segoe UI Variable, Windows accent, Mica.
+ * Modes: light/dark (prefers-color-scheme), glass off ([data-glass="off"]: Transparency effects off),
+ * High Contrast (forced-colors), reduced motion (prefers-reduced-motion).
+ */
+:root {
+  color-scheme: light dark;
+
+  /* Type: Segoe UI Variable ships with Windows 11; Segoe UI is the Windows 10 fallback. Never SF Pro. */
+  --font-text: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 17px;
+  --text-xl: 22px;
+  --text-2xl: 28px;
+  --text-3xl: 40px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Spacing: 4/8 grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --space-8: 64px;
+
+  /* Concentric radii: inner = outer - inset (8px). 28 panel/sheet -> 20 card -> 12 control. */
+  --inset: 8px;
+  --radius-window: 28px;
+  --radius-card: 20px;
+  --radius-control: 12px;
+  --radius-pill: 999px;
+
+  /* Sizes */
+  --titlebar-height: 44px;
+  --control-height: 36px;
+  --sidebar-width: 240px;
+
+  /* Motion: light spring (~5% overshoot). Zeroed under reduced motion below. */
+  --ease-spring: linear(0, 0.157 3.5%, 0.438 8.3%, 0.716 13.6%, 0.896 18.9%, 1.002 24.5%, 1.042 29.7%, 1.05 34%, 1.043 39%, 1.012 50.9%, 0.998 63.7%, 1);
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 150ms;
+  --dur-medium: 300ms;
+  --dur-slow: 500ms;
+
+  /* Accent: replaced at startup with the Windows accent (src-tauri appearance command). */
+  --accent: #0067c0;
+  --accent-text: var(--accent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --on-accent: #ffffff;
+
+  /* Light palette */
+  --window-solid: #f3f3f3;
+  --window-standin: linear-gradient(135deg, #e9eef6 0%, #f3eef1 55%, #eef3ef 100%);
+  --surface: #ffffff;
+  --surface-2: #f5f5f7;
+  --surface-hover: rgb(0 0 0 / 0.04);
+  --surface-pressed: rgb(0 0 0 / 0.07);
+  --glass: rgb(255 255 255 / 0.62);
+  --glass-border: rgb(255 255 255 / 0.75);
+  --glass-edge: rgb(0 0 0 / 0.08);
+  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --glass-blur: blur(24px) saturate(180%);
+  --text: #1d1d1f;
+  --text-2: #5b5b63;
+  --text-3: #86868e;
+  --separator: rgb(0 0 0 / 0.08);
+  --control: rgb(0 0 0 / 0.05);
+  --control-border: rgb(0 0 0 / 0.1);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.06), 0 2px 8px rgb(0 0 0 / 0.04);
+  --shadow-float: 0 1px 2px rgb(0 0 0 / 0.08), 0 12px 40px rgb(0 0 0 / 0.14);
+  --scrim: rgb(0 0 0 / 0.18);
+
+  /* Status: Xanh/Vàng/Đỏ tags, progress, warnings */
+  --green: #0f7b0f;
+  --green-soft: #dff6dd;
+  --yellow: #8a5a00;
+  --yellow-soft: #fff4ce;
+  --red: #c42b1c;
+  --red-soft: #fde7e9;
+  --info: #005fb8;
+  --info-soft: #e5f1fb;
+  --close-hover: #c42b1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent-text: color-mix(in srgb, var(--accent) 60%, white);
+    --accent-soft: color-mix(in srgb, var(--accent) 28%, transparent);
+    --window-solid: #202020;
+    --window-standin: linear-gradient(135deg, #1d2129 0%, #241f26 55%, #1d2421 100%);
+    --surface: #2b2b2e;
+    --surface-2: #323236;
+    --surface-hover: rgb(255 255 255 / 0.06);
+    --surface-pressed: rgb(255 255 255 / 0.1);
+    --glass: rgb(48 48 52 / 0.55);
+    --glass-border: rgb(255 255 255 / 0.12);
+    --glass-edge: rgb(0 0 0 / 0.4);
+    --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.1);
+    --text: #f5f5f7;
+    --text-2: #b4b4bc;
+    --text-3: #8c8c94;
+    --separator: rgb(255 255 255 / 0.09);
+    --control: rgb(255 255 255 / 0.08);
+    --control-border: rgb(255 255 255 / 0.12);
+    --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3);
+    --shadow-float: 0 1px 2px rgb(0 0 0 / 0.4), 0 12px 40px rgb(0 0 0 / 0.45);
+    --scrim: rgb(0 0 0 / 0.4);
+    --green: #6ccb5f;
+    --green-soft: rgb(108 203 95 / 0.16);
+    --yellow: #fce100;
+    --yellow-soft: rgb(252 225 0 / 0.14);
+    --red: #ff99a4;
+    --red-soft: rgb(255 153 164 / 0.16);
+    --info: #60cdff;
+    --info-soft: rgb(96 205 255 / 0.14);
+  }
+}
+
+/* Transparency effects off: glass layers become solid. */
+:root[data-glass="off"] {
+  --glass: var(--surface-2);
+  --glass-border: var(--separator);
+  --glass-blur: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ease-spring: linear;
+    --dur-fast: 0ms;
+    --dur-medium: 0ms;
+    --dur-slow: 0ms;
+  }
+}
+
+/* High Contrast: system colors only, no glass, no shadows. */
+@media (forced-colors: active) {
+  :root {
+    --accent: Highlight;
+    --accent-text: LinkText;
+    --accent-soft: Canvas;
+    --on-accent: HighlightText;
+    --window-solid: Canvas;
+    --window-standin: Canvas;
+    --surface: Canvas;
+    --surface-2: Canvas;
+    --glass: Canvas;
+    --glass-border: CanvasText;
+    --glass-blur: none;
+    --glass-highlight: none;
+    --text: CanvasText;
+    --text-2: CanvasText;
+    --text-3: GrayText;
+    --separator: CanvasText;
+    --shadow-card: none;
+    --shadow-float: none;
+  }
+}

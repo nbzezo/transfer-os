@@ -1,0 +1,62 @@
+.welcome .panel__body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-7);
+}
+.welcome__hero {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+}
+.welcome__icon {
+  width: 88px;
+  height: 88px;
+  filter: drop-shadow(0 8px 20px rgb(0 88 196 / 0.3));
+  margin-bottom: var(--space-2);
+}
+.welcome__title {
+  font-family: var(--font-display);
+  font-size: var(--text-3xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.02em;
+}
+.welcome__subtitle {
+  max-width: 560px;
+  color: var(--text-2);
+  font-size: var(--text-lg);
+  line-height: 1.45;
+}
+.welcome__roles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 220px));
+  gap: var(--space-4);
+}
+.welcome__role {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-5) var(--space-5);
+  min-height: 220px;
+}
+.welcome__role-icon {
+  color: var(--accent-text);
+  margin-bottom: var(--space-3);
+}
+.welcome__role-title {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+.welcome__role-desc {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  line-height: 1.4;
+}
+.welcome__note-icon {
+  vertical-align: -3px;
+  color: var(--green);
+}

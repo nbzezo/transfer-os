@@ -1,0 +1,17 @@
+{
+  "bytes": 163638806937,
+  "files": 312450,
+  "apps": 7,
+  "settings": 7,
+  "minutes": 41,
+  "skipped": 3,
+  "todo": [
+    { "code": "zalo", "params": {} },
+    { "code": "office", "params": {} },
+    { "code": "photoshop", "params": {} },
+    { "code": "kaspersky", "params": {} },
+    { "code": "wifi", "params": { "ssid": "VanPhong-5G" } },
+    { "code": "printer", "params": { "name": "HP LaserJet M404" } },
+    { "code": "onedrive", "params": {} }
+  ]
+}

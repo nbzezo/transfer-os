@@ -1,0 +1,268 @@
+{
+  "app": {
+    "name": "Transfer OS",
+    "minimize": "Thu nhỏ",
+    "maximize": "Phóng to",
+    "restore": "Khôi phục kích thước",
+    "close": "Đóng",
+    "settings": "Cài đặt và nhật ký",
+    "stepOf": "Bước {n}/{total}"
+  },
+  "steps": {
+    "chao-mung": "Chào mừng",
+    "ket-noi": "Kết nối",
+    "quet": "Quét",
+    "chon": "Chọn",
+    "kiem-tra": "Kiểm tra trước",
+    "dang-chuyen": "Đang chuyển",
+    "hoan-tat": "Hoàn tất",
+    "cai-dat": "Cài đặt"
+  },
+  "common": {
+    "continue": "Tiếp tục",
+    "back": "Quay lại",
+    "cancel": "Hủy",
+    "done": "Xong",
+    "close": "Đóng"
+  },
+  "tags": {
+    "green": "Tự động",
+    "yellow": "Cần lưu ý",
+    "red": "Làm tay",
+    "reason": {
+      "rule": "Có quy tắc sẵn hoặc có trên winget: cài lại rồi chép cài đặt.",
+      "winget": "Có trên winget: cài lại rồi chép cài đặt.",
+      "wholesale": "Không có bản cài: chép nguyên khối chương trình và registry.",
+      "arch": "Khác kiến trúc với máy mới: có thể không chạy.",
+      "license": "Bản quyền gắn với máy: hủy kích hoạt trên máy cũ rồi kích hoạt lại.",
+      "driver": "Có driver hoặc dịch vụ nhân: phải cài lại bằng tay.",
+      "antivirus": "Phần mềm diệt virus: cài lại từ trang của hãng."
+    }
+  },
+  "welcome": {
+    "title": "Chuyển sang máy tính mới",
+    "subtitle": "Mang tài liệu, cài đặt Windows và ứng dụng từ máy cũ sang máy này. Chọn vai trò của máy này để bắt đầu.",
+    "roleGroup": "Vai trò của máy này",
+    "old": "Đây là máy cũ",
+    "oldDesc": "Gửi dữ liệu sang máy mới. Máy cũ chỉ được đọc, không bị thay đổi.",
+    "new": "Đây là máy mới",
+    "newDesc": "Nhận dữ liệu từ máy cũ qua mạng hoặc cáp.",
+    "drive": "Dùng ổ cứng rời",
+    "driveDesc": "Chép ra ổ rời trước, rồi cắm sang máy mới để nhận.",
+    "note": "Cần quyền quản trị một lần khi bắt đầu chuyển."
+  },
+  "connect": {
+    "title": "Tìm máy cũ",
+    "subtitle": "Mở Transfer OS trên máy cũ và chọn “Đây là máy cũ”. Hai máy cần cùng mạng, hoặc nối với nhau bằng cáp.",
+    "found": "Máy tìm thấy",
+    "searching": "Đang tìm…",
+    "via": {
+      "wifi": "Wi‑Fi",
+      "ethernet": "Dây mạng",
+      "usb": "Cáp USB‑C / Thunderbolt"
+    },
+    "speed": "khoảng {speed}",
+    "manual": "Nhập địa chỉ IP",
+    "manualPlaceholder": "Ví dụ 192.168.1.24",
+    "manualConnect": "Kết nối",
+    "pairTitle": "Mã ghép đôi",
+    "pairHint": "Kiểm tra máy cũ đang hiện đúng mã này. Mã khác nhau nghĩa là có máy khác đang giả mạo.",
+    "pairEmpty": "Chọn một máy bên trái để ghép đôi.",
+    "pairWith": "Ghép đôi với {name}",
+    "match": "Khớp",
+    "noMatch": "Không khớp"
+  },
+  "scan": {
+    "title": "Đang quét máy cũ",
+    "subtitle": "Đang tìm người dùng, tệp, ứng dụng và cài đặt có thể chuyển. Máy cũ chỉ được đọc.",
+    "remaining": "Còn khoảng {time}",
+    "now": "Đang đọc",
+    "detail": {
+      "users": "{n} người dùng",
+      "files": "{size} · {n} tệp",
+      "progress": "{done}/{total}"
+    },
+    "state": {
+      "done": "Xong",
+      "running": "Đang quét",
+      "pending": "Chờ"
+    },
+    "cat": {
+      "users": "Người dùng",
+      "files": "Tệp & thư mục",
+      "apps": "Ứng dụng",
+      "settings": "Cài đặt Windows",
+      "network": "Mạng & máy in"
+    }
+  },
+  "select": {
+    "title": "Chọn những gì cần chuyển",
+    "sections": "Danh mục",
+    "section": {
+      "users": "Người dùng",
+      "apps": "Ứng dụng",
+      "files": "Tệp & thư mục",
+      "settings": "Cài đặt"
+    },
+    "search": "Tìm trong danh sách",
+    "selectAll": "Chọn tất cả",
+    "mapTo": "Sang người dùng",
+    "newUser": "Tạo người dùng mới",
+    "details": "Xem chi tiết {name}",
+    "total": "Đã chọn",
+    "free": "Máy mới còn trống",
+    "eta": "Ước tính",
+    "etaVia": "{time} qua {via}",
+    "from": "Từ",
+    "to": "Sang",
+    "thisPc": "máy này",
+    "minutes": "{n} phút",
+    "fileCount": "{n} tệp",
+    "noResults": "Không có mục nào khớp.",
+    "folder": {
+      "desktop": "Màn hình nền",
+      "documents": "Tài liệu",
+      "pictures": "Ảnh",
+      "videos": "Video",
+      "music": "Nhạc",
+      "downloads": "Tải xuống",
+      "onedrive": "OneDrive (tự đồng bộ lại sau khi đăng nhập)"
+    },
+    "setting": {
+      "wifi": "Mạng Wi‑Fi đã lưu",
+      "printers": "Máy in",
+      "drives": "Ổ mạng đã ánh xạ",
+      "wallpaper": "Hình nền, màu và giao diện",
+      "fileAssoc": "Ứng dụng mặc định mở tệp",
+      "env": "Biến môi trường",
+      "certs": "Chứng chỉ người dùng",
+      "fonts": "Phông chữ đã cài"
+    },
+    "sheet": {
+      "method": "Cách chuyển",
+      "folders": "Thư mục",
+      "registry": "Khóa registry",
+      "values": "{n} giá trị"
+    },
+    "method": {
+      "reinstall": "Cài lại bằng winget ({id}), rồi chép cài đặt bên dưới.",
+      "wholesale": "Chép nguyên khối chương trình, registry và đăng ký lại dịch vụ.",
+      "manual": "Không chuyển được. Sẽ có hướng dẫn trong danh sách việc cần làm tay."
+    }
+  },
+  "preflight": {
+    "title": "Kiểm tra trước khi chuyển",
+    "subtitle": "Xử lý các lỗi trước khi bắt đầu. Cảnh báo có thể bỏ qua.",
+    "summary": "{errors} lỗi · {warnings} cảnh báo · {infos} thông tin",
+    "start": "Bắt đầu chuyển",
+    "blocked": "Còn lỗi cần xử lý",
+    "resolved": "Đã xử lý",
+    "passed": "Đã đạt",
+    "item": {
+      "low_space": {
+        "title": "Máy mới thiếu {need}",
+        "detail": "Đã chọn {selected}, ổ C: máy mới còn trống {free}.",
+        "action": "Bỏ “Video” khỏi danh sách"
+      },
+      "license": {
+        "title": "{app} cần hủy kích hoạt trên máy cũ",
+        "detail": "Bản quyền gắn với máy. Hủy kích hoạt trên máy cũ trước, nếu không sẽ mất một lượt kích hoạt.",
+        "action": "Xem hướng dẫn"
+      },
+      "wholesale": {
+        "title": "{app} sẽ được chép nguyên khối",
+        "detail": "Không có bản cài trên winget. Thường chạy được, nhưng nên mở thử sau khi chuyển."
+      },
+      "antivirus": {
+        "title": "{app} sẽ không được chuyển",
+        "detail": "Phần mềm diệt virus phải cài lại từ trang của hãng. Đã thêm vào danh sách việc cần làm tay."
+      },
+      "onedrive": {
+        "title": "OneDrive sẽ tự đồng bộ lại",
+        "detail": "Thư mục OneDrive không được chép. Đăng nhập OneDrive trên máy mới để tải về."
+      },
+      "locked_files": {
+        "title": "Có {n} tệp đang mở trên máy cũ",
+        "detail": "Ví dụ tệp Outlook (.pst). Các tệp này được chép qua bản chụp ổ đĩa, không cần đóng ứng dụng."
+      },
+      "windows_version": {
+        "title": "Phiên bản Windows phù hợp",
+        "detail": "{from} → {to}"
+      },
+      "admin": {
+        "title": "Đủ quyền quản trị trên máy mới",
+        "detail": "Đã cấp quyền một lần cho dịch vụ chuyển."
+      }
+    }
+  },
+  "transfer": {
+    "title": "Đang chuyển sang máy mới",
+    "subtitle": "Đừng tắt máy hoặc cho máy ngủ. Có thể tạm dừng và tiếp tục bất cứ lúc nào.",
+    "paused": "Đã tạm dừng",
+    "pause": "Tạm dừng",
+    "resume": "Tiếp tục",
+    "stop": "Dừng chuyển",
+    "moved": "Đã chuyển",
+    "speed": "Tốc độ",
+    "remaining": "Còn lại",
+    "files": "Tệp",
+    "now": "Đang chép",
+    "items": "Các mục ({n})",
+    "kind": {
+      "user": "Người dùng: {name}",
+      "apps": "Ứng dụng ({n})",
+      "settings": "Cài đặt Windows ({n})"
+    },
+    "state": {
+      "done": "Xong",
+      "running": "Đang chép",
+      "pending": "Chờ"
+    }
+  },
+  "done": {
+    "title": "Đã chuyển xong",
+    "summary": "{size} · {files} tệp · {apps} ứng dụng · {settings} cài đặt trong {time}",
+    "verified": "Đã kiểm tra băm toàn bộ tệp: khớp 100%.",
+    "skipped": "{n} mục không chuyển được",
+    "todoTitle": "Việc cần làm tay",
+    "todoHint": "Những việc phần mềm không tự làm được. Đánh dấu khi xong.",
+    "todoProgress": "{done}/{total} việc",
+    "openReport": "Mở báo cáo",
+    "undo": "Hoàn tác lần chuyển",
+    "undoTitle": "Hoàn tác lần chuyển này?",
+    "undoBody": "Mọi tệp, cài đặt và ứng dụng vừa chuyển sẽ bị gỡ khỏi máy mới, đưa máy về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
+    "undoConfirm": "Hoàn tác",
+    "todo": {
+      "zalo": "Đăng nhập lại Zalo bằng mã QR",
+      "office": "Kích hoạt lại Microsoft Office 2019 bằng khóa sản phẩm",
+      "photoshop": "Kích hoạt Adobe Photoshop 2024 (đã hủy trên máy cũ)",
+      "kaspersky": "Cài lại Kaspersky từ trang của hãng",
+      "wifi": "Nhập lại mật khẩu Wi‑Fi “{ssid}”",
+      "printer": "Kết nối lại máy in {name}",
+      "onedrive": "Đăng nhập OneDrive để đồng bộ lại tệp"
+    }
+  },
+  "settings": {
+    "title": "Cài đặt",
+    "tabs": "Cài đặt và nhật ký",
+    "tabSettings": "Cài đặt",
+    "tabLog": "Nhật ký",
+    "network": "Truyền qua mạng",
+    "port": "Cổng",
+    "portHint": "Cả hai máy dùng cùng cổng. Mặc định {port}.",
+    "discoverable": "Cho phép máy khác tìm thấy máy này",
+    "excluded": "Thư mục và tệp loại trừ",
+    "excludedHint": "Không chép những mục khớp mẫu này. Dùng * để khớp nhiều ký tự.",
+    "add": "Thêm",
+    "addPlaceholder": "Ví dụ D:\\Tam\\*",
+    "remove": "Bỏ {item}",
+    "log": "Nhật ký phiên này",
+    "logLevel": {
+      "info": "Thông tin",
+      "warn": "Cảnh báo",
+      "error": "Lỗi"
+    },
+    "openLogFolder": "Mở thư mục nhật ký",
+    "copyLog": "Sao chép"
+  }
+}

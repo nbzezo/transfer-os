@@ -1,0 +1,24 @@
+[package]
+name = "tos-gui"
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+# Own workspace: the root workspace excludes apps/ (see /Cargo.toml).
+[workspace]
+
+[[bin]]
+name = "tos"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+window-vibrancy = "0.8"
+winreg = "0.56"

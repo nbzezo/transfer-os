@@ -1,0 +1,109 @@
+{
+  "source": "LAPTOP-KETOAN",
+  "freeBytes": 442381631488,
+  "bytesPerSecond": 115343360,
+  "via": "ethernet",
+  "users": [
+    { "id": "u1", "account": "lan", "fullName": "Nguyễn Thị Lan", "bytes": 151397597184, "checked": true, "mapTo": "lan" },
+    { "id": "u2", "account": "it-admin", "fullName": "Quản trị IT", "bytes": 2254857830, "checked": false, "mapTo": "" }
+  ],
+  "targets": ["lan", "tuan"],
+  "files": [
+    { "id": "f1", "known": "desktop", "path": "C:\\Users\\lan\\Desktop", "bytes": 3328599654, "count": 412, "checked": true },
+    { "id": "f2", "known": "documents", "path": "C:\\Users\\lan\\Documents", "bytes": 28991029248, "count": 18342, "checked": true },
+    { "id": "f3", "known": "pictures", "path": "C:\\Users\\lan\\Pictures", "bytes": 44023414784, "count": 26511, "checked": true },
+    { "id": "f4", "known": "videos", "path": "C:\\Users\\lan\\Videos", "bytes": 41875931136, "count": 214, "checked": true },
+    { "id": "f5", "known": "music", "path": "C:\\Users\\lan\\Music", "bytes": 5153960755, "count": 1288, "checked": true },
+    { "id": "f6", "known": "downloads", "path": "C:\\Users\\lan\\Downloads", "bytes": 12884901888, "count": 2061, "checked": false },
+    { "id": "f7", "known": "", "path": "D:\\DuAn", "bytes": 21474836480, "count": 96310, "checked": true },
+    { "id": "f8", "known": "onedrive", "path": "C:\\Users\\lan\\OneDrive", "bytes": 9663676416, "count": 5120, "checked": false }
+  ],
+  "apps": [
+    {
+      "id": "chrome", "name": "Google Chrome", "publisher": "Google LLC", "version": "131.0.6778.86",
+      "tag": "green", "reason": "winget", "method": "reinstall", "winget": "Google.Chrome",
+      "folders": [
+        { "path": "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default", "bytes": 1825361100, "checked": true },
+        { "path": "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Profile 1", "bytes": 734003200, "checked": true },
+        { "path": "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Cache", "bytes": 943718400, "checked": false }
+      ],
+      "registry": [
+        { "key": "HKCU\\Software\\Google\\Chrome", "values": 14, "checked": true },
+        { "key": "HKCU\\Software\\Policies\\Google\\Chrome", "values": 3, "checked": true }
+      ]
+    },
+    {
+      "id": "zalo", "name": "Zalo", "publisher": "VNG Corporation", "version": "24.11.1",
+      "tag": "green", "reason": "rule", "method": "reinstall", "winget": "VNG.ZaloPC",
+      "folders": [
+        { "path": "%APPDATA%\\ZaloPC", "bytes": 6871947673, "checked": true },
+        { "path": "%LOCALAPPDATA%\\ZaloPC\\Cache", "bytes": 1288490188, "checked": false }
+      ],
+      "registry": [{ "key": "HKCU\\Software\\VNG\\ZaloPC", "values": 6, "checked": true }]
+    },
+    {
+      "id": "vscode", "name": "Visual Studio Code", "publisher": "Microsoft Corporation", "version": "1.96.0",
+      "tag": "green", "reason": "winget", "method": "reinstall", "winget": "Microsoft.VisualStudioCode",
+      "folders": [
+        { "path": "%APPDATA%\\Code\\User", "bytes": 52428800, "checked": true },
+        { "path": "%USERPROFILE%\\.vscode\\extensions", "bytes": 1073741824, "checked": true }
+      ],
+      "registry": [{ "key": "HKCU\\Software\\Classes\\vscode", "values": 4, "checked": true }]
+    },
+    {
+      "id": "unikey", "name": "UniKey", "publisher": "Phạm Kim Long", "version": "4.6 RC2",
+      "tag": "green", "reason": "rule", "method": "reinstall", "winget": "UniKey.UniKey",
+      "folders": [],
+      "registry": [{ "key": "HKCU\\Software\\PkLong\\UniKey", "values": 22, "checked": true }]
+    },
+    {
+      "id": "foxit", "name": "Foxit PDF Reader", "publisher": "Foxit Software Inc.", "version": "2024.3.0",
+      "tag": "green", "reason": "winget", "method": "reinstall", "winget": "Foxit.FoxitReader",
+      "folders": [{ "path": "%APPDATA%\\Foxit Software", "bytes": 18874368, "checked": true }],
+      "registry": [{ "key": "HKCU\\Software\\Foxit Software", "values": 41, "checked": true }]
+    },
+    {
+      "id": "misa", "name": "MISA SME 2023", "publisher": "MISA JSC", "version": "R12",
+      "tag": "yellow", "reason": "wholesale", "method": "wholesale", "winget": "",
+      "folders": [
+        { "path": "C:\\Program Files (x86)\\MISA\\MISA SME 2023", "bytes": 2147483648, "checked": true },
+        { "path": "C:\\ProgramData\\MISA\\Data", "bytes": 5368709120, "checked": true }
+      ],
+      "registry": [
+        { "key": "HKLM\\SOFTWARE\\WOW6432Node\\MISA", "values": 37, "checked": true },
+        { "key": "HKCU\\Software\\MISA", "values": 12, "checked": true }
+      ]
+    },
+    {
+      "id": "chamcong", "name": "Chấm công nội bộ", "publisher": "Phòng IT", "version": "2.1",
+      "tag": "yellow", "reason": "arch", "method": "wholesale", "winget": "",
+      "folders": [{ "path": "C:\\ChamCong", "bytes": 314572800, "checked": true }],
+      "registry": [{ "key": "HKLM\\SOFTWARE\\ChamCong", "values": 5, "checked": true }]
+    },
+    {
+      "id": "office", "name": "Microsoft Office Professional Plus 2019", "publisher": "Microsoft Corporation", "version": "16.0.10417",
+      "tag": "red", "reason": "license", "method": "manual", "winget": "",
+      "folders": [], "registry": []
+    },
+    {
+      "id": "photoshop", "name": "Adobe Photoshop 2024", "publisher": "Adobe Inc.", "version": "25.12",
+      "tag": "red", "reason": "license", "method": "manual", "winget": "",
+      "folders": [], "registry": []
+    },
+    {
+      "id": "kaspersky", "name": "Kaspersky Standard", "publisher": "Kaspersky", "version": "21.19",
+      "tag": "red", "reason": "antivirus", "method": "manual", "winget": "",
+      "folders": [], "registry": []
+    }
+  ],
+  "settings": [
+    { "id": "wifi", "detail": "VanPhong-5G · Nha-Rieng · Cafe-Sang · 2 mạng khác", "checked": true },
+    { "id": "printers", "detail": "HP LaserJet M404 · Canon LBP2900", "checked": true },
+    { "id": "drives", "detail": "Z: \\\\nas\\ketoan · Y: \\\\nas\\chung", "checked": true },
+    { "id": "wallpaper", "detail": "", "checked": true },
+    { "id": "fileAssoc", "detail": ".pdf → Foxit · .html → Chrome", "checked": true },
+    { "id": "env", "detail": "JAVA_HOME · PATH (3 mục)", "checked": true },
+    { "id": "certs", "detail": "2 chứng chỉ", "checked": false },
+    { "id": "fonts", "detail": "18 phông", "checked": true }
+  ]
+}
