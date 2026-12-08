@@ -211,7 +211,7 @@
     "warnings": "Cảnh báo ({n})",
     "phase": {
       "scanning": "Đang quét",
-      "snapshot": "Đang chụp ổ đĩa",
+      "snapshot": "Đang tạo bản chụp ổ đĩa",
       "transferring": "Đang chép dữ liệu",
       "installing": "Đang cài ứng dụng",
       "applying": "Đang áp dụng cài đặt",
