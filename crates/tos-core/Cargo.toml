@@ -9,3 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde_json = "1.0.157"
+tos-model = { version = "0.1.0", path = "../tos-model" }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -59,6 +59,9 @@ pub trait Applier {
 /// theo thứ tự ngược, và bước chưa thực sự xảy ra phải hoàn tác vô hại.
 pub trait Journal {
     fn record(&mut self, entry: JournalEntry) -> Result<(), ModelError>;
+    /// Giữ chỗ một file sao lưu mới (rỗng, tên chưa dùng) cạnh journal, còn nguyên qua các lần
+    /// chạy sau và lúc hoàn tác. Applier chép bản gốc vào đó và flush, rồi mới `record`.
+    fn reserve_backup(&mut self) -> Result<PathBuf, ModelError>;
 }
 
 /// Môi trường máy đích, do `tos-core` dựng từ Plan.
