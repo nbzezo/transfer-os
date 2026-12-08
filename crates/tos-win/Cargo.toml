@@ -9,3 +9,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+thiserror = "2.0.21"
+tos-model = { path = "../tos-model" }
+# Cùng bản 0.62 với spike P0-4 (ADR 0002).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Vss",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+# #[interface] sinh mã gọi `windows_core::...` nên phải khai báo trực tiếp.
+windows-core = "0.62"
+winreg = "0.56"
