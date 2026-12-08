@@ -1,6 +1,6 @@
 # ADR 0003: GUI quyền user ↔ agent admin qua named pipe
 
-- Trạng thái: đề xuất (spike P0-5, `spikes/p0-5-agent-pipe/`)
+- Trạng thái: đề xuất; spike P0-5 đã chạy thật qua UAC (`spikes/p0-5-agent-pipe/`)
 - Ngày: 2026-12-08
 - Liên quan: `docs/KE-HOACH.md` Phụ lục A.10; giao thức thật sẽ nằm trong `crates/tos-ipc`
 
@@ -122,12 +122,20 @@ Test tự động (`cargo test` trong `spikes/p0-5-agent-pipe/`):
 | `pipe_name_squatting_is_refused` | agent thứ hai không dùng chung tên pipe đã có |
 | `agent_manifest_requires_admin` | chạy `agent.exe` không nâng quyền → `ERROR_ELEVATION_REQUIRED` (740), tức manifest đã nhúng |
 
-Chưa kiểm tự động: SID user khác bị từ chối (cần tài khoản thứ hai), UAC over-the-shoulder
-(cần tài khoản user thường, làm trên testlab), chạy nâng quyền thật (cần người bấm UAC):
+### Chạy nâng quyền thật (người bấm UAC)
 
 ```powershell
 cargo build --manifest-path spikes\p0-5-agent-pipe\Cargo.toml; .\spikes\p0-5-agent-pipe\target\debug\front.exe; "exit=$LASTEXITCODE"
 ```
 
-Bấm "Có" → in `{"id":1,"result":{"elevated":true,"pong":true}}`, `exit=0`.
-Bấm "Không" → in thông báo tiếng Việt, `exit=2`.
+**Đã kiểm 2026-12-08 (Win11 Pro 26300):** front chạy từ PowerShell 7 **không phải admin**
+(`IsInRole(Administrator) = False`), UAC hiện, bấm "Có" →
+`{"id":1,"result":{"elevated":true,"pong":true}}`, `exit=0`. Vậy front mức Medium mở được
+pipe do agent mức High tạo (nhãn `ME` + ACE cho SID user đúng như thiết kế), agent nhận
+đúng client theo PID + SID, và tự thoát sạch khi ngắt. Đường chính của mô hình 2 tiến trình
+coi như đã chứng minh.
+
+Chưa kiểm:
+- Bấm "Không" ở UAC → mong đợi thông báo tiếng Việt, `exit=2` (mã đã có, chưa chạy thử).
+- Tiến trình của user khác bị từ chối theo SID (cần tài khoản thứ hai).
+- UAC over-the-shoulder: user thường nhập mật khẩu admin khác (làm trên testlab).
