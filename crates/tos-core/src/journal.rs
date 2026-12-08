@@ -8,8 +8,8 @@
 //! `finish` (người dùng chấp nhận) hoặc `rollback`. `resume` mở lại lần đang dở để làm tiếp
 //! hoặc hoàn tác. Lần đã xong được đổi tên nên không bao giờ bị hoàn tác lại.
 //!
-//! shortcut: đổi tên/tạo file chưa fsync thư mục chứa nó; cần `FlushFileBuffers` trên handle
-//! thư mục (tos-win) để mục thư mục chắc chắn xuống đĩa khi mất điện.
+//! Tạo/đổi tên file journal và file sao lưu đều flush thư mục chứa nó (`FlushFileBuffers` trên
+//! handle thư mục, qua tos-win) để mục thư mục còn nguyên khi mất điện.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -23,6 +23,16 @@ const BACKUP_DIR: &str = "backup";
 /// Lỗi nhập/xuất kèm đường dẫn, cho người dùng biết file nào.
 pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ModelError + '_ {
     move |e| ModelError::Other(format!("lỗi nhập/xuất ở {}: {e}", path.display()))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), ModelError> {
+    #[cfg(windows)]
+    return crate::win::sync_dir(dir);
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 pub struct FileJournal {
@@ -68,6 +78,7 @@ impl FileJournal {
             .truncate(false)
             .open(&path)
             .map_err(io_at(&path))?;
+        sync_dir(dir)?; // journal.jsonl có thể vừa được tạo
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io_at(&path))?;
 
@@ -155,6 +166,7 @@ impl FileJournal {
             let to = dir.join(format!("journal.{state}.{n}.jsonl"));
             if fs::symlink_metadata(&to).is_err() {
                 fs::rename(&from, &to).map_err(io_at(&from))?;
+                sync_dir(&dir)?;
                 return Ok(to);
             }
             n += 1;
@@ -203,6 +215,7 @@ impl Journal for FileJournal {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(_) => {
                     self.next_backup = n + 1;
+                    sync_dir(&dir)?;
                     return Ok(path);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,

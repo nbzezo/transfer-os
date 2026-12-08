@@ -8,6 +8,8 @@ mod planner;
 mod report;
 mod rewrite;
 mod run;
+#[cfg(windows)]
+pub mod win;
 
 pub use applier::{FILE_APPLIER, FileApplier, FsOps, Meta, SETTABLE_ATTRIBUTES};
 pub use journal::FileJournal;

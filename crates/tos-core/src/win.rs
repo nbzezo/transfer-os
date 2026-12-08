@@ -1,0 +1,226 @@
+//! Nối lõi với API Windows thật (`tos-win`): `FsOps`, `SleepBlocker`, thông tin máy đích.
+//! Không có `unsafe` ở đây.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use tos_model::{ModelError, Sid};
+use tos_win::{backup, disk, privilege, profile, system};
+
+use crate::applier::{FsOps, Meta};
+use crate::planner::{TargetMachine, TargetUser, protected_drives, same_account};
+use crate::run::SleepBlocker;
+
+/// `FsOps` trên NTFS thật: BackupRead/BackupWrite, SDDL, thuộc tính, không đi theo reparse point.
+/// Ghi file của user khác cần `privilege::enable_backup_restore()` trước.
+pub struct WinFs;
+
+impl FsOps for WinFs {
+    fn copy_full(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+        // `to` là file giữ chỗ rỗng của journal, hoặc chưa có (hoàn tác đã xóa trước).
+        Ok(backup::copy_file(from, to, true)?)
+    }
+
+    fn read_meta(&self, path: &Path) -> Result<Meta, ModelError> {
+        Ok(Meta {
+            sddl: Some(tos_win::walk::read_sddl(path)?),
+            attributes: backup::attributes(path)?,
+        })
+    }
+
+    fn write_meta(
+        &self,
+        path: &Path,
+        sddl: Option<&str>,
+        attributes: u32,
+    ) -> Result<(), ModelError> {
+        // Thuộc tính trước: chủ sở hữu luôn đổi được DACL, còn DACL mới có thể không cho ta
+        // ghi thuộc tính nữa (khi không có SeRestore).
+        backup::set_attributes(path, attributes)?;
+        if let Some(s) = sddl {
+            backup::set_sddl(path, s)?;
+        }
+        Ok(())
+    }
+
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+        Ok(backup::rename_no_replace(from, to)?)
+    }
+}
+
+/// `SetThreadExecutionState`: bật và tắt trên cùng một luồng (`AwakeGuard` lo việc này).
+pub struct WinSleep;
+
+impl SleepBlocker for WinSleep {
+    fn block(&self) -> Result<(), ModelError> {
+        Ok(system::set_keep_awake(true)?)
+    }
+
+    fn release(&self) {
+        if let Err(e) = system::set_keep_awake(false) {
+            tracing::warn!(error = %e, "release keep-awake");
+        }
+    }
+}
+
+/// Flush mục thư mục (file vừa tạo/đổi tên) xuống đĩa.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), ModelError> {
+    Ok(backup::sync_dir(dir)?)
+}
+
+/// Thu thập máy này làm máy đích: user có hồ sơ (ProfileList), cộng các tài khoản trong
+/// `accounts` (tên user đích người dùng chọn) chưa đăng nhập lần nào (`profile_dir = None`),
+/// chỗ trống từng ổ, thư mục chuẩn, ổ cần bảo vệ. `journal_dir`: nơi đặt journal (lấy chữ ổ).
+pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMachine, ModelError> {
+    let mut users: Vec<TargetUser> = profile::list_profiles()?
+        .into_iter()
+        .map(|p| TargetUser {
+            account: p.user.account,
+            sid: p.user.sid,
+            profile_dir: Some(p.user.profile_dir),
+        })
+        .collect();
+    for name in accounts {
+        if users.iter().any(|u| same_account(&u.account, name)) {
+            continue;
+        }
+        // Không có tài khoản thì để planner báo "máy mới chưa có tài khoản ...".
+        if let Ok((sid, account)) = profile::lookup_account_name(name)
+            && !users.iter().any(|u| u.sid == sid)
+        {
+            users.push(TargetUser {
+                profile_dir: profile::profile_dir(&sid),
+                account,
+                sid,
+            });
+        }
+    }
+    let vols = disk::volumes()?;
+    let free_bytes: BTreeMap<char, u64> = vols.iter().map(|v| (v.letter, v.free)).collect();
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let journal_drive = journal_dir
+        .to_str()
+        .and_then(|s| {
+            let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+            s.chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic() && s[1..].starts_with(':'))
+        })
+        .map(|c| c.to_ascii_uppercase())
+        .ok_or_else(|| {
+            ModelError::Other(format!(
+                "thư mục journal {} phải nằm trên ổ cục bộ có chữ ổ",
+                journal_dir.display()
+            ))
+        })?;
+    Ok(TargetMachine {
+        info: system::machine_info()?,
+        is_admin: privilege::is_elevated()?,
+        users,
+        free_bytes,
+        program_files: env("ProgramFiles", r"C:\Program Files"),
+        program_files_x86: env("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        program_data: env("ProgramData", r"C:\ProgramData"),
+        protected_drives: protected_drives(vols.iter().map(|v| v.letter)),
+        journal_drive,
+    })
+}
+
+/// Tạo hồ sơ (CreateProfile) cho tài khoản đích chưa đăng nhập lần nào; trả thư mục hồ sơ.
+/// Không ghi journal: hoàn tác không xóa hồ sơ này (xem mô tả PR, đề xuất `ProfileCreated`).
+pub fn create_profile(user: &TargetUser) -> Result<String, ModelError> {
+    let name = user.account.rsplit('\\').next().unwrap_or(&user.account);
+    Ok(profile::create_profile(&user.sid, name)?)
+}
+
+/// SID của user chạy tiến trình (test và cấu hình thử).
+pub fn current_user() -> Result<(Sid, String), ModelError> {
+    let sid = Sid(profile::current_user_sid()?);
+    let dir = profile::profile_dir(&sid).unwrap_or_default();
+    Ok((sid, dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// Không cần admin: các thao tác `FsOps` thật trên thư mục tạm của chính user này.
+    #[test]
+    fn win_fs_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b, c) = (d.path().join("a"), d.path().join("b"), d.path().join("c"));
+        fs::write(&a, "dữ liệu").unwrap();
+        fs::write(format!("{}:ads", a.display()), "luồng phụ").unwrap();
+        let ops = WinFs;
+        let (me, _) = current_user().unwrap();
+        let sddl = format!("O:{}D:P(A;;FA;;;{})", me.0, me.0);
+        ops.write_meta(&a, Some(&sddl), 0x2 | 0x1).unwrap();
+        let m = ops.read_meta(&a).unwrap();
+        let got = m.sddl.clone().unwrap();
+        assert!(got.starts_with(&format!("O:{}", me.0)), "{got}");
+        assert!(got.contains(&format!("D:P(A;;FA;;;{})", me.0)), "{got}");
+        assert_eq!(m.attributes & 0x3, 0x3);
+
+        // copy_full ghi đè file giữ chỗ, giữ ADS + ACL + thuộc tính.
+        fs::write(&b, "").unwrap();
+        ops.copy_full(&a, &b).unwrap();
+        assert_eq!(fs::read(&b).unwrap(), "dữ liệu".as_bytes());
+        assert_eq!(
+            fs::read(format!("{}:ads", b.display())).unwrap(),
+            "luồng phụ".as_bytes()
+        );
+        assert_eq!(ops.read_meta(&b).unwrap(), m);
+
+        assert!(ops.rename_no_replace(&a, &b).is_err());
+        ops.rename_no_replace(&a, &c).unwrap();
+        assert!(!a.exists() && c.exists());
+        // `sddl = None`: giữ ACL cũ, chỉ đổi thuộc tính.
+        ops.write_meta(&c, None, 0).unwrap();
+        let m2 = ops.read_meta(&c).unwrap();
+        assert_eq!(m2.sddl, m.sddl);
+        assert_eq!(m2.attributes & 0x3, 0);
+    }
+
+    /// Cần admin: đặt chủ sở hữu là SID khác (SYSTEM) cần SeRestore; `copy_full` giữ nguyên nó.
+    /// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-core -- --ignored win_fs_`
+    #[test]
+    #[ignore = "cần quyền Administrator (SeRestorePrivilege)"]
+    fn win_fs_sets_foreign_owner_as_admin() {
+        privilege::enable_backup_restore().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        fs::write(&a, "x").unwrap();
+        let ops = WinFs;
+        // DACL không có admin: chỉ đọc/chép được nhờ SeBackup/SeRestore.
+        ops.write_meta(&a, Some("O:SYD:P(A;;FA;;;SY)"), 0).unwrap();
+        fs::write(&b, "").unwrap();
+        ops.copy_full(&a, &b).unwrap();
+        let m = ops.read_meta(&b).unwrap();
+        assert!(m.sddl.as_deref().unwrap().starts_with("O:SY"), "{m:?}");
+        assert_eq!(ops.read_meta(&a).unwrap().sddl, m.sddl);
+    }
+
+    #[test]
+    fn detects_this_machine() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, dir) = current_user().unwrap();
+        let me = std::env::var("USERNAME").unwrap();
+        let t = detect_target(&[&me, "khong-co-tai-khoan-nay"], d.path()).unwrap();
+        let mine: Vec<_> = t
+            .users
+            .iter()
+            .filter(|u| same_account(&u.account, &me))
+            .collect();
+        assert_eq!(mine.len(), 1, "{:?}", t.users);
+        assert_eq!(mine[0].profile_dir.as_deref(), Some(dir.as_str()));
+        assert!(t.free_bytes.contains_key(&t.journal_drive));
+        assert!(t.info.os_build > 0);
+    }
+
+    #[test]
+    fn keep_awake_guard() {
+        let _g = crate::AwakeGuard::new(&WinSleep).unwrap();
+    }
+}

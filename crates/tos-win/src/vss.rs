@@ -281,17 +281,22 @@ fn worker(
     session.release(complete)
 }
 
-struct ComGuard;
+/// COM MTA trên luồng hiện tại (luồng riêng do crate sở hữu); drop = `CoUninitialize`.
+pub(crate) struct ComGuard;
 
 impl ComGuard {
     fn init() -> Result<Self> {
+        let guard = Self::mta()?;
+        init_security()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn mta() -> Result<Self> {
         // SAFETY: first COM call on this thread, which we own; no pointers passed.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .ctx("CoInitializeEx")?;
-        let guard = ComGuard;
-        init_security()?;
-        Ok(guard)
+        Ok(ComGuard)
     }
 }
 
