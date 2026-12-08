@@ -118,6 +118,8 @@ Mục tiêu: chốt hợp đồng giữa các crate và chứng minh 4 điểm r
 
 Song song: P0-4, P0-5, P0-6, P0-7, P0-9 cùng lúc (5 agent). P0-3 do lead làm, phải xong trước Phase 1.
 
+> Tồn đọng Phase 0 cần thử trên máy thật: xem `docs/TON-DONG.md`.
+
 ### Phase 1 — MVP: dữ liệu người dùng qua ổ rời + LAN (CLI) (≈ 4 tuần)
 Kết quả: `tos-cli` chuyển được hồ sơ người dùng giữa 2 máy, an toàn, tiếp tục được khi đứt.
 
