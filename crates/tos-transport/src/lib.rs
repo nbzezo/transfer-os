@@ -6,6 +6,54 @@
 
 use std::io;
 
+pub mod file;
+pub mod net;
+
+pub use file::{FileSink, FileSource};
+pub use net::{NetReceiver, NetSender, NetSink};
+
+/// Blob lớn nhất nhận/đọc (index của gói rất lớn; khối 64 MB đã nén thì nhỏ hơn nhiều).
+pub const MAX_BLOB: u64 = 1 << 30;
+
+/// Lỗi riêng của đường truyền. Trait trả `io::Error`; lấy lại bằng
+/// `e.get_ref().and_then(|e| e.downcast_ref::<Error>())`.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("tên gói không hợp lệ: {0:?}")]
+    BadPackageId(String),
+    #[error("ổ đích không đủ chỗ trống: cần {need_mb} MB, còn {free_mb} MB")]
+    NoSpace { need_mb: u64, free_mb: u64 },
+    #[error("blob {0} sai băm")]
+    HashMismatch(String),
+    #[error("đã ghép đôi thất bại {0} lần; hãy kiểm tra đúng máy rồi bắt đầu lại")]
+    PairingLimit(u32),
+    #[error("máy bên kia không phải máy đã ghép đôi (chứng chỉ khác)")]
+    PeerChanged,
+    #[error("ghép đôi bị từ chối: {0}")]
+    Rejected(String),
+    #[error("hết thời gian chờ: {0}")]
+    Timeout(&'static str),
+    #[error("bên kia gửi sai giao thức: {0}")]
+    Protocol(String),
+    #[error("máy nhận báo lỗi: {0}")]
+    Remote(String),
+}
+
+impl From<Error> for io::Error {
+    fn from(e: Error) -> Self {
+        use io::ErrorKind as K;
+        let kind = match e {
+            Error::BadPackageId(_) => K::InvalidInput,
+            Error::NoSpace { .. } => K::StorageFull,
+            Error::HashMismatch(_) | Error::Protocol(_) => K::InvalidData,
+            Error::PairingLimit(_) | Error::PeerChanged | Error::Rejected(_) => K::PermissionDenied,
+            Error::Timeout(_) => K::TimedOut,
+            Error::Remote(_) => K::Other,
+        };
+        io::Error::new(kind, e)
+    }
+}
+
 /// Trait nằm ở `tos-package` để writer/reader dùng thẳng (ADR 0006); đường dẫn này vẫn dùng được.
 pub use tos_package::{PackageSink, PackageSource};
 
