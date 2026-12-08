@@ -6,9 +6,10 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
     LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO, POLICY_INFORMATION_CLASS,
@@ -20,6 +21,7 @@ use windows::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{HSTRING, PWSTR};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
@@ -103,7 +105,7 @@ pub fn list_profiles() -> Result<Vec<ProfileInfo>> {
             profile_dir,
         };
         let folders = match UserHive::open(&user) {
-            Ok(hive) => known_folders(Some(hive.key()), &user),
+            Ok(hive) => known_folders(Some(&hive), &user),
             Err(e) => {
                 warnings.push(format!(
                     "Không đọc được registry của {} ({e}); dùng vị trí thư mục mặc định.",
@@ -128,16 +130,14 @@ fn is_user_sid(sid: &str) -> bool {
 }
 
 /// Known Folders đọc từ `User Shell Folders` của hive (`None` hoặc thiếu value = vị trí mặc định).
-pub fn known_folders(hive: Option<&RegKey>, user: &UserProfile) -> Vec<KnownFolder> {
-    let shell = hive.and_then(|h| h.open_subkey_with_flags(SHELL_FOLDERS, KEY_READ).ok());
+pub fn known_folders(hive: Option<&UserHive>, user: &UserProfile) -> Vec<KnownFolder> {
     let mut vars = system_vars();
     vars.push(("USERPROFILE", user.profile_dir.clone()));
     KNOWN
         .iter()
         .map(|&(name, value, default)| {
-            let path = shell
-                .as_ref()
-                .and_then(|k| k.get_value::<String, _>(value).ok())
+            let path = hive
+                .and_then(|h| h.get_string(SHELL_FOLDERS, value))
                 .map(|raw| expand(&raw, &vars))
                 .unwrap_or_else(|| format!(r"{}\{default}", user.profile_dir));
             KnownFolder {
@@ -341,6 +341,8 @@ impl UserHive {
     ///
     /// Đọc `NTUSER.DAT` của user khác cần quyền admin (bật `SeBackupPrivilege` để qua ACL).
     pub fn load_copy(ntuser: &Path) -> Result<Self> {
+        static CLEANUP: Once = Once::new();
+        CLEANUP.call_once(remove_stale_copies);
         let temp = TempDir::new("tos-hive")?;
         let copy = temp.0.join("NTUSER.DAT");
         copy_raw(ntuser, &copy)?;
@@ -362,8 +364,49 @@ impl UserHive {
         })
     }
 
-    pub fn key(&self) -> &RegKey {
-        &self.key
+    /// Giá trị chuỗi (`REG_SZ`/`REG_EXPAND_SZ`, không mở rộng biến) dưới khóa con `subkey`.
+    /// Chỉ trả dữ liệu, không trả handle: handle khóa con sống lâu hơn `UserHive` sẽ giữ hive
+    /// đang nạp, thư mục tạm không xóa được.
+    pub fn get_string(&self, subkey: &str, value: &str) -> Option<String> {
+        self.key
+            .open_subkey_with_flags(subkey, KEY_READ)
+            .and_then(|k| k.get_value(value))
+            .ok()
+    }
+}
+
+/// Xóa thư mục `tos-hive-<pid>-*` của tiến trình đã chết (bị kill giữa lúc đọc hive). Hive
+/// trong đó đã được nhân gỡ khi tiến trình chết nên xóa được.
+fn remove_stale_copies() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("tos-hive-"))
+            .and_then(|n| n.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && pid != std::process::id()
+            && !process_alive(pid)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: only queries a process handle, closed right away.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            // SAFETY: handle was just opened by us.
+            let _ = unsafe { CloseHandle(handle) };
+            true
+        }
+        // Còn sống nhưng không có quyền mở cũng là sống; chỉ "không tồn tại" mới là chết.
+        Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
     }
 }
 
@@ -472,7 +515,7 @@ mod tests {
         let u = user();
         let hive = UserHive::load_copy(&hive_path).unwrap();
         let temp = hive._temp.as_ref().unwrap().0.clone();
-        let folders = known_folders(Some(hive.key()), &u);
+        let folders = known_folders(Some(&hive), &u);
         drop(hive);
         assert!(!temp.exists(), "chưa xóa thư mục tạm {}", temp.display());
         assert_eq!(fs::read(&hive_path).unwrap(), before, "hive gốc bị ghi");
@@ -488,6 +531,27 @@ mod tests {
         assert_eq!(get("Music").logical, None);
         assert_eq!(get("Pictures").path, r"C:\Users\olduser\Pictures");
         assert_eq!(get("LocalAppData").path, r"C:\Users\olduser\AppData\Local");
+    }
+
+    #[test]
+    fn removes_hive_copies_of_dead_processes_only() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        drop(child); // còn handle thì đối tượng tiến trình vẫn tồn tại
+        let stale = std::env::temp_dir().join(format!("tos-hive-{dead}-0"));
+        let mine = std::env::temp_dir().join(format!("tos-hive-{}-999", std::process::id()));
+        for d in [&stale, &mine] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("NTUSER.DAT"), "x").unwrap();
+        }
+        remove_stale_copies();
+        assert!(!stale.exists(), "chưa dọn {}", stale.display());
+        assert!(mine.exists(), "xóa nhầm thư mục của tiến trình đang chạy");
+        fs::remove_dir_all(&mine).unwrap();
     }
 
     #[test]
@@ -518,7 +582,7 @@ mod tests {
     #[test]
     #[ignore = "cần quyền Administrator và một user khác chưa đăng nhập"]
     fn reads_other_users_hive_as_admin() {
-        crate::privilege::enable_backup_restore().unwrap();
+        crate::privilege::enable_backup().unwrap();
         let me = current_user_sid();
         let others: Vec<_> = list_profiles()
             .unwrap()

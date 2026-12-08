@@ -23,7 +23,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::RPC_E_TOO_LATE;
-use windows::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
 use windows::Win32::Storage::Vss::{
     IVssAsync, VSS_BACKUP_TYPE, VSS_BT_COPY, VSS_E_OBJECT_NOT_FOUND, VSS_OBJECT_SNAPSHOT_SET,
     VSS_OBJECT_TYPE, VSS_S_ASYNC_FINISHED, VSS_S_ASYNC_PENDING, VSS_SNAPSHOT_PROP,
@@ -145,7 +145,7 @@ impl Snapshot {
     /// Chụp mọi ổ chứa `paths` (gộp theo volume GUID) trong một snapshot set. Cần quyền admin;
     /// bật `SeBackupPrivilege` cho cả tiến trình để đọc file trong bản chụp qua ACL.
     pub fn create(paths: &[&Path]) -> Result<Self> {
-        crate::privilege::enable_privileges(&[crate::privilege::BACKUP])?;
+        crate::privilege::enable_backup()?;
         let mut guids: Vec<String> = Vec::new();
         for p in paths {
             let (_, guid) = volume_of(p)?;
@@ -244,19 +244,14 @@ fn under_device(abs: &str, mount: &str, device: &str) -> Option<PathBuf> {
 /// (điểm gắn có `\` cuối, tên volume GUID `\\?\Volume{…}\`) của ổ chứa `path`.
 fn volume_of(path: &Path) -> Result<(String, String)> {
     let abs = std::path::absolute(path).ctx(format!("đường dẫn {}", path.display()))?;
-    let mut mount = [0u16; 1024];
-    // SAFETY: HSTRING is NUL-terminated and alive; output slice length is passed by the wrapper.
-    unsafe { GetVolumePathNameW(&HSTRING::from(abs.as_os_str()), &mut mount) }
-        .ctx(format!("GetVolumePathNameW({})", abs.display()))?;
+    let mount = crate::volume_path_name(&abs)?;
     let mut guid = [0u16; 64];
-    // SAFETY: `mount` is NUL-terminated by the call above; output slice length is passed.
-    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mount.as_ptr()), &mut guid) }.ctx(
+    // SAFETY: HSTRING is NUL-terminated and alive; output slice length is passed.
+    unsafe { GetVolumeNameForVolumeMountPointW(&HSTRING::from(mount.as_str()), &mut guid) }.ctx(
         format!("GetVolumeNameForVolumeMountPointW({})", abs.display()),
     )?;
-    let s = |w: &[u16]| {
-        String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
-    };
-    Ok((s(&mount), s(&guid)))
+    let len = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+    Ok((mount, String::from_utf16_lossy(&guid[..len])))
 }
 
 /// Toàn bộ vòng đời COM của một snapshot set, trên luồng riêng.
@@ -431,13 +426,13 @@ impl Session {
             ids.push((guid.clone(), id));
         }
         // SAFETY: `bc` is live and in the state each call expects.
-        run_async("PrepareForBackup", |op| unsafe {
+        let prepared = run_async("PrepareForBackup", |op| unsafe {
             s.bc.PrepareForBackup(op)
-        })?;
-        s.check_writers("PrepareForBackup")?;
+        });
+        s.after_step("PrepareForBackup", prepared)?;
         // SAFETY: as above.
-        run_async("DoSnapshotSet", |op| unsafe { s.bc.DoSnapshotSet(op) })?;
-        s.check_writers("DoSnapshotSet")?;
+        let done = run_async("DoSnapshotSet", |op| unsafe { s.bc.DoSnapshotSet(op) });
+        s.after_step("DoSnapshotSet", done)?;
         for (guid, id) in ids {
             let mut prop = VSS_SNAPSHOT_PROP::default();
             // SAFETY: `prop` is an out-struct; its strings are freed below by VSS's own helper.
@@ -462,7 +457,22 @@ impl Session {
     }
 
     /// Writer lỗi → một cảnh báo cho mỗi app (lần đầu thấy lỗi).
-    fn check_writers(&mut self, step: &str) -> Result<()> {
+    /// Đọc trạng thái writer sau một bước, kể cả khi bước đó lỗi: lỗi thì nêu tên app có
+    /// writer lỗi trong thông báo (thường là nguyên nhân).
+    fn after_step(&mut self, step: &str, result: Result<()>) -> Result<()> {
+        let failed = self.check_writers(step);
+        match (result, failed) {
+            (Ok(()), failed) => failed.map(drop),
+            (Err(e), Ok(apps)) if !apps.is_empty() => Err(WinError::Vss(format!(
+                "{e}. Ứng dụng báo lỗi: {}. Hãy đóng các ứng dụng này rồi chạy lại.",
+                apps.join(", ")
+            ))),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    /// Trả tên các writer đang lỗi.
+    fn check_writers(&mut self, step: &str) -> Result<Vec<String>> {
         // SAFETY: `bc` is live.
         run_async("GatherWriterStatus", |op| unsafe {
             self.bc.GatherWriterStatus(op)
@@ -473,6 +483,7 @@ impl Session {
             .ok()
             .ctx("GetWriterStatusCount")?;
         let mut result = Ok(());
+        let mut failed = Vec::new();
         for i in 0..count {
             let (mut instance, mut writer) = (GUID::zeroed(), GUID::zeroed());
             let mut name = BSTR::new();
@@ -493,10 +504,12 @@ impl Session {
                 result = Err(e).ctx("GetWriterStatus");
                 break;
             }
+            if state.0 < VSS_WS_FAILED_AT_IDENTIFY.0 && failure.is_ok() {
+                continue;
+            }
             let tag = format!("\"{name}\"");
-            if (state.0 >= VSS_WS_FAILED_AT_IDENTIFY.0 || failure.is_err())
-                && !self.warnings.iter().any(|w| w.contains(&tag))
-            {
+            failed.push(tag.clone());
+            if !self.warnings.iter().any(|w| w.contains(&tag)) {
                 self.warnings.push(format!(
                     "Ứng dụng {tag} báo lỗi khi chụp ổ đĩa (bước {step}, trạng thái {}, mã {:#010x}): \
                      dữ liệu của ứng dụng này có thể không nhất quán, nên đóng ứng dụng rồi chạy lại.",
@@ -506,7 +519,7 @@ impl Session {
         }
         // SAFETY: frees the status list gathered above.
         let _ = unsafe { self.bc.FreeWriterStatus() };
-        result
+        result.map(|()| failed)
     }
 
     /// Trả các cảnh báo writer mới (sau `BackupComplete`).
@@ -516,7 +529,7 @@ impl Session {
             // SAFETY: `bc` is live and in the post-DoSnapshotSet state.
             run_async("BackupComplete", |op| unsafe { self.bc.BackupComplete(op) }).and_then(|()| {
                 self.completed = true;
-                self.check_writers("BackupComplete")
+                self.check_writers("BackupComplete").map(drop)
             })
         } else {
             Ok(())
@@ -618,11 +631,11 @@ mod tests {
 
     #[test]
     fn refuses_without_admin() {
-        if crate::privilege::is_elevated().unwrap() {
-            return;
+        // Chạy admin thì `create` chụp thật: phần đó do các test `snapshot_*` (#[ignore], CI chạy) kiểm.
+        if !crate::privilege::is_elevated().unwrap() {
+            let err = Snapshot::create(&[&std::env::temp_dir()]).err().unwrap();
+            assert!(matches!(err, WinError::PrivilegeNotHeld(_)), "{err}");
         }
-        let err = Snapshot::create(&[&std::env::temp_dir()]).err().unwrap();
-        assert!(matches!(err, WinError::PrivilegeNotHeld(_)), "{err}");
     }
 
     /// Cần admin: đọc file đang bị khóa (share mode 0, như Outlook giữ PST) từ bản chụp,
@@ -666,7 +679,7 @@ mod tests {
     }
 
     /// Cần admin: tiến trình con tạo bản chụp rồi bị kill → Windows tự xóa bản chụp.
-    /// Chạy: như `snapshot_reads_locked_file`.
+    /// Chạy: như `snapshot_reads_locked_file`. CI chạy test này (runner có quyền admin).
     #[test]
     #[ignore = "cần quyền Administrator (VSS)"]
     fn snapshot_disappears_when_process_is_killed() {
@@ -705,12 +718,14 @@ mod tests {
         child.wait().unwrap();
         let start = Instant::now();
         while fs::metadata(&device).is_ok() {
+            // Dọn theo cơ chế thu hồi tham chiếu COM, có thể mất vài phút; quá 8 phút là sót thật.
             assert!(
-                start.elapsed() < Duration::from_secs(30),
+                start.elapsed() < Duration::from_secs(8 * 60),
                 "bản chụp {} còn sau khi kill tiến trình",
                 device.display()
             );
             thread::sleep(Duration::from_millis(500));
         }
+        println!("bản chụp mất sau {:?} kể từ khi kill", start.elapsed());
     }
 }

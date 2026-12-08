@@ -110,6 +110,40 @@ impl Drop for TempDir {
     }
 }
 
+/// Điểm gắn (có `\` cuối) của volume chứa `abs` (đường dẫn tuyệt đối), ví dụ `C:\` hoặc
+/// thư mục gắn ổ `D:\mnt\vol\`.
+pub(crate) fn volume_path_name(abs: &Path) -> Result<String> {
+    let mut mount = [0u16; 1024];
+    // SAFETY: HSTRING is NUL-terminated and alive; the wrapper passes the output slice length.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetVolumePathNameW(
+            &windows::core::HSTRING::from(abs.as_os_str()),
+            &mut mount,
+        )
+    }
+    .ctx(format!("GetVolumePathNameW({})", abs.display()))?;
+    let len = mount.iter().position(|&c| c == 0).unwrap_or(mount.len());
+    Ok(String::from_utf16_lossy(&mount[..len]))
+}
+
+/// Điểm gắn volume của `path`, dạng `\\?\` có `\` cuối. Trong bản chụp VSS
+/// (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\…`) là thư mục gốc của bản chụp.
+pub(crate) fn volume_mount(path: &Path) -> Result<PathBuf> {
+    const GLOBALROOT: &str = r"\\?\GLOBALROOT\Device\";
+    let v = verbatim(path)?;
+    let s = v.to_string_lossy();
+    if let Some(rest) = s
+        .get(..GLOBALROOT.len())
+        .filter(|head| head.eq_ignore_ascii_case(GLOBALROOT))
+        .map(|_| &s[GLOBALROOT.len()..])
+    {
+        let device = rest.split('\\').next().unwrap_or(rest);
+        return Ok(PathBuf::from(format!(r"{GLOBALROOT}{device}\")));
+    }
+    let abs = std::path::absolute(path).ctx(format!("đường dẫn {}", path.display()))?;
+    verbatim(Path::new(&volume_path_name(&abs)?))
+}
+
 /// Đường dẫn tuyệt đối dạng `\\?\` (bỏ giới hạn 260 ký tự, không chuẩn hóa tên).
 /// `\\server\share` → `\\?\UNC\server\share`; đường dẫn đã là `\\?\`/`\\.\` giữ nguyên.
 pub fn verbatim(path: &Path) -> Result<PathBuf> {

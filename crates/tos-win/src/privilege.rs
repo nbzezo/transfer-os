@@ -83,7 +83,13 @@ pub fn enable_privileges(names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Bật `SeBackupPrivilege` + `SeRestorePrivilege` (đọc/ghi file của user khác, nạp hive).
+/// Máy nguồn (chỉ đọc): bật riêng `SeBackupPrivilege` — đọc file/hive của user khác, đọc bản chụp.
+/// Không bật SeRestore ở phía nguồn để lỡ có lệnh ghi cũng không vượt được ACL.
+pub fn enable_backup() -> Result<()> {
+    enable_privileges(&[BACKUP])
+}
+
+/// Máy đích: `SeBackupPrivilege` + `SeRestorePrivilege` (ghi file của user khác, đặt chủ sở hữu bất kỳ).
 pub fn enable_backup_restore() -> Result<()> {
     enable_privileges(&[BACKUP, RESTORE])
 }

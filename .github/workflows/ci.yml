@@ -16,3 +16,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Runner windows-latest chạy quyền Administrator: chạy các test #[ignore] cần admin của tos-win
+      # (VSS, đọc file bị ACL chặn nhờ SeBackupPrivilege).
+      # Không chạy reads_other_users_hive_as_admin: runner không chắc có user khác chưa đăng nhập.
+      # --test-threads=1: VSS chỉ tạo được một snapshot set mỗi lúc.
+      - name: tos-win admin tests
+        run: cargo test -p tos-win -- --ignored --test-threads=1 --nocapture snapshot_ denied_file

@@ -105,7 +105,7 @@ fn open_read(path: &Path) -> Result<File> {
 /// `item.alt_streams`, ACL theo `sddl` (đã đổi SID cũ → mới), rồi thuộc tính và thời gian.
 ///
 /// Không ghi đè: file đã có thì lỗi (applier ghi journal/đổi tên trước). Lỗi giữa chừng thì
-/// xóa file vừa tạo. Đặt chủ sở hữu là SID khác cần `privilege::enable_backup_restore()`.
+/// xóa file vừa tạo. Đặt chủ sở hữu là SID khác cần `privilege::enable_backup_restore()` (máy đích).
 pub fn write_file(
     dest: &Path,
     item: &FileItem,
@@ -121,7 +121,7 @@ pub fn write_file(
         .open(&dest)
         .ctx(format!("tạo {}", dest.display()))?;
     let written = (|| {
-        copy_stream(data, None, &mut file, &dest)?;
+        copy_stream(data, None, item.size, &mut file, &dest)?;
         for s in &item.alt_streams {
             let ads = stream_path(&dest, &s.name)?;
             let mut f = OpenOptions::new()
@@ -130,7 +130,7 @@ pub fn write_file(
                 .custom_flags(OPEN_FLAGS)
                 .open(&ads)
                 .ctx(format!("tạo {}", ads.display()))?;
-            copy_stream(data, Some(&s.name), &mut f, &ads)?;
+            copy_stream(data, Some(&s.name), s.size, &mut f, &ads)?;
         }
         // ACL và thuộc tính (có thể là READONLY) đặt sau cùng, trên handle đã có quyền ghi.
         if let Some(sddl) = sddl {
@@ -162,13 +162,21 @@ pub fn write_file(
 fn copy_stream(
     data: &mut dyn ItemData,
     name: Option<&str>,
+    expected: u64,
     to: &mut File,
     path: &Path,
 ) -> Result<()> {
     let mut from = data
         .stream(name)
         .map_err(|e| WinError::Invalid(format!("đọc dữ liệu cho {}: {e}", path.display())))?;
-    io::copy(&mut from, to).ctx(format!("ghi {}", path.display()))?;
+    let n = io::copy(&mut from, to).ctx(format!("ghi {}", path.display()))?;
+    // Dữ liệu gói cụt/thừa: không để ra file sai mà vẫn báo thành công.
+    if n != expected {
+        return Err(WinError::Invalid(format!(
+            "{}: nhận {n} byte, manifest ghi {expected} byte",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -295,12 +303,7 @@ fn set_basic_info(f: &File, info: FILE_BASIC_INFO) -> Result<()> {
 pub fn copy_file(src: &Path, dest: &Path) -> Result<()> {
     let src = verbatim(src)?;
     let dest = verbatim(dest)?;
-    let from = OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE_ALL)
-        .custom_flags(OPEN_FLAGS)
-        .open(&src)
-        .ctx(format!("mở {}", src.display()))?;
+    let from = open_read(&src)?;
     let to = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -477,6 +480,25 @@ mod tests {
         bad.alt_streams[0].name = "khong-co".into();
         assert!(write_file(&d.0.join("b.txt"), &bad, None, &mut FileSource::new(&src)).is_err());
         assert!(!d.0.join("b.txt").exists());
+
+        // Số byte nhận được lệch manifest (gói cụt) → lỗi, không để lại file sai.
+        let mut short = item.clone();
+        short.size += 1;
+        let err = write_file(&d.0.join("c.txt"), &short, None, &mut FileSource::new(&src));
+        assert!(err.unwrap_err().to_string().contains("byte"));
+        assert!(!d.0.join("c.txt").exists());
+        let mut short_ads = item.clone();
+        short_ads.alt_streams[1].size -= 1;
+        assert!(
+            write_file(
+                &d.0.join("d.txt"),
+                &short_ads,
+                None,
+                &mut FileSource::new(&src)
+            )
+            .is_err()
+        );
+        assert!(!d.0.join("d.txt").exists());
     }
 
     /// Không cần admin: BackupRead/BackupWrite chép đủ ADS, ACL, thuộc tính, thời gian.
@@ -521,8 +543,7 @@ mod tests {
         }
     }
 
-    /// File có DACL rỗng (không ai được đọc). Không cần admin: mở thường và FileSource đều bị
-    /// từ chối khi chưa bật SeBackupPrivilege.
+    /// File có DACL rỗng (không ai được đọc).
     fn denied_file(dir: &Path) -> PathBuf {
         let p = dir.join("denied.bin");
         fs::write(&p, "bí mật").unwrap();
@@ -532,16 +553,18 @@ mod tests {
 
     #[test]
     fn denied_file_is_unreadable_without_backup_privilege() {
-        if crate::privilege::is_elevated().unwrap() {
-            return; // Admin: xem test #[ignore] bên dưới.
-        }
         let d = TempDir::new("tos-test-denied").unwrap();
         let p = denied_file(&d.0);
+        // Mở thường không có BACKUP_SEMANTICS: bị chặn cả khi chạy admin.
         assert_eq!(
             File::open(&p).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert!(FileSource::new(&p).stream(None).is_err());
+        // Chạy admin thì test khác có thể đã bật SeBackupPrivilege cho cả tiến trình;
+        // trường hợp đó do `denied_file_is_readable_with_backup_privilege` kiểm (CI chạy).
+        if !crate::privilege::is_elevated().unwrap() {
+            assert!(FileSource::new(&p).stream(None).is_err());
+        }
     }
 
     /// Cần admin: ACL từ chối hết, chỉ đọc được nhờ SeBackupPrivilege.
@@ -549,7 +572,7 @@ mod tests {
     #[test]
     #[ignore = "cần quyền Administrator (SeBackupPrivilege)"]
     fn denied_file_is_readable_with_backup_privilege() {
-        crate::privilege::enable_backup_restore().unwrap();
+        crate::privilege::enable_backup().unwrap();
         let d = TempDir::new("tos-test-denied").unwrap();
         let p = denied_file(&d.0);
         assert!(File::open(&p).is_err(), "ACL phải chặn mở thường");

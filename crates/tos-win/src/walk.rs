@@ -188,7 +188,8 @@ pub fn walk(dir: &Path, root: &LogicalPath, excludes: &Exclusions) -> Result<Wal
     root.validate()
         .map_err(|e| WinError::Invalid(e.to_string()))?;
     let base = verbatim(dir)?;
-    if !fs::metadata(&base)
+    check_root(&base)?;
+    if !fs::symlink_metadata(&base)
         .ctx(format!("mở {}", dir.display()))?
         .is_dir()
     {
@@ -250,7 +251,7 @@ pub fn walk(dir: &Path, root: &LogicalPath, excludes: &Exclusions) -> Result<Wal
                 continue;
             };
             let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            let (sddl, alt_streams) = match read_meta(&path, !is_dir) {
+            let (sddl, main_size, alt_streams) = match read_meta(&path, !is_dir) {
                 Ok(m) => m,
                 Err(e) => {
                     walk.skip(&path, SkipReason::Error(e.to_string()));
@@ -265,7 +266,7 @@ pub fn walk(dir: &Path, root: &LogicalPath, excludes: &Exclusions) -> Result<Wal
                 }));
                 stack.push((path, child));
             } else {
-                let size = md.file_size();
+                let size = main_size.unwrap_or(md.file_size());
                 walk.total_bytes += size + alt_streams.iter().map(|s| s.size).sum::<u64>();
                 walk.items.push(ItemKind::File(FileItem {
                     path: logical,
@@ -281,6 +282,37 @@ pub fn walk(dir: &Path, root: &LogicalPath, excludes: &Exclusions) -> Result<Wal
         }
     }
     Ok(walk)
+}
+
+/// Gốc và mọi thư mục cha dưới điểm gắn volume không được là reparse point hay thư mục đám mây:
+/// junction có thể dẫn ra ngoài bản chụp (về ổ thật), liệt kê thư mục OneDrive có thể kích tải
+/// (ghi lên máy nguồn). `symlink_metadata` mở với `FILE_FLAG_OPEN_REPARSE_POINT`, không đi theo.
+fn check_root(base: &Path) -> Result<()> {
+    let mount = crate::volume_mount(base)?;
+    let mount_len = mount
+        .as_os_str()
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .len();
+    let mut dir = Some(base);
+    while let Some(d) = dir {
+        if d.as_os_str().to_string_lossy().trim_end_matches('\\').len() <= mount_len {
+            break;
+        }
+        let attrs = fs::symlink_metadata(d)
+            .ctx(format!("mở {}", d.display()))?
+            .file_attributes();
+        if attrs & (REPARSE | CLOUD_ATTRS) != 0 {
+            return Err(WinError::Invalid(format!(
+                "Không duyệt {}: {} là liên kết (junction/symlink) hoặc thư mục đám mây (OneDrive). \
+                 Hãy chọn thư mục thật mà nó trỏ tới.",
+                base.display(),
+                d.display()
+            )));
+        }
+        dir = d.parent();
+    }
+    Ok(())
 }
 
 impl Walk {
@@ -303,15 +335,17 @@ fn open_meta(path: &Path) -> Result<File> {
         .ctx(format!("mở {}", path.display()))
 }
 
-fn read_meta(path: &Path, want_streams: bool) -> Result<(String, Vec<AltStream>)> {
+type Meta = (String, Option<u64>, Vec<AltStream>);
+
+fn read_meta(path: &Path, want_streams: bool) -> Result<Meta> {
     let f = open_meta(path)?;
     let sddl = sddl_of(&f)?;
-    let streams = if want_streams {
-        alt_streams(&f)?
+    let (size, alt) = if want_streams {
+        streams(&f)?
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
-    Ok((sddl, streams))
+    Ok((sddl, size, alt))
 }
 
 /// SDDL (chủ sở hữu, nhóm, DACL) của file/thư mục; dùng cho journal trước khi đổi ACL.
@@ -443,8 +477,9 @@ pub fn expand_sid_aliases(sddl: &str, account_sid: &str, domain_sid: Option<&str
     out
 }
 
-/// Luồng ADS (`:tên:$DATA`), bỏ nội dung chính `::$DATA`.
-fn alt_streams(f: &File) -> Result<Vec<AltStream>> {
+/// (kích thước nội dung chính `::$DATA`, các luồng ADS `:tên:$DATA`). Đọc qua handle nên đúng cả
+/// với file đang mở ghi (PST), khi kích thước trong dữ liệu liệt kê thư mục còn cũ.
+fn streams(f: &File) -> Result<(Option<u64>, Vec<AltStream>)> {
     // u64: FILE_STREAM_INFO cần căn 8 byte.
     let mut buf = vec![0u64; 512];
     loop {
@@ -459,7 +494,7 @@ fn alt_streams(f: &File) -> Result<Vec<AltStream>> {
         };
         match r {
             Ok(()) => break,
-            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(Vec::new()),
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok((None, Vec::new())),
             Err(e)
                 if (e.code() == ERROR_MORE_DATA.to_hresult()
                     || e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult())
@@ -472,6 +507,7 @@ fn alt_streams(f: &File) -> Result<Vec<AltStream>> {
     }
     let base = buf.as_ptr().cast::<u8>();
     let mut out = Vec::new();
+    let mut main = None;
     let mut offset = 0usize;
     loop {
         // SAFETY: the API filled the buffer with a chain of FILE_STREAM_INFO entries;
@@ -485,22 +521,23 @@ fn alt_streams(f: &File) -> Result<Vec<AltStream>> {
         };
         let name = String::from_utf16(name)
             .map_err(|_| WinError::Invalid("tên luồng ADS không phải Unicode".into()))?;
-        if let Some(n) = name
+        match name
             .strip_prefix(':')
             .and_then(|n| n.strip_suffix(":$DATA"))
-            .filter(|n| !n.is_empty())
         {
-            out.push(AltStream {
+            Some("") => main = Some(info.StreamSize as u64),
+            Some(n) => out.push(AltStream {
                 name: n.to_string(),
                 size: info.StreamSize as u64,
-            });
+            }),
+            None => {}
         }
         if info.NextEntryOffset == 0 {
             break;
         }
         offset += info.NextEntryOffset as usize;
     }
-    Ok(out)
+    Ok((main, out))
 }
 
 #[cfg(test)]
@@ -521,6 +558,41 @@ pub(crate) mod tests {
             let old = GetFileAttributesW(&p);
             SetFileAttributesW(&p, FILE_FLAGS_AND_ATTRIBUTES(old | attrs)).unwrap();
         }
+    }
+
+    /// `mklink /J` không cần admin.
+    fn junction(link: &Path, target: &Path) {
+        let ok = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J lỗi");
+    }
+
+    /// Junction ở gốc hoặc ở thư mục cha có thể dẫn ra ngoài bản chụp; thư mục đám mây ở gốc
+    /// có thể kích tải. Cả hai phải bị từ chối, không duyệt.
+    #[test]
+    fn refuses_root_through_junction_or_cloud() {
+        let tmp = TempDir::new("tos-test-walk-root").unwrap();
+        fs::create_dir_all(tmp.0.join(r"real\sub")).unwrap();
+        fs::write(tmp.0.join(r"real\sub\x.txt"), "x").unwrap();
+        junction(&tmp.0.join("j"), &tmp.0.join("real"));
+        let ex = Exclusions::default();
+        for bad in [tmp.0.join("j"), tmp.0.join(r"j\sub")] {
+            let err = walk(&bad, &root(), &ex).unwrap_err().to_string();
+            assert!(err.contains("liên kết"), "{err}");
+        }
+        assert_eq!(
+            walk(&tmp.0.join("real"), &root(), &ex).unwrap().items.len(),
+            2
+        );
+        fs::create_dir(tmp.0.join("cloud")).unwrap();
+        add_attributes(&tmp.0.join("cloud"), FILE_ATTRIBUTE_OFFLINE.0);
+        assert!(walk(&tmp.0.join("cloud"), &root(), &ex).is_err());
     }
 
     fn root() -> LogicalPath {
@@ -639,15 +711,7 @@ pub(crate) mod tests {
         fs::create_dir_all(&long_dir).unwrap();
         fs::write(long_dir.join("long.txt"), "long").unwrap();
         // Junction trỏ ngược về gốc như "Application Data": đi theo là lặp vô hạn.
-        let ok = Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(tmp.0.join("loop"))
-            .arg(&tmp.0)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "mklink /J lỗi");
+        junction(&tmp.0.join("loop"), &tmp.0);
 
         let walk = walk(&tmp.0, &root(), &Exclusions::default()).unwrap();
 
