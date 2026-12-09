@@ -85,7 +85,7 @@ pub enum EventKind {
     /// Mã ghép đôi không được đồng ý, hoặc bên kia từ chối.
     #[error("ghép đôi bị từ chối: {0}")]
     Declined(String),
-    /// Máy này từ chối kết nối (máy gửi khác máy đã ghép, gói khác gói đang nhận).
+    /// Máy này từ chối kết nối (máy gửi khác máy đã ghép).
     #[error("đã từ chối kết nối: {0}")]
     Refused(&'static str),
     #[error("bên kia gửi sai giao thức: {0}")]
