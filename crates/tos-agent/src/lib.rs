@@ -379,6 +379,8 @@ impl Agent {
             Call::Scan { .. } | Call::ExportTo { .. } => Err(failed(
                 "Bản agent này chưa quét/xuất gói được; dùng tos-cli trên máy cũ.",
             )),
+            // Ngoài làn, sửa cơ học: làn C cài theo ADR 0011 mục 2.
+            Call::GetManifest { .. } => Err(failed("Bản agent này chưa có get_manifest.")),
         }
     }
 
