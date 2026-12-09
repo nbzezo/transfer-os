@@ -30,6 +30,7 @@
 
 pub mod cloud;
 pub(crate) mod common;
+pub mod credential;
 pub mod devconfig;
 pub mod drive;
 pub mod env;
