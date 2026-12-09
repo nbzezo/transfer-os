@@ -272,7 +272,8 @@ Connect-VMNetworkAdapter TOS-SRC -SwitchName 'Default Switch'   # hoặc tên sw
 
 Máy cũ phải in "Mất kết nối …; thử lại sau 5 giây" rồi gửi tiếp **không hỏi lại mã** (mặc định thử
 trong 10 phút, đổi bằng `--retry-minutes`). Lặp lại 3 lần. Kiểm `received.jsonl` trong
-`C:\ProgramData\TransferOS\incoming\<mã gói>\` của máy mới: mỗi khối một dòng.
+`C:\ProgramData\TransferOS\incoming\<mã gói>\` của máy mới **trong lúc còn đang nhận** (áp xong không lỗi
+thì `receive` xóa thư mục này): mỗi khối một dòng.
 
 Dừng hẳn (Ctrl+C ở cả hai máy): chạy lại `receive` trên máy mới, rồi trên máy cũ
 `send --to … --resume <mã gói in lúc bắt đầu>`. Phải so mã lại (chứng chỉ mới) nhưng chỉ khối

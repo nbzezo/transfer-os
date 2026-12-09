@@ -24,7 +24,7 @@
     T1-2b  ngắt card mạng TOS-SRC 3 lần giữa chừng: send tự nối lại, không hỏi lại mã
     T1-2c  dừng hẳn cả hai, chạy lại receive và send --resume: mã mới khớp
     T1-5b  receive chạy lại sau khi bị giết: đúng một luật tường lửa
-    T1-2d  xong: mã thoát 0, received.jsonl không khối nào nhận hai lần
+    T1-2d  xong: mã thoát 0, received.jsonl không khối nào nhận hai lần, incoming\<id> được dọn
     T1-5c  xong thì luật tường lửa bị gỡ
     T1-2e  verify như olduser
     T1-2f  rollback
@@ -465,11 +465,21 @@ function Invoke-LanGroup {
         }
 
         Invoke-Step 'T1-2d' 'Gửi xong: mã thoát 0, không khối nào nhận hai lần' -Critical {
+            # receive xóa incoming\<id> sau khi áp xong không lỗi: chụp received.jsonl lúc còn đang nhận.
+            $last = $null
+            $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+            while ((Test-TosRunning $dstS 'recv2') -and (Get-Date) -lt $deadline) {
+                $st = Get-PackageState $dstS $incoming
+                if (@($st.packages).Count) { $last = $st }
+                Start-Sleep -Seconds 1
+            }
             $cs = Wait-Tos $srcS 'send2'; $cr = Wait-Tos $dstS 'recv2'
             Assert-True ($cs -eq 0 -and $cr -eq 0) "send thoát mã $cs, receive thoát mã $cr"
-            $st = Get-PackageState $dstS $incoming
-            Assert-NoDuplicate $st.names
-            "$(@($st.names).Count) khối, không trùng"
+            Assert-True ($null -ne $last) 'không chụp được received.jsonl lúc đang nhận'
+            Assert-NoDuplicate $last.names
+            $left = @((Get-PackageState $dstS $incoming).packages).Count
+            Assert-True ($left -eq 0) "incoming còn $left gói sau khi áp xong"
+            "$(@($last.names).Count) khối ở lần chụp cuối, không trùng; incoming đã dọn"
         }
 
         Invoke-Step 'T1-5c' 'Nhận xong thì luật tường lửa bị gỡ' {
