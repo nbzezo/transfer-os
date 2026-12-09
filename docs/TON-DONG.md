@@ -46,7 +46,9 @@
 | T3-1 | GUI thật (P3-6) chạy trên TOS-DST: UAC một lần, tới màn Hoàn tất | Testlab | Kết quả như `Run-E2E` nhóm Lan (verify ĐẠT) | | |
 | T3-2 | Kiểm tra trợ năng thủ công: bàn phím, Narrator/NVDA, High Contrast, tắt trong suốt; `tauri dev` thật (accent, trong suốt) | Máy thật, mắt người | Duyệt hoặc ghi chỗ cần sửa | Ảnh High Contrast mock ở `apps/gui/docs/screenshots/` (#37) | |
 
-## Hoãn tới khi bổ sung Windows 10 (P6-8)
+## Windows 10: ngoài phạm vi (P6-8)
+
+Người dùng quyết 2026-12-09: chỉ tập trung Windows 11, bỏ Win10, chỉ làm khi người dùng yêu cầu sau này. Các mục dưới không tính vào P1–P6.
 
 - T0-2: chạy `vss-spike.exe selftest` trên Win10 22H2 (COM và WMI đều ĐẠT, không sót shadow; ADR 0002).
 - T0-5: chụp cửa sổ GUI thật trên Win10 (Acrylic, và khi tắt hiệu ứng trong suốt; ADR 0005).

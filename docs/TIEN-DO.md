@@ -4,13 +4,13 @@ File này do agent **PM** (`.claude/agents/pm.md`) cập nhật. Người và ag
 muốn ghi tiến độ thì gọi PM (xem `AGENTS.md`, mục "Báo cáo tiến độ"). Trạng thái task lấy từ PR/CI,
 không lấy từ lời tự khai.
 
-Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
+Cập nhật lần cuối: 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
 
 ## Tổng quan
 
-- **31/69 task Xong (44,9%)**; 5 Review (P2-5..P2-9, #38); 0 Chặn; 33 Chờ. (P3-7 chuyển Xong vì #37 đã gộp 04:02 UTC.)
-- Phase hiện tại: **Phase 1 xong phần mã, còn P1-12 (E2E trên testlab, người dùng chạy trên VM)**; song song Phase 2 (vòng 1 đã gộp: P2-1, P2-4, P2-12, P2-14) và Phase 3 (P3-1..P3-5 đã gộp).
-- PR mở: #38 (làn W, W1-1: P2-5..P2-9, R-P2-2..4; CI `rust` đang chạy, MERGEABLE), #37 (làn U, U-1: P3-7, R-P3-1, R-P3-2; CI `rust` đang chạy), #36 (làn M, M-2: cài ADR 0009 vào tos-model/tos-ipc/schema, CI `rust` chưa có kết quả), #35 (làn C, R-P2-8, R-P2-11; CI chưa có kết quả, CONFLICTING, đang rebase), #34 (làn W2, R-P3-3, R-P1-14, R-P2-5; CI `rust` xanh), #32 (làn Q: R-P1-3..5; đã rebase lên main có #33/#34, đầu 71a12e0, MERGEABLE; CI lần 71a12e0 đang chạy: testlab và p0-5 xanh, rust/gui/p0-4/p0-6 chưa xong). Đã gộp 2026-12-09: #28 (PM), #31 (ADR 0009, người dùng đã duyệt), #33 (R-P1-6..13); ADR 0008 cài xong (#25..#27, #29).
+- **36/70 task Xong (51,4%)**; 0 Review; 0 Chặn; 34 Chờ (trong đó P6-8 Win10 ngoài phạm vi). (P2-5..P2-9 chuyển Xong vì #38 đã gộp 04:34 UTC.)
+- Phase hiện tại: **Phase 1 xong phần mã, còn P1-12 (E2E trên testlab, hoãn tới lượt VM)**; song song Phase 2 (P2-1, P2-4..P2-9, P2-12, P2-14 đã gộp; còn P2-2, P2-3, P2-10, P2-11, P2-13) và Phase 3 (P3-1..P3-5, P3-7 đã gộp; còn P3-6).
+- PR mở (kiểm 12:10, cả ba MERGEABLE; `gui`, `testlab`, ba `spikes` xanh, `rust` đang chạy): #44 (làn C, C-2a 2/3: R-P3-7, planner sinh `Check` có mã, Preflight), #45 (làn C, C-2a 3/3: R-P3-4, R-P3-7, R-P1-15 phần C; `tos-agent` thật, xếp chồng sau #44), #46 (làn M, M-4: cài ADR 0010, `SettingItem.streams`, SCHEMA_VERSION 2). Đã gộp 2026-12-09: #28..#43 trừ các PR mở trên (gần nhất #38 W1, #39 TON-DONG, #40 ADR 0010, #41 W2-2, #42 C-2a 1/3, #43 T-2). `main` ở 77aed46.
 
 ## Theo phase
 
@@ -18,12 +18,12 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 |---|---|---|---|---|---|---|
 | P0 | 10 | 10 | 0 | 0 | 0 | 100% |
 | P1 | 12 | 11 | 0 | 0 | 1 | 92% |
-| P2 | 14 | 4 | 5 | 0 | 5 | 29% |
+| P2 | 14 | 9 | 0 | 0 | 5 | 64% |
 | P3 | 7 | 6 | 0 | 0 | 1 | 86% |
-| P4 | 11 | 0 | 0 | 0 | 11 | 0% |
+| P4 | 12 | 0 | 0 | 0 | 12 | 0% |
 | P5 | 7 | 0 | 0 | 0 | 7 | 0% |
 | P6 | 8 | 0 | 0 | 0 | 8 | 0% |
-| **Tổng** | **69** | **31** | **5** | **0** | **33** | **44,9%** |
+| **Tổng** | **70** | **36** | **0** | **0** | **34** | **51,4%** |
 
 ## Bảng task
 
@@ -32,10 +32,10 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 | P0-1 | git init, workspace, luật agent, CI khung | Q | Xong | commit 5f931aa (thẳng main) | Căn cứ: git log có "P0-1: khung workspace Rust, luật agent, CI, kế hoạch"; không có PR mang ID |
 | P0-2 | CI GitHub Actions | Q | Xong | `.github/workflows/ci.yml` (thẳng main, cùng 5f931aa) | Căn cứ: file ci.yml tồn tại, PR #1..#22 đều có check `rust`. Chưa chạy `spikes/` và `apps/gui` trong CI (TON-DONG) |
 | P0-3 | Hợp đồng giữa các crate | M | Xong | #1 `lane/m-contracts` | `docs/adr/0001-hop-dong.md`, `docs/schema/` có mặt |
-| P0-4 | Spike VSS | W | Xong | #4 `lane/w-vss` | ADR 0002. T0-2 (Win10) hoãn tới P6-8 |
+| P0-4 | Spike VSS | W | Xong | #4 `lane/w-vss` | ADR 0002. T0-2 (Win10) ngoài phạm vi (P6-8) |
 | P0-5 | Spike agent admin + GUI qua named pipe | W | Xong | #3 `lane/w-agent-pipe-spike` | ADR 0003. Chờ thử máy thật T0-3, T0-4 |
 | P0-6 | Spike truyền mạng | T | Xong | #6 `lane/t-transport-spike` | ADR 0004. Chờ thử máy thật T0-1 (≥ 90 MB/s trên 1 GbE) |
-| P0-7 | Spike Tauri 2 + Mica | U | Xong | #5 `lane/u-gui-shell` | ADR 0005. Ảnh Win10 hoãn (T0-5) |
+| P0-7 | Spike Tauri 2 + Mica | U | Xong | #5 `lane/u-gui-shell` | ADR 0005. Ảnh Win10 (T0-5) ngoài phạm vi |
 | P0-8 | Mockup 8 màn hình + tokens | U | Xong | #5 `lane/u-gui-shell` | Chờ thử máy thật T0-6 (anh duyệt giao diện) |
 | P0-9 | Testlab Hyper-V | Q | Xong | commit c05e07c (thẳng main) + #7 | Căn cứ: thư mục `testlab/` có New-Lab/seed/verify. Chờ thử máy thật T0-7, T0-8 |
 | P0-10 | Nhập danh mục Win11Migrator sang rules/ | A | Xong | #2 `lane/a-rules-import` | `rules/NOTICE.md`, `rules/apps/`, `excluded.json`, `winget-map.json` có mặt |
@@ -55,11 +55,11 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 | P2-2 | Máy in mạng | W | Chờ | — | Nên giao Codex theo mẫu sau khi P2-1 gộp |
 | P2-3 | Ổ mạng map | W | Chờ | — | Như P2-2 |
 | P2-4 | Biến môi trường | W | Xong | #18 | Lead sửa che giá trị theo ADR 0008. Chưa nối vào `tos-cli` |
-| P2-5 | Hình nền, theme | W | Review | #38 `lane/w-p2-round2` (CI đang chạy) | personalization.rs: chế độ tối, màu nhấn, hình nền (≤ 32 MiB trong payload). Chưa chuyển CurrentTheme. Chờ thử máy thật: SPI_SETDESKWALLPAPER |
-| P2-6 | Vùng, ngôn ngữ, bộ gõ | W | Review | #38 (CI đang chạy) | regional.rs. Chưa chuyển system locale. Chờ thử máy thật: SetDynamicTimeZoneInformation, hiệu lực ngôn ngữ/bộ gõ sau đăng nhập lại |
-| P2-7 | Gói điện năng | W | Review | #38 (CI đang chạy) | power.rs qua API Power*. Chờ thử máy thật: PowerDuplicateScheme/PowerWrite*/PowerSetActiveScheme/PowerDeleteScheme |
-| P2-8 | Font | W | Review | #38 (CI đang chạy) | font.rs: hoàn tác xóa đúng file đã thêm (BLAKE3). Chờ thử máy thật: AddFontResourceW/RemoveFontResourceW, ghi C:\Windows\Fonts + HKLM, MoveFileExW hẹn xóa |
-| P2-9 | hosts, proxy | W | Review | #38 (CI đang chạy) | hosts.rs ghi nguyên tử, proxy.rs WinHTTP/WinINET. Chờ thử máy thật: ReplaceFileW khi có Defender, WinHttpSetDefaultProxyConfiguration, InternetSetOptionW. Chưa nối vào `tos-cli` |
+| P2-5 | Hình nền, theme | W | Xong | #38 | personalization.rs: chế độ tối, màu nhấn, hình nền (≤ 32 MiB trong payload). Chưa chuyển CurrentTheme. Chờ thử máy thật: SPI_SETDESKWALLPAPER |
+| P2-6 | Vùng, ngôn ngữ, bộ gõ | W | Xong | #38 | regional.rs. Chưa chuyển system locale. Chờ thử máy thật: SetDynamicTimeZoneInformation, hiệu lực ngôn ngữ/bộ gõ sau đăng nhập lại |
+| P2-7 | Gói điện năng | W | Xong | #38 | power.rs qua API Power*. Chờ thử máy thật: PowerDuplicateScheme/PowerWrite*/PowerSetActiveScheme/PowerDeleteScheme |
+| P2-8 | Font | W | Xong | #38 | font.rs: hoàn tác xóa đúng file đã thêm (BLAKE3). Chờ thử máy thật: AddFontResourceW/RemoveFontResourceW, ghi C:\Windows\Fonts + HKLM, MoveFileExW hẹn xóa |
+| P2-9 | hosts, proxy | W | Xong | #38 | hosts.rs ghi nguyên tử, proxy.rs WinHTTP/WinINET. Chờ thử máy thật: ReplaceFileW khi có Defender, WinHttpSetDefaultProxyConfiguration, InternetSetOptionW. Chưa nối vào `tos-cli` |
 | P2-10 | VPN | W | Chờ | — | Như P2-2 |
 | P2-11 | Chứng chỉ PFX | W | Chờ | — | Claude tự viết (khóa riêng). Chặn gộp tới khi có DACL journal (ADR 0008 mục 6) |
 | P2-12 | .ssh, .gitconfig, dev config | W | Xong | #18 | Chưa nối vào `tos-cli` |
@@ -83,6 +83,7 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 | P4-9 | Outlook PST/OST qua VSS | A | Chờ | — | Song song, sau P4-3 |
 | P4-10 | GUI sheet chọn thư mục/khóa app | U | Chờ | — | Nên sau P3-4 (đã xong) và P4-3 |
 | P4-11 | E2E 15 app mẫu | Q | Chờ | — | Cuối phase |
+| P4-12 | Việc sau ADR 0002 (WMI dự phòng, NTUSER.DAT user khác, tiến độ VSS lên GUI, cảnh báo OneDrive chờ tải) | W | Chờ | — | Hoãn từ P1 (R-P1-18), quyết định 2026-12-09 |
 | P5-1 | Thu thập toàn bộ app | A | Chờ | — | Sau Phase 4 |
 | P5-2 | Service của app | W | Chờ | — | Độc lập P5-3, P5-4 |
 | P5-3 | Scheduled task của app | W | Chờ | — | Độc lập |
@@ -97,7 +98,7 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 | P6-5 | CLI cho IT | C | Chờ | — | |
 | P6-6 | Ký số exe, bản chạy từ USB | Q | Chờ | — | |
 | P6-7 | Tài liệu, thử nghiệm 10 máy | Q | Chờ | — | |
-| P6-8 | Hỗ trợ Windows 10 22H2 | W | Chờ | — | Gồm T0-2, T0-5 |
+| P6-8 | Hỗ trợ Windows 10 22H2 | W | Ngoài phạm vi | — | Người dùng quyết 2026-12-09: chỉ Win11, Win10 làm khi cần. Gồm T0-2, T0-5 |
 
 (Làn ở Phase 2 và các task P4-10, P5, P6 là suy ra từ nội dung vì KE-HOACH.md không ghi làn cho các bảng này; chỉnh nếu lead phân khác.)
 
@@ -108,7 +109,7 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 | Plan Phase 3 và Phase 2 (lead P2–P3) | lead | điều phối P2, P3 | checkout chính | — | Đang chạy |
 | Ứng dụng sao chép dữ liệu giữa hai máy (lead P0–P1) | lead | điều phối P0, P1 | checkout chính | — | Idle |
 | Thứ tự ưu tiên Phase 2 | M | ADR 0008 | `lane/m-adr-0008-bi-mat` / `m-adr-0008` | #21 (đã gộp) | Idle, có thể đóng |
-| lane-m-adr8-che-debug | M | M-2: cài ADR 0009 phần làn M (phiên `local_bcc775dc-3e84-4349-b74a-f7d639e3a0fb`) | `lane/m-adr-0009-cai` / `lane-m-adr8-che-debug-51ef6e` | #36 (mở, CI `rust` chưa có kết quả) | Chờ CI và gộp |
+| lane-m-adr8-che-debug | M | M-4: cài ADR 0010 phần M (tos-model/tos-package/tos-ipc/schema; M-3/#40 đã gộp 42fef64) | `lane/m-adr-0010-cai` / `lane-m-adr8-che-debug-51ef6e` | #46 (mở, MERGEABLE, CI đang chạy) | Chờ CI và lead gộp |
 | adr8 cảnh báo gói (GUI) | U | ADR 0008 mục 5 | `lane/u-adr8-canh-bao-goi` / `lane-u-adr8-canh-bao-goi-7f795d` | #25 (đã gộp) | Idle, có thể đóng |
 | adr8 DACL journal (W+C) | W+C | ADR 0008/0007 mục 5 (không thuộc task Pn-m) | `lane/w-adr8-dacl-journal` / `lane-w-adr8-dacl-journal-9355ad` | #29 (đã gộp) | Idle, có thể đóng |
 | W1-1 (phiên con của lead P2–P3; worktree `hopeful-mendeleev-742e6d`) | W | P2-5..P2-9, R-P2-2, R-P2-3, R-P2-4 | `lane/w-p2-round2` (đã gộp các nhánh con `lane/w-p2-5-6`, `w-p2-7-8`, `w-p2-9`) | #38 (mở, MERGEABLE, CI `rust` đang chạy) | Chờ CI và lead gộp |
@@ -117,7 +118,9 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 | P3-5 rồi P3-7 / U-1 (phiên `local_1ee1c949-3c98-4ba5-913a-9953a7114bba`) | U | P3-7, R-P3-1, R-P3-2 (trước đó P3-5, #19 đã gộp) | `lane/u-p3-7-playwright` / `sad-cartwright-ba20e2` | #37 (mở, MERGEABLE, CI `rust` đang chạy) | Chờ CI và lead gộp |
 | P3-4: màn Quét + Chọn | U | P3-4 | `lane/u-p3-4-quet-chon` / `magical-saha-b06cc6` | #22 (đã gộp) | Idle, có thể đóng |
 | P3-3: màn Chào mừng + Kết nối | U | P3-3 | `lane/u-p3-3-chao-mung-ket-noi` / `trusting-lumiere-4882f4` | #20 (đã gộp) | Idle, có thể đóng |
-| W2-1 (worktree `lane-w-p1-dd7c38`) | W2 | R-P3-3, R-P1-14, R-P2-5 | `lane/w-pipe-handles` / `lane-w-p1-dd7c38` | #34 (mở, CI `rust` xanh) | Chờ lead gộp (phối hợp W1 về `wifi.rs`) |
+| W2-1 (worktree `lane-w-p1-dd7c38`) | W2 | R-P3-3, R-P1-14, R-P2-5 | `lane/w-pipe-handles` / `lane-w-p1-dd7c38` | #34 (đã gộp) | Idle (tiếp tục W2-2, xem dòng dưới) |
+| T-2 (phiên `local_b5211b3b-2da9-422e-bc45-221d3275a4c0`, nhận việc từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) | T | R-P1-17, ADR 0009 mục 2 (phần T), R-P1-9 (phần T) | `lane/t-huy-ghep-doi` / worktree `lane-t-p1-9bbc5c` (tạo lại) | #43 (mở, MERGEABLE, CI đang chạy lúc ghi: testlab xanh, rust/gui/p0-4/p0-5/p0-6 chưa xong) | Chờ CI và lead gộp |
+| W2-2 (cùng worktree `lane-w-p1-dd7c38`, phiên `local_26d19edf-ba2c-4cd2-82c0-85d165b5954c`) | W2 | R-P1-15, R-P1-14, R-P3-7 (phần W) | `lane/w-profile-delete` / `lane-w-p1-dd7c38` | #41 (mở, CI đang chạy lúc ghi: testlab xanh, rust/gui/p0-4/p0-5/p0-6 chưa xong) | Chờ CI và lead gộp |
 | C-1 vòng 1: tồn đọng tos-cli | C | R-P1-6..13 | `lane/c-p1-con-sot` / `modest-proskuriakova-71cf82` | #33 (đã gộp 10:40) | Idle, có thể đóng |
 | C-1 vòng 1, PR 2: nối cài đặt Phase 2 vào tos-cli | C | R-P2-8, R-P2-11 | `lane/c-p2-noi-cli` / `modest-proskuriakova-71cf82` | #35 (mở, CI chưa có kết quả, CONFLICTING) | Chờ rebase lên main, CI, lead gộp |
 | P1-11: tos-cli + nối API Windows thật | C | P1-11 | `lane/c-p1-cli` / `modest-proskuriakova-71cf82` | #16, #15 (đã gộp) | Idle, có thể đóng |
@@ -127,6 +130,10 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 
 ## Cần lead chú ý
 
+**Cập nhật 12:10:** #38, #41, #42, #43 đã gộp (mục "PR chờ gộp" và các mục W1-1/W2-2/T-2 phía dưới là lịch sử, còn các câu hỏi vẫn chờ quyết). Chờ CI `rust` của #44, #45, #46; thứ tự gộp: #44, rồi #45 (xếp chồng), #46 độc lập (rebase thêm `streams: vec![]` nếu cần). Rủi ro #46: payload font/hình nền #38 > 64 KiB sẽ bị manifest bản 2 từ chối, nên làn C chưa nối FontCollector/PersonalizationCollector tới khi W chuyển sang luồng. Worktree đã gộp có thể dọn: `lane-w-p1-dd7c38` (#41), `lane-t-p1-9bbc5c` (#43).
+
+**#46 (làn M, M-4: cài ADR 0010 phần M, ADR chuyển "đã duyệt")**: chờ CI xanh rồi gộp (CI lúc 11:50: `rust`, `gui`, spikes đang chạy). Rủi ro: payload base64 font/hình nền của #38 thường > 64 KiB nên manifest bản 2 sẽ bị validate từ chối; `tos-cli` chưa nối FontCollector/PersonalizationCollector nên chưa vỡ, làn C KHÔNG được nối hai collector này trước khi W chuyển sang luồng. #41/#42/#43 có thể cần thêm `streams: vec![]` khi rebase. Việc còn lại sau #46: W (font/hình nền sang luồng, setting_space, token+AccessCheck, staging bằng handle), C (open(item) cho cài đặt, manifest_version, staging + stream_files, planner setting_space), U (sinh lại `apps/gui/src/ipc/types.ts` đang lệch schema, mock-data schema_version); T không có việc. #40 (ADR 0010) và #38 đã gộp.
+
 **PR chờ gộp** (điều phối được phép gộp khi CI xanh): #37 (làn U, U-1: P3-7, R-P3-1, R-P3-2; MERGEABLE, CI `rust` đang chạy), #34 (CI xanh, gộp được; báo W1 vì sửa một dòng `wifi.rs`), #32 (đã rebase, MERGEABLE; chờ CI 71a12e0 xanh; 3 điểm lead đã áp), #36 (làn M, ADR 0009 phần M, chờ CI; gộp trước khi giao C-2, W2-2, U-2), #35 (làn C, R-P2-8 + R-P2-11; CONFLICTING, chờ rebase và CI). Đã gộp 2026-12-09: #15, #16, #18, #19, #21, #23..#29, #31, #33.
 
 **ADR 0008 đã cài xong** (`docs/adr/0008-che-bi-mat.md`): #27 làn M (`Debug` che bí mật, lỗi serde của gói/IPC, điều cấm trong `AGENTS.md`), #29 làn W+C (DACL chỉ BA+SY cho thư mục journal và `backup/`, từ chối mở khi có mục cài sẵn, lỗi serde của journal), #26 làn C và #25 làn U (cảnh báo gói chưa mã hóa). P1-12 có Wi-Fi và việc gộp P2-11, P2-13 hết bị chặn. Còn lại: ACE cho SID task và niêm phong file giữ chỗ (ADR 0007 mục 5–6, việc của `tos-agent` khi có `ReserveBackup`); xóa journal hết hạn (P6).
@@ -135,7 +142,7 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 - #29: chạy không admin thì DACL gồm BA + SY + chính user và log warn — chấp nhận (`tos-cli` thật đòi admin, agent chạy SYSTEM).
 - #27: không thêm hàm mô tả lỗi serde công khai trong `tos-model`; `journal.rs` đã tự che trong #29.
 - #26: trường `Env.warn` công khai trong `tos-cli` — chấp nhận (không phải hợp đồng `tos-model`).
-- Còn chờ người dùng: có hiện cảnh báo gói khi máy mới nhập gói từ ổ rời không (R-P3-8).
+- R-P3-8 (người dùng quyết 2026-12-09): **không** hiện cảnh báo gói chưa mã hóa khi máy mới nhập gói từ ổ rời; giữ đúng ADR 0008 mục 5.
 
 **W1-1 chờ lead (#38):**
 1. Dữ liệu file của mục Setting (font, hình nền) đi trong payload base64, làm manifest lớn (hình nền ≤ 32 MiB). Giữ cách này hay mở ADR cho luồng dữ liệu file của mục Setting trong gói?
@@ -153,6 +160,10 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 
 **U-1 chờ lead quyết (#37):** (1) gộp #37 khi CI xanh; (2) #37 xóa khóa `select.details` trong `vi.json`: có thể xung đột nếu PR khác (U-2) dùng khóa này. Sau khi #32 gộp, làn Q (Q-2) thêm vào job `gui`: `npx playwright install --with-deps chromium` + `npm run test:e2e`; tới lúc đó Playwright chỉ chạy trên máy dev (tự khai 14 passed). P3-6 (R-P3-5) chưa làm theo chỉ đạo, chờ U-2.
 
+**T-2 chờ lead (#43, làn T, CI đang chạy):** quyết bốn điểm: (1) hủy là dứt điểm theo đối tượng: ghép lại thì tạo `NetSender`/`NetReceiver` mới; (2) hủy ghép đôi khác dừng chuyển: muốn nối lại được thì drop sink; đề nghị ghi vào ADR 0009; (3) kiểm chỗ trống tính cả gói khi đã có phần nhận dở; (4) `put` chỉ hủy được ở chỗ chờ `ack`. Hợp đồng R-P1-9 của C-1 (điểm 1) làm theo hướng (a), tương thích ngược (không tăng VERSION). Làn C (C-2b) cần nối: `tos-cli send` đặt `total_bytes`; `receive`/agent gọi `set_space_check` với `tos_win::disk::free_bytes_of`; agent `cancel_pair` dùng `CancelHandle` và phát `Unpaired`; `send` dừng khi gặp `PeerCancelled`. Chưa test `discover_with` (socket mDNS có thể bật hộp thoại tường lửa); thử hai máy thật gom vào lượt VM. Ngoài làn: `Cargo.lock` thêm `tracing` cho `tos-transport` (crate đã có trong workspace). Điểm 3 của C-1 (máy nhận gõ "n" vẫn chờ máy khác) đã đổi: nay gửi `cancel` khi `confirm` false, cách đếm `failures` giữ nguyên. Sự cố quy trình của phiên T-2: thư mục worktree cũ bị dọn nên lệnh tạo nhánh đầu chạy nhầm ở checkout chính; đã trả về `main`, giữ nguyên thay đổi chưa commit của `docs/TIEN-DO.md`, xóa nhánh nhầm, tạo lại worktree đúng (kiểm 11:28: checkout chính ở nhánh hiện tại, chỉ `docs/TIEN-DO.md` thay đổi).
+
+**W2-2 chờ lead (#41, làn W2, CI đang chạy):** quyết ba điểm: (1) xóa `create_profile` cũ (hiện là hàm bọc mỏng của `create_profile_ex`, cho `tos-core`) sau khi C-2 chuyển sang `_ex`; (2) `CreateProfile` thành công mà đọc `dir_id` lỗi thì hiện trả Err và journal không ghi `ProfileCreated` (hồ sơ có thể mồ côi); (3) khóa ProfileList có mà thư mục mất thì coi là `Existed`. Ngoài làn: `tos-win/Cargo.toml` thêm feature `Win32_System_RestartManager` và dependency `tracing`; `Cargo.lock` chỉ thêm tracing vào tos-win. Chưa chạy: `profile::tests::create_and_delete_profile_as_admin` (cần admin + `TOS_TEST_PROFILE_USER` = user cục bộ chưa có hồ sơ; gom vào lượt VM); đề xuất làn Q thêm vào job CI "tos-win admin tests". Mở khóa C-2b khi #41 gộp.
+
 **W2-1 chờ lead quyết (#34):** (1) gộp #34; (2) #34 sửa một dòng `use` trong `crates/tos-win/src/settings/wifi.rs` (thư mục của W1, phiên `local_76239370-6c4e-4c39-8255-f7081a6d542e`): phối hợp thứ tự gộp với W1; (3) làn Q thêm test `launches_agent_through_uac` vào job CI "tos-win admin tests" (đề xuất trong PR). Chưa thử tay: UAC over-the-shoulder và bấm "Không" ở UAC (cần testlab, gắn T0-3/T0-4). R-P1-14 phần C (dùng `open_beneath`/`open_child` trong `applier.rs`, bỏ `shortcut:`) và R-P3-4 (`tos-agent` dùng pipe) chờ C-2.
 
 **ADR 0009 đã duyệt (người dùng, 2026-12-09), #31 đã gộp:** bốn điểm chấp nhận (Preflight là struct; `dir_id` trong `JournalAction::ProfileCreated`; thêm `CheckCode`; `start` trả lời khi đã nhận việc). M-2 đang cài (#36); W2-2, C-2, U-2 giao sau khi #36 gộp (R-P3-7, R-P1-15).
@@ -167,7 +178,7 @@ Cập nhật lần cuối: 2026-12-09 11:03 (PM, W1-1/#38); trước đó 10:48 
 
 **Worktree có thể dọn (nhánh đã gộp):** `trusting-lumiere-4882f4` (#20), `magical-saha-b06cc6` (#22), `modest-proskuriakova-71cf82` (#16), `m-adr-0008` (#21), `w-p2-round1` (#18), `lane-m-adr8-che-debug-51ef6e` (#27), `lane-w-adr8-dacl-journal-9355ad` (#29), `lane-c-adr8-canh-bao-goi-8678b3` (#26), `lane-u-adr8-canh-bao-goi-7f795d` (#25). Nhánh `lane/c-p1-core`, `lane/m-p1-package`, `lane/t-p1-transport`, `lane/w-p1-profile-walk-backup`, `claude/lane-*` là nhánh cũ đã gộp, có thể xóa.
 
-**Tồn đọng máy thật** (`docs/TON-DONG.md`): T0-1, T0-3, T0-4, T0-6, T0-7, T0-8 đều **chưa có kết quả**; T0-2, T0-5 hoãn tới P6-8.
+**Tồn đọng máy thật** (`docs/TON-DONG.md`): T0-1, T0-3, T0-4, T0-6, T0-7, T0-8 đều **chưa có kết quả**; T0-2, T0-5 ngoài phạm vi (Win10, P6-8).
 
 **Việc kỹ thuật còn mở:** CI chưa chạy `spikes/` và `apps/gui` (làn Q), chưa xếp lịch. Việc để sau của P1-11 (log trên máy cũ, Ctrl+C khi `receive`, dọn `incoming`, test SID khác, ...) ghi ở `docs/TON-DONG.md` (#24). Từ review #18: hoàn tác biến môi trường của user ghi vào HKCU của tiến trình đang chạy, không theo `JournalEntry::user`, cần xử lý khi nối rollback cài đặt; `exclusion_patterns` của P2-14 trộn đường dẫn gốc hồ sơ và gốc ổ, cần tách khi nối vào `tos-cli`; `wlanapi.dll` liên kết trực tiếp (exe không chạy trên Windows Server không có WLAN): sửa ở #34 (R-P2-5), chờ gộp.
 
@@ -187,17 +198,17 @@ Khối = một phiên. Vòng 1 giao ngay; vòng sau giao khi vòng trước đã
 | R-P1-6 | P1 | C | `scan`/`export`/`send` ghi log `C:\ProgramData\TransferOS\logs\tos.log` lên máy cũ (trái luật "máy nguồn chỉ đọc"): ghi log vào gói trên ổ rời hoặc chỉ ra màn hình | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-7 | P1 | C | `export` chỉ chặn ổ hệ thống; chặn cả ổ đang chụp VSS (Documents chuyển sang D:) | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-8 | P1 | C | Ctrl+C khi `receive` bỏ qua Drop luật tường lửa: bắt Ctrl+C (crate `ctrlc`, không `unsafe`), dọn luật | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
-| R-P1-9 | P1 | C | `receive`: kiểm chỗ trống trước khi nhận (cần gấp đôi vì gói cùng ổ), dọn `incoming\<id>` sau khi xong | TON-DONG (review P1-11) | agent | C-1 | Review #33; xong một phần: dọn incoming có, kiểm chỗ trống trước khi nhận chưa. Phần transport: Đã giao (vòng 2) cho T-2 (đề xuất đổi hợp đồng trong PR, chờ lead/ADR); phần `tos-cli` nối sau |
+| R-P1-9 | P1 | C | `receive`: kiểm chỗ trống trước khi nhận (cần gấp đôi vì gói cùng ổ), dọn `incoming\<id>` sau khi xong | TON-DONG (review P1-11) | agent | C-1 | Review #33; xong một phần: dọn incoming có, kiểm chỗ trống trước khi nhận chưa. Phần transport: Review #43 (T-2: `Msg::Open.total_bytes: Option<u64>`, `NetSender::total_bytes`, `NetReceiver::set_space_check`/`space_check` cần 2 × cỡ gói; tương thích ngược, không tăng VERSION; CI đang chạy); phần `tos-cli` (đặt `total_bytes` ở `send`, gọi `set_space_check` với `tos_win::disk::free_bytes_of`) nối sau ở C-2b |
 | R-P1-10 | P1 | C | Lỗi đọc file trên máy cũ sau ghép đôi bị coi là mất kết nối (thử lại 10 phút): phân biệt lỗi đọc cục bộ với lỗi mạng | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-11 | P1 | C | `report --package` kiểm mã gói (`check_package_id`) | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-12 | P1 | C | `--to` nhận IPv6 trần (`fe80::1`, `[fe80::1]:47820`) | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-13 | P1 | C | Test thiếu: ngắt giữa lúc áp rồi chạy lại; nguồn/đích khác SID (đổi SID trong ACL); từ chối mã ghép | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
-| R-P1-14 | P1 | W2 rồi C | Applier mở từng cấp theo handle (hết TOCTOU, bỏ `shortcut:` ở `applier.rs`): W2 thêm hàm mở từng cấp với `FILE_FLAG_OPEN_REPARSE_POINT` trả handle; C dùng ở vòng 2 | TON-DONG; `applier.rs:8` | agent | W2-1, C-2 | Review #34 (phần W2: `nofollow.rs`, CI xanh); W2-2 Đã giao (vòng 2): hàm mở handle còn lại theo nhu cầu `applier.rs`; phần C chờ C-2 |
-| R-P1-15 | P1 | M, W2, C | Hồ sơ do `CreateProfile` tạo không vào journal nên `rollback` không xóa: cần `JournalAction::ProfileCreated` + `DeleteProfileW` | TON-DONG (review P1-11); #15 | quyết định (ADR 0009) rồi agent | M-1 (ADR), M-2, W2-2, C-2 | ADR #31 đã gộp (duyệt); M-2 Review #36 (CI chưa có kết quả); W2-2 Đã giao (vòng 2: `create_profile` trả `Created`/`Existed`, `delete_profile`, `profiles_directory`, `locked_by`, `known_folders_in_onedrive`); C-2 chưa giao |
+| R-P1-14 | P1 | W2 rồi C | Applier mở từng cấp theo handle (hết TOCTOU, bỏ `shortcut:` ở `applier.rs`): W2 thêm hàm mở từng cấp với `FILE_FLAG_OPEN_REPARSE_POINT` trả handle; C dùng ở vòng 2 | TON-DONG; `applier.rs:8` | agent | W2-1, C-2 | Review #34 (phần W2: `nofollow.rs`, CI xanh); W2-2 Review #41 (CI đang chạy): `remove_beneath`, `rename_no_replace_beneath`, `stat_beneath`, `split_volume` trong `nofollow.rs`; phần C = C-2b (chờ W2-2 gộp) |
+| R-P1-15 | P1 | M, W2, C | Hồ sơ do `CreateProfile` tạo không vào journal nên `rollback` không xóa: cần `JournalAction::ProfileCreated` + `DeleteProfileW` | TON-DONG (review P1-11); #15 | quyết định (ADR 0009) rồi agent | M-1 (ADR), M-2, W2-2, C-2 | ADR #31 đã gộp (duyệt); M-2 Review #36 (CI chưa có kết quả); W2-2 Review #41 (CI đang chạy: `create_profile_ex` trả `Created{path,dir_id}`/`Existed`, `delete_profile` 6 bước, `profiles_directory`, `locked_by`, `known_folders_in_onedrive`; test admin `create_and_delete_profile_as_admin` chưa chạy); C-2a Đã giao (khung: `start` bốn bước với `ProfileOps` giả, rollback ProfileCreated sau cùng, đọc journal mới); C-2b (xóa hồ sơ thật, bỏ `ProfileLeftInPlace`) chờ W2-2 gộp |
 | R-P1-16 | P1 | M | ADR 0002 ghi thêm: tiến trình bị giết thì snapshot VSS (COM) còn khoảng 361 giây rồi tự mất (ngoài làn, ghi rõ trong PR) | TON-DONG | agent | M-1 | Xong (#31 đã gộp 2026-12-09) |
-| R-P1-17 | P1 | T | `net/mod.rs:324` lỗi phiên bị bỏ qua im lặng: báo qua callback/kênh sự kiện để C chuyển lên GUI | `shortcut:` ở `net/mod.rs`; ADR 0004 | agent | T-2 | Đã giao (vòng 2) |
-| R-P1-18 | P1 | W | ADR 0002 "Việc sau": đường dự phòng WMI, chép `NTUSER.DAT` user khác từ snapshot, cảnh báo file OneDrive chờ tải, tiến độ VSS lên GUI. Không tiêu chí P1 nào cần | ADR 0002 | quyết định (làm trong P1 hay hoãn) | Lead | Chờ người dùng |
-| R-P1-19 | P1 | — | Xác nhận T0-2, T0-5 hoãn tới P6-8 (Win10) không tính vào P1 | TON-DONG | quyết định | Lead | Chờ người dùng |
+| R-P1-17 | P1 | T | `net/mod.rs:324` lỗi phiên bị bỏ qua im lặng: báo qua callback/kênh sự kiện để C chuyển lên GUI | `shortcut:` ở `net/mod.rs`; ADR 0004 | agent | T-2 | Review #43 (`NetReceiver::on_event(SessionEvent)`: TlsFailed, TimedOut, ConnectionLost, PeerCancelled, Declined, Refused, Protocol, Other; không đặt handler thì `tracing::warn!`; `NetSender` không nuốt lỗi; CI đang chạy); phần C (nhận SessionEvent) = C-2b |
+| R-P1-18 | P1 | W | ADR 0002 "Việc sau": đường dự phòng WMI, chép `NTUSER.DAT` user khác từ snapshot, cảnh báo file OneDrive chờ tải, tiến độ VSS lên GUI. Không tiêu chí P1 nào cần | ADR 0002 | Hoãn sang P4-12 (người dùng quyết 2026-12-09) | Lead | Xong |
+| R-P1-19 | P1 | — | Xác nhận T0-2, T0-5 hoãn tới P6-8 (Win10) không tính vào P1 | TON-DONG | Bỏ Win10, chỉ làm khi người dùng cần (quyết định 2026-12-09) | Lead | Xong |
 | R-P2-1 | P2 | W1 | P2-5 hình nền/theme, P2-6 vùng/ngôn ngữ/bộ gõ, P2-7 gói điện năng, P2-8 font, P2-9 hosts/proxy (mỗi loại một file, theo mẫu `env.rs`/`wifi.rs`, quy ước `settings/mod.rs`) | KE-HOACH P2 | agent (Codex hợp, Claude duyệt) | W1-1 | Review (#38) |
 | R-P2-2 | P2 | W1 | Hoàn tác biến môi trường của user hiện ghi vào HKCU của tiến trình đang chạy: phải theo `JournalEntry::user` (hive của SID đích) | #18 review; TIEN-DO | agent | W1-1 | Review (#38) |
 | R-P2-3 | P2 | W1 | `exclusion_patterns` của P2-14 trộn đường dẫn gốc hồ sơ với gốc ổ: tách hai loại | #18 review | agent | W1-1 | Review (#38) |
@@ -206,19 +217,19 @@ Khối = một phiên. Vòng 1 giao ngay; vòng sau giao khi vòng trước đã
 | R-P2-6 | P2 | W1 | P2-2 máy in mạng, P2-3 ổ mạng map, P2-10 VPN (rasphone.pbk): chạy phiên user | KE-HOACH P2 | agent (Codex hợp) | W1-2 | Chưa giao |
 | R-P2-7 | P2 | W1 | P2-11 chứng chỉ PFX và P2-13 Credential Manager (DPAPI, khóa riêng): Claude tự viết; hết chặn vì DACL journal đã gộp (#29) | KE-HOACH P2; ADR 0008 mục 6 | agent (Claude, không giao Codex) | W1-3 | Chưa giao |
 | R-P2-8 | P2 | C | Nối P2-1 (Wi-Fi), P2-4 (env hệ thống), P2-12 (devconfig) vào `tos-cli`: collector trong `source::prepare`, bảng applier cho import và `rollback` (hiện chỉ `FileApplier`), báo cáo | TIEN-DO "chưa nối vào tos-cli"; `target.rs:317,442` | agent | C-1 (PR thứ hai) | Review #35 (CI chưa có kết quả, CONFLICTING, đang rebase) |
-| R-P2-9 | P2 | C | Nối P2-14 (cloud) vào `source::prepare`, env của user (sau R-P2-2), P2-5..P2-9 (sau R-P2-1) | #18; TIEN-DO | agent | C-2 | Chưa giao |
+| R-P2-9 | P2 | C | Nối P2-14 (cloud) vào `source::prepare`, env của user (sau R-P2-2), P2-5..P2-9 (sau R-P2-1) | #18; TIEN-DO | agent | C-2b | Chờ #38 gộp (C-2b); chưa giao |
 | R-P2-10 | P2 | C | Nối P2-2, P2-3, P2-10, P2-11, P2-13 (mục phiên user) | KE-HOACH P2 | agent; R-P2-11 đã quyết (a), mục User làm tay, ngoại lệ applier trong danh sách cho phép (ứng viên devconfig) | C-3 | Chưa giao |
 | R-P2-11 | P2 | — | Quyết định: `tos-cli` chạy admin thì áp mục `RunContext::User` thế nào (ADR 0007 giao `UserTask` cho GUI/phiên user; CLI không có phiên user). Chọn: (a) CLI chỉ áp mục máy, mục user thành việc làm tay; (b) lệnh con chạy lại bằng chính user; (c) chờ GUI | ADR 0007; `tos-ipc` `UserOp` | quyết định | Lead | Đã quyết (a); cài ở #35 (Review, đang rebase) |
 | R-P2-12 | P2 | — | Thử máy thật các loại P2: ghi HKLM env, ghi/hoàn tác hồ sơ Wi-Fi, hive user chưa đăng nhập, ACL `.ssh` sau đổi SID, dò OneDrive/DriveFS/Dropbox, rồi từng loại mới. TON-DONG chưa có dòng `T2-x` | #18 "Chưa thử trên máy thật" | máy thật | Người dùng (lead thêm `T2-x`) | Hoãn — lượt VM |
-| R-P2-13 | P2 | — | ADR 0008 còn ghi "đề xuất": đổi thành "đã duyệt" (hàm mô tả lỗi serde dùng chung: lead đã quyết không thêm) | ADR 0008; TIEN-DO "Cần lead quyết" | quyết định | Lead | Chờ người dùng |
+| R-P2-13 | P2 | — | ADR 0008 còn ghi "đề xuất": đổi thành "đã duyệt" (hàm mô tả lỗi serde dùng chung: lead đã quyết không thêm) | ADR 0008; TIEN-DO "Cần lead quyết" | Đã duyệt 2026-12-09 | Lead | Xong |
 | R-P3-1 | P3 | U | P3-7: Playwright trên chế độ mock; kiểm bàn phím, ARIA/axe, High Contrast (`forcedColors: active`), chụp ảnh High Contrast (thiếu ở #25) | KE-HOACH P3-7; #25 | agent | U-1 | Review #37 (CI `rust` đang chạy; Playwright chưa vào CI) |
 | R-P3-2 | P3 | U | `PROTOCOL = 1` khai trong màn Chào mừng: chuyển vào `src/ipc`; thu hẹp `core:default`; ghi bên thứ ba (lucide ISC) và `tauri build` (`custom-protocol`) vào README | #20; ADR 0005 review | agent | U-1 | Review #37 (CI `rust` đang chạy) |
 | R-P3-3 | P3 | W2 | Mô-đun pipe thật trong `tos-win` từ spike P0-5: pipe server với SDDL, kiểm client, khởi động agent bằng UAC (`ShellExecuteEx runas`), `--no-elevate` cho test | ADR 0003 "Hệ quả"; KE-HOACH P3-6 | agent | W2-1 | Review #34 (CI xanh); UAC chưa thử tay (T0-3/T0-4) |
-| R-P3-4 | P3 | C | `tos-agent` thật (hiện chỉ `println!`): vòng lặp pipe nhận `Request` của `tos-ipc`, chạy `tos-core`, phát `Event`; `ReserveBackup`/`JournalRecord`/`UserTask` theo ADR 0007 | ADR 0007 "Chưa làm"; `tos-agent/src/main.rs` | agent | C-2 (sau W2-1, M-2) | Chưa giao |
+| R-P3-4 | P3 | C | `tos-agent` thật (hiện chỉ `println!`): vòng lặp pipe nhận `Request` của `tos-ipc`, chạy `tos-core`, phát `Event`; `ReserveBackup`/`JournalRecord`/`UserTask` theo ADR 0007 | ADR 0007 "Chưa làm"; `tos-agent/src/main.rs` | agent | C-2a (vòng lặp, lệnh); C-2b (nối T-2, W2-2) | C-2a Đã giao (2026-12-09 11:20, phiên `local_f8c3b63d-84ea-41ab-b096-7240f246cc24`); C-2b chờ W2-2, T-2, #38 gộp |
 | R-P3-5 | P3 | U | P3-6: nối GUI với agent thật (backend Tauri khởi động agent qua UAC một lần, `src/ipc` chọn backend trong Tauri, hộp chọn thư mục ổ rời, `IpcJournal`) | KE-HOACH P3-6; ADR 0007; #20 | agent | U-2 (sau R-P3-3, R-P3-4) | Chưa giao |
 | R-P3-6 | P3 | M | ADR 0009 (chỉ viết ADR, lead duyệt rồi mới đổi mã): `Request::Preflight` + `Check` (đề xuất của #19), lệnh hủy ghép đôi (#20), dung lượng trống máy đích cho màn Chọn (#22), `JournalAction::ProfileCreated` (R-P1-15) | #19, #20, #22 mục "đề xuất"; TON-DONG | quyết định (lead duyệt) | M-1 | Xong (#31 đã gộp, người dùng duyệt 2026-12-09) |
-| R-P3-7 | P3 | M, C, U | Cài ADR 0009 sau khi duyệt: M đổi `tos-model`/`tos-ipc`/schema; C trả `Check` thật từ planner; U bỏ `kiem-tra/mock.json`, thêm nút hủy ghép và dung lượng trống | #19, #20, #22 | agent | M-2, C-2, U-2 | M-2 Review #36, CI chưa có kết quả (kiểu `tos-model`/`tos-ipc`/schema); W2-2, T-2 Đã giao (vòng 2: hàm Win32, thông điệp hủy ghép đôi); C-2, U-2 chưa giao |
-| R-P3-8 | P3 | — | Quyết định: có hiện cảnh báo gói chưa mã hóa khi máy mới nhập gói từ ổ rời? Hiện không, đúng chữ ADR 0008 mục 5 | #25; TIEN-DO | quyết định | Lead | Chờ người dùng |
+| R-P3-7 | P3 | M, C, U | Cài ADR 0009 sau khi duyệt: M đổi `tos-model`/`tos-ipc`/schema; C trả `Check` thật từ planner; U bỏ `kiem-tra/mock.json`, thêm nút hủy ghép và dung lượng trống | #19, #20, #22 | agent | M-2, C-2, U-2 | M-2 Review #36, CI chưa có kết quả (kiểu `tos-model`/`tos-ipc`/schema); W2-2 Review #41 (hàm Win32: `locked_by`, `known_folders_in_onedrive`, `volume_of`, `free_bytes_of`), T-2 Review #43 (`Msg::Cancel`, `CancelHandle`, `NetSink::cancel`; CI đang chạy); C-2a Đã giao (Preflight/TargetInfo/CancelPair mức agent, `start` chặn theo `Check`); C-2b chờ W2-2, T-2, #38 gộp; U-2 chưa giao |
+| R-P3-8 | P3 | — | Quyết định: có hiện cảnh báo gói chưa mã hóa khi máy mới nhập gói từ ổ rời? Hiện không, đúng chữ ADR 0008 mục 5 | #25; TIEN-DO | Không hiện, giữ ADR 0008 mục 5 (quyết định 2026-12-09) | Lead | Xong |
 | R-P3-9 | P3 | — | Thử `npm run tauri dev` trên Win11: màu nhấn/trong suốt/High Contrast đổi khi app đang mở (P3-1), UAC một lần (P3-6), 6 màn trong cửa sổ Tauri thật; Narrator/NVDA thật (tiêu chí P3-7) | #17, #20, #25 "chưa thử trong cửa sổ Tauri thật"; KE-HOACH P3-7 | máy thật | Người dùng (lead thêm `T3-x`) | Hoãn — lượt VM |
 
 ### Lượt chạy VM/máy thật (gom, hoãn)
@@ -226,12 +237,14 @@ Khối = một phiên. Vòng 1 giao ngay; vòng sau giao khi vòng trước đã
 Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên mọi hạng mục cần VM Hyper-V hoặc máy thật gom chạy **một lượt sau**; không để chúng chặn việc agent.
 - Gồm: R-P1-1 (P1-12 E2E, T1-1..T1-6), R-P1-2 (T0-1, T0-3, T0-4, T0-6, T0-7, T0-8), R-P2-12 (T2-x), R-P3-9 (T3-x, Narrator/NVDA, Tauri thật), `Run-E2E.ps1` (R-P1-5), UAC của W2-1 (T0-3/T0-4), collector/applier thật qua tos-cli (#35).
 - Điều kiện trước: (1) T0-7 dựng testlab (`testlab/New-Lab.ps1`) và T0-8; (2) build release `tos-cli` (và `tos-agent`, GUI nếu thử R-P3-9); (3) gộp #32 (có `Run-E2E.ps1`, đã siết kiểm chủ sở hữu file: file của user cũ phải do user mới sở hữu ở máy đích) và #35; (4) lead thêm dòng T1-7, T1-8, T2-x, T3-x vào `TON-DONG.md`; (5) `Run-E2E.ps1` chạy trên host (đã đồng ý), cần chuyển VHDX và ngắt mạng.
-- T0-2, T0-5 vẫn hoãn tới P6-8 (Win10).
+- T0-2, T0-5 ngoài phạm vi: người dùng chỉ làm Win11 (quyết định 2026-12-09).
 
 ### Kế hoạch giao (khối = một phiên)
 
 | Khối | Phiên | Làn / thư mục | ID | Vòng |
 |---|---|---|---|---|
+| C-2a | phiên cũ `local_f8c3b63d-84ea-41ab-b096-7240f246cc24` (Đã giao 2026-12-09 11:20) | C: `crates/tos-core`, `tos-agent`, `tos-cli` | R-P3-4 (vòng lặp agent), R-P3-7 (phần C: Check, Preflight, TargetInfo, CancelPair mức agent), R-P1-15 (khung), journal đọc mới | 2. Không phụ thuộc PR chưa gộp |
+| C-2b | cùng phiên C | như C-2a | R-P1-14 (phần C), R-P1-15 (xóa hồ sơ thật), R-P1-9 (phần cli), R-P1-17 (nhận SessionEvent), R-P2-9, mã Check `locked_files`/`onedrive`(b) | 2. Giao SAU khi W2-2, T-2, #38 gộp |
 | C-1 | phiên cũ `local_f8c3b63d-84ea-41ab-b096-7240f246cc24` | C: `crates/tos-core`, `tos-agent`, `tos-cli` | R-P1-6..13, R-P2-8 | 1 (hai PR liên tiếp). PR 1 = #33 (R-P1-6..13, đã gộp); PR 2 = #35 (R-P2-8, R-P2-11, Review) |
 | W1-1 | phiên mới `local_76239370-6c4e-4c39-8255-f7081a6d542e` (đã chạy) | W1: `crates/tos-win/src/settings/` | R-P2-1..4 | 1 |
 | W2-1 | phiên cũ `local_26d19edf-ba2c-4cd2-82c0-85d165b5954c` | W2: `crates/tos-win/` trừ `settings/` | R-P3-3, R-P1-14, R-P2-5 | 1. PR #34 (Review) |
@@ -243,7 +256,47 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 
 ## Nhật ký phiên
 
+### 2026-12-09 · lead · quyết định của người dùng
+- R-P1-18: việc sau của ADR 0002 hoãn sang P4 (task mới P4-12). R-P1-19: chỉ Windows 11, Win10 (P6-8, T0-2, T0-5) ngoài phạm vi, làm khi người dùng cần. R-P2-13: ADR 0008 đã duyệt. R-P3-8: không cảnh báo khi nhập gói từ ổ rời.
+- Đã gộp #46 (869ca65). Làn W (W1) nhận phần W của ADR 0010 (font/hình nền sang luồng).
+
+### 2026-12-09 12:10 · PM · tong-hop
+- Đối chiếu GitHub: #38, #39, #40, #41, #42, #43 đã gộp (main 77aed46); P2-5..P2-9 chuyển Xong (36/69, 52,2%). Mở: #44, #45, #46 (CI `rust` đang chạy, còn lại xanh).
+- Theo đề xuất phiên làn C: R-P1-15, R-P3-4, R-P3-7 là Review (#44/#45); sau khi gộp chỉ "Xong một phần" vì còn C-2b (delete_profile thật, FileApplier nofollow, nối Cancel/SessionEvent, nối P2-5..P2-9). Các dòng bảng R-… phía trên còn ghi trạng thái cũ cho #34/#36/#38/#41/#43: coi #38, #41, #42, #43, #36, #34 là đã gộp. Dọn đĩa ~35 GB (lời tự khai).
+- Việc tiếp: C-2b; sau #46 giao C/W/U phần ADR 0010 (W chuyển font/hình nền sang luồng); W1-2 (P2-2, P2-3, P2-10); U-2 (P3-6); Q-2 (Playwright vào CI); W1-3 (P2-11, P2-13). VM/máy thật hoãn một lượt.
+
 (Mục mới nhất ở trên cùng)
+
+### 2026-12-09 11:50 · lane-m-adr8-che-debug (phiên nhận việc từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn M · M-4 (cài ADR 0010 phần M)
+- Nhánh/PR: `lane/m-adr-0010-cai` (rebase lên main 1d4f55c sau khi #38 gộp) · #46 (mở, MERGEABLE, CI đang chạy lúc ghi). #40 đã gộp 42fef64.
+- Đã làm: ADR 0010 chuyển "đã duyệt". tos-model: `SettingItem.streams`, `SettingStream`, `MAX_SETTING_PAYLOAD` 64 KiB, `MAX_SETTING_STREAMS` 16, `SCHEMA_VERSION` 2 (MIN 1), `ApplyContext.manifest_version`. tos-package: validate bản 1..=2, writer/reader luồng cài đặt (writer chỉ ghi bản 2, index không đổi). tos-ipc: `UserOp::Apply.stream_files` + `StreamFile`. Schema manifest/ipc-frame tạo lại. Test mới: `tos-model/tests/adr0010.rs`, `tos-package/src/setting_tests.rs`, `tos-ipc/tests/adr0010.rs`. Sửa cơ học ngoài làn: `streams: vec![]` ở tos-win (9 file), tos-cli, tos-core/report.rs; `..Default::default()` ở tos-core/applier_tests.rs.
+- Kiểm tra: theo CI: chưa có kết quả (đang chạy). Tự khai: fmt, clippy -D warnings, test, build xanh trên máy sau rebase.
+- Còn lại / chặn: làn W, C, U như mục "Cần lead chú ý"; không bị chặn.
+- Cần lead: gộp #46 khi CI xanh; lưu ý rủi ro payload font/hình nền > 64 KiB (không nối hai collector trước khi W chuyển sang luồng).
+
+### 2026-12-09 11:30 · T-2 (phiên `local_b5211b3b-2da9-422e-bc45-221d3275a4c0`, giao từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn T · R-P1-17, ADR 0009 mục 2 (phần T), R-P1-9 (phần T)
+- Nhánh/PR: `lane/t-huy-ghep-doi` (commit 920517d) · #43 (mở, MERGEABLE, CI đang chạy lúc ghi: testlab xanh, rust/gui/p0-4/p0-5/p0-6 chưa xong).
+- Đã làm (tự khai, chỉ `crates/tos-transport/` và một dòng `Cargo.lock`): R-P1-17 `NetReceiver::on_event(SessionEvent)` báo mọi phiên lỗi mà `serve` vẫn chờ (TlsFailed, TimedOut, ConnectionLost, PeerCancelled, Declined, Refused, Protocol, Other; cờ `peer` phân biệt máy lạ/máy đang ghép; không handler thì `tracing::warn!`), `NetSender` không nuốt lỗi, thêm `EventKind::of`. ADR 0009 mục 2: `Msg::Cancel{reason}` gửi ở mọi bước, hai chiều; `CancelHandle` hủy `serve`/`connect`/`put` từ luồng khác và đóng cổng nghe; `confirm` false thì gửi `cancel`; luồng đọc trong lúc so mã; `NetSink::cancel`, `discover_with`; phân biệt `PeerCancelled` với `ConnectionLost`. R-P1-9 hướng (a): `Msg::Open.total_bytes: Option<u64>`, `NetSender::total_bytes`, `NetReceiver::set_space_check`/`space_check` (2 × cỡ gói), không tăng VERSION.
+- Kiểm tra: fmt/clippy/test/build — theo CI: chưa có kết quả đầy đủ (tự khai: 4 lệnh ở gốc xanh; `tos-transport` 30 test đạt, 1 bỏ qua; test mạng lặp 8 lần không lỗi; thử làm hỏng mã có chủ đích, test bắt được).
+- Còn lại / chặn: làn C nối `total_bytes`, `set_space_check`, `CancelHandle`/`Unpaired`, dừng `send` khi `PeerCancelled` (C-2b); `discover_with` chưa test; thử hai máy thật gom vào lượt VM. Không bị chặn.
+- Cần lead: bốn điểm trong "T-2 chờ lead (#43)". Sự cố quy trình: lệnh tạo nhánh đầu chạy nhầm ở checkout chính vì worktree cũ bị dọn; đã khôi phục, ghi ở mục đó.
+
+### 2026-12-09 11:30 · W2-2 (worktree `lane-w-p1-dd7c38`, phiên `local_26d19edf-ba2c-4cd2-82c0-85d165b5954c`) · làn W2 · R-P1-15, R-P1-14, R-P3-7 (phần W)
+- Nhánh/PR: `lane/w-profile-delete` · #41 (mở, CI đang chạy lúc ghi: testlab xanh, rust/gui/p0-4/p0-5/p0-6 chưa xong). #34 (W2-1) đã gộp.
+- Đã làm (tự khai, chỉ `crates/tos-win/` ngoài `settings/`): `profile.rs` (`create_profile_ex` -> `ProfileCreate{Created{path,dir_id},Existed{path}}`, giữ `create_profile` cũ; `profile_state`; `delete_profile` 6 bước theo ADR 0009 mục 4; `profiles_directory`; `dir_id_of`; `known_folders_in_onedrive`); `locks.rs` mới (`locked_by` qua Restart Manager); `disk.rs` (`volume_of`, `free_bytes_of`); `nofollow.rs` (`remove_beneath`, `rename_no_replace_beneath`, `stat_beneath`, `split_volume`). Ngoài làn: `Cargo.toml` thêm feature RestartManager và `tracing`.
+- Kiểm tra: theo CI: chưa có kết quả đầy đủ (tự khai máy dev không admin: fmt, clippy -D warnings, test tos-win 83 passed/10 ignored, build đều đạt). Test admin chưa chạy.
+- Còn lại / chặn: chờ CI và gộp; C-2 dùng `create_profile_ex`/`delete_profile`/hàm nofollow, Preflight/TargetInfo dùng `locked_by`, `known_folders_in_onedrive`, `volume_of`, `free_bytes_of`. Không bị chặn.
+- Cần lead: ba điểm trong "W2-2 chờ lead (#41)".
+
+### 2026-12-09 11:25 · lane-m-adr8-che-debug (phiên nhận việc từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn M · M-3 (ADR 0010)
+- Nhánh/PR: `lane/m-adr-0010` · #40 (mở, CI đang chạy lúc ghi: rust queued, p0-4/p0-6/gui/testlab đang chạy, p0-5 queued). #36 (M-2) đã gộp 4c6699f.
+- Đã làm (tự khai): `docs/adr/0010-luong-du-lieu-cho-cai-dat.md` (đề xuất): `SettingItem.streams: Vec<SettingStream{name,size,source}>`, payload chỉ metadata (trần 64 KiB), `SCHEMA_VERSION` 1→2, `ApplyContext.manifest_version`; `tos-package` giữ định dạng index (`Segment.stream = Some(tên)`); kiểm quyền đọc bằng token GUI + AccessCheck; applier ghi theo dòng giữ quy tắc ghi trước; `setting_space` làn W; `UserOp::Apply.stream_files`. Codex read-only phản biện 13 điểm, đã đưa cả 13 vào ADR.
+- Kiểm tra: theo CI: chưa có kết quả (tự khai: fmt/clippy/test/build xanh, không đổi mã).
+- Còn lại / chặn: chờ CI, chờ duyệt; vòng cài M, rồi C và W, rồi U. Không bị chặn.
+- Cần lead: duyệt ADR 0010 (xem mục "Cần lead chú ý").
+
+### 2026-12-09 11:20 · PM · ra-soat-ton-dong (lập kế hoạch giao C-2)
+- Chia C-2 thành C-2a (giao ngay, không chờ PR chưa gộp) và C-2b (chờ W2-2, T-2, #38 gộp). Cập nhật R-P3-4, R-P3-7, R-P1-15, R-P1-14, R-P2-9 và bảng "Kế hoạch giao". Lời giao soạn theo ADR 0009 "Việc cài đặt" phần C, trên `origin/main` 094db70.
 
 ### 2026-12-09 11:03 · W1-1 (phiên con của `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn W · P2-5..P2-9, R-P2-2, R-P2-3, R-P2-4
 - Nhánh/PR: `lane/w-p2-round2` · #38 (mở, MERGEABLE, CI `rust` đang chạy). Đã gộp origin/main 1d31c03.

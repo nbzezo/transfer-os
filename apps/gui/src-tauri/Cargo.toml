@@ -2,7 +2,7 @@
 name = "tos-gui"
 version = "0.1.0"
 edition = "2024"
-license = "UNLICENSED"
+license = "MIT"
 publish = false
 
 # Own workspace: the root workspace excludes apps/ (see /Cargo.toml).
