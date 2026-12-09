@@ -88,6 +88,8 @@ fn lab(dst_name: &str) -> Lab {
         ),
         vss: false,
         stop_after: None,
+        collectors: vec![],
+        appliers: vec![],
     };
     Lab {
         _tmp: tmp,
@@ -779,4 +781,213 @@ fn firewall_rule_removed_on_cancel() {
     let _guard = tos_cli::drop_on_cancel(rule);
     tos_cli::cancel_cleanup(); // như khi bấm Ctrl+C
     assert!(!tos_win::firewall::rule_enabled(&name).unwrap());
+}
+
+/// Collector giả: mỗi tên một mục cài đặt, payload chứa chuỗi bí mật giả.
+struct FakeCollector {
+    context: tos_model::RunContext,
+    kind: tos_model::SettingKind,
+    owner: Option<Sid>,
+    names: Vec<&'static str>,
+}
+
+impl tos_model::Collector for FakeCollector {
+    fn name(&self) -> &'static str {
+        "env_var"
+    }
+
+    fn context(&self) -> tos_model::RunContext {
+        self.context
+    }
+
+    fn collect(
+        &self,
+        _users: &[UserProfile],
+    ) -> Result<Vec<tos_model::Collected>, tos_model::ModelError> {
+        Ok(self
+            .names
+            .iter()
+            .map(|n| tos_model::Collected {
+                owner: self.owner.clone(),
+                kind: tos_model::ItemKind::Setting(tos_model::SettingItem {
+                    kind: self.kind,
+                    name: n.to_string(),
+                    payload: serde_json::json!({ "value": format!("FAKE-SECRET-{n}") }),
+                }),
+            })
+            .collect())
+    }
+}
+
+/// Applier giả: đếm lần áp/hoàn tác theo tên mục; ghi journal trước khi "sửa máy".
+#[derive(Default)]
+struct FakeApplier {
+    applied: Mutex<Vec<String>>,
+    undone: Mutex<Vec<String>>,
+}
+
+impl tos_model::Applier for FakeApplier {
+    fn name(&self) -> &'static str {
+        "env_var"
+    }
+
+    fn can_apply(&self, kind: &tos_model::ItemKind) -> bool {
+        matches!(kind, tos_model::ItemKind::Setting(_))
+    }
+
+    fn apply(
+        &self,
+        item: &tos_model::Item,
+        _data: Option<&mut dyn tos_model::ItemData>,
+        _ctx: &tos_model::ApplyContext,
+        journal: &mut dyn tos_model::Journal,
+    ) -> tos_model::ItemResult {
+        let tos_model::ItemKind::Setting(st) = &item.kind else {
+            unreachable!()
+        };
+        journal
+            .record(tos_model::JournalEntry {
+                owner: "env_var".into(),
+                user: None,
+                action: tos_model::JournalAction::Setting {
+                    kind: st.kind,
+                    name: st.name.clone(),
+                    undo: serde_json::json!({}),
+                },
+            })
+            .unwrap();
+        self.applied.lock().unwrap().push(st.name.clone());
+        tos_model::ItemResult {
+            id: item.id,
+            status: tos_model::ItemStatus::Done,
+            message: None,
+        }
+    }
+
+    fn undo(&self, entry: &tos_model::JournalEntry) -> Result<(), tos_model::ModelError> {
+        if let tos_model::JournalAction::Setting { name, .. } = &entry.action {
+            self.undone.lock().unwrap().push(name.clone());
+        }
+        Ok(())
+    }
+}
+
+/// R-P2-8 + R-P2-11 (cách a): mục cài đặt `Admin` đi qua applier và journal; mục `User` không gọi
+/// applier, thành việc làm tay trong báo cáo (không lộ payload); file cấu hình lập trình trong hồ
+/// sơ (danh sách cho phép) vẫn được chép; rollback hoàn tác mục đã áp, bỏ qua mục làm tay.
+#[test]
+fn user_settings_become_manual_tasks() {
+    use tos_model::{ItemStatus, Report, RunContext, SettingKind};
+    let mut lab = lab("olduser");
+    let sid = lab.machine.source_users[0].sid.clone();
+    fs::create_dir_all(lab.src.join(".ssh")).unwrap();
+    fs::write(
+        lab.src.join(r".ssh\id_test"),
+        "FAKE TEST KEY - not a real key",
+    )
+    .unwrap();
+    fs::write(lab.src.join(".gitconfig"), "[user]\n\tname = Test\n").unwrap();
+    let fake = Arc::new(FakeApplier::default());
+    lab.machine.collectors = vec![
+        Arc::new(FakeCollector {
+            context: RunContext::Admin,
+            kind: SettingKind::EnvVar,
+            owner: None,
+            names: vec!["MAY_VAR"],
+        }),
+        Arc::new(FakeCollector {
+            context: RunContext::User,
+            kind: SettingKind::EnvVar,
+            owner: Some(sid.clone()),
+            names: vec!["GOPATH", "JAVA_HOME"],
+        }),
+        Arc::new(tos_win::settings::devconfig::DevConfigCollector),
+    ];
+    lab.machine.appliers = vec![fake.clone()];
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+    let manifest = fs::read_to_string(pkg.join("manifest.json")).unwrap();
+    assert!(
+        manifest.contains("JAVA_HOME"),
+        "máy cũ vẫn thu mục của user"
+    );
+
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    check_transferred(&lab);
+    assert_eq!(
+        *fake.applied.lock().unwrap(),
+        ["MAY_VAR"],
+        "chỉ mục Admin được áp"
+    );
+    assert_eq!(
+        fs::read_to_string(lab.dst.join(r".ssh\id_test")).unwrap(),
+        "FAKE TEST KEY - not a real key"
+    );
+    assert!(lab.dst.join(".gitconfig").is_file());
+
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let dir = lab.root.join("data").join("reports").join(id);
+    let json = fs::read_to_string(dir.join("report.json")).unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    let manual = report
+        .results
+        .iter()
+        .filter(|r| r.status == ItemStatus::Manual)
+        .count();
+    assert_eq!(manual, 2, "{json}");
+    assert_eq!(report.manual_tasks.len(), 1, "{json}");
+    let t = &report.manual_tasks[0];
+    assert_eq!(t.title, "Đặt lại biến môi trường của user");
+    assert!(t.detail.contains("GOPATH, JAVA_HOME"), "{}", t.detail);
+    assert!(t.detail.contains("olduser"), "{}", t.detail);
+    let html = fs::read_to_string(dir.join("report.html")).unwrap();
+    for text in [&json, &html, &t.detail] {
+        assert!(!text.contains("FAKE-SECRET"), "lộ payload: {text}");
+    }
+    target::report(&mut e, None).unwrap();
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(*fake.undone.lock().unwrap(), ["MAY_VAR"]);
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// ADR 0009 mục 4: bước `ProfileCreated` trong journal (do bản agent ghi) không làm `rollback` của
+/// tos-cli kẹt: hồ sơ được giữ nguyên, báo việc làm tay, journal đóng lại. Xóa thật thuộc C-2.
+#[test]
+fn rollback_leaves_created_profile_in_place() {
+    let lab = lab("olduser");
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    let profile = lab.root.join("Users").join("moi");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("NTUSER.DAT"), "hive").unwrap();
+    let dir = e.data_dir.join("journal");
+    fs::create_dir_all(&dir).unwrap();
+    let mut j = tos_core::FileJournal::resume(&dir).unwrap();
+    tos_model::Journal::record(
+        &mut j,
+        tos_model::JournalEntry {
+            owner: "profile".into(),
+            user: Some(Sid("S-1-5-21-1-2-3-1002".into())),
+            action: tos_model::JournalAction::ProfileCreated {
+                sid: Sid("S-1-5-21-1-2-3-1002".into()),
+                path: profile.to_string_lossy().into_owned(),
+                dir_id: format!("{:016x}-{:032x}", 1, 2),
+            },
+        },
+    )
+    .unwrap();
+    drop(j);
+    target::rollback(&mut e, true).unwrap();
+    assert!(profile.join("NTUSER.DAT").is_file(), "không được xóa hồ sơ");
+    assert!(
+        tos_core::FileJournal::resume(&dir)
+            .unwrap()
+            .entries()
+            .is_empty(),
+        "journal phải đóng sau khi hoàn tác"
+    );
 }

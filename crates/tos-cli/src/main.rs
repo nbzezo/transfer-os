@@ -21,7 +21,13 @@ use tos_cli::{
 use tos_model::ConflictPolicy;
 use tos_transport::net::DEFAULT_PORT;
 
-/// Chuyển dữ liệu hồ sơ người dùng (Desktop, Tài liệu, Ảnh...) từ máy Windows cũ sang máy mới.
+/// Chuyển dữ liệu hồ sơ người dùng (Desktop, Tài liệu, Ảnh...) và cài đặt (Wi-Fi, biến môi
+/// trường, cấu hình lập trình như .ssh, .gitconfig) từ máy Windows cũ sang máy mới.
+///
+/// Cài đặt của từng user (ví dụ biến môi trường của user) KHÔNG được áp bằng tos-cli: tos-cli chỉ
+/// chạy một tiến trình quản trị, không có phiên của user trên máy mới. Các mục đó thành "Việc cần
+/// làm tay" (in cuối lệnh và trong báo cáo) để bạn tự đặt lại sau khi đăng nhập tài khoản đó.
+/// File cấu hình trong hồ sơ (.ssh, .gitconfig...) vẫn được chép thẳng vào hồ sơ của user mới.
 #[derive(Parser)]
 #[command(name = "tos-cli", version)]
 struct Cli {
