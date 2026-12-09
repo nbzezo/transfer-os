@@ -182,6 +182,11 @@
     "blocked": "Còn lỗi cần xử lý",
     "resolved": "Đã xử lý",
     "passed": "Đã đạt",
+    "packageWarning": {
+      "title": "Gói chuyển chưa được mã hóa",
+      "drive": "Gói lưu ra ổ rời có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói khỏi ổ sau khi chuyển xong.",
+      "network": "Gói nhận qua mạng được lưu xuống ổ máy này và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói sau khi chuyển xong."
+    },
     "item": {
       "low_space": {
         "title": "Máy mới thiếu {need}",
