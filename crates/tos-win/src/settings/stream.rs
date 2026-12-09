@@ -250,6 +250,14 @@ impl Staged<'_> {
     }
 }
 
+/// Mượn lại `Option<&mut dyn ItemData>` để truyền nhiều lần (cho `stage` rồi `write_to`);
+/// `as_deref_mut` không rút ngắn được thời gian sống của trait object.
+pub(crate) fn reborrow<'s>(
+    data: &'s mut Option<&mut dyn ItemData>,
+) -> Option<&'s mut dyn ItemData> {
+    data.as_mut().map(|d| &mut **d as &mut dyn ItemData)
+}
+
 fn no_data(name: &str) -> ModelError {
     ModelError::Other(format!("gói không có dữ liệu của luồng {name}"))
 }

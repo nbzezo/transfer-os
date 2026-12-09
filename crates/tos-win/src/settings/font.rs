@@ -42,7 +42,7 @@ use super::common::{
     target_user, to_result, undo_of, write_raw,
 };
 use super::space::{drive_of, user_folder_drive, windows_drive};
-use super::stream::{self, DataSource, Digest, StageOutcome, data_source, stage};
+use super::stream::{self, DataSource, Digest, StageOutcome, data_source, reborrow, stage};
 use crate::Ctx;
 use crate::profile::{UserHive, known_folders, to_logical};
 
@@ -530,11 +530,6 @@ impl FontApplier {
         (self.load)(&dest);
         Ok((ItemStatus::Done, format!("đã cài font \"{name}\"")))
     }
-}
-
-/// Mượn lại `data` cho một lần gọi (`Option` không tự rút ngắn thời gian sống của `dyn`).
-fn reborrow<'s>(data: &'s mut Option<&mut dyn ItemData>) -> Option<&'s mut dyn ItemData> {
-    data.as_mut().map(|d| &mut **d as &mut dyn ItemData)
 }
 
 /// File đích trong `dir`: `(đường dẫn, cần tạo)`. Tên trống → tạo; trùng nội dung → dùng lại;

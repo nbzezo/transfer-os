@@ -34,7 +34,7 @@ use super::common::{
     encode, setting_of, snapshot, target_user, to_result, undo_of, write_entries,
 };
 use super::space::{merge, user_folder, user_folder_drive};
-use super::stream::{self, Digest, StageOutcome, Staged};
+use super::stream::{self, Digest, StageOutcome, Staged, reborrow};
 use crate::profile::{UserHive, known_folders, to_logical};
 use crate::{Ctx, WinError};
 
@@ -421,15 +421,6 @@ fn write_new_file(
         let _ = fs::remove_file(path);
     }
     written
-}
-
-/// Mượn lại `data` cho một lần gọi (rút ngắn cả thời gian sống của trait object, việc mà
-/// `Option::as_deref_mut` không làm được).
-fn reborrow<'a>(data: &'a mut Option<&mut dyn ItemData>) -> Option<&'a mut dyn ItemData> {
-    match data {
-        Some(d) => Some(&mut **d),
-        None => None,
-    }
 }
 
 /// Xóa file applier đã tạo, chỉ khi nội dung còn đúng như lúc tạo (độ dài + băm, không đọc cả
