@@ -1,0 +1,721 @@
+//! File hosts (P2-9): chép các dòng ánh xạ tên của máy cũ sang máy mới, **chỉ thêm** dòng còn
+//! thiếu vào cuối file, không bao giờ ghi đè hay xóa dòng của máy đích.
+//!
+//! - Thu: mục của máy (`owner = None`, `RunContext::Admin`), một mục cho cả file nếu có ít nhất
+//!   một dòng ánh xạ.
+//! - Áp: tên đã có trên máy đích (bất kỳ IP) thì không thêm; cùng tên khác IP chỉ liệt kê trong
+//!   thông báo. Trước khi sửa: chép nguyên bản file vào `Journal::reserve_backup()` (giữ bản gốc),
+//!   ghi journal, rồi mới nối dòng vào cuối.
+//! - Hoàn tác: xóa đúng từng dòng đã thêm, không thay cả file bằng bản sao lưu (giữ thay đổi của
+//!   người khác sau đó). Lặp lại được.
+//!
+//! Đường dẫn: `<thư mục Windows>\System32\drivers\etc\hosts` (không đọc `DataBasePath` của
+//! Tcpip; máy đổi vị trí hosts rất hiếm).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tos_model::{
+    Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
+    Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, UserProfile,
+};
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+use super::common::{collected, decode, encode, setting_of, to_result, undo_of};
+use crate::Ctx;
+
+/// `Collector::name()`, `Applier::name()` và `JournalEntry::owner` (snake_case của `SettingKind::Hosts`).
+pub const NAME: &str = "hosts";
+
+/// `SettingItem::name` của mục duy nhất.
+pub const ITEM_NAME: &str = "File hosts";
+
+/// Dòng chú thích đứng trước khối dòng được thêm. Chỉ ASCII: hosts thường là ANSI, không đổi mã hóa.
+const MARKER: &str = "# Transfer OS: added from the old PC";
+
+/// Tên máy dài nhất cho phép (DNS).
+const MAX_NAME: usize = 253;
+
+/// Một dòng ánh xạ: IP và các tên trỏ về nó.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostsEntry {
+    pub ip: String,
+    pub names: Vec<String>,
+}
+
+/// Payload của `SettingItem` loại `Hosts`:
+///
+/// ```json
+/// { "entries": [{ "ip": "10.0.0.5", "names": ["srv.local", "srv"] }] }
+/// ```
+/// Dòng chú thích, dòng trống và dòng không bắt đầu bằng IP không được thu.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostsPayload {
+    pub entries: Vec<HostsEntry>,
+}
+
+/// `undo` trong `JournalAction::Setting { kind: Hosts, .. }`:
+///
+/// ```json
+/// { "backup": "C:\\…\\journal\\backup\\00000003",
+///   "added": ["# Transfer OS: added from the old PC", "10.0.0.5 srv.local srv"],
+///   "newline_added": false }
+/// ```
+/// - `backup`: bản sao nguyên văn file hosts trước khi thêm (chỉ để khôi phục tay).
+/// - `added`: đúng các dòng đã nối vào cuối, không kèm ký tự xuống dòng.
+/// - `newline_added`: file cũ không kết thúc bằng xuống dòng nên đã thêm một cái trước khối.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostsUndo {
+    pub backup: String,
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub newline_added: bool,
+}
+
+/// `<thư mục Windows>\System32\drivers\etc\hosts` của máy đang chạy.
+pub fn system_hosts_path() -> crate::Result<PathBuf> {
+    let mut buf = [0u16; 512];
+    // SAFETY: the wrapper passes the slice pointer and length; the API writes at most that many.
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(windows::core::Error::from_thread()).ctx("GetSystemWindowsDirectoryW");
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len])).join(r"System32\drivers\etc\hosts"))
+}
+
+/// Các dòng ánh xạ trong nội dung hosts: bỏ phần sau `#`, dòng trống, dòng mà từ đầu không phải
+/// IP hoặc không có tên.
+pub fn parse_hosts(text: &str) -> Vec<HostsEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or("");
+            let mut words = line.split_whitespace();
+            let ip = words.next()?;
+            ip.parse::<IpAddr>().ok()?;
+            let names: Vec<String> = words.map(str::to_string).collect();
+            (!names.is_empty()).then(|| HostsEntry {
+                ip: ip.to_string(),
+                names,
+            })
+        })
+        .collect()
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Kết quả so payload với hosts của máy đích.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Merge {
+    /// Dòng cần thêm (`ip tên…`), chỉ gồm tên chưa có trên máy đích.
+    lines: Vec<String>,
+    /// Tên đã có trên máy đích với IP khác: không ghi đè, chỉ báo.
+    conflicts: Vec<String>,
+    /// Số dòng/tên trong gói không hợp lệ, bị bỏ.
+    invalid: usize,
+}
+
+fn merge(target: &str, wanted: &[HostsEntry]) -> Merge {
+    // tên (chữ thường) → các IP trên máy đích.
+    let mut existing: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    for e in parse_hosts(target) {
+        let Ok(ip) = e.ip.parse::<IpAddr>() else {
+            continue;
+        };
+        for n in e.names {
+            existing
+                .entry(n.to_ascii_lowercase())
+                .or_default()
+                .insert(ip);
+        }
+    }
+    let mut out = Merge::default();
+    let mut seen = BTreeSet::new();
+    for e in wanted {
+        let Ok(ip) = e.ip.trim().parse::<IpAddr>() else {
+            out.invalid += 1;
+            continue;
+        };
+        let mut names = Vec::new();
+        for n in &e.names {
+            if !valid_name(n) {
+                out.invalid += 1;
+                continue;
+            }
+            let low = n.to_ascii_lowercase();
+            if !seen.insert(low.clone()) {
+                continue;
+            }
+            match existing.get(&low) {
+                Some(ips) if ips.contains(&ip) => {}
+                Some(_) => out.conflicts.push(n.clone()),
+                None => names.push(n.as_str()),
+            }
+        }
+        if !names.is_empty() {
+            out.lines.push(format!("{ip} {}", names.join(" ")));
+        }
+    }
+    out
+}
+
+/// Xuống dòng của file: CRLF nếu file đang dùng CRLF hoặc chưa có dòng nào, không thì LF.
+fn newline_of(bytes: &[u8]) -> &'static str {
+    if bytes.windows(2).any(|w| w == b"\r\n") || !bytes.contains(&b'\n') {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Bỏ lần xuất hiện cuối của từng dòng trong `added` (so nguyên dòng, không tính `\r\n`).
+/// Trả nội dung mới và số dòng đã bỏ.
+fn remove_lines(bytes: &[u8], added: &[String]) -> (Vec<u8>, usize) {
+    // Mỗi phần tử: một dòng kèm ký tự xuống dòng của nó.
+    let mut lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+    let mut removed = 0;
+    for want in added.iter().rev() {
+        let pos = lines.iter().rposition(|l| {
+            let body = l.strip_suffix(b"\n").unwrap_or(l);
+            let body = body.strip_suffix(b"\r").unwrap_or(body);
+            body == want.as_bytes()
+        });
+        if let Some(i) = pos {
+            lines.remove(i);
+            removed += 1;
+        }
+    }
+    (lines.concat(), removed)
+}
+
+// ---- collector ----
+
+/// Thu dòng ánh xạ của file hosts máy nguồn (chỉ đọc).
+pub struct HostsCollector {
+    path: Option<PathBuf>,
+}
+
+impl HostsCollector {
+    pub fn new() -> Self {
+        Self { path: None }
+    }
+
+    /// Đọc file khác (test).
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+        }
+    }
+}
+
+impl Default for HostsCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Collector for HostsCollector {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn context(&self) -> RunContext {
+        RunContext::Admin
+    }
+
+    fn collect(&self, _users: &[UserProfile]) -> Result<Vec<Collected>, ModelError> {
+        let path = match &self.path {
+            Some(p) => p.clone(),
+            None => system_hosts_path()?,
+        };
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => Err(e).ctx(format!("đọc {}", path.display()))?,
+        };
+        let entries = parse_hosts(&String::from_utf8_lossy(&bytes));
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![collected(
+            None,
+            SettingKind::Hosts,
+            ITEM_NAME,
+            &HostsPayload { entries },
+        )?])
+    }
+}
+
+// ---- applier ----
+
+/// Áp file hosts: chỉ thêm dòng còn thiếu vào cuối (cần admin).
+pub struct HostsApplier {
+    path: Option<PathBuf>,
+}
+
+impl HostsApplier {
+    pub fn new() -> Self {
+        Self { path: None }
+    }
+
+    /// Ghi file khác (test).
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+        }
+    }
+
+    fn path(&self) -> Result<PathBuf, ModelError> {
+        match &self.path {
+            Some(p) => Ok(p.clone()),
+            None => Ok(system_hosts_path()?),
+        }
+    }
+
+    fn apply_inner(
+        &self,
+        item: &Item,
+        journal: &mut dyn Journal,
+    ) -> Result<(ItemStatus, String), ModelError> {
+        let s = setting_of(item, SettingKind::Hosts)?;
+        if item.owner.is_some() {
+            return Err(ModelError::Other(
+                "file hosts là cài đặt của máy, không thuộc user nào".into(),
+            ));
+        }
+        let payload: HostsPayload = decode(&s.payload, "file hosts trong gói")?;
+        let path = self.path()?;
+        let current = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => Err(e).ctx(format!("đọc {}", path.display()))?,
+        };
+        let m = merge(&String::from_utf8_lossy(&current), &payload.entries);
+        let mut notes = Vec::new();
+        if !m.conflicts.is_empty() {
+            notes.push(format!(
+                "máy mới đã trỏ {} về địa chỉ khác, giữ nguyên (xem lại nếu cần)",
+                m.conflicts.join(", ")
+            ));
+        }
+        if m.invalid > 0 {
+            notes.push(format!("bỏ {} mục không hợp lệ trong gói", m.invalid));
+        }
+        let tail = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", notes.join("; "))
+        };
+        if m.lines.is_empty() {
+            if m.conflicts.is_empty() && m.invalid == 0 {
+                return Ok((
+                    ItemStatus::Skipped,
+                    "file hosts của máy mới đã có mọi dòng của máy cũ".into(),
+                ));
+            }
+            if m.conflicts.is_empty() {
+                return Err(ModelError::Other(format!(
+                    "không có dòng hợp lệ nào để thêm vào file hosts{tail}"
+                )));
+            }
+            return Ok((
+                ItemStatus::Manual,
+                format!("không thêm dòng nào vào file hosts{tail}"),
+            ));
+        }
+
+        // Giữ bản gốc trước, rồi journal, rồi mới sửa.
+        let backup = journal.reserve_backup()?;
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&backup)
+                .ctx(format!("mở {}", backup.display()))?;
+            f.write_all(&current)
+                .and_then(|_| f.sync_all())
+                .ctx(format!("chép bản gốc hosts vào {}", backup.display()))?;
+        }
+        let nl = newline_of(&current);
+        let newline_added = !current.is_empty() && !current.ends_with(b"\n");
+        let mut added = vec![MARKER.to_string()];
+        added.extend(m.lines.iter().cloned());
+        let undo = HostsUndo {
+            backup: backup.display().to_string(),
+            added: added.clone(),
+            newline_added,
+        };
+        journal.record(JournalEntry {
+            owner: NAME.into(),
+            user: None,
+            action: JournalAction::Setting {
+                kind: SettingKind::Hosts,
+                name: s.name.clone(),
+                undo: encode(&undo)?,
+            },
+        })?;
+        let mut text = String::new();
+        if newline_added {
+            text.push_str(nl);
+        }
+        for l in &added {
+            text.push_str(l);
+            text.push_str(nl);
+        }
+        append(&path, text.as_bytes()).ctx(format!("ghi {}", path.display()))?;
+        Ok((
+            ItemStatus::Done,
+            format!(
+                "đã thêm {} dòng vào file hosts; bản gốc được lưu để hoàn tác{tail}",
+                m.lines.len()
+            ),
+        ))
+    }
+}
+
+impl Default for HostsApplier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = OpenOptions::new().append(true).create(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+impl Applier for HostsApplier {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn can_apply(&self, kind: &ItemKind) -> bool {
+        matches!(kind, ItemKind::Setting(s) if s.kind == SettingKind::Hosts)
+    }
+
+    fn apply(
+        &self,
+        item: &Item,
+        _data: Option<&mut dyn ItemData>,
+        _ctx: &ApplyContext,
+        journal: &mut dyn Journal,
+    ) -> ItemResult {
+        to_result(item, self.apply_inner(item, journal))
+    }
+
+    fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        let (_, undo) = undo_of(entry, SettingKind::Hosts)?;
+        let undo: HostsUndo = decode(undo, "hoàn tác file hosts")?;
+        let path = self.path()?;
+        let current = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => Err(e).ctx(format!("đọc {}", path.display()))?,
+        };
+        // Khối của mình còn ở cuối file (không ai thêm gì sau) thì bỏ luôn xuống dòng đã chèn
+        // trước khối, trả file về đúng như cũ.
+        let block_at_end = current
+            .trim_ascii_end()
+            .ends_with(undo.added.last().map(String::as_bytes).unwrap_or_default());
+        let (mut out, removed) = remove_lines(&current, &undo.added);
+        if removed == 0 {
+            return Ok(());
+        }
+        if undo.newline_added && removed == undo.added.len() && block_at_end {
+            if out.ends_with(b"\r\n") {
+                out.truncate(out.len() - 2);
+            } else if out.ends_with(b"\n") {
+                out.truncate(out.len() - 1);
+            }
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .ctx(format!("mở {}", path.display()))?;
+        f.write_all(&out)
+            .and_then(|_| f.sync_all())
+            .ctx(format!("hoàn tác {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::common::testing::RecJournal;
+    use super::*;
+    use crate::TempDir;
+    use tos_model::{ItemId, SettingItem, Sid};
+
+    const TARGET: &str = "# Copyright (c) Microsoft\r\n#\r\n127.0.0.1 localhost\r\n10.0.0.9 Printer.lan # máy in\r\n192.168.1.2 nas";
+    const SOURCE: &str = "# comment\n\n10.0.0.5\tsrv.local srv  # file server\n10.0.0.9 printer.lan\n10.0.0.7 nas extra\nnot-an-ip host\n::1 v6.local\n10.0.0.8\n";
+
+    fn item(payload: serde_json::Value, owner: Option<Sid>) -> Item {
+        Item {
+            id: ItemId(3),
+            group: "Mạng".into(),
+            context: RunContext::Admin,
+            owner,
+            kind: ItemKind::Setting(SettingItem {
+                kind: SettingKind::Hosts,
+                name: ITEM_NAME.into(),
+                payload,
+            }),
+        }
+    }
+
+    #[test]
+    fn parses_mapping_lines_only() {
+        assert_eq!(
+            parse_hosts(SOURCE),
+            [
+                HostsEntry {
+                    ip: "10.0.0.5".into(),
+                    names: vec!["srv.local".into(), "srv".into()]
+                },
+                HostsEntry {
+                    ip: "10.0.0.9".into(),
+                    names: vec!["printer.lan".into()]
+                },
+                HostsEntry {
+                    ip: "10.0.0.7".into(),
+                    names: vec!["nas".into(), "extra".into()]
+                },
+                HostsEntry {
+                    ip: "::1".into(),
+                    names: vec!["v6.local".into()]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collects_from_file_snapshot() {
+        let dir = TempDir::new("tos-test-hosts-c").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, SOURCE).unwrap();
+        let got = HostsCollector::at(&p).collect(&[]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].owner, None);
+        let ItemKind::Setting(s) = &got[0].kind else {
+            panic!()
+        };
+        assert_eq!((s.kind, s.name.as_str()), (SettingKind::Hosts, ITEM_NAME));
+        assert_eq!(
+            s.payload,
+            serde_json::json!({ "entries": [
+                { "ip": "10.0.0.5", "names": ["srv.local", "srv"] },
+                { "ip": "10.0.0.9", "names": ["printer.lan"] },
+                { "ip": "10.0.0.7", "names": ["nas", "extra"] },
+                { "ip": "::1", "names": ["v6.local"] },
+            ]})
+        );
+        // Chỉ chú thích, hoặc không có file: không có mục.
+        fs::write(&p, "# only\r\n127.0.0.1\r\n").unwrap();
+        assert!(HostsCollector::at(&p).collect(&[]).unwrap().is_empty());
+        assert!(
+            HostsCollector::at(dir.0.join("none"))
+                .collect(&[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(HostsCollector::new().context(), RunContext::Admin);
+    }
+
+    #[test]
+    fn merges_without_overriding() {
+        let m = merge(TARGET, &parse_hosts(SOURCE));
+        assert_eq!(
+            m.lines,
+            ["10.0.0.5 srv.local srv", "10.0.0.7 extra", "::1 v6.local"]
+        );
+        assert_eq!(m.conflicts, ["nas"]);
+        assert_eq!(m.invalid, 0);
+        let bad = [HostsEntry {
+            ip: "10.0.0.1\r\n6.6.6.6".into(),
+            names: vec!["x".into()],
+        }];
+        assert_eq!(merge("", &bad).invalid, 1);
+        let bad = [HostsEntry {
+            ip: "10.0.0.1".into(),
+            names: vec![
+                "ok".into(),
+                "a b".into(),
+                "evil\nline".into(),
+                String::new(),
+            ],
+        }];
+        let m = merge("", &bad);
+        assert_eq!((m.lines, m.invalid), (vec!["10.0.0.1 ok".to_string()], 3));
+    }
+
+    /// Áp chỉ thêm cuối, journal ghi trước khi sửa, bản gốc được giữ, hoàn tác 2 lần chỉ bỏ dòng đã thêm.
+    #[test]
+    fn apply_appends_then_undo_removes_only_added() {
+        let dir = TempDir::new("tos-test-hosts-a").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, TARGET).unwrap();
+        let applier = HostsApplier::at(&p);
+        let payload = encode(&HostsPayload {
+            entries: parse_hosts(SOURCE),
+        })
+        .unwrap();
+        let mut journal = RecJournal::new(|| fs::read_to_string(&p).unwrap());
+        let r = applier.apply(
+            &item(payload.clone(), None),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("3 dòng") && msg.contains("nas"), "{msg}");
+        let after = fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            after,
+            format!(
+                "{TARGET}\r\n{MARKER}\r\n10.0.0.5 srv.local srv\r\n10.0.0.7 extra\r\n::1 v6.local\r\n"
+            )
+        );
+        assert_eq!(journal.entries.len(), 1);
+        let (entry, at_record) = &journal.entries[0].clone();
+        assert_eq!(at_record, TARGET, "journal phải ghi trước khi sửa");
+        assert_eq!((entry.owner.as_str(), entry.user.as_ref()), (NAME, None));
+        let (_, undo) = undo_of(entry, SettingKind::Hosts).unwrap();
+        let undo: HostsUndo = decode(undo, "x").unwrap();
+        assert!(undo.newline_added);
+        assert_eq!(fs::read_to_string(&undo.backup).unwrap(), TARGET);
+
+        // Áp lần nữa: không thiếu gì nhưng có tên trùng khác IP → Manual, không ghi.
+        let r = applier.apply(
+            &item(payload, None),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Manual);
+        assert_eq!(journal.entries.len(), 1);
+
+        // Người khác thêm dòng sau đó: hoàn tác giữ dòng đó.
+        let mut later = fs::read_to_string(&p).unwrap();
+        later.push_str("10.1.1.1 later\r\n");
+        fs::write(&p, &later).unwrap();
+        for _ in 0..2 {
+            applier.undo(entry).unwrap();
+            assert_eq!(
+                fs::read_to_string(&p).unwrap(),
+                format!("{TARGET}\r\n10.1.1.1 later\r\n")
+            );
+        }
+    }
+
+    #[test]
+    fn identical_hosts_is_skipped_and_lf_file_keeps_lf() {
+        let dir = TempDir::new("tos-test-hosts-s").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, "10.0.0.5 srv\n").unwrap();
+        let applier = HostsApplier::at(&p);
+        let mut journal = RecJournal::new(String::new);
+        let one = |names: &[&str]| {
+            encode(&HostsPayload {
+                entries: vec![HostsEntry {
+                    ip: "10.0.0.5".into(),
+                    names: names.iter().map(|s| s.to_string()).collect(),
+                }],
+            })
+            .unwrap()
+        };
+        let ctx = ApplyContext::default();
+        let r = applier.apply(&item(one(&["SRV"]), None), None, &ctx, &mut journal);
+        assert_eq!(r.status, ItemStatus::Skipped);
+        assert!(journal.entries.is_empty());
+        let r = applier.apply(&item(one(&["new"]), None), None, &ctx, &mut journal);
+        assert_eq!(r.status, ItemStatus::Done);
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            format!("10.0.0.5 srv\n{MARKER}\n10.0.0.5 new\n")
+        );
+        applier.undo(&journal.entries[0].0).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "10.0.0.5 srv\n");
+    }
+
+    #[test]
+    fn rejects_corrupt_or_user_payload_without_writing() {
+        let dir = TempDir::new("tos-test-hosts-f").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, TARGET).unwrap();
+        let applier = HostsApplier::at(&p);
+        let mut journal = RecJournal::new(String::new);
+        let ctx = ApplyContext::default();
+        let bad =
+            serde_json::json!({ "entries": [{ "ip": "test-secret", "names": "test-secret" }] });
+        let r = applier.apply(&item(bad, None), None, &ctx, &mut journal);
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert!(!r.message.unwrap().contains("test-secret"));
+        let only_bad = encode(&HostsPayload {
+            entries: vec![HostsEntry {
+                ip: "x".into(),
+                names: vec!["y".into()],
+            }],
+        })
+        .unwrap();
+        let r = applier.apply(&item(only_bad, None), None, &ctx, &mut journal);
+        assert_eq!(r.status, ItemStatus::Failed);
+        let owned = encode(&HostsPayload { entries: vec![] }).unwrap();
+        let r = applier.apply(
+            &item(owned, Some(Sid("S-1-5-21-1".into()))),
+            None,
+            &ctx,
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert!(journal.entries.is_empty());
+        assert_eq!(fs::read_to_string(&p).unwrap(), TARGET);
+    }
+
+    #[test]
+    fn journal_failure_leaves_file_untouched() {
+        let dir = TempDir::new("tos-test-hosts-j").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, TARGET).unwrap();
+        let mut journal = RecJournal::new(String::new);
+        journal.fail = true;
+        let payload = encode(&HostsPayload {
+            entries: parse_hosts(SOURCE),
+        })
+        .unwrap();
+        let r = HostsApplier::at(&p).apply(
+            &item(payload, None),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert_eq!(fs::read_to_string(&p).unwrap(), TARGET);
+    }
+
+    /// Chỉ đọc: tìm được file hosts thật của máy chạy test.
+    #[test]
+    fn finds_system_hosts_path() {
+        let p = system_hosts_path().unwrap();
+        assert!(
+            p.ends_with(r"System32\drivers\etc\hosts"),
+            "{}",
+            p.display()
+        );
+        assert_eq!(
+            serde_json::to_value(SettingKind::Hosts).unwrap(),
+            serde_json::json!(NAME)
+        );
+    }
+}
