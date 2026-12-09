@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AppId, AppStrategy, ItemId, Sid};
 
-/// Lựa chọn của người dùng trên máy đích.
+/// Lựa chọn của người dùng. Máy nguồn: nội dung gói (`selected`, `apps`); máy đích: ánh xạ user,
+/// xử lý trùng và phần giữ lại của gói (ADR 0011 mục 1).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct Plan {
     pub package_id: String,

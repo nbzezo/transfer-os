@@ -1,6 +1,6 @@
 # ADR 0011 — Gói tới máy đích và lựa chọn đi từ máy cũ sang máy mới
 
-Trạng thái: đề xuất · 2026-12-10 · làn M (+ cài đặt ở làn C, T, W, U) · mã: `crates/tos-ipc/src/lib.rs`,
+Trạng thái: đã duyệt · 2026-12-09 (người duyệt: người dùng qua phiên điều phối) · làn M (+ cài đặt ở làn C, T, W, U) · mã: `crates/tos-ipc/src/lib.rs`,
 `crates/tos-model/src/{manifest,plan}.rs`, `crates/tos-transport/src/net/`, `crates/tos-win/src/pipe.rs`
 
 ## Bối cảnh

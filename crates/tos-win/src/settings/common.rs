@@ -359,6 +359,25 @@ pub(crate) struct UserRegistry {
     /// Gốc "HKCU" khi áp. Test: khóa tạm dưới `HKCU\Software\TransferOS-test`.
     pub session: RegKey,
     pub hives: UserHives,
+    /// `true`: áp vào hive của SID đích (`target_user`) như hoàn tác, không vào HKCU của tiến
+    /// trình. Dùng khi áp mục user từ tiến trình admin (agent, `tos-cli`; R-P2-2 làn C).
+    pub to_target_hive: bool,
+}
+
+/// Gốc registry để áp: HKCU của phiên (mượn) hoặc hive của user đích (mở riêng).
+pub(crate) enum Root<'a> {
+    Session(&'a RegKey),
+    Hive(RegKey),
+}
+
+impl std::ops::Deref for Root<'_> {
+    type Target = RegKey;
+    fn deref(&self) -> &RegKey {
+        match self {
+            Self::Session(k) => k,
+            Self::Hive(k) => k,
+        }
+    }
 }
 
 impl UserRegistry {
@@ -366,7 +385,27 @@ impl UserRegistry {
         Self {
             session: RegKey::predef(HKEY_CURRENT_USER),
             hives: UserHives::Machine,
+            to_target_hive: false,
         }
+    }
+
+    /// Như `machine()` nhưng áp vào hive của SID đích (`to_target_hive`).
+    pub(crate) fn target_hives() -> Self {
+        Self {
+            to_target_hive: true,
+            ..Self::machine()
+        }
+    }
+
+    /// Gốc để áp mục user có SID đích `user` (`target_user(item, ctx)`). Chế độ hive mà thiếu SID
+    /// → lỗi (không đoán là HKCU).
+    pub(crate) fn for_apply(&self, user: Option<&Sid>) -> Result<Root<'_>, ModelError> {
+        if !self.to_target_hive {
+            return Ok(Root::Session(&self.session));
+        }
+        let sid = user
+            .ok_or_else(|| ModelError::Other("mục cài đặt của user thiếu SID user đích".into()))?;
+        Ok(Root::Hive(self.hives.open(sid)?))
     }
 
     /// Gốc hive của user trong bản ghi hoàn tác; thiếu SID → lỗi (không đoán là HKCU).

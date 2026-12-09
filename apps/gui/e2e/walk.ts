@@ -37,6 +37,15 @@ export async function pick(page: Page, name: string) {
   await expect(page.getByRole("radio", { name })).toBeChecked();
 }
 
+/**
+ * The URL changes before React renders the new screen (on `hashchange`), and the old screen can share a button
+ * with it ("Tiếp tục"). Wait for the new screen's title, or a visit may measure the old screen's controls just
+ * before they are replaced (seen on CI: the High Contrast Tab check lost two controls on Cài đặt).
+ */
+async function screen(page: Page, title: string) {
+  await expect(page.locator("#panel-title")).toHaveText(title);
+}
+
 export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promise<void> = async () => {}) {
   await page.goto("/#/chao-mung");
   await expect(button(page, vi.common.continue)).toBeEnabled(); // `hello` answered
@@ -59,11 +68,13 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
   }
 
   await expect(page).toHaveURL(/#\/quet$/);
+  await screen(page, vi.scan.title);
   await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
   await visit("quet");
   await button(page, vi.common.continue).click();
 
   await expect(page).toHaveURL(/#\/chon$/);
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 }); // Chọn titles its panel by section
   await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
   await visit("chon");
   await appButton(page, "Zalo").click();
@@ -74,11 +85,13 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
   await button(page, vi.common.continue).click();
 
   await expect(page).toHaveURL(/#\/kiem-tra$/);
+  await screen(page, vi.preflight.title);
   await expect(page.locator(".preflight__item").first()).toBeVisible(); // agent's preflight answered
   await visit("kiem-tra");
   await button(page, vi.preflight.start).click();
 
   await expect(page).toHaveURL(/#\/dang-chuyen$/);
+  await screen(page, vi.transfer.title);
   await expect(page.locator(".transfer__percent")).not.toHaveText("0%");
   await button(page, vi.transfer.pause).click();
   await expect(page.getByRole("heading", { name: vi.transfer.paused })).toBeVisible();
@@ -100,8 +113,11 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
 
   await button(page, vi.app.settings).click();
   await expect(page).toHaveURL(/#\/cai-dat$/);
+  await screen(page, vi.settings.title);
+  await expect(page.getByRole("tabpanel", { name: vi.settings.tabSettings })).toBeVisible();
   await visit("cai-dat");
   await page.getByRole("tab", { name: vi.settings.tabLog }).click();
+  await expect(page.getByRole("tabpanel", { name: vi.settings.tabLog })).toBeVisible();
   await visit("nhat-ky");
 }
 

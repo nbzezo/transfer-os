@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Plan",
-  "description": "Lựa chọn của người dùng trên máy đích.",
+  "description": "Lựa chọn của người dùng. Máy nguồn: nội dung gói (`selected`, `apps`); máy đích: ánh xạ user,\nxử lý trùng và phần giữ lại của gói (ADR 0011 mục 1).",
   "type": "object",
   "properties": {
     "apps": {
