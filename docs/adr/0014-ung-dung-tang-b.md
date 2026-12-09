@@ -631,7 +631,10 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
 
 ### 10. Phiên bản và kiểm gói
 
-- **`SCHEMA_VERSION` 2 → 3.** Bản đọc nhận `1..=3`. Manifest `schema_version < 3` không được chứa 4 `SettingKind` mới
+- **`SCHEMA_VERSION` 3 chung cho ADR 0013 và 0014** (câu này ghi giống nhau ở cả hai ADR): PR M của ADR 0013 giữ số 2
+  (chỉ thêm trường có `serde(default)`); PR M của ADR 0014 gộp sau, rebase lên PR M của 0013 và nâng `SCHEMA_VERSION`
+  lên 3 cho cả hai. Manifest 3 mang thay đổi của cả 0013 lẫn 0014; bản chỉ có 0013 (đọc tới 2) từ chối gói 3; không phát
+  hành bản nào chỉ có 0013. Bản đọc nhận `1..=3`. Manifest `schema_version < 3` không được chứa 4 `SettingKind` mới
   hay trường mới của mục 9 (kiểm gói báo lỗi); `install_tree` thiếu = 0 nên app `CopyWhole` của gói cũ tự bị chặn (mục
   9). Bản cũ gặp gói 3 thì từ chối rõ ràng theo số phiên bản, không lỗi giải mã giữa chừng. `PROTOCOL_VERSION` giữ 1
   (giao thức mạng VERSION 3 đã chặn khác bản). ADR 0016 (Lead-P6), nếu đổi manifest, tăng tiếp lên 4.
