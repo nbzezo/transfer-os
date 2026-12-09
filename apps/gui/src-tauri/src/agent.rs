@@ -16,8 +16,12 @@ use tos_ipc::{
 };
 use tos_model::{JournalEntry, ModelError, Sid};
 
-/// Same limit as the agent (`tos_win::pipe::DEFAULT_MAX_FRAME`).
-const MAX_FRAME: usize = 64 * 1024;
+/// Largest frame read from the agent: a manifest of tens of thousands of items (ADR 0011 mục 4). The agent is
+/// the trusted side (admin service).
+// shortcut: same values as the pipe constants lane W adds to tos-win (ADR 0011 mục 4); use those once merged.
+const FROM_AGENT_MAX: usize = 256 * 1024 * 1024;
+/// Largest frame sent to the agent (a `set_plan` of about 2 million ids); the agent refuses more.
+const TO_AGENT_MAX: usize = 16 * 1024 * 1024;
 
 pub type Answer = Result<Reply, IpcError>;
 
@@ -71,7 +75,7 @@ impl Conn {
             .map_err(|e| failed(format!("Không mã hóa được lệnh: {e}")))?;
         let sent = {
             let mut out = lock(&self.out);
-            if bytes.len() > MAX_FRAME {
+            if bytes.len() > TO_AGENT_MAX {
                 Err(failed("Lệnh quá lớn để gửi cho phần xử lý nền."))
             } else {
                 out.write_all(&bytes)
@@ -243,7 +247,7 @@ fn start(emit: impl Fn(&Event) + Send + 'static) -> Result<Arc<Conn>, IpcError> 
 
     let reader = conn.clone();
     std::thread::spawn(move || {
-        let mut frames = FrameReader::new(&*pipe, MAX_FRAME);
+        let mut frames = FrameReader::new(&*pipe, FROM_AGENT_MAX);
         while let Ok(Some(line)) = frames.read_frame() {
             match reader.receive(&line) {
                 Some(Event::UserTask { task_id, user, op }) => {

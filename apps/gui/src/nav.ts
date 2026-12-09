@@ -1,13 +1,39 @@
 import { useSyncExternalStore } from "react";
+import type { Role } from "./ipc";
+import { machineLink, machineRole, type Link } from "./screens/chao-mung/role";
 
-/** Wizard order (Migration Assistant flow). Settings/log sits outside the flow. */
-export const FLOW = ["chao-mung", "ket-noi", "quet", "chon", "kiem-tra", "dang-chuyen", "hoan-tat"] as const;
-export type ScreenId = (typeof FLOW)[number] | "cai-dat";
+/** Every wizard screen. Settings/log sits outside the flow. */
+const SCREENS = [
+  "chao-mung",
+  "ket-noi",
+  "quet",
+  "chon",
+  "dang-gui",
+  "dang-nhan",
+  "kiem-tra",
+  "dang-chuyen",
+  "hoan-tat",
+] as const;
+export type FlowId = (typeof SCREENS)[number];
+export type ScreenId = FlowId | "cai-dat";
+
+/**
+ * Screens in order for this machine (ADR 0011 mục 3): the old machine pairs, scans, chooses and sends; the new
+ * machine pairs, receives, then maps and trims what came, checks and applies. A drive replaces pairing.
+ */
+export function flowFor(role: Role, link: Link): FlowId[] {
+  const pair: FlowId[] = link === "network" ? ["ket-noi"] : [];
+  return role === "source"
+    ? ["chao-mung", ...pair, "quet", "chon", "dang-gui"]
+    : ["chao-mung", ...pair, "dang-nhan", "chon", "kiem-tra", "dang-chuyen", "hoan-tat"];
+}
+
+export const flow = () => flowFor(machineRole(), machineLink());
 
 // Hash routing (#/chon) so every screen has a URL for review and screenshots.
 function current(): ScreenId {
   const id = location.hash.replace(/^#\/?/, "");
-  return id === "cai-dat" || (FLOW as readonly string[]).includes(id) ? (id as ScreenId) : "chao-mung";
+  return id === "cai-dat" || (SCREENS as readonly string[]).includes(id) ? (id as ScreenId) : "chao-mung";
 }
 
 function subscribe(onChange: () => void) {
@@ -30,8 +56,9 @@ export function go(id: ScreenId) {
   location.hash = `/${id}`;
 }
 
-/** Previous/next step in the flow. */
+/** Previous/next step in this machine's flow. */
 export function step(from: ScreenId, delta: 1 | -1) {
-  const i = FLOW.indexOf(from as (typeof FLOW)[number]);
-  go(FLOW[Math.min(Math.max(i + delta, 0), FLOW.length - 1)]);
+  const f = flow();
+  const i = f.indexOf(from as FlowId);
+  go(f[Math.min(Math.max(i + delta, 0), f.length - 1)]);
 }

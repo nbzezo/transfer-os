@@ -17,17 +17,23 @@ import {
   expect,
   IpcFailure,
   type AppRecord,
+  type AppStrategy,
+  type ConflictPolicy,
   type Item,
   type ItemId,
   type Manifest,
+  type Role,
   type Sid,
   type TargetInfo,
 } from "../../ipc";
 import { formatBytes, formatNumber, t } from "../../i18n";
-import { step } from "../../nav";
+import { go, step } from "../../nav";
+import { PackageWarning, PACKAGE_WARNING } from "../../ui/PackageWarning";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
 import { Tag } from "../../ui/Tag";
+import { driveDir, machineLink, machineRole, writesPackage } from "../chao-mung/role";
+import { packageManifest } from "../dang-nhan/package";
 import { scan, scanned } from "../quet/scan";
 import {
   accountName,
@@ -36,8 +42,10 @@ import {
   groups,
   initial,
   itemLabel,
-  movable,
+  keeps,
+  leftBehind,
   needByDrive,
+  strategyChoices,
   withIds,
   type Group,
 } from "./model";
@@ -60,15 +68,21 @@ const KIND_ICON: Record<Item["kind"]["type"], LucideIcon> = {
   setting: SlidersHorizontal,
 };
 
-/** Waits for the scan (also when opened straight from #/chon), then shows the chooser. */
+const CONFLICTS: ConflictPolicy[] = ["keep_both", "skip", "overwrite"];
+
+/**
+ * Two choosers (ADR 0011 mục 1). Old machine: what goes into the package, from its scan. New machine: what to keep
+ * of the package that came, from `get_manifest`, with where each user goes. Opened straight from #/chon, it waits.
+ */
 export function Select() {
-  const [manifest, setManifest] = useState(scanned);
+  const [role] = useState(machineRole);
+  const [manifest, setManifest] = useState(() => (role === "source" ? scanned() : null));
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (manifest) return;
     let live = true;
-    scan().then(
+    (role === "source" ? scan() : packageManifest()).then(
       (m) => live && setManifest(m),
       (e) => {
         if (!(e instanceof IpcFailure)) throw e;
@@ -78,9 +92,9 @@ export function Select() {
     return () => {
       live = false;
     };
-  }, [manifest]);
+  }, [manifest, role]);
 
-  if (manifest) return <Chooser m={manifest} />;
+  if (manifest) return <Chooser m={manifest} role={role} />;
   return (
     <Panel title={t("select.title")}>
       <p className={error ? "select__error" : "muted"} role={error ? "alert" : "status"}>
@@ -92,11 +106,13 @@ export function Select() {
 
 type Row = { user: Sid } | { app: AppRecord } | { group: Group; expanded: boolean } | { item: Item };
 
-function Chooser({ m }: { m: Manifest }) {
+function Chooser({ m, role }: { m: Manifest; role: Role }) {
   const [start] = useState(() => initial(m));
   const [selected, setSelected] = useState(start.selected);
-  const [apps, setApps] = useState(start.apps);
+  const [strategies, setStrategies] = useState(start.strategies);
   const [targets, setTargets] = useState(start.targets);
+  const [onConflict, setOnConflict] = useState<ConflictPolicy>("keep_both");
+  const [link] = useState(machineLink);
   const [section, setSection] = useState<Section>("apps");
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(new Set<string>());
@@ -124,11 +140,9 @@ function Chooser({ m }: { m: Manifest }) {
     };
   }, [m]);
 
+  const strategyOf = (a: AppRecord) => strategies[a.id] ?? a.strategy;
   // Parts of apps that stay behind: a user's checkbox must not pull them back in.
-  const offParts = useMemo(
-    () => new Set(m.apps.filter((a) => !apps.has(a.id)).flatMap((a) => a.components)),
-    [m, apps],
-  );
+  const offParts = useMemo(() => leftBehind(m, strategies), [m, strategies]);
   const userIds = (sid: Sid) => (data.owned.get(sid) ?? []).filter((id) => !offParts.has(id));
 
   const total = useMemo(() => m.items.reduce((s, i) => s + (selected.has(i.id) ? fileSize(i) : 0), 0), [m, selected]);
@@ -146,11 +160,11 @@ function Chooser({ m }: { m: Manifest }) {
     const n = (gs: Group[]) => gs.reduce((s, g) => s + g.items.filter((i) => selected.has(i.id)).length, 0);
     return {
       users: m.users.filter((u) => data.owned.get(u.sid)?.some((id) => selected.has(id))).length,
-      apps: apps.size,
+      apps: m.apps.filter((a) => keeps(strategies[a.id] ?? a.strategy)).length,
       files: n(data.files),
       settings: n(data.settings),
     };
-  }, [m, data, selected, apps]);
+  }, [m, data, selected, strategies]);
 
   const q = query.trim().toLowerCase();
   const rows = useMemo((): Row[] => {
@@ -174,10 +188,19 @@ function Chooser({ m }: { m: Manifest }) {
   }, [m, data, section, q, open]);
 
   const set = (ids: ItemId[], on: boolean) => setSelected((s) => withIds(s, ids, on));
-  const setApp = (a: AppRecord, on: boolean) => {
-    setApps((s) => withIds(s, [a.id], on));
-    set(a.components, on);
+  /** Data follows `selected`: an app that stops moving takes its own parts out, and back in when it moves again. */
+  const setStrategy = (a: AppRecord, to: AppStrategy) => {
+    const next = { ...strategies, [a.id]: to };
+    setStrategies(next);
+    if (keeps(to) && !keeps(strategyOf(a))) set(a.components, true);
+    if (!keeps(to))
+      set(
+        a.components.filter((id) => leftBehind(m, next).has(id)),
+        false,
+      );
   };
+  const setApp = (a: AppRecord, on: boolean) =>
+    setStrategy(a, on ? (strategyChoices(a, role).find(keeps) ?? a.strategy) : "skip");
 
   function box(ids: ItemId[], { id, label, disabled }: { id?: string; label?: string; disabled?: boolean }) {
     const n = ids.filter((i) => selected.has(i)).length;
@@ -234,23 +257,25 @@ function Chooser({ m }: { m: Manifest }) {
             <span className="row__title">{accountName(u.account)}</span>
             <span className="row__sub">{u.profile_dir}</span>
           </label>
-          <label className="select__map">
-            <span className="faint">{t("select.mapTo")}</span>
-            <input
-              className="input"
-              value={target}
-              aria-invalid={!target.trim()}
-              title={t("select.mapHint")}
-              onChange={(e) => setTargets((x) => ({ ...x, [u.sid]: e.target.value }))}
-            />
-          </label>
+          {role === "target" && (
+            <label className="select__map">
+              <span className="faint">{t("select.mapTo")}</span>
+              <input
+                className="input"
+                value={target}
+                aria-invalid={!target.trim()}
+                title={t("select.mapHint")}
+                onChange={(e) => setTargets((x) => ({ ...x, [u.sid]: e.target.value }))}
+              />
+            </label>
+          )}
           <span className="row__meta select__size">{formatBytes(data.userBytes.get(u.sid) ?? 0)}</span>
         </>
       );
     }
     if ("app" in row) {
       const a = row.app;
-      const on = apps.has(a.id);
+      const on = keeps(strategyOf(a));
       const parts = a.components.filter((id) => selected.has(id)).length;
       return (
         <>
@@ -261,7 +286,7 @@ function Chooser({ m }: { m: Manifest }) {
             ref={(el) => {
               if (el) el.indeterminate = on && parts < a.components.length;
             }}
-            disabled={!movable(a)}
+            disabled={!strategyChoices(a, role).some(keeps)}
             onChange={(e) => setApp(a, e.target.checked)}
           />
           {/* Named by its visible text (WCAG 2.5.3 Label in Name); the reasons are read as its description. */}
@@ -337,7 +362,7 @@ function Chooser({ m }: { m: Manifest }) {
     "user" in row ? row.user : "app" in row ? `a${row.app.id}` : "group" in row ? row.group.key : row.item.id;
 
   async function next() {
-    const plan = buildPlan(m, selected, apps, targets);
+    const plan = buildPlan(m, role, { selected, strategies, targets, onConflict });
     const missing = plan.user_map.find((u) => !u.target_account);
     if (missing) {
       setError(t("select.targetRequired", { name: accountName(data.users.get(missing.source)!.account) }));
@@ -348,7 +373,13 @@ function Chooser({ m }: { m: Manifest }) {
     setError(null);
     try {
       await call({ method: "set_plan", params: { plan } });
-      step("chon", 1);
+      if (role === "target") {
+        step("chon", 1);
+        return;
+      }
+      // The old machine packs exactly this choice and sends it, or writes it to the drive (ADR 0011 mục 1, 3).
+      await call(link === "drive" ? { method: "export_to", params: { dir: driveDir() } } : { method: "start" });
+      go("dang-gui");
     } catch (e) {
       if (!(e instanceof IpcFailure)) throw e;
       setError(e.message);
@@ -378,10 +409,27 @@ function Chooser({ m }: { m: Manifest }) {
           ))}
         </ul>
         <div className="sidebar__route">
-          <span className="faint">{t("select.from")}</span> {m.source.hostname}
+          <span className="faint">{t("select.from")}</span> {role === "target" ? m.source.hostname : t("select.thisPc")}
           <br />
-          <span className="faint">{t("select.to")}</span> {t("select.thisPc")}
+          <span className="faint">{t("select.to")}</span>{" "}
+          {role === "target" ? t("select.thisPc") : link === "drive" ? t("select.drive") : t("select.newPc")}
         </div>
+        {role === "target" && (
+          <label className="sidebar__conflict">
+            <span className="faint">{t("select.conflict")}</span>
+            <select
+              className="input"
+              value={onConflict}
+              onChange={(e) => setOnConflict(e.target.value as ConflictPolicy)}
+            >
+              {CONFLICTS.map((c) => (
+                <option key={c} value={c}>
+                  {t(`select.conflictPolicy.${c}`)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
       </nav>
 
       <Panel
@@ -411,19 +459,23 @@ function Chooser({ m }: { m: Manifest }) {
                 </span>
               )}
             </p>
-            <button className="btn" onClick={() => step("chon", -1)}>
-              {t("common.back")}
-            </button>
+            {role === "source" && (
+              <button className="btn" onClick={() => step("chon", -1)}>
+                {t("common.back")}
+              </button>
+            )}
             <button
               className="btn btn--primary"
-              disabled={busy || (selected.size === 0 && apps.size === 0)}
+              disabled={busy || (selected.size === 0 && counts.apps === 0)}
+              aria-describedby={role === "source" && writesPackage(role, link) ? PACKAGE_WARNING : undefined}
               onClick={next}
             >
-              {t("common.continue")}
+              {role === "target" ? t("common.continue") : link === "drive" ? t("select.export") : t("select.send")}
             </button>
           </>
         }
       >
+        {role === "source" && writesPackage(role, link) && <PackageWarning link={link} />}
         <div className="select__toolbar">
           <label className="select__search">
             <Search size={16} aria-hidden="true" />
@@ -460,8 +512,24 @@ function Chooser({ m }: { m: Manifest }) {
             </div>
             <div className="sheet__body">
               <h3 className="section-title">{t("select.sheet.method")}</h3>
+              {strategyChoices(openApp, role).length > 1 && (
+                <fieldset className="select__strategies">
+                  <legend className="sr-only">{t("select.sheet.method")}</legend>
+                  {strategyChoices(openApp, role).map((s) => (
+                    <label key={s} className="select__strategy">
+                      <input
+                        type="radio"
+                        name={`strategy-${openApp.id}`}
+                        checked={strategyOf(openApp) === s}
+                        onChange={() => setStrategy(openApp, s)}
+                      />
+                      {t(`select.strategy.${s}`)}
+                    </label>
+                  ))}
+                </fieldset>
+              )}
               <p className="select__method">
-                {t(`select.method.${openApp.strategy}`, { id: openApp.winget_id ?? openApp.name })}
+                {t(`select.method.${strategyOf(openApp)}`, { id: openApp.winget_id ?? openApp.name })}
                 {openApp.reasons.map((r) => (
                   <span key={r} className="faint">
                     <br />
@@ -474,7 +542,7 @@ function Chooser({ m }: { m: Manifest }) {
                 <ul className="list">
                   {openApp.components.map((id) => (
                     <li key={id} className="row">
-                      {itemRow(data.byId.get(id)!, !apps.has(openApp.id))}
+                      {itemRow(data.byId.get(id)!)}
                     </li>
                   ))}
                 </ul>

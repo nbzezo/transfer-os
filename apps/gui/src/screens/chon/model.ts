@@ -2,12 +2,15 @@
 import type {
   AppId,
   AppRecord,
+  AppStrategy,
+  ConflictPolicy,
   Item,
   ItemId,
   LogicalPath,
   Manifest,
   PathRoot,
   Plan,
+  Role,
   Sid,
   TargetInfo,
   UserProfile,
@@ -73,14 +76,46 @@ export function itemLabel(i: Item, users: UserProfile[]) {
   }
 }
 
+/** Strategies that move data (the others leave the app behind). */
+export const keeps = (s: AppStrategy) => s === "reinstall" || s === "copy_whole";
+
+/**
+ * How the new machine may move an app the package records as `a.strategy` (ADR 0011 mục 1): only trimming, and
+ * `copy_whole` may become a reinstall when the app has a winget id. The old machine offers the recorded one or skip.
+ */
+export function strategyChoices(a: AppRecord, role: Role): AppStrategy[] {
+  if (role === "source" || a.strategy === "skip") return movable(a) ? [a.strategy, "skip"] : [a.strategy];
+  switch (a.strategy) {
+    case "copy_whole":
+      return ["copy_whole", ...(a.winget_id ? (["reinstall"] as const) : []), "manual_only", "skip"];
+    case "reinstall":
+      return ["reinstall", "manual_only", "skip"];
+    case "manual_only":
+      return ["manual_only", "skip"];
+  }
+}
+
 /** Default choice: everything, except the parts of apps that will not be moved. */
 export function initial(m: Manifest) {
-  const off = new Set(m.apps.filter((a) => !movable(a)).flatMap((a) => a.components));
+  const strategies = Object.fromEntries(m.apps.map((a) => [a.id, a.strategy])) as Record<AppId, AppStrategy>;
   return {
-    selected: new Set(m.items.map((i) => i.id).filter((id) => !off.has(id))),
-    apps: new Set(m.apps.filter(movable).map((a) => a.id)),
+    selected: new Set(m.items.map((i) => i.id).filter((id) => !leftBehind(m, strategies).has(id))),
+    strategies,
     targets: Object.fromEntries(m.users.map((u) => [u.sid, accountName(u.account)])) as Record<Sid, string>,
   };
+}
+
+/**
+ * Components of apps that stay behind (skip, by hand) and of no app that moves. Data follows `selected`, so
+ * these are unticked for the user when the app stops moving, and can be ticked again (ADR 0011 mục 1).
+ */
+export function leftBehind(m: Manifest, strategies: Record<AppId, AppStrategy>) {
+  const moved = new Set(m.apps.filter((a) => keeps(strategies[a.id] ?? a.strategy)).flatMap((a) => a.components));
+  return new Set(
+    m.apps
+      .filter((a) => !keeps(strategies[a.id] ?? a.strategy))
+      .flatMap((a) => a.components.filter((id) => !moved.has(id))),
+  );
 }
 
 /** Copy of `set` with `ids` added (`on`) or removed. */
@@ -93,23 +128,45 @@ export function withIds<T>(set: Set<T>, ids: T[], on: boolean) {
   return s;
 }
 
-/** Plan for `set_plan`: users are mapped only if they own something selected. */
-export function buildPlan(m: Manifest, selected: Set<ItemId>, apps: Set<AppId>, targets: Record<Sid, string>): Plan {
-  const owners = new Set(m.items.flatMap((i) => (i.owner && selected.has(i.id) ? [i.owner] : [])));
+/** Users the selected items belong to: owner, or the profile their path sits in. */
+export function usersOf(m: Manifest, selected: Set<ItemId>) {
+  const sids = new Set<Sid>();
+  for (const i of m.items) {
+    if (!selected.has(i.id)) continue;
+    if (i.owner) sids.add(i.owner);
+    const k = i.kind;
+    if ((k.type === "file" || k.type === "directory") && k.path.root.kind === "profile") sids.add(k.path.root.value);
+  }
+  return sids;
+}
+
+/**
+ * Plan for `set_plan` (ADR 0011 mục 1). Old machine: what goes into the package, no user map. New machine: what
+ * to keep of it, how to move each app, where each user goes and what to do with files already there.
+ */
+export function buildPlan(
+  m: Manifest,
+  role: Role,
+  { selected, strategies, targets, onConflict = "keep_both" }: Choice,
+): Plan {
+  const users = role === "target" ? usersOf(m, selected) : new Set<Sid>();
   return {
     package_id: m.package_id,
     selected: m.items.filter((i) => selected.has(i.id)).map((i) => i.id),
-    apps: m.apps.map((a) => ({
-      app: a.id,
-      strategy: movable(a) ? (apps.has(a.id) ? a.strategy : "skip") : a.strategy,
-    })),
+    apps: m.apps.map((a) => ({ app: a.id, strategy: strategies[a.id] ?? a.strategy })),
     user_map: m.users
-      .filter((u) => owners.has(u.sid))
+      .filter((u) => users.has(u.sid))
       .map((u) => ({ source: u.sid, target_account: (targets[u.sid] ?? "").trim() })),
-    // Never overwrite what is already on the new machine.
-    on_conflict: "keep_both",
+    on_conflict: onConflict,
   };
 }
+
+export type Choice = {
+  selected: Set<ItemId>;
+  strategies: Record<AppId, AppStrategy>;
+  targets: Record<Sid, string>;
+  onConflict?: ConflictPolicy;
+};
 
 /**
  * Bytes the selected files need on each drive of the new machine, with that drive's free space (`null`: no such

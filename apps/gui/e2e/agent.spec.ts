@@ -1,7 +1,8 @@
-// Agent calls of ADR 0009 on the mock: cancel pairing, `unpaired`, preflight checks, free space; plus `warning`.
+// Agent calls of ADR 0009 and 0011 on the mock: cancel pairing, `unpaired`, preflight checks, free space, `warning`,
+// and the package going from the old machine to the new one (`package_ready`, `get_manifest`, `package_sent`).
 // The real agent (UAC launch, pipe, user tasks) needs an elevated Windows session: gom vào lượt VM (README).
 import { expect, test, type Page } from "@playwright/test";
-import { button, mock, pick, vi } from "./walk";
+import { appButton, button, mock, newMachineChoosing, oldMachineChoosing, pick, screen, vi } from "./walk";
 
 const GIB = 1024 ** 3;
 
@@ -12,9 +13,9 @@ async function toPairingCode(page: Page) {
   await expect(page.getByRole("heading", { name: vi.connect.pairTitle })).toBeVisible();
 }
 
-/** Chọn with the default plan sent, landing on Kiểm tra trước. */
+/** New machine: the package came, the default plan is sent, landing on Kiểm tra trước. */
 async function toPreflight(page: Page) {
-  await page.goto("/#/chon");
+  await newMachineChoosing(page);
   await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
   await button(page, vi.common.continue).click();
   await expect(page).toHaveURL(/#\/kiem-tra$/);
@@ -60,7 +61,7 @@ test("Kiểm tra trước shows the agent's checks with their level; low space b
 });
 
 test("Chọn shows the new machine's free space and flags a drive that is too small", async ({ page }) => {
-  await page.goto("/#/chon");
+  await newMachineChoosing(page);
   const free = page.getByText(vi.select.free.replace("{drive}", "C").replace("{free}", "64 GB"));
   await expect(free).toBeVisible({ timeout: 15_000 });
   await expect(free).toHaveClass(/faint/);
@@ -77,4 +78,114 @@ test("a warning during the transfer shows in the list", async ({ page }) => {
   await mock(page, `emit({ event: "warning", data: { message: "Bỏ qua 1 tệp đang bị khóa" } })`);
   await expect(page.getByRole("heading", { name: vi.transfer.warnings.replace("{n}", "1") })).toBeVisible();
   await expect(page.getByText("Bỏ qua 1 tệp đang bị khóa")).toBeVisible();
+});
+
+type Plan = { selected: number[]; user_map: { source: string; target_account: string }[]; on_conflict: string };
+type Apps = { apps: { app: number; strategy: string }[] };
+
+test("new machine: receives in source bytes, then package_ready opens Chọn from get_manifest", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("tos.role", "target");
+    sessionStorage.setItem("tos.link", "network");
+  });
+  await page.goto("/#/dang-nhan");
+  await screen(page, vi.receive.network.title);
+  await expect(page.getByText(vi.receive.network.waiting)).toBeVisible();
+  await expect(page.locator(".transfer__percent")).toHaveText("—"); // nothing to measure yet
+  await mock(page, "deliver()");
+  await expect(page.locator(".transfer__phase")).toHaveText(vi.transfer.phase.transferring);
+  await expect(page.locator(".transfer__percent")).toHaveText(/^\d+%$/);
+  await expect(page).toHaveURL(/#\/chon$/, { timeout: 15_000 });
+  await expect(page.locator(".sidebar__route")).toContainText("LAPTOP-KETOAN"); // the package's source machine
+});
+
+test("new machine: maps users, trims, picks the conflict policy and an app strategy from the table", async ({
+  page,
+}) => {
+  await newMachineChoosing(page);
+  await expect(button(page, vi.common.back)).toHaveCount(0); // the package is here; nothing to go back to
+  await page.getByLabel(vi.select.conflict).selectOption("overwrite");
+
+  await appButton(page, "MISA SME 2023").click();
+  const methods = page.getByRole("dialog").locator(".select__strategy"); // radio labels
+  await expect(methods).toHaveText([
+    vi.select.strategy.copy_whole, // no winget id: no reinstall
+    vi.select.strategy.manual_only,
+    vi.select.strategy.skip,
+  ]);
+  await page.keyboard.press("Escape");
+
+  await appButton(page, "Zalo").click();
+  await page.getByRole("dialog").getByText(vi.select.strategy.manual_only).click();
+  await expect(page.getByRole("dialog").getByRole("checkbox")).not.toBeChecked(); // its own registry key left behind
+  await page.keyboard.press("Escape");
+
+  await button(page, vi.common.continue).click();
+  await expect(page).toHaveURL(/#\/kiem-tra$/);
+  const plan = (await mock(page, "plan()")) as Plan & Apps;
+  expect(plan.on_conflict).toBe("overwrite");
+  expect(plan.user_map.map((u) => u.target_account)).toEqual(["lan", "minh"]);
+  expect(plan.apps.find((a) => a.app === 1)!.strategy).toBe("manual_only");
+});
+
+test("old machine: no user mapping, sends with set_plan alone, then says to go on on the new machine", async ({
+  page,
+}) => {
+  await page.goto("/#/chao-mung");
+  await pick(page, vi.welcome.old);
+  await button(page, vi.common.continue).click();
+  await pick(page, "DESKTOP-MOI");
+  await button(page, vi.connect.match).click();
+  await expect(page).toHaveURL(/#\/quet$/);
+  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
+  await button(page, vi.common.continue).click();
+
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: new RegExp(vi.select.section.users) }).click();
+  await expect(page.getByText(vi.select.mapTo)).toHaveCount(0);
+  await expect(page.getByLabel(vi.select.conflict)).toHaveCount(0);
+  // Free space of the new machine, sent by it once paired (ADR 0011 mục 3).
+  await expect(page.getByText(vi.select.free.replace("{drive}", "C").replace("{free}", "64 GB"))).toBeVisible();
+  await button(page, vi.select.send).click();
+
+  await expect(page).toHaveURL(/#\/dang-gui$/);
+  const plan = (await mock(page, "plan()")) as Plan;
+  expect(plan.user_map).toEqual([]);
+  await screen(page, vi.send.network.done, 30_000);
+  await expect(page.getByText(vi.send.network.next)).toBeVisible();
+});
+
+test("old machine not paired yet: no free space shown, and the agent's refusal to send is shown", async ({ page }) => {
+  await oldMachineChoosing(page);
+  await expect(page.getByText(/trên máy mới còn trống/)).toHaveCount(0);
+  await button(page, vi.select.send).click();
+  await expect(page.getByRole("alert")).toHaveText("Chưa ghép đôi với máy mới.");
+  await expect(page).toHaveURL(/#\/chon$/);
+});
+
+test("old machine writing to a drive: export after choosing, with the package warning", async ({ page }) => {
+  await oldMachineChoosing(page, "drive");
+  await expect(page.getByRole("note")).toContainText(vi.preflight.packageWarning.drive);
+  await expect(button(page, vi.select.export)).toHaveAttribute("aria-describedby", "package-warning-detail");
+  await button(page, vi.select.export).click();
+  await screen(page, vi.send.drive.done, 30_000);
+  await expect(page.getByText(vi.send.drive.next)).toBeVisible();
+});
+
+test("a reload on Đang chuyển rebuilds it from get_manifest; the manifest is never stored", async ({ page }) => {
+  await toPreflight(page);
+  await button(page, vi.preflight.start).click();
+  await expect(page).toHaveURL(/#\/dang-chuyen$/);
+  const from = page.getByText(vi.transfer.from.replace("{name}", "LAPTOP-KETOAN"));
+  await expect(from).toBeVisible();
+  await page.reload();
+  await expect(page).toHaveURL(/#\/dang-chuyen$/);
+  await expect(from).toBeVisible(); // only get_manifest knows the source machine's name after a reload
+
+  const stored = await page.evaluate(() =>
+    [sessionStorage, localStorage].flatMap((s) => Object.keys(s).map((k) => `${k}=${s.getItem(k)}`)).join("\n"),
+  );
+  // Anything from the manifest body: a file name, a Wi-Fi profile, a SID, the source machine.
+  for (const secret of ["Bao cao Q3", "VanPhong-5G", "S-1-5-21", "LAPTOP-KETOAN", "Software\\Zalo"])
+    expect(stored, secret).not.toContain(secret);
 });

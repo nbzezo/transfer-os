@@ -51,3 +51,19 @@
 .panel__footer-info .transfer__error {
   color: var(--red);
 }
+.transfer--sent {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+.transfer__done-icon {
+  color: var(--green);
+}
+.transfer__next {
+  font-size: var(--text-lg);
+  line-height: 1.5;
+}
+.transfer__from {
+  margin-bottom: var(--space-2);
+}

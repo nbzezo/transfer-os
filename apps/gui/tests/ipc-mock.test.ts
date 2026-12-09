@@ -54,18 +54,119 @@ test("scan reports progress then returns the manifest", async () => {
   assert.ok(events.length > 1 && events.every((e) => e.event === "progress" && e.data.phase === "scanning"));
 });
 
+/** New machine with a package open, like after `package_ready` (ADR 0011 mục 2). */
+async function opened() {
+  const s = setup();
+  s.b.deliver();
+  await until(s.events, (e) => e.event === "package_ready");
+  const ready = s.events.find((e) => e.event === "package_ready")!;
+  const id = ready.event === "package_ready" ? ready.data.package_id : "";
+  return { ...s, id };
+}
+
 test("start needs a valid plan", async () => {
   const { b } = setup();
   await assert.rejects(b.call({ method: "start" }), failsWith("invalid_state"));
-  await assert.rejects(b.call({ method: "set_plan", params: { plan: plan([9999]) } }), failsWith("bad_request"));
+  await assert.rejects(b.call({ method: "set_plan", params: { plan: plan([]) } }), failsWith("invalid_state"));
+  const { b: t, id } = await opened();
+  await assert.rejects(
+    t.call({ method: "set_plan", params: { plan: { ...plan([9999]), package_id: id } } }),
+    failsWith("bad_request"),
+  );
+  await assert.rejects(
+    t.call({ method: "set_plan", params: { plan: plan([]) } }),
+    failsWith("bad_request"),
+    "other id",
+  );
 });
 
-test("transfer runs its phases in order, pauses, resumes and finishes", async () => {
+test("old machine: set_plan takes no user map, start sends in source bytes, then package_sent", async () => {
   const { b, events } = setup();
+  const m = await b.call({ method: "scan", params: {} });
+  const id = m.type === "manifest" ? m.value.package_id : "";
   const files = MANIFEST.items.filter((i) => i.kind.type === "file");
-  await b.call({ method: "set_plan", params: { plan: plan(files.map((i) => i.id)) } });
+  const mapped = {
+    ...plan(files.map((i) => i.id)),
+    package_id: id,
+    user_map: [{ source: "S-1", target_account: "x" }],
+  };
+  await assert.rejects(b.call({ method: "set_plan", params: { plan: mapped } }), failsWith("bad_request"));
+  await b.call({ method: "set_plan", params: { plan: { ...mapped, user_map: [] } } });
+  await assert.rejects(b.call({ method: "target_info" }), failsWith("invalid_state"), "not paired yet");
+  await assert.rejects(b.call({ method: "start" }), failsWith("invalid_state"), "not paired yet");
+
+  await b.call({ method: "pair", params: { role: "source" } });
+  await b.call({ method: "confirm_code", params: { matches: true } });
+  await until(events, (e) => e.event === "paired");
+  assert.equal((await b.call({ method: "target_info" })).type, "target_info", "the new machine's free space");
+  events.length = 0;
+  await b.call({ method: "start" });
+  await assert.rejects(b.call({ method: "set_plan", params: { plan: { ...mapped, user_map: [] } } }));
+  await until(events, (e) => e.event === "package_sent");
+  const progress = events.flatMap((e) => (e.event === "progress" ? [e.data] : []));
+  assert.deepEqual([...new Set(progress.map((p) => p.phase))], ["snapshot", "transferring"]);
+  const total = files.reduce((n, i) => n + (i.kind.type === "file" ? i.kind.size : 0), 0);
+  assert.equal(progress.at(-1)!.done_bytes, total);
+  assert.deepEqual(events.at(-1), { event: "package_sent", data: { package_id: id } });
+
+  const again = await b.call({ method: "scan", params: {} });
+  assert.ok(again.type === "manifest" && again.value.package_id !== id, "a new scan is a new package");
+});
+
+test("new machine: progress while receiving, one package_ready, then get_manifest by its id", async () => {
+  const { b, events } = setup();
+  await b.call({ method: "pair", params: { role: "target" } });
+  await until(events, (e) => e.event === "pairing_code");
+  await b.call({ method: "confirm_code", params: { matches: true } });
+  await until(events, (e) => e.event === "package_ready");
+  const order = events.map((e) => e.event).filter((e, i, a) => e !== a[i - 1]);
+  assert.deepEqual(order, ["pairing_code", "paired", "progress", "package_ready"]);
+  const progress = events.flatMap((e) => (e.event === "progress" ? [e.data] : []));
+  assert.ok(progress.every((p) => p.phase === "transferring"));
+  const ready = events.at(-1)!;
+  assert.ok(ready.event === "package_ready");
+  if (ready.event !== "package_ready") return;
+  assert.equal(progress.at(-1)!.done_bytes, ready.data.total_bytes, "same unit on both ends");
+  assert.equal(ready.data.source.hostname, MANIFEST.source.hostname);
+
+  const m = await b.call({ method: "get_manifest", params: { package_id: ready.data.package_id } });
+  assert.ok(m.type === "manifest" && m.value.package_id === ready.data.package_id);
+  await assert.rejects(b.call({ method: "get_manifest", params: { package_id: "other" } }), failsWith("invalid_state"));
+  await assert.rejects(b.call({ method: "cancel_pair" }), failsWith("invalid_state"), "package already here");
+});
+
+test("get_manifest before any package fails", async () => {
+  const { b } = setup();
+  await assert.rejects(b.call({ method: "get_manifest", params: { package_id: "x" } }), failsWith("invalid_state"));
+});
+
+test("import_from answers first, then package_ready; a second import replaces the package", async () => {
+  const { b, events } = setup();
+  assert.deepEqual(await b.call({ method: "import_from", params: { dir: "E:\\TransferOS" } }), { type: "ok" });
+  assert.equal(events.length, 0, "no event before the reply");
+  await until(events, (e) => e.event === "package_ready");
+  const first = events.at(-1)!;
+  await new Promise((r) => setTimeout(r, 2));
+  await b.call({ method: "import_from", params: { dir: "E:\\TransferOS" } });
+  await until(events, (e) => e.event === "package_ready" && e !== first);
+  const ids = events.flatMap((e) => (e.event === "package_ready" ? [e.data.package_id] : []));
+  assert.equal(ids.length, 2);
+  await assert.rejects(b.call({ method: "get_manifest", params: { package_id: ids[0] } }), failsWith("invalid_state"));
+  assert.equal((await b.call({ method: "get_manifest", params: { package_id: ids[1] } })).type, "manifest");
+});
+
+test("new machine: set_plan again before start, then applying and verifying until finished", async () => {
+  const { b, events, id } = await opened();
+  const files = MANIFEST.items.filter((i) => i.kind.type === "file").map((i) => i.id);
+  await b.call({ method: "set_plan", params: { plan: { ...plan(files), package_id: id } } });
+  await b.call({ method: "set_plan", params: { plan: { ...plan(files.slice(1)), package_id: id } } });
+  events.length = 0;
   await b.call({ method: "start" });
   await assert.rejects(b.call({ method: "start" }), failsWith("invalid_state"));
+  await assert.rejects(
+    b.call({ method: "set_plan", params: { plan: { ...plan(files), package_id: id } } }),
+    failsWith("invalid_state"),
+  );
 
   await b.call({ method: "pause" });
   const seen = events.length;
@@ -73,16 +174,9 @@ test("transfer runs its phases in order, pauses, resumes and finishes", async ()
   assert.equal(events.length, seen, "no progress while paused");
   await b.call({ method: "resume" });
   await until(events, (e) => e.event === "finished");
-
-  const progress = events.flatMap((e) => (e.event === "progress" ? [e.data] : []));
-  const phases = [...new Set(progress.map((p) => p.phase))];
-  assert.deepEqual(phases, ["snapshot", "transferring", "applying", "verifying"]);
-  const total = files.reduce((n, i) => n + (i.kind.type === "file" ? i.kind.size : 0), 0);
-  const last = progress.at(-1)!;
-  assert.equal(last.done_bytes, total);
-  assert.equal(last.total_bytes, total);
-  assert.deepEqual(events.at(-1), { event: "finished", data: { package_id: "p1" } });
-  await assert.rejects(b.call({ method: "pause" }), failsWith("invalid_state"));
+  const phases = [...new Set(events.flatMap((e) => (e.event === "progress" ? [e.data.phase] : [])))];
+  assert.deepEqual(phases, ["applying", "verifying"]);
+  assert.deepEqual(events.at(-1), { event: "finished", data: { package_id: id } });
 });
 
 test("pairing shows peers, code, then paired", async () => {
@@ -107,12 +201,14 @@ test("cancel_pair stops pairing: no code or paired event after it", async () => 
 });
 
 test("preflight has codes and severities like the agent; an error blocks start", async () => {
-  const { b } = setup();
+  const { b, id } = await opened();
   await assert.rejects(b.call({ method: "preflight" }), failsWith("invalid_state"));
   const files = MANIFEST.items.filter((i) => i.kind.type === "file").map((i) => i.id);
   await b.call({
     method: "set_plan",
-    params: { plan: { ...plan(files), apps: MANIFEST.apps.map((a) => ({ app: a.id, strategy: a.strategy })) } },
+    params: {
+      plan: { ...plan(files), package_id: id, apps: MANIFEST.apps.map((a) => ({ app: a.id, strategy: a.strategy })) },
+    },
   });
   const r = await b.call({ method: "preflight" });
   assert.equal(r.type, "preflight");

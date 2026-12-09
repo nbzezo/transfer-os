@@ -25,12 +25,17 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   (`forcedColors: "active"`). `SCREENSHOTS=1 npm run test:e2e -- a11y` ghi ảnh High Contrast vào
   `docs/screenshots/hc-*.png`.
 - `e2e/keyboard.spec.ts`: mũi tên chọn radio/tab, Enter/Space bấm nút, Esc đóng sheet và trả focus.
-- `e2e/agent.spec.ts`: các lệnh ADR 0009 trên backend giả: hủy ghép đôi, sự kiện `unpaired`, Check có mã/mức và lỗi
-  chặn bắt đầu, dung lượng trống máy đích, cảnh báo lúc chuyển. Test đẩy sự kiện và đổi dung lượng trống qua
-  `globalThis.__tosMock` (chỉ có ở chế độ dev).
+- `e2e/agent.spec.ts`: các lệnh ADR 0009 và 0011 trên backend giả: hủy ghép đôi, sự kiện `unpaired`, Check có mã/mức
+  và lỗi chặn bắt đầu, dung lượng trống máy đích, cảnh báo lúc chuyển; máy đích nhận theo byte gốc rồi
+  `package_ready` → `get_manifest` → Chọn (ánh xạ, xử lý trùng, cách chuyển theo bảng ADR 0011); máy nguồn `set_plan`
+  không có `user_map` → `package_sent`; ghi ra ổ rời sau khi chọn; tải lại trang ở Đang chuyển dựng lại bằng
+  `get_manifest`; manifest không nằm trong `sessionStorage`/`localStorage`. Test điều khiển backend giả qua
+  `globalThis.__tosMock` (chỉ có ở chế độ dev): `emit`, `setFree`, `hold`/`deliver` (giữ rồi giao gói), `plan`.
 - **Gom vào lượt VM** (cần Windows có UAC và `tos-agent.exe`, không chạy trên máy dev/CI): bấm "Có"/"Không" ở UAC lần
   gọi đầu; agent tắt giữa chừng thì lần gọi sau mở UAC lại; hộp chọn thư mục ổ rời; Preflight/TargetInfo/CancelPair
-  với agent thật; `user_task` được trả `failed` kèm lý do (chưa có bộ áp phiên người dùng P2-2/3/10/11/13).
+  với agent thật; `user_task` được trả `failed` kèm lý do (chưa có bộ áp phiên người dùng P2-2/3/10/11/13). ADR 0011
+  với hai máy thật (làn C nối ở C-4): ghép đôi trước rồi quét/chọn, chỗ trống máy đích ở máy nguồn, `package_ready`,
+  `get_manifest` manifest lớn hơn 64 KiB qua cầu Tauri, `package_sent`, nối lại khi đứt.
 - Lỗi để lại trace trong `test-results/` (không đưa vào git): `npx playwright show-trace <đường dẫn>/trace.zip`.
 
 ## Phát hành
@@ -56,3 +61,8 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   `ipc_call` của `src-tauri/src/agent.rs` (khởi động tos-agent qua UAC ở lần gọi đầu, ống có tên, ADR 0003/0007).
   Trong trình duyệt và Playwright (hoặc `VITE_TOS_BACKEND=mock`): backend giả `src/ipc/mock.ts` với dữ liệu mẫu
   `mock-data.ts` đúng hình dạng hợp đồng.
+- Luồng màn theo vai (ADR 0011 mục 3, `flowFor` trong `src/nav.ts`): máy cũ Chào mừng → Kết nối → Quét → Chọn →
+  Đang gửi (`#/dang-gui`); máy mới Chào mừng → Kết nối → Đang nhận (`#/dang-nhan`) → Chọn → Kiểm tra trước → Đang
+  chuyển → Hoàn tất. Ổ rời bỏ bước Kết nối; máy cũ ghi gói (`export_to`) sau khi chọn.
+- Manifest chỉ nằm trong bộ nhớ trang (`src/screens/quet/scan.ts`, `src/screens/dang-nhan/package.ts`), không ghi ra
+  storage hay file (ADR 0008, ADR 0011 mục 5); `sessionStorage` chỉ giữ vai, đường đi, thư mục ổ và mã gói.

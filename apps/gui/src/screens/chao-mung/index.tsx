@@ -6,7 +6,7 @@ import { t } from "../../i18n";
 import { call, expect, IpcFailure, PROTOCOL } from "../../ipc";
 import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
-import { setMachineLink, setMachineRole } from "./role";
+import { setDriveDir, setMachineLink, setMachineRole } from "./role";
 import "./style.css";
 
 const ROLES = [
@@ -50,13 +50,19 @@ export function Welcome() {
       step("chao-mung", 1);
       return;
     }
+    setMachineLink("drive"); // the drive replaces the network link, so there is nothing to pair
+    if (job === "export") {
+      // The old machine scans and chooses first; the package is written after Chọn (ADR 0011 mục 3).
+      setMachineRole("source");
+      setDriveDir(dir.trim());
+      go("quet");
+      return;
+    }
     setBusy(true);
     try {
-      const params = { dir: dir.trim() };
-      expect(await call(job === "export" ? { method: "export_to", params } : { method: "import_from", params }), "ok");
-      setMachineRole(job === "export" ? "source" : "target");
-      setMachineLink("drive");
-      go("quet"); // the drive replaces the network link, so there is nothing to pair
+      expect(await call({ method: "import_from", params: { dir: dir.trim() } }), "ok");
+      setMachineRole("target");
+      go("dang-nhan"); // opens the package, then `package_ready`
     } catch (e) {
       setError(failureText(e));
       setBusy(false);

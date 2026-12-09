@@ -1,6 +1,6 @@
 // Keyboard only: arrows pick radios and tabs, Enter/Space press, Esc closes a sheet and focus goes back.
 import { expect, test, type Page } from "@playwright/test";
-import { appButton, button, vi } from "./walk";
+import { appButton, button, newMachineChoosing, oldMachineChoosing, vi } from "./walk";
 
 const focused = (page: Page) => page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
 
@@ -24,7 +24,7 @@ test("Chào mừng → Kết nối → Quét with the keyboard", async ({ page }
 });
 
 test("Esc closes the app sheet on Chọn and focus returns to its button", async ({ page }) => {
-  await page.goto("/#/chon");
+  await oldMachineChoosing(page);
   const details = appButton(page, "Zalo");
   await details.focus();
   await page.keyboard.press("Enter");
@@ -35,8 +35,8 @@ test("Esc closes the app sheet on Chọn and focus returns to its button", async
 });
 
 test("Hoàn tác: Esc cancels, Enter confirms", async ({ page }) => {
-  // Reach Hoàn tất the short way: plan everything, start, let the mock finish.
-  await page.goto("/#/chon");
+  // Reach Hoàn tất the short way: the package comes, keep everything, start, let the mock finish.
+  await newMachineChoosing(page);
   await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
   await button(page, vi.common.continue).click();
   await button(page, vi.preflight.start).click();
