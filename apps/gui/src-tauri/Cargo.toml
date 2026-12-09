@@ -28,3 +28,5 @@ window-vibrancy = "0.8"
 winreg = "0.56"
 # Pipe to tos-agent and UAC launch (ADR 0003); `unsafe` stays in tos-win.
 tos-win = { path = "../../../crates/tos-win" }
+# Appliers shared with the agent and tos-cli (`tos_core::win::setting_appliers`), for user tasks (ADR 0007).
+tos-core = { path = "../../../crates/tos-core" }
