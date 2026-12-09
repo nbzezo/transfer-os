@@ -100,6 +100,13 @@ impl Exclusions {
         )
     }
 
+    /// Thêm mẫu (cùng cú pháp `new`), ví dụ mặc định + thư mục đồng bộ đám mây của một gốc
+    /// (`CloudExclusions::patterns_for`), để `walk` cắt ngay khi duyệt.
+    pub fn with<S: AsRef<str>>(mut self, extra: impl IntoIterator<Item = S>) -> Self {
+        self.0.extend(Self::new(extra).0);
+        self
+    }
+
     /// `rel`: đường dẫn logic tương đối với gốc, phân cách `\`.
     pub fn matches(&self, rel: &str) -> bool {
         let parts: Vec<String> = rel.split('\\').map(str::to_lowercase).collect();
@@ -679,6 +686,14 @@ pub(crate) mod tests {
         ] {
             assert!(!ex.matches(no), "{no}");
         }
+        let ex = Exclusions::default().with([r"OneDrive", r"Documents\Dropbox"]);
+        assert!(ex.matches("OneDrive") && ex.matches(r"documents\dropbox"));
+        assert!(!ex.matches(r"Documents\Dropbox2") && !ex.matches("Documents"));
+        assert_eq!(
+            ex.matches(r"AppData\Local\Temp"),
+            Exclusions::default().matches(r"AppData\Local\Temp"),
+            "giữ mẫu mặc định"
+        );
         assert!(Exclusions::new([r"a*b*c"]).matches("aXXbYc"));
         assert!(!Exclusions::new([r"a*b*c"]).matches("aXXbYcd"));
     }

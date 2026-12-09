@@ -909,6 +909,7 @@ mod tests {
                     dir: self.machine_dir.0.clone(),
                 },
                 user: UserRegistry {
+                    to_target_hive: false,
                     session: self.tk.key("session"),
                     hives: UserHives::Fake(
                         [(
