@@ -26,6 +26,8 @@ pub mod env;
 pub mod font;
 pub(crate) mod hive;
 pub mod hosts;
+pub mod personalization;
 pub mod power;
 pub mod proxy;
+pub mod regional;
 pub mod wifi;
