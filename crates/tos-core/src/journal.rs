@@ -41,6 +41,107 @@ fn sync_dir(dir: &Path) -> Result<(), ModelError> {
     }
 }
 
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Rà mục có sẵn trong thư mục journal và trong `backup/` (một tầng), sau khi đã khóa hai thư mục.
+///
+/// Thư mục journal mặc định nằm trong `%ProgramData%`, nơi user thường tạo được file và làm chủ
+/// sở hữu nó. Một user có thể tạo sẵn `journal.jsonl` (hay file trong `backup/`) với DACL được bảo
+/// vệ cho riêng họ: khóa thư mục cha không đè DACL đó, và chủ sở hữu luôn đổi lại DACL được. Ghi
+/// `undo` (khóa Wi-Fi cũ...) vào đó là lộ bí mật. Nên mục nào là reparse point, có DACL được bảo vệ
+/// hoặc chủ sở hữu không phải BA/SY/chủ của thư mục journal (= user chạy, khi không admin) thì từ
+/// chối mở. Không tự xóa, không tự sửa: người dùng kiểm tra rồi xử lý bằng tay. Mục do chính
+/// journal tạo có chủ BA (hay SY) và DACL kế thừa nên qua được.
+///
+/// `Meta::sddl = None` (FsOps không có ACL): chỉ kiểm reparse point.
+fn check_entries(dir: &Path, ops: &dyn FsOps) -> Result<(), ModelError> {
+    let dir_owner = ops
+        .read_meta(dir)?
+        .sddl
+        .as_deref()
+        .and_then(sddl_owner)
+        .map(str::to_string);
+    let backup = dir.join(BACKUP_DIR);
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(parent) = todo.pop() {
+        for e in fs::read_dir(&parent).map_err(io_at(&parent))? {
+            let path = e.map_err(io_at(&parent))?.path();
+            let reason = strange_entry(&path, ops, dir_owner.as_deref(), path == backup)?;
+            if let Some(reason) = reason {
+                return Err(ModelError::Other(format!(
+                    "thư mục journal có mục lạ {} ({reason}), có thể do người khác tạo sẵn để đọc \
+                     bản sao lưu; không mở journal. Hãy kiểm tra, xóa hoặc hoàn tác mục đó bằng tay \
+                     rồi chạy lại",
+                    path.display()
+                )));
+            }
+            if path == backup {
+                todo.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lý do `path` không phải mục journal tự tạo, hoặc `None` nếu bình thường.
+/// `is_backup_dir`: chính `backup/`, DACL được bảo vệ do `protect_dir` vừa đặt.
+fn strange_entry(
+    path: &Path,
+    ops: &dyn FsOps,
+    dir_owner: Option<&str>,
+    is_backup_dir: bool,
+) -> Result<Option<&'static str>, ModelError> {
+    const LINK: &str = "là liên kết/reparse point";
+    let fs_meta = fs::symlink_metadata(path).map_err(io_at(path))?;
+    #[cfg(windows)]
+    let fs_reparse = std::os::windows::fs::MetadataExt::file_attributes(&fs_meta)
+        & FILE_ATTRIBUTE_REPARSE_POINT
+        != 0;
+    #[cfg(not(windows))]
+    let fs_reparse = false;
+    if fs_reparse || fs_meta.file_type().is_symlink() {
+        return Ok(Some(LINK));
+    }
+    let meta = ops.read_meta(path)?;
+    if meta.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(Some(LINK));
+    }
+    let Some(sddl) = meta.sddl.as_deref() else {
+        return Ok(None);
+    };
+    if !is_backup_dir && dacl_protected(sddl) {
+        return Ok(Some(
+            "có DACL riêng được bảo vệ, không kế thừa từ thư mục journal",
+        ));
+    }
+    let owner = sddl_owner(sddl);
+    if !matches!(owner, Some("BA" | "SY")) && (owner.is_none() || owner != dir_owner) {
+        return Ok(Some("chủ sở hữu không phải Administrators/SYSTEM"));
+    }
+    Ok(None)
+}
+
+/// Chủ sở hữu (`O:`) trong SDDL, ví dụ `BA` hoặc `S-1-5-21-...`.
+fn sddl_owner(sddl: &str) -> Option<&str> {
+    let rest = sddl.strip_prefix("O:")?;
+    let end = ["G:", "D:", "S:"]
+        .iter()
+        .filter_map(|t| rest.find(t))
+        .min()
+        .unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|s| !s.is_empty())
+}
+
+/// DACL có cờ bảo vệ (`D:P...`): không nhận kế thừa từ thư mục cha.
+fn dacl_protected(sddl: &str) -> bool {
+    let Some(i) = sddl.find("D:") else {
+        return false;
+    };
+    let flags = &sddl[i + 2..];
+    let end = flags.find(['(', 'S']).unwrap_or(flags.len());
+    flags[..end].contains('P')
+}
+
 pub struct FileJournal {
     dir: PathBuf,
     file: File,
@@ -87,25 +188,27 @@ impl FileJournal {
         #[cfg(windows)]
         return Self::resume_with(dir, &crate::win::WinFs);
         #[cfg(not(windows))]
-        Self::open(dir, &|_| Ok(()))
+        Self::open(dir, None)
     }
 
-    /// Như [`Self::resume`], khóa thư mục journal rồi `backup/` bằng `ops.protect_dir` trước khi
-    /// tạo/đọc file nào trong đó. Khóa lỗi thì trả lỗi, không mở journal.
+    /// Như [`Self::resume`], khóa thư mục journal rồi `backup/` bằng `ops.protect_dir` và rà mục
+    /// có sẵn trong đó ([`check_entries`]) trước khi tạo/đọc file journal. Lỗi thì không mở.
     pub fn resume_with(dir: &Path, ops: &dyn FsOps) -> Result<Self, ModelError> {
-        Self::open(dir, &|d| ops.protect_dir(d))
+        Self::open(dir, Some(ops))
     }
 
-    fn open(
-        dir: &Path,
-        protect: &dyn Fn(&Path) -> Result<(), ModelError>,
-    ) -> Result<Self, ModelError> {
+    fn open(dir: &Path, ops: Option<&dyn FsOps>) -> Result<Self, ModelError> {
         fs::create_dir_all(dir).map_err(io_at(dir))?;
-        protect(dir)?;
         let backup = dir.join(BACKUP_DIR);
-        fs::create_dir_all(&backup).map_err(io_at(&backup))?;
-        // Thường đã kế thừa từ `dir`; khóa lại phòng `backup/` có sẵn với DACL riêng.
-        protect(&backup)?;
+        if let Some(ops) = ops {
+            ops.protect_dir(dir)?;
+            fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+            // Thường đã kế thừa từ `dir`; khóa lại phòng `backup/` có sẵn với DACL riêng.
+            ops.protect_dir(&backup)?;
+            check_entries(dir, ops)?;
+        } else {
+            fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+        }
         let path = dir.join(JOURNAL_FILE);
         let mut file = OpenOptions::new()
             .read(true)
@@ -450,6 +553,126 @@ mod tests {
         ops.fail_protect.borrow_mut().push(backup);
         assert!(FileJournal::resume_with(&dir, &ops).is_err());
         assert!(FileJournal::start_with(&dir, &ops).is_err());
+    }
+
+    /// Liên kết thư mục `link` → `target` (junction trên Windows).
+    fn dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "mklink /J");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Mục cài sẵn trong thư mục journal hay `backup/` (user thường tạo được trong ProgramData):
+    /// DACL riêng được bảo vệ, chủ sở hữu lạ, liên kết → không mở journal, không ghi gì thêm.
+    /// Journal bình thường (mục chủ BA, DACL kế thừa) vẫn mở lại được.
+    #[test]
+    fn refuses_planted_entries() {
+        use crate::applier::fake::FakeOps;
+
+        const DIR_SDDL: &str = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)";
+        const OURS: &str = "O:BAG:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)";
+        const PLANTED_PROTECTED: &str = "O:BAD:P(A;;FA;;;BA)(A;;FR;;;S-1-5-21-1-2-3-1001)";
+        const FOREIGN_OWNER: &str = "O:S-1-5-21-1-2-3-1001D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)";
+
+        let setup = || {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("journal");
+            let ops = FakeOps::default();
+            let mut j = FileJournal::start_with(&dir, &ops).unwrap();
+            j.record(entry("rec", "a")).unwrap();
+            let backup_file = j.reserve_backup().unwrap();
+            drop(j);
+            ops.write_meta(&dir, Some(DIR_SDDL), 0).unwrap();
+            ops.write_meta(&dir.join(BACKUP_DIR), Some(DIR_SDDL), 0)
+                .unwrap();
+            for p in [dir.join(JOURNAL_FILE), backup_file] {
+                ops.write_meta(&p, Some(OURS), 0).unwrap();
+            }
+            (root, dir, ops)
+        };
+        let journal_bytes = |dir: &Path| fs::read(dir.join(JOURNAL_FILE)).unwrap();
+
+        // Bình thường: mở lại được, cả khi không có ACL để kiểm (FsOps không có SDDL).
+        let (_root, dir, ops) = setup();
+        assert_eq!(
+            FileJournal::resume_with(&dir, &ops)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+        let plain = FakeOps::default();
+        assert_eq!(
+            FileJournal::resume_with(&dir, &plain)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+
+        // `journal.jsonl` có DACL được bảo vệ, hay chủ sở hữu lạ.
+        for sddl in [PLANTED_PROTECTED, FOREIGN_OWNER] {
+            let (_root, dir, ops) = setup();
+            let before = journal_bytes(&dir);
+            ops.write_meta(&dir.join(JOURNAL_FILE), Some(sddl), 0)
+                .unwrap();
+            let err = FileJournal::resume_with(&dir, &ops).err().unwrap();
+            assert!(err.to_string().contains("mục lạ"), "{err}");
+            assert!(err.to_string().contains(JOURNAL_FILE), "{err}");
+            assert!(FileJournal::start_with(&dir, &ops).is_err());
+            assert_eq!(journal_bytes(&dir), before, "không ghi thêm gì");
+        }
+
+        // Thư mục chưa có journal: file cài sẵn trong `backup/` → không tạo `journal.jsonl`.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("journal");
+        fs::create_dir_all(dir.join(BACKUP_DIR)).unwrap();
+        let planted = dir.join(BACKUP_DIR).join("00000000");
+        fs::write(&planted, "").unwrap();
+        let ops = FakeOps::default();
+        ops.write_meta(&planted, Some(PLANTED_PROTECTED), 0)
+            .unwrap();
+        assert!(FileJournal::start_with(&dir, &ops).is_err());
+        assert!(!dir.join(JOURNAL_FILE).exists());
+        assert_eq!(fs::read(&planted).unwrap(), b"");
+
+        // Thư mục con lạ (không phải `backup/`) chủ sở hữu lạ.
+        let (_root, dir, ops) = setup();
+        let sub = dir.join("khac");
+        fs::create_dir(&sub).unwrap();
+        ops.write_meta(&sub, Some(FOREIGN_OWNER), 0).unwrap();
+        assert!(FileJournal::resume_with(&dir, &ops).is_err());
+
+        // Junction trong `backup/` (trỏ ra ngoài thư mục journal).
+        let (root, dir, ops) = setup();
+        let outside = root.path().join("ngoai");
+        fs::create_dir(&outside).unwrap();
+        dir_link(&outside, &dir.join(BACKUP_DIR).join("00000001"));
+        let before = journal_bytes(&dir);
+        let err = FileJournal::resume_with(&dir, &ops).err().unwrap();
+        assert!(err.to_string().contains("liên kết"), "{err}");
+        assert_eq!(journal_bytes(&dir), before);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sddl_parsing() {
+        assert_eq!(sddl_owner("O:BAG:SYD:P(A;;FA;;;BA)"), Some("BA"));
+        assert_eq!(sddl_owner("O:S-1-5-21-1-2D:AI"), Some("S-1-5-21-1-2"));
+        assert_eq!(sddl_owner("G:SYD:P"), None);
+        assert!(dacl_protected("O:BAD:PAI(A;OICI;FA;;;BA)"));
+        assert!(!dacl_protected("O:BAD:AI(A;ID;FA;;;BA)"));
+        assert!(!dacl_protected("O:BAD:NO_ACCESS_CONTROL"));
+        assert!(!dacl_protected("O:BA"));
     }
 
     #[test]

@@ -305,6 +305,30 @@ mod tests {
         }
     }
 
+    /// Không cần admin: `journal.jsonl` cài sẵn với DACL riêng được bảo vệ (khóa thư mục cha
+    /// không đè được) → không mở journal, file giữ nguyên.
+    #[test]
+    fn win_fs_planted_protected_journal_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("journal");
+        fs::create_dir_all(&dir).unwrap();
+        let planted = dir.join("journal.jsonl");
+        fs::write(&planted, "").unwrap();
+        let (me, _) = current_user().unwrap();
+        backup::set_sddl(&planted, &format!("D:P(A;;FA;;;{})", me.0)).unwrap();
+        let err = crate::FileJournal::resume(&dir).err().unwrap().to_string();
+        assert!(
+            err.contains("mục lạ") && err.contains("journal.jsonl"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&planted).unwrap(), b"");
+        let s = tos_win::walk::read_sddl(&planted).unwrap();
+        assert!(
+            s.contains(&format!("D:P(A;;FA;;;{})", me.0)),
+            "không sửa ACL: {s}"
+        );
+    }
+
     /// Cần admin: thư mục journal và `backup/` chỉ Administrators + SYSTEM (ADR 0007 mục 5), chủ
     /// sở hữu Administrators; file trong đó (kể cả file có từ trước) kế thừa đúng hai ACE đó.
     /// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-core -- --ignored win_fs_`
