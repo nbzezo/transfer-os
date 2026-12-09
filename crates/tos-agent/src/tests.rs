@@ -938,6 +938,7 @@ fn env_item() -> Item {
             kind: SettingKind::EnvVar,
             name: "GOPATH".into(),
             payload: serde_json::json!({}),
+            streams: vec![],
         }),
     }
 }
@@ -997,6 +998,7 @@ fn journal_record_rules() {
         UserOp::Apply {
             item: Box::new(env_item()),
             data_file: None,
+            stream_files: vec![],
         },
     );
     assert_ne!(apply, collect, "task_id không dùng lại");
@@ -1057,6 +1059,7 @@ fn reserve_backup_and_user_task_done_rules() {
         UserOp::Apply {
             item: Box::new(env_item()),
             data_file: None,
+            stream_files: vec![],
         },
     );
     // Chưa có hàm DACL theo SID (W2-2): báo lỗi, không tạo file.
