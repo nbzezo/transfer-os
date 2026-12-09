@@ -5,7 +5,9 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tos_model::{Collected, Item, ItemResult, JournalEntry, Manifest, Plan, Report, Sid};
+use tos_model::{
+    Collected, Item, ItemResult, JournalEntry, Manifest, Plan, Preflight, Report, Sid,
+};
 
 /// Tăng khi đổi giao thức theo cách bản cũ không hiểu. Hai bên chào nhau bằng `Call::Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -45,10 +47,17 @@ pub enum Call {
     ConfirmCode {
         matches: bool,
     },
+    /// Dừng ghép đôi đang chờ/đang dò, hoặc bỏ cặp đã ghép khi chưa có việc nào được nhận.
+    /// Chưa ghép đôi thì vẫn `Ok`; đã có việc được nhận thì `InvalidState` (ADR 0009 mục 2).
+    CancelPair,
     /// Máy đích: chọn mục và ánh xạ user.
     SetPlan {
         plan: Plan,
     },
+    /// Máy đích, sau `set_plan`: kiểm tra trước, không sửa máy. Kết quả: `Reply::Preflight`.
+    Preflight,
+    /// Máy đích: chỗ trống từng ổ và ổ của từng gốc logic. Kết quả: `Reply::TargetInfo`.
+    TargetInfo,
     /// Máy nguồn: ghi gói ra thư mục (ổ rời) thay vì gửi qua mạng.
     ExportTo {
         dir: String,
@@ -149,6 +158,35 @@ pub enum Reply {
     BackupPath {
         path: String,
     },
+    Preflight(Box<Preflight>),
+    TargetInfo(TargetInfo),
+}
+
+/// Chỗ trống máy đích cho màn Chọn (ADR 0009 mục 3). Kết luận đủ/thiếu chỗ là `low_space` của
+/// `Preflight`; đây chỉ để ước lượng khi người dùng tích chọn.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct TargetInfo {
+    /// Ổ cố định cục bộ có chữ ổ (không gồm ổ mạng, ổ CD).
+    pub drives: Vec<DriveSpace>,
+    /// Ổ của từng gốc logic trên máy đích, cùng nguồn với planner.
+    pub program_files_drive: char,
+    pub program_files_x86_drive: char,
+    pub program_data_drive: char,
+    /// Ổ của `ProfilesDirectory`: mục gốc `profile` của tài khoản chưa có hồ sơ rơi vào đây.
+    pub profiles_drive: char,
+    /// Ổ journal: bản gốc của file bị ghi đè được sao lưu vào đây.
+    pub journal_drive: char,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct DriveSpace {
+    /// Chữ hoa, ví dụ "C".
+    pub letter: char,
+    /// Số byte trống agent dùng được (đã trừ hạn mức).
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    /// Ổ tháo rời hoặc bus USB.
+    pub removable: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -190,6 +228,11 @@ pub enum Event {
     Paired {
         peer: String,
     },
+    /// Ghép đôi kết thúc không do `cancel_pair` (hay `confirm_code` không khớp) của chính GUI này.
+    /// Muốn ghép lại thì gọi `pair` lần nữa.
+    Unpaired {
+        reason: UnpairReason,
+    },
     Progress(Progress),
     /// Cảnh báo không dừng việc, ví dụ file bị bỏ qua.
     Warning {
@@ -198,6 +241,15 @@ pub enum Event {
     Finished {
         package_id: String,
     },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpairReason {
+    /// Máy bên kia hủy hoặc báo mã không khớp, và đã gửi thông điệp hủy.
+    PeerCancelled,
+    /// Mất kết nối tới máy bên kia mà không nhận được thông điệp hủy.
+    ConnectionLost,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
