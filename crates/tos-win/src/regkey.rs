@@ -7,7 +7,13 @@
 //!   user đang đăng nhập, không thì bản chép `NTUSER.DAT` nạp bằng `RegLoadAppKeyW`.
 //!   Không đi theo liên kết registry: mọi khóa mở bằng `REG_OPTION_OPEN_LINK`, khóa là liên kết
 //!   thì bỏ + cảnh báo. Trần độ sâu, số khóa, tổng byte value ([`Limits`]): vượt thì dừng phần
-//!   đó + cảnh báo tiếng Việt, không lỗi cả lượt. Khóa không có → rỗng.
+//!   đó + cảnh báo tiếng Việt, không lỗi cả lượt. Khóa không có → rỗng. Danh sách cấm **đọc**
+//!   ([`READ_BLOCKED_KEYS`]: `HKLM\SAM`, `HKLM\SECURITY`) tách khỏi danh sách cấm **ghi**: bị từ
+//!   chối bất kể quy tắc nói gì; vùng chỉ cấm ghi (`Classes`, `Run`...) vẫn thu được.
+//! - **Thứ tự**: một cây khóa bung thành nhiều `RegistryItem`, khóa cha đứng trước khóa con.
+//!   Bên gọi áp theo đúng thứ tự đó (cha trước con) và hoàn tác ngược lại (con trước cha, tức thứ
+//!   tự ngược của journal). Applier vẫn đúng nếu lệch thứ tự: khóa con áp trước làm khóa cha "đã
+//!   có", bản sao lưu của cha khi đó chứa luôn khóa con vừa tạo, hoàn tác ngược vẫn về trạng thái cũ.
 //! - **Áp** (máy đích): [`RegistryApplier`]. Ghi trước (write-ahead): khóa đã có → `RegSaveKeyExW`
 //!   cả cây vào file `Journal::reserve_backup()` (cần `SeBackupPrivilege`), flush, `record`, rồi
 //!   mới ghi; khóa chưa có → `record` với `backup: None` cho **cấp đầu tiên chưa có** (hoàn tác
@@ -262,6 +268,36 @@ pub const TOO_BROAD_KEYS: &[&str] = &[
     r"Software\Microsoft\Windows NT",
     r"Software\Microsoft\Windows NT\CurrentVersion",
 ];
+
+/// Khóa bị từ chối **đọc** trên máy nguồn bất kể quy tắc (bí mật tài khoản, chính sách bảo mật),
+/// tách khỏi danh sách cấm ghi [`BLOCKED_KEYS`]. Khớp từ gốc `HKEY_LOCAL_MACHINE`, theo từng tên,
+/// không phân biệt hoa thường.
+pub const READ_BLOCKED_KEYS: &[BlockedKey] = &[
+    BlockedKey {
+        scope: BlockScope::MachineRoot,
+        pattern: "SAM",
+        reason: "cơ sở dữ liệu tài khoản (SAM) không bao giờ được đọc",
+    },
+    BlockedKey {
+        scope: BlockScope::MachineRoot,
+        pattern: "SECURITY",
+        reason: "chính sách bảo mật và bí mật LSA (SECURITY) không bao giờ được đọc",
+    },
+];
+
+/// Lý do từ chối đọc `comps` của `hive` trên máy nguồn; `None` = được đọc.
+fn read_blocked(hive: &RegHive, comps: &[&str]) -> Option<&'static str> {
+    if !matches!(hive, RegHive::LocalMachine) {
+        return None;
+    }
+    READ_BLOCKED_KEYS
+        .iter()
+        .find(|b| {
+            let pat: Vec<&str> = b.pattern.split('\\').collect();
+            comps.len() >= pat.len() && pat.iter().zip(comps).all(|(p, n)| name_matches(p, n))
+        })
+        .map(|b| b.reason)
+}
 
 fn name_matches(pattern: &str, name: &str) -> bool {
     match pattern.strip_suffix('*') {
@@ -1088,6 +1124,9 @@ pub struct KeyTree {
 ///
 /// `Software\Classes` của user là liên kết tới hive lớp riêng (`<SID>_Classes`): đọc thẳng từ hive
 /// đó khi user đang đăng nhập; không thì rỗng + cảnh báo. (Applier từ chối ghi `Classes`.)
+///
+/// Khóa trong [`READ_BLOCKED_KEYS`] không được mở: rỗng + cảnh báo. Kết quả: khóa cha trước khóa
+/// con (áp theo thứ tự này, hoàn tác ngược lại).
 pub fn collect_key_tree(
     source: &SourceHive,
     key: &str,
@@ -1097,6 +1136,12 @@ pub fn collect_key_tree(
     let comps = parse_key(key).map_err(WinError::Invalid)?;
     let path = comps.join("\\");
     let top = label(&source.hive, &path);
+    if let Some(reason) = read_blocked(&source.hive, &comps) {
+        return Ok(KeyTree {
+            items: Vec::new(),
+            warnings: vec![format!("không đọc {top}: {reason}")],
+        });
+    }
     let classes = matches!(source.hive, RegHive::User(_))
         && comps.len() >= 2
         && comps[0].eq_ignore_ascii_case("Software")
@@ -2390,6 +2435,49 @@ mod tests {
         .unwrap();
         assert!(none.items.is_empty() && none.warnings.is_empty());
         assert!(collect_key_tree(&src, "", RegView::Native, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn collector_refuses_sam_and_security_but_reads_write_only_blocked_keys() {
+        let tk = TestKey::new("regkey-readblock");
+        put(&tk.key(r"SAM\Domains"), "F", 3, &[1, 2]);
+        put(&tk.key(r"Security\Policy"), "S", 3, &[3]);
+        put(
+            &tk.key(r"SOFTWARE\Classes\.zalo"),
+            "",
+            1,
+            &sz_bytes("Zalo.File"),
+        );
+        let root = || {
+            hkcu()
+                .open_subkey_with_flags(&tk.0, winreg::enums::KEY_READ)
+                .unwrap()
+        };
+        // Khóa tạm đóng vai gốc HKLM.
+        let machine = SourceHive::from_key(root(), RegHive::LocalMachine);
+        for key in ["SAM", r"sam\Domains", "SECURITY", r"Security\Policy"] {
+            let t = collect_key_tree(&machine, key, RegView::Native, &Limits::default()).unwrap();
+            assert!(t.items.is_empty(), "{key}");
+            assert!(
+                t.warnings.iter().any(|w| w.contains("không đọc")),
+                "{key}: {:?}",
+                t.warnings
+            );
+        }
+        // Chỉ cấm ghi: vẫn thu được (applier từ chối lúc áp).
+        let t = collect_key_tree(
+            &machine,
+            r"SOFTWARE\Classes\.zalo",
+            RegView::Native,
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(t.items.len(), 1);
+        assert!(blocked_reason(&RegHive::LocalMachine, &t.items[0].key).is_some());
+        // Hive user không có SAM của máy: tên trùng vẫn đọc được.
+        let user = SourceHive::from_key(root(), RegHive::User(Sid(SOURCE.into())));
+        let t = collect_key_tree(&user, "SAM", RegView::Native, &Limits::default()).unwrap();
+        assert_eq!(t.items.len(), 2);
     }
 
     /// Tạo khóa liên kết `<tạm>\<name>` trỏ tới `target` (đường dẫn dưới HKCU). `None` nếu Windows
