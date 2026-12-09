@@ -631,10 +631,8 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
 
 ### 10. Phiên bản và kiểm gói
 
-- **`SCHEMA_VERSION` 3 chung cho ADR 0013 và 0014** (câu này ghi giống nhau ở cả hai ADR): PR M của ADR 0013 giữ số 2
-  (chỉ thêm trường có `serde(default)`); PR M của ADR 0014 gộp sau, rebase lên PR M của 0013 và nâng `SCHEMA_VERSION`
-  lên 3 cho cả hai. Manifest 3 mang thay đổi của cả 0013 lẫn 0014; bản chỉ có 0013 (đọc tới 2) từ chối gói 3; không phát
-  hành bản nào chỉ có 0013. Bản đọc nhận `1..=3`. Manifest `schema_version < 3` không được chứa 4 `SettingKind` mới
+- **Dùng `SCHEMA_VERSION = 3` do ADR 0013 đặt** (PR M của 0013 tăng 2 → 3, đọc `1..=3`); PR M của ADR 0014 không tăng
+  thêm. Manifest `schema_version < 3` không được chứa 4 `SettingKind` mới
   hay trường mới của mục 9 (kiểm gói báo lỗi); `install_tree` thiếu = 0 nên app `CopyWhole` của gói cũ tự bị chặn (mục
   9). Bản cũ gặp gói 3 thì từ chối rõ ràng theo số phiên bản, không lỗi giải mã giữa chừng. `PROTOCOL_VERSION` giữ 1
   (giao thức mạng VERSION 3 đã chặn khác bản). ADR 0016 (Lead-P6), nếu đổi manifest, tăng tiếp lên 4.
@@ -663,7 +661,7 @@ mục `RegistryKey`.
 
 | PR | Làn | Nội dung | Phụ thuộc |
 |---|---|---|---|
-| M | M | 4 `SettingKind`; `ApplyContext.{package_id, run_id, app_files, install_dir, phase}` + `ApplyPhase`; `AppRecord.{main_exe, runtimes, install_tree}` + `InstallTree`; `AppChoice.launch_check`; biến thể enum ADR 0013 (mục 10); `UserOp::Apply.app` + `AppApplyContext` (thêm `install_dir`); `LaunchOutcome`, `LAUNCH_TIMEOUT_SECS`, `AppResult.launch`; `UserOp::LaunchCheck`, `UserTaskOutcome::Launched`; `SCHEMA_VERSION = 3` và kiểm gói; `ModelError::UndoBlocked` (mục 2.4); schema. Ngoài làn, tối thiểu để workspace biên dịch (ghi rõ trong PR): nhánh `SettingKind` ở `tos-cli/src/settings.rs::what`, nhánh `UserOp::LaunchCheck` trả `Failed { "chưa hỗ trợ" }` ở `apps/gui/src-tauri/src/agent.rs::user_task`, `SettingKind` trong `apps/gui/src/ipc/types.ts` | PR cài ADR 0013 gộp; C-4 gộp |
+| M | M | 4 `SettingKind`; `ApplyContext.{package_id, run_id, app_files, install_dir, phase}` + `ApplyPhase`; `AppRecord.{main_exe, runtimes, install_tree}` + `InstallTree`; `AppChoice.launch_check`; biến thể enum ADR 0013 (mục 10); `UserOp::Apply.app` + `AppApplyContext` (thêm `install_dir`); `LaunchOutcome`, `LAUNCH_TIMEOUT_SECS`, `AppResult.launch`; `UserOp::LaunchCheck`, `UserTaskOutcome::Launched`; kiểm gói theo `SCHEMA_VERSION = 3` (số do PR M của 0013 đặt); `ModelError::UndoBlocked` (mục 2.4); schema. Ngoài làn, tối thiểu để workspace biên dịch (ghi rõ trong PR): nhánh `SettingKind` ở `tos-cli/src/settings.rs::what`, nhánh `UserOp::LaunchCheck` trả `Failed { "chưa hỗ trợ" }` ở `apps/gui/src-tauri/src/agent.rs::user_task`, `SettingKind` trong `apps/gui/src/ipc/types.ts` | PR cài ADR 0013 gộp; C-4 gộp |
 | W0 | W | `settings/guard.rs`: kiểm ACL mục 2.2a (cây + tổ tiên), kiểm SDDL trước khi ghi, `runs_elevated` (mục 2.9), kiểm đường dẫn theo vai trò + PE + danh sách trình thông dịch + token đối số (mục 2.1, 2.2) | PR M |
 | W1 | W | `settings/service.rs` (P5-2), `settings/task.rs` (P5-3): lớp API kiểu nội bộ trước; nối `SettingKind` + `Applier` (hai pha, so giống/xung đột) chỉ sau W0 | — / PR M, W0 |
 | W2 | W | `settings/shortcut.rs`, `settings/classes.rs`, `launch.rs` (P5-1, P5-6) | PR M, W0; rebase tuần tự trên W1 (`settings/mod.rs`, `Cargo.toml`) |
@@ -707,7 +705,7 @@ OneDrive; đăng ký COM 32/64 bit; chạy thử exe thật trong phiên user; 5
 
 ## Hệ quả
 
-- Không đổi `ItemKind`, định dạng `tos-package` (index, luồng) và `JournalAction`. `SCHEMA_VERSION` lên 3 (mục 10).
+- Không đổi `ItemKind`, định dạng `tos-package` (index, luồng) và `JournalAction`. Dùng `SCHEMA_VERSION = 3` do ADR 0013 đặt (mục 10).
 - Lõi đổi hai hành vi chung: hoàn tác bỏ qua bản ghi file dưới đường dẫn `UndoBlocked.keep` (thêm biến thể `ModelError`,
   PR M); `Directory` đã có không bị đổi bảo mật.
 - Applier tầng B phụ thuộc lõi điền `app_files`; gọi ngoài lõi (test) phải tự điền.
