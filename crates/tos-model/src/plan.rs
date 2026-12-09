@@ -70,3 +70,69 @@ pub struct ManualTask {
     pub detail: String,
     pub app: Option<AppId>,
 }
+
+/// Kết quả kiểm tra trước trên máy đích cho `Plan` hiện tại (ADR 0009 mục 1).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct Preflight {
+    /// Sắp theo mức (error → warning → info → ok), rồi theo thứ tự khai báo của `CheckCode`.
+    pub checks: Vec<Check>,
+    /// Tổng byte file sẽ ghi.
+    pub total_bytes: u64,
+    /// Ước tính thời gian chép và ghi file, giây. Chưa tính cài app và áp cài đặt.
+    pub estimate_secs: u64,
+}
+
+/// Một kiểm tra trước. Chuỗi do agent dựng, không chứa bí mật (ADR 0008 mục 4).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct Check {
+    pub code: CheckCode,
+    pub severity: CheckSeverity,
+    /// Tiếng Việt, một dòng, GUI hiện nguyên văn.
+    pub title: String,
+    /// Tiếng Việt, có thể nhiều câu; rỗng nếu không có gì thêm.
+    pub detail: String,
+}
+
+/// Thứ tự khai báo là thứ tự sắp xếp: nặng trước.
+#[derive(
+    Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckSeverity {
+    /// Không được bắt đầu: `start` trả `invalid_state`.
+    Error,
+    /// Báo người dùng, vẫn chạy được.
+    Warning,
+    Info,
+    /// Đạt (GUI hiện dấu tích).
+    Ok,
+}
+
+/// Mã kiểm tra (bảng ở ADR 0009 mục 1). Thêm mã là đổi hợp đồng.
+#[derive(
+    Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckCode {
+    /// Plan không thuộc gói, mục không có trong gói, tổng dung lượng tràn số.
+    PlanInvalid,
+    /// Chưa chọn, không có, hoặc tên khớp nhiều tài khoản đích.
+    TargetAccount,
+    /// Ghi vào ổ được bảo vệ, thư mục đích không trên ổ cục bộ, ổ đích không có.
+    TargetPath,
+    LowSpace,
+    Admin,
+    WindowsVersion,
+    Arch,
+    License,
+    /// App chép nguyên khối.
+    Wholesale,
+    /// App phải cài tay (antivirus, driver, bản quyền gắn máy).
+    Antivirus,
+    Onedrive,
+    LockedFiles,
+    /// SDDL mang bí danh tài khoản riêng của máy/miền cũ.
+    MachineAcl,
+    /// Sẽ tạo hồ sơ cho tài khoản đích chưa đăng nhập lần nào.
+    ProfileCreate,
+}

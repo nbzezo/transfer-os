@@ -1,6 +1,6 @@
 # ADR 0009 — Kiểm tra trước, hủy ghép đôi, chỗ trống máy đích, hoàn tác hồ sơ đã tạo
 
-Trạng thái: đề xuất · 2026-12-09 · làn M (+ cài đặt ở làn C, W, T, U) · mã: `crates/tos-ipc/src/lib.rs`,
+Trạng thái: đã duyệt · 2026-12-09 (người duyệt: người dùng qua phiên điều phối) · làn M (+ cài đặt ở làn C, W, T, U) · mã: `crates/tos-ipc/src/lib.rs`,
 `crates/tos-model/src/plan.rs`, `crates/tos-model/src/apply.rs`
 
 ## Bối cảnh
