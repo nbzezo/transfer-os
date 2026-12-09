@@ -2,7 +2,10 @@
 //! kết quả, dữ liệu nhị phân base64, giá trị registry thô và bộ ghi/hoàn tác nhiều value.
 
 use std::fmt;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -13,13 +16,16 @@ use tos_model::{
     ModelError, SettingItem, SettingKind, Sid,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
+use windows::core::{HSTRING, PCWSTR};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::{RegKey, RegValue};
 
 use super::hive::UserHives;
+use crate::{Ctx, verbatim};
 
 /// Lỗi serde có thể trích nguyên văn dữ liệu (ADR 0008): chỉ giữ loại lỗi và vị trí.
 pub(crate) fn serde_brief(e: &serde_json::Error) -> String {
@@ -389,6 +395,75 @@ pub(crate) fn broadcast_setting_change(area: &str) {
             None,
         )
     };
+}
+
+/// Applier/undo của mục phiên user (máy in, ổ mạng, VPN: ADR 0007) gọi API của **phiên hiện tại**:
+/// chỉ chạy khi SID của tiến trình bằng `user` (`JournalEntry::user` hoặc `target_user`). Thiếu
+/// SID hoặc khác → lỗi, không làm gì; không bao giờ chạy thay cho user khác bằng quyền admin.
+pub(crate) fn require_session_user(
+    user: Option<&Sid>,
+    session_sid: fn() -> crate::Result<String>,
+) -> Result<(), ModelError> {
+    let user = user.ok_or_else(|| ModelError::Other("mục của user nhưng thiếu SID".into()))?;
+    let me = session_sid().map_err(ModelError::from)?;
+    if !me.eq_ignore_ascii_case(&user.0) {
+        return Err(ModelError::Other(format!(
+            "cần chạy trong phiên của user {}",
+            user.0
+        )));
+    }
+    Ok(())
+}
+
+/// Thay nội dung `path` một cách nguyên tử: ghi file tạm cùng thư mục + flush, rồi
+/// `ReplaceFileW` (giữ ACL, thuộc tính, luồng của file cũ) hoặc, khi `path` chưa có, đổi tên
+/// ghi xuyên (`MOVEFILE_WRITE_THROUGH`). Lỗi thì xóa file tạm, `path` giữ nguyên.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map_or("file".into(), |n| n.to_string_lossy());
+    let tmp = dir.join(format!(
+        "{name}.tos-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .ctx(format!("tạo {}", tmp.display()))?;
+            f.write_all(bytes)
+                .and_then(|_| f.sync_all())
+                .ctx(format!("ghi {}", tmp.display()))?;
+        }
+        if path.exists() {
+            let (target, source) = (verbatim(path)?, verbatim(&tmp)?);
+            // SAFETY: both HSTRINGs are NUL-terminated and alive for the call; no backup name,
+            // exclude/reserved pointers are null as documented.
+            unsafe {
+                ReplaceFileW(
+                    &HSTRING::from(target.as_os_str()),
+                    &HSTRING::from(source.as_os_str()),
+                    PCWSTR::null(),
+                    REPLACE_FILE_FLAGS(0),
+                    None,
+                    None,
+                )
+            }
+            .ctx(format!("thay {}", path.display()))?;
+        } else {
+            crate::backup::rename_no_replace(&tmp, path)?;
+        }
+        crate::backup::sync_dir(dir)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
