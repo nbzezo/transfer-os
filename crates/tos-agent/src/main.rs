@@ -125,7 +125,19 @@ mod win {
                 b"{}".to_vec()
             }
         });
-        let agent = Agent::new(cfg, machine, Box::new(pairing), emit);
+        // Staging (ADR 0010 mục 6): mở một lần, dọn run cũ của lần chạy trước. Cần admin; không mở
+        // được thì mục user có dữ liệu đi kèm thành việc làm tay.
+        let staging: Option<Arc<dyn tos_agent::StageArea>> =
+            match tos_core::win::Staging::open(&cfg.data_dir) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "không mở được staging");
+                    None
+                }
+            };
+        let gui_user = peer.user_sid().ok().map(tos_model::Sid);
+        let mut agent = Agent::new(cfg, machine, Box::new(pairing), emit);
+        agent.set_session(gui_user, staging);
         let agent = Arc::new(Mutex::new(agent));
         deliver_to(agent.clone(), inbox);
         let lock = || agent.lock().unwrap_or_else(|p| p.into_inner());

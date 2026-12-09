@@ -21,11 +21,12 @@ use tos_core::{
 };
 use tos_ipc::{
     Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind, PROTOCOL_VERSION, Phase,
-    Progress, Reply, Request, Response, Role, TargetInfo, UnpairReason, UserOp, UserTaskOutcome,
+    Progress, Reply, Request, Response, Role, StreamFile, TargetInfo, UnpairReason, UserOp,
+    UserTaskOutcome,
 };
 use tos_model::{
-    Applier, Item, ItemKind, ItemResult, ItemStatus, Journal, JournalAction, JournalEntry,
-    Manifest, ModelError, Plan, Report, RunContext, Sid,
+    Applier, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal, JournalAction,
+    JournalEntry, Manifest, ModelError, Plan, Report, RunContext, Sid,
 };
 use tos_package::PackageReader;
 use tos_transport::FileSink;
@@ -54,6 +55,24 @@ pub trait Machine: Send + Sync + 'static {
     /// Điền `target.setting_space` cho mục cài đặt có luồng đã chọn (ADR 0010 mục 5; máy thật:
     /// `tos_core::win::fill_setting_space`). Mặc định không điền: planner cảnh báo và ước lượng.
     fn fill_setting_space(&self, _target: &mut TargetMachine, _manifest: &Manifest, _plan: &Plan) {}
+}
+
+/// Nơi agent giải luồng của mục cài đặt ra file cho applier phiên user (ADR 0010 mục 6; máy thật:
+/// `tos_core::win::Staging`, mở một lần khi agent khởi động).
+pub trait StageArea: Send + Sync {
+    /// Giải các luồng của `item` cho task `task_id` của `user`. Lỗi → đã dọn, không gửi task.
+    fn stage(
+        &self,
+        task_id: u64,
+        user: &Sid,
+        item: &Item,
+        data: &mut dyn ItemData,
+    ) -> Result<Box<dyn StagedFiles>, ModelError>;
+}
+
+/// File staging của một task. **Bỏ giá trị là dọn** (mọi đường kết thúc task).
+pub trait StagedFiles: Send {
+    fn files(&self) -> Vec<StreamFile>;
 }
 
 /// Kết quả ghép đôi đến từ phía mạng, mang thế hệ của lần `pair` đã sinh ra nó.
@@ -188,6 +207,46 @@ struct UserTask {
     user: Sid,
     op: UserOp,
     backups: u32,
+    /// Luồng áp đang chờ kết quả task này; `None` = lưu vào `Agent::task_results`.
+    reply: Option<mpsc::Sender<UserTaskOutcome>>,
+}
+
+/// Các việc phiên user đang mở, dùng chung giữa luồng pipe (`journal_record`, `user_task_done`) và
+/// luồng áp (mở task, chờ kết quả). Không giữ khóa này khi chờ GUI.
+struct Tasks {
+    open: BTreeMap<u64, UserTask>,
+    next: u64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Mở task, rồi (đã nhả khóa) phát `Event::UserTask`.
+fn open_task(
+    tasks: &Mutex<Tasks>,
+    emit: &Emit,
+    user: Sid,
+    op: UserOp,
+    reply: Option<mpsc::Sender<UserTaskOutcome>>,
+) -> u64 {
+    let task_id = {
+        let mut t = lock(tasks);
+        let id = t.next;
+        t.next += 1;
+        t.open.insert(
+            id,
+            UserTask {
+                user: user.clone(),
+                op: op.clone(),
+                backups: 0,
+                reply,
+            },
+        );
+        id
+    };
+    emit(Event::UserTask { task_id, user, op });
+    task_id
 }
 
 #[derive(Default)]
@@ -221,8 +280,11 @@ pub struct Agent {
     deferred: Vec<Event>,
     job: Option<Running>,
     journal: Arc<Mutex<Option<FileJournal>>>,
-    tasks: BTreeMap<u64, UserTask>,
-    next_task: u64,
+    tasks: Arc<Mutex<Tasks>>,
+    /// User của tiến trình GUI (SID từ token của client pipe, ADR 0003): mục user của tài khoản
+    /// đích này được áp trong phiên GUI; của tài khoản khác thành việc làm tay.
+    gui_user: Option<Sid>,
+    staging: Option<Arc<dyn StageArea>>,
     /// Kết quả `user_task_done` cho phần định tuyến việc phiên user (C-2b).
     pub task_results: BTreeMap<u64, UserTaskOutcome>,
 }
@@ -297,8 +359,12 @@ impl Agent {
             deferred: Vec::new(),
             job: None,
             journal: Arc::new(Mutex::new(None)),
-            tasks: BTreeMap::new(),
-            next_task: 1,
+            tasks: Arc::new(Mutex::new(Tasks {
+                open: BTreeMap::new(),
+                next: 1,
+            })),
+            gui_user: None,
+            staging: None,
             task_results: BTreeMap::new(),
         }
     }
@@ -315,6 +381,13 @@ impl Agent {
             Ok(_) => Frame::Response(bad_frame(peek_id(line), "agent chỉ nhận khung request")),
             Err(e) => Frame::Response(bad_frame(peek_id(line), &e.to_string())),
         }
+    }
+
+    /// Phiên GUI: user của client pipe và nơi giải luồng cho applier phiên user (ADR 0010 mục 6).
+    /// Không đặt thì mục user thành việc làm tay.
+    pub fn set_session(&mut self, gui_user: Option<Sid>, staging: Option<Arc<dyn StageArea>>) {
+        self.gui_user = gui_user;
+        self.staging = staging;
     }
 
     /// Phát các sự kiện phải tới GUI **sau** lời trả lời của request vừa xử lý (ADR 0011 mục 2:
@@ -414,12 +487,20 @@ impl Agent {
             Call::JournalRecord { task_id, entry } => self.journal_record(task_id, entry),
             Call::ReserveBackup { task_id } => self.reserve_backup(task_id),
             Call::UserTaskDone { task_id, outcome } => {
-                if self.tasks.remove(&task_id).is_none() {
+                let Some(task) = lock(&self.tasks).open.remove(&task_id) else {
                     return Err(invalid(format!(
                         "Không có việc phiên user số {task_id} đang mở."
                     )));
+                };
+                match task.reply {
+                    // Luồng áp đã thôi chờ (dừng việc) thì bỏ kết quả.
+                    Some(tx) => {
+                        let _ = tx.send(outcome);
+                    }
+                    None => {
+                        self.task_results.insert(task_id, outcome);
+                    }
                 }
-                self.task_results.insert(task_id, outcome);
                 Ok(Reply::Ok)
             }
             // TODO(C-3): quét và xuất gói trên máy nguồn bằng agent (hiện chỉ `tos-cli`).
@@ -687,6 +768,9 @@ impl Agent {
             emit: self.emit.clone(),
             journal: self.journal.clone(),
             reports: self.cfg.reports_dir(),
+            tasks: self.tasks.clone(),
+            gui_user: self.gui_user.clone(),
+            staging: self.staging.clone(),
         };
         self.accepted = true;
         self.stage = Stage::Applying;
@@ -794,25 +878,14 @@ impl Agent {
 
     // ---- Việc phiên user (ADR 0007 mục 4) ----------------------------------------------------
 
-    /// Mở một việc phiên user và phát `Event::UserTask`. Dùng bởi phần định tuyến của C-2b.
+    /// Mở một việc phiên user và phát `Event::UserTask`; kết quả vào `task_results`.
     pub fn open_user_task(&mut self, user: Sid, op: UserOp) -> u64 {
-        let task_id = self.next_task;
-        self.next_task += 1;
-        self.tasks.insert(
-            task_id,
-            UserTask {
-                user: user.clone(),
-                op: op.clone(),
-                backups: 0,
-            },
-        );
-        (self.emit)(Event::UserTask { task_id, user, op });
-        task_id
+        open_task(&self.tasks, &self.emit, user, op, None)
     }
 
-    /// Task `UserOp::Apply` đang mở, kèm loại cài đặt của mục đang áp.
-    fn apply_task(&mut self, task_id: u64) -> Result<&mut UserTask, IpcError> {
-        match self.tasks.get_mut(&task_id) {
+    /// Task `UserOp::Apply` đang mở.
+    fn apply_task(tasks: &mut Tasks, task_id: u64) -> Result<&mut UserTask, IpcError> {
+        match tasks.open.get_mut(&task_id) {
             Some(t) if matches!(t.op, UserOp::Apply { .. }) => Ok(t),
             _ => Err(invalid(format!(
                 "Không có việc áp mục phiên user số {task_id} đang mở."
@@ -829,7 +902,8 @@ impl Agent {
             ));
         };
         let kind = *kind;
-        let task = self.apply_task(task_id)?;
+        let mut tasks = lock(&self.tasks);
+        let task = Self::apply_task(&mut tasks, task_id)?;
         let UserOp::Apply { item, .. } = &task.op else {
             unreachable!("apply_task chỉ trả task Apply")
         };
@@ -840,6 +914,7 @@ impl Agent {
                 "Bước journal không khớp user hoặc loại cài đặt của việc đang áp.",
             ));
         }
+        drop(tasks);
         let mut guard = self.journal.lock().unwrap_or_else(|p| p.into_inner());
         let journal = guard
             .as_mut()
@@ -849,7 +924,8 @@ impl Agent {
     }
 
     fn reserve_backup(&mut self, task_id: u64) -> Result<Reply, IpcError> {
-        let task = self.apply_task(task_id)?;
+        let mut tasks = lock(&self.tasks);
+        let task = Self::apply_task(&mut tasks, task_id)?;
         if task.backups >= MAX_BACKUPS_PER_TASK {
             return Err(invalid(format!(
                 "Việc này đã giữ chỗ đủ {MAX_BACKUPS_PER_TASK} file sao lưu."
@@ -941,6 +1017,9 @@ struct Ctx {
     emit: Emit,
     journal: Arc<Mutex<Option<FileJournal>>>,
     reports: PathBuf,
+    tasks: Arc<Mutex<Tasks>>,
+    gui_user: Option<Sid>,
+    staging: Option<Arc<dyn StageArea>>,
 }
 
 /// Áp gói trên luồng riêng. Kết thúc (kể cả khi dừng hay lỗi) bằng `Event::Finished`.
@@ -982,7 +1061,10 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
             });
             break;
         }
-        let r = {
+        let r = if is_user_setting(item) {
+            // Không giữ khóa journal: GUI ghi journal qua `journal_record` trong lúc áp.
+            user_item(&ctx, &mut reader, item, &job, ctrl)
+        } else {
             let mut guard = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
             match guard.as_mut() {
                 Some(journal) => apply_item(&files, &settings, &mut reader, item, &job, journal),
@@ -1039,13 +1121,6 @@ fn apply_item<S: tos_package::PackageSource>(
             Some(mut data) => files.apply(item, Some(&mut data), &job.ctx, journal),
             None => files.apply(item, None, &job.ctx, journal),
         },
-        // R-P2-11 cách (a): applier của user ghi HKCU của phiên đang chạy, ở đây là dịch vụ.
-        // TODO(C-3, ADR 0007/0010): `Event::UserTask` để GUI áp trong phiên user đích.
-        _ if item.context == RunContext::User => ItemResult {
-            id: item.id,
-            status: ItemStatus::Manual,
-            message: Some("làm tay: cài đặt của user (agent chưa chạy việc phiên user)".into()),
-        },
         // Mục có luồng (font, VPN): dữ liệu đọc từ gói (ADR 0010 mục 5).
         _ => match settings.iter().find(|a| a.can_apply(&item.kind)) {
             Some(a) => match reader.item_data(item.id) {
@@ -1058,6 +1133,113 @@ fn apply_item<S: tos_package::PackageSource>(
                 message: Some("bản agent này chưa áp được loại mục này".into()),
             },
         },
+    }
+}
+
+/// Mục cài đặt của user: áp trong phiên GUI (ADR 0007 mục 4), không phải trong dịch vụ.
+fn is_user_setting(item: &Item) -> bool {
+    item.context == RunContext::User && matches!(item.kind, ItemKind::Setting(_))
+}
+
+/// Nhịp kiểm lệnh dừng khi chờ GUI áp một mục.
+const TASK_POLL: Duration = Duration::from_millis(50);
+
+/// Mục cài đặt của user (ADR 0007 mục 4, ADR 0010 mục 6): user đích phải là user của GUI; giải
+/// luồng ra staging, mở `UserTask { Apply }`, chờ `UserTaskDone` (hoặc lệnh dừng). File staging
+/// được dọn khi hàm trả về, trên mọi đường.
+fn user_item<S: tos_package::PackageSource>(
+    ctx: &Ctx,
+    reader: &mut PackageReader<S>,
+    item: &Item,
+    job: &Job,
+    ctrl: &Control,
+) -> ItemResult {
+    let result = |status, message: &str| ItemResult {
+        id: item.id,
+        status,
+        message: Some(message.into()),
+    };
+    let Some(user) = item.owner.as_ref().and_then(|o| job.ctx.sid_map.get(o)) else {
+        return result(
+            ItemStatus::Manual,
+            "làm tay: user của mục này chưa được ánh xạ",
+        );
+    };
+    if ctx.gui_user.as_ref() != Some(user) {
+        return result(
+            ItemStatus::Manual,
+            "làm tay: đăng nhập tài khoản đích rồi mở Transfer OS để áp cài đặt của user này",
+        );
+    }
+    // Số task trước khi giải luồng: thư mục staging mang số này.
+    let task_id = {
+        let mut t = lock(&ctx.tasks);
+        t.next += 1;
+        t.next - 1
+    };
+    let has_streams = matches!(&item.kind, ItemKind::Setting(s) if !s.streams.is_empty());
+    let staged = match (&ctx.staging, has_streams) {
+        (Some(area), true) => match reader.item_data(item.id) {
+            Some(mut data) => match area.stage(task_id, user, item, &mut data) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(item = item.id.0, error = %e, "staging failed");
+                    return result(ItemStatus::Failed, "không giải được dữ liệu đi kèm của mục");
+                }
+            },
+            // Gói không có dữ liệu luồng: applier không thấy dữ liệu → làm tay (ADR 0010 mục 1).
+            None => None,
+        },
+        _ => None,
+    };
+    let stream_files = staged.as_ref().map(|s| s.files()).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut t = lock(&ctx.tasks);
+        t.open.insert(
+            task_id,
+            UserTask {
+                user: user.clone(),
+                op: UserOp::Apply {
+                    item: Box::new(item.clone()),
+                    data_file: None,
+                    stream_files: stream_files.clone(),
+                },
+                backups: 0,
+                reply: Some(tx),
+            },
+        );
+    }
+    (ctx.emit)(Event::UserTask {
+        task_id,
+        user: user.clone(),
+        op: UserOp::Apply {
+            item: Box::new(item.clone()),
+            data_file: None,
+            stream_files,
+        },
+    });
+    let outcome = loop {
+        match rx.recv_timeout(TASK_POLL) {
+            Ok(o) => break Some(o),
+            Err(mpsc::RecvTimeoutError::Timeout) if !ctrl.cancel.load(Ordering::Acquire) => {}
+            Err(_) => break None,
+        }
+    };
+    if outcome.is_none() {
+        // Dừng việc (hoặc GUI ngắt): đóng task; `user_task_done` muộn → `InvalidState`.
+        lock(&ctx.tasks).open.remove(&task_id);
+    }
+    drop(staged); // dọn staging trên mọi đường
+    match outcome {
+        Some(UserTaskOutcome::Applied(r)) if r.id == item.id => r,
+        Some(UserTaskOutcome::Failed { message }) => ItemResult {
+            id: item.id,
+            status: ItemStatus::Failed,
+            message: Some(message),
+        },
+        Some(_) => result(ItemStatus::Failed, "giao diện trả kết quả không khớp mục"),
+        None => result(ItemStatus::Failed, "đã dừng trước khi áp xong mục này"),
     }
 }
 

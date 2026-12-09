@@ -18,7 +18,7 @@ use tos_transport::NetReceiver;
 use tos_transport::net::{CancelHandle, DEFAULT_PORT, EventKind, advertise, space_check};
 use tos_win::firewall::InboundRule;
 
-use crate::{Deliver, Machine, Pairing, PairingEvent};
+use crate::{Deliver, Machine, Pairing, PairingEvent, StageArea, StagedFiles};
 
 pub struct WinMachine {
     fs: WinFs,
@@ -81,6 +81,33 @@ impl Machine for WinMachine {
         plan: &tos_model::Plan,
     ) {
         tos_core::win::fill_setting_space(target, manifest, plan);
+    }
+}
+
+/// Staging thật (ADR 0010 mục 6): thư mục `staging\<run_id>\<task_id>\` có DACL từ lúc tạo.
+impl StageArea for tos_core::win::Staging {
+    fn stage(
+        &self,
+        task_id: u64,
+        user: &tos_model::Sid,
+        item: &tos_model::Item,
+        data: &mut dyn tos_model::ItemData,
+    ) -> Result<Box<dyn StagedFiles>, ModelError> {
+        Ok(Box::new(tos_core::win::Staging::stage(
+            self, task_id, user, item, data,
+        )?))
+    }
+}
+
+impl StagedFiles for tos_core::win::Staged {
+    fn files(&self) -> Vec<tos_ipc::StreamFile> {
+        tos_core::win::Staged::files(self)
+            .iter()
+            .map(|(stream, path)| tos_ipc::StreamFile {
+                stream: stream.clone(),
+                path: path.clone(),
+            })
+            .collect()
     }
 }
 

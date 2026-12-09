@@ -231,6 +231,10 @@ R→S info{target}                (được gửi lại bất cứ lúc nào tr�
 - Agent nguồn giữ `info` mới nhất; `Call::TargetInfo` trên **máy nguồn đã ghép đôi** trả `Reply::TargetInfo` của máy
   đích (chưa ghép → `InvalidState`). GUI màn Chọn không phải đổi lệnh.
 - Sai phiên bản (một bên 2, một bên 3) → dừng ở `hello` với lỗi rõ.
+- **Lệch đã chấp nhận (2026-12-10, C-4 #69)**: `NetReceiver::serve` (#64) tự kiểm gói (`FileSink::verify`) rồi gửi
+  `done` trước khi trả thư mục gói cho agent, nên máy đích phát `PackageReady` **sau** khi máy nguồn đã nhận `done`,
+  không trước như mục 2 viết. Bảo đảm an toàn không đổi: gói vẫn được kiểm đủ trước `done`, và `PackageReady` chỉ phát
+  cho gói đã kiểm. Giao diện (#65) không phụ thuộc thứ tự này: máy nguồn chờ `PackageSent`, máy đích chờ `PackageReady`.
 
 **API công khai `tos-transport`** (bản phác, làn T chốt tên khi cài):
 
