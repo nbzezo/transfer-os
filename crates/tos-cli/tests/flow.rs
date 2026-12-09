@@ -582,9 +582,12 @@ fn unreadable_source_file_is_skipped_not_retried() {
         .iter()
         .filter(|q| q.starts_with("Mã ghép đôi"))
         .count();
-    // File lỗi nằm trước khối đầu tiên: máy nhận chưa ghim máy gửi nên giao thức bắt so mã lại
-    // đúng một lần (đã có khối tới máy nhận thì nối lại không hỏi mã).
-    assert_eq!(codes, 2, "so mã lại đúng một lần");
+    // File lỗi nằm trước khối đầu tiên. ADR 0011 (ghim danh tính tách khỏi gói): hai máy ghim nhau
+    // ở bước `info`, trước mọi khối; máy đã ghim nối lại bằng `hello { commit: None }`, không hỏi
+    // mã. Giao thức 2 so mã 2 lần (ghim khi có khối đầu), giao thức 3 so mã 1 lần. Lần nối lại
+    // vẫn được xác thực bằng vân tay TLS đã ghim: xem `pinned_peers_reject_other_certificates` và
+    // `lost_info_repairs_only_from_pinned_fingerprint` trong tos-transport/src/net/tests.rs.
+    assert_eq!(codes, 1, "chỉ so mã một lần, nối lại dùng vân tay đã ghim");
     let mut dst_env = receiver.join().unwrap().unwrap();
     check_transferred(&lab);
     assert!(!lab.dst.join(r"Pictures\dang-mo.txt").exists());
