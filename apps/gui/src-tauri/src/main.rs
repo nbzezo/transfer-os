@@ -3,6 +3,7 @@
 
 mod agent;
 mod user_task;
+mod webview2;
 
 use std::sync::Mutex;
 
@@ -143,6 +144,10 @@ fn watch_settings(window: tauri::WebviewWindow, mut last: Settings) {
 }
 
 fn main() {
+    // Before any window: without the WebView2 Runtime Tauri fails with no visible message (P6-6).
+    if let Err(code) = webview2::ensure() {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

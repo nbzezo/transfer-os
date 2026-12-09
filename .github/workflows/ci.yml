@@ -24,6 +24,7 @@ jobs:
       spikes: ${{ steps.any.outputs.spikes }}
       gui: ${{ steps.any.outputs.gui }}
       testlab: ${{ steps.any.outputs.testlab }}
+      workflows: ${{ steps.any.outputs.workflows }}
     steps:
       - uses: actions/checkout@v5
       - id: any
@@ -50,6 +51,9 @@ jobs:
             testlab:
               - *ci
               - testlab/**
+            workflows:
+              - .github/workflows/**
+              - scripts/**
       # Mã Rust của workspace gốc: mọi file trừ tài liệu và các thư mục có job riêng.
       - id: code
         uses: dorny/paths-filter@v3
@@ -63,6 +67,7 @@ jobs:
               - '!apps/gui/**'
               - '!spikes/**'
               - '!testlab/**'
+              - '!scripts/**'
               - '!.github/**'
               - '!.claude/**'
 
@@ -175,10 +180,34 @@ jobs:
         shell: powershell
         run: .\testlab\Test-Scripts.ps1
 
+  # Kiểm cú pháp workflow (cả release.yml, vốn chỉ chạy tay hoặc theo tag) và script đóng gói scripts/*.ps1,
+  # không build. Build thật của bản USB nằm ở release.yml.
+  workflows:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.workflows == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: actionlint
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color
+      - name: Parse scripts/*.ps1 (có BOM UTF-8)
+        shell: pwsh
+        run: |
+          $fail = 0
+          foreach ($f in Get-ChildItem scripts -Filter *.ps1) {
+            $err = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$err)
+            $bom = ([IO.File]::ReadAllBytes($f.FullName)[0..2] -join ',') -eq '239,187,191'
+            if ($err.Count -or -not $bom) { Write-Host "$($f.Name): $($err.Count) lỗi cú pháp, BOM: $bom"; $fail++ }
+          }
+          exit $fail
+
   # Một check duy nhất để đặt làm "required": xanh khi mọi job cần chạy đều xanh, job bị skip vì không
   # liên quan không tính là hỏng. Hỏng hoặc bị hủy ở bất kỳ job nào (kể cả `changes`) thì đỏ.
   ci-ok:
-    needs: [changes, rust, spikes, gui, testlab]
+    needs: [changes, rust, spikes, gui, testlab, workflows]
     if: always()
     runs-on: ubuntu-latest
     steps:
