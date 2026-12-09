@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -28,12 +28,10 @@ use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
     Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, UserProfile,
 };
-use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::core::{HSTRING, PCWSTR};
 
-use super::common::{collected, decode, encode, setting_of, to_result, undo_of};
-use crate::{Ctx, verbatim};
+use super::common::{collected, decode, encode, setting_of, to_result, undo_of, write_atomic};
+use crate::Ctx;
 
 /// `Collector::name()`, `Applier::name()` và `JournalEntry::owner` (snake_case của `SettingKind::Hosts`).
 pub const NAME: &str = "hosts";
@@ -252,57 +250,6 @@ fn remove_block(bytes: &[u8], added: &[String]) -> Option<(Vec<u8>, bool)> {
     }
     let at_end = end == lines.len();
     Some(([&lines[..start], &lines[end..]].concat().concat(), at_end))
-}
-
-/// Thay nội dung `path` một cách nguyên tử: ghi file tạm cùng thư mục + flush, rồi
-/// `ReplaceFileW` (giữ ACL, thuộc tính, luồng của file cũ) hoặc, khi `path` chưa có, đổi tên
-/// ghi xuyên (`MOVEFILE_WRITE_THROUGH`). Lỗi thì xóa file tạm, `path` giữ nguyên.
-fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map_or("hosts".into(), |n| n.to_string_lossy());
-    let tmp = dir.join(format!(
-        "{name}.tos-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .ctx(format!("tạo {}", tmp.display()))?;
-            f.write_all(bytes)
-                .and_then(|_| f.sync_all())
-                .ctx(format!("ghi {}", tmp.display()))?;
-        }
-        if path.exists() {
-            let (target, source) = (verbatim(path)?, verbatim(&tmp)?);
-            // SAFETY: both HSTRINGs are NUL-terminated and alive for the call; no backup name,
-            // exclude/reserved pointers are null as documented.
-            unsafe {
-                ReplaceFileW(
-                    &HSTRING::from(target.as_os_str()),
-                    &HSTRING::from(source.as_os_str()),
-                    PCWSTR::null(),
-                    REPLACE_FILE_FLAGS(0),
-                    None,
-                    None,
-                )
-            }
-            .ctx(format!("thay {}", path.display()))?;
-        } else {
-            crate::backup::rename_no_replace(&tmp, path)?;
-        }
-        crate::backup::sync_dir(dir)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 // ---- collector ----
