@@ -16,7 +16,8 @@
 - `source`: `"tos"` cho quy tắc tự viết; script nhập không bao giờ ghi đè quy tắc `"tos"`.
 - **Không** đưa vào `files` các file Chromium mã hóa gắn máy: `Login Data`, `Local State`, `Cookies`, `Web Data`.
 
-Kiểm tra: `cargo test -p tos-apps` đọc và kiểm toàn bộ thư mục này.
+Kiểm tra: `cargo test -p tos-apps` đọc và kiểm toàn bộ thư mục này (`crates/tos-apps/tests/repo_rules.rs`).
+Quy tắc tự viết (`source: "tos"`) kèm một test riêng `crates/tos-apps/tests/rule_<slug>.rs` (dấu `-` trong slug thành `_`).
 
 ## Nguồn
 
