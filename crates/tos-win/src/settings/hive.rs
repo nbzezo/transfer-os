@@ -37,7 +37,10 @@ pub(crate) enum FakeHive {
 
 impl UserHives {
     /// Khóa gốc hive của `sid`, quyền đọc + ghi. Hive nạp riêng được gỡ khi khóa trả về drop.
+    /// SID không có dạng SID user (`.DEFAULT`, `S-1-5-18`, `…_Classes`, có `\`) → lỗi: chuỗi
+    /// trong journal/manifest không được dẫn tới hive khác.
     pub(crate) fn open(&self, sid: &Sid) -> Result<RegKey> {
+        super::common::check_sid(sid).map_err(|e| WinError::Invalid(e.to_string()))?;
         let what = format!("mở registry của user {}", sid.0);
         match self {
             Self::Machine => match RegKey::predef(HKEY_USERS)

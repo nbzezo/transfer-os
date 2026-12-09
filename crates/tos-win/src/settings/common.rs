@@ -40,13 +40,37 @@ pub(crate) fn encode<T: Serialize>(v: &T) -> Result<serde_json::Value, ModelErro
     serde_json::to_value(v).map_err(|e| ModelError::Other(serde_brief(&e)))
 }
 
-/// Mục cài đặt đúng loại `kind`, không thì lỗi.
+/// Mục cài đặt đúng loại `kind`, không thì lỗi. Kiểm luôn `owner` có dạng SID user
+/// (`S-1-…` chỉ gồm số và `-`): chuỗi này đi vào `HKEY_USERS\<SID>` khi hoàn tác.
 pub(crate) fn setting_of(item: &Item, kind: SettingKind) -> Result<&SettingItem, ModelError> {
+    if let Some(owner) = &item.owner {
+        check_sid(owner)?;
+    }
     match &item.kind {
         ItemKind::Setting(s) if s.kind == kind => Ok(s),
         _ => Err(ModelError::Other(format!(
             "bộ áp dụng {kind:?} không xử lý loại mục này"
         ))),
+    }
+}
+
+/// SID dạng chuỗi `S-1-<số>-…`; từ chối `.DEFAULT`, `<SID>_Classes`, chuỗi có `\`...
+/// SID hệ thống (`S-1-5-18`...) không phải user: từ chối luôn.
+pub(crate) fn check_sid(sid: &Sid) -> Result<(), ModelError> {
+    let s = &sid.0;
+    let parts: Vec<&str> = s.split('-').collect();
+    let ok = s.len() <= 184
+        && parts.len() >= 4
+        && parts[0] == "S"
+        && parts[1] == "1"
+        && parts[2..]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && (s.starts_with("S-1-5-21-") || s.starts_with("S-1-12-1-"));
+    if ok {
+        Ok(())
+    } else {
+        Err(ModelError::Other("SID user trong gói không hợp lệ".into()))
     }
 }
 
@@ -181,6 +205,29 @@ impl RawValue {
             s.pop();
         }
         Some(s)
+    }
+
+    /// Dữ liệu khớp kiểu (manifest không tin cậy): DWORD 4 byte, QWORD 8 byte, SZ/EXPAND_SZ số
+    /// byte chẵn và kết thúc bằng NUL, MULTI_SZ kết thúc bằng hai NUL (hoặc rỗng), mọi kiểu
+    /// ≤ `max_len` byte; kiểu khác (NONE, BIG_ENDIAN...) bị từ chối.
+    pub fn is_well_formed(&self, max_len: usize) -> bool {
+        let d = &self.data.0;
+        let units = || {
+            d.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect::<Vec<u16>>()
+        };
+        d.len() <= max_len
+            && match self.vtype {
+                4 => d.len() == 4,
+                11 => d.len() == 8,
+                3 => true,
+                1 | 2 => d.len() % 2 == 0 && units().last() == Some(&0),
+                7 => d.is_empty() || (d.len() % 2 == 0 && units().ends_with(&[0, 0])),
+                _ => false,
+            }
     }
 
     pub fn as_dword(&self) -> Option<u32> {
@@ -465,6 +512,40 @@ mod tests {
             )
             .is_err()
         );
+
+        let raw = |vtype, data: &[u8]| RawValue {
+            vtype,
+            data: Blob(data.to_vec()),
+        };
+        assert!(RawValue::dword(1).is_well_formed(16));
+        assert!(RawValue::sz("x").is_well_formed(16));
+        assert!(!RawValue::sz("0123456789").is_well_formed(16), "quá trần");
+        assert!(!raw(4, &[1, 2, 3]).is_well_formed(16));
+        assert!(!raw(11, &[0; 4]).is_well_formed(16));
+        assert!(!raw(1, b"ab").is_well_formed(16), "thiếu NUL");
+        assert!(!raw(1, &[b'a', 0, 0]).is_well_formed(16), "lẻ byte");
+        assert!(raw(7, &[b'a', 0, 0, 0, 0, 0]).is_well_formed(16));
+        assert!(raw(7, &[]).is_well_formed(16));
+        assert!(!raw(7, &[b'a', 0]).is_well_formed(16));
+        assert!(raw(3, &[1, 2, 3]).is_well_formed(16));
+        assert!(!raw(5, &[0; 4]).is_well_formed(16));
+    }
+
+    #[test]
+    fn checks_user_sid_format() {
+        for ok in ["S-1-5-21-1-2-3-1001", "S-1-12-1-1-2-3-4", "S-1-5-21-9"] {
+            assert!(check_sid(&Sid(ok.into())).is_ok(), "{ok}");
+        }
+        for bad in [
+            ".DEFAULT",
+            "S-1-5-18",
+            "S-1-5-21-1-2-3-1001_Classes",
+            r"S-1-5-21-1\..\x",
+            "S-1-5-21--1",
+            "",
+        ] {
+            assert!(check_sid(&Sid(bad.into())).is_err(), "{bad}");
+        }
     }
 
     #[test]
