@@ -102,6 +102,8 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
     if index.package_id != manifest.package_id {
         return bad("index không thuộc gói này".into());
     }
+    // Bản ghi ứng dụng (ADR 0013 mục 1).
+    manifest.check_apps()?;
 
     // Mục: id không trùng, đường dẫn và tên luồng hợp lệ, không trùng; ghi nhớ kích thước từng luồng.
     let mut ids = BTreeSet::new();

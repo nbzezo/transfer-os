@@ -85,6 +85,14 @@ fn app(id: u64, components: &[u64], winget: Option<&str>, strategy: AppStrategy)
         reasons: vec![],
         strategy,
         components: components.iter().map(|&i| ItemId(i)).collect(),
+        scope: None,
+        arch: None,
+        winget_match: None,
+        rule: None,
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: vec![],
+        notes: vec![],
     }
 }
 

@@ -1099,6 +1099,7 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
         finished_unix: unix_now(),
         results,
         manual_tasks: vec![],
+        apps: vec![],
     };
     if let Err(e) = tos_core::write_report(&ctx.reports.join(id), &report, &manifest) {
         (ctx.emit)(Event::Warning {

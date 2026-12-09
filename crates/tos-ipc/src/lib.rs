@@ -6,7 +6,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tos_model::{
-    Collected, Item, ItemResult, JournalEntry, MachineInfo, Manifest, Plan, Preflight, Report, Sid,
+    AppId, AppOutcome, Collected, Item, ItemResult, JournalEntry, MachineInfo, Manifest, Plan,
+    Preflight, Report, Sid, UninstallEntry,
 };
 
 /// Tăng khi đổi giao thức theo cách bản cũ không hiểu. Hai bên chào nhau bằng `Call::Hello`.
@@ -123,6 +124,23 @@ pub enum UserOp {
     Undo {
         entry: JournalEntry,
     },
+    /// Máy đích: chạy winget trong phiên user này với `--scope user` (app `InstallScope::User`, ADR 0013 mục 4.7).
+    /// GUI kiểm `winget_id`, SID phiên, dựng mảng đối số cố định theo `action`, không qua shell.
+    Winget {
+        app: AppId,
+        winget_id: String,
+        action: WingetAction,
+    },
+}
+
+/// Việc winget trong phiên user (ADR 0013 mục 4.7).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WingetAction {
+    /// `list` có scope + ảnh chụp khóa Uninstall của HKCU user; cũng là hậu kiểm sau Install/Uninstall.
+    Probe,
+    Install,
+    Uninstall,
 }
 
 /// File tạm chứa một luồng của mục cài đặt cho applier phiên user (ADR 0010 mục 6).
@@ -140,7 +158,24 @@ pub enum UserTaskOutcome {
     Collected(Vec<Collected>),
     Applied(ItemResult),
     Undone,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
+    /// `Install`/`Uninstall` đã chạy: mã thoát thô (`None` khi bị dừng vì quá hạn hay hủy).
+    WingetRan {
+        exit_code: Option<i32>,
+        timed_out: bool,
+    },
+    /// Kết quả `Probe`: mã thoát của `list` (`None` = quá hạn) và ảnh chụp khóa Uninstall
+    /// (`None` = đọc khóa lỗi, khác `Some(vec![])` = không có mục nào).
+    WingetProbe {
+        list_exit_code: Option<i32>,
+        entries: Option<Vec<UninstallEntry>>,
+    },
+    /// Không khởi chạy được winget trong phiên user này: tiếng Việt.
+    WingetUnavailable {
+        message: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +314,26 @@ pub enum Event {
     /// Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).
     PackageSent {
         package_id: String,
+    },
+    /// Máy đích: trạng thái một app trong lúc cài/chép (ADR 0013 mục 3). Tổng thể vẫn dùng
+    /// `Progress { phase: Installing }` với số app đã xong/sẽ cài.
+    App {
+        app: AppId,
+        state: AppState,
+    },
+}
+
+/// Trạng thái một app trên máy đích (ADR 0013 mục 3).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AppState {
+    Installing {
+        attempt: u32,
+    },
+    /// Đang chép thành phần của app.
+    Applying,
+    Done {
+        outcome: AppOutcome,
     },
 }
 

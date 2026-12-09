@@ -230,8 +230,10 @@ fn check(
 }
 
 #[test]
-fn validate_accepts_versions_1_and_2_only() {
-    for v in [MIN_SCHEMA_VERSION, SCHEMA_VERSION] {
+fn validate_accepts_versions_1_to_3_only() {
+    // 2: gói trước ADR 0013 (thiếu trường app mới) vẫn đọc được; 3: ADR 0013.
+    assert_eq!((MIN_SCHEMA_VERSION, SCHEMA_VERSION), (1, 3));
+    for v in MIN_SCHEMA_VERSION..=SCHEMA_VERSION {
         check(v, serde_json::json!({}), vec![]).unwrap();
     }
     // Bản cũ gặp gói mới (và bản này gặp gói của bản sau): từ chối rõ ràng, không áp nửa chừng.

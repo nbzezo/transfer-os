@@ -97,6 +97,36 @@
         "size"
       ]
     },
+    "AppBlock": {
+      "description": "Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.",
+      "oneOf": [
+        {
+          "description": "Có driver hoặc service kernel/file system.",
+          "type": "string",
+          "const": "driver"
+        },
+        {
+          "description": "Antivirus/tường lửa của hãng thứ ba.",
+          "type": "string",
+          "const": "antivirus"
+        },
+        {
+          "description": "Bản quyền gắn phần cứng/máy.",
+          "type": "string",
+          "const": "machine_license"
+        },
+        {
+          "description": "Thành phần hệ thống.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "Gói Store/MSIX: không chép nguyên khối được.",
+          "type": "string",
+          "const": "packaged"
+        }
+      ]
+    },
     "AppChoice": {
       "type": "object",
       "properties": {
@@ -117,11 +147,75 @@
       "format": "uint64",
       "minimum": 0
     },
+    "AppOutcome": {
+      "oneOf": [
+        {
+          "description": "winget trả thành công và hậu kiểm thấy app (tự hoàn tác được hay không: `AppResult::reversible`).",
+          "type": "string",
+          "const": "installed"
+        },
+        {
+          "description": "Như `Installed` nhưng cần khởi động lại; cài đặt của app vẫn được chép.",
+          "type": "string",
+          "const": "installed_reboot_required"
+        },
+        {
+          "description": "Máy đích đã có app (cùng scope) trước khi chuyển: không cài, hoàn tác không gỡ.",
+          "type": "string",
+          "const": "already_installed"
+        },
+        {
+          "description": "Lỗi không thử lại được hoặc hết lượt thử; hậu kiểm thấy chưa cài.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Không xác định được đã cài hay chưa (quá hạn, hủy, hậu kiểm lỗi): việc làm tay, không thử lại, không tự gỡ.",
+          "type": "string",
+          "const": "uncertain"
+        },
+        {
+          "description": "`ManualOnly`, `Red`, scope không biết, hoặc không chạy được winget: việc làm tay.",
+          "type": "string",
+          "const": "manual"
+        },
+        {
+          "description": "Người dùng đặt `Skip`.",
+          "type": "string",
+          "const": "skipped"
+        }
+      ]
+    },
     "AppRecord": {
       "type": "object",
       "properties": {
+        "arch": {
+          "description": "Kiến trúc của bản cài trên máy nguồn (nhánh khóa Uninstall, tên gói Appx); tầng B tinh chỉnh theo PE.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Arch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocks": {
+          "description": "Lý do không chuyển tự động được, dạng mã; `reasons` vẫn là câu cho người đọc.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppBlock"
+          }
+        },
         "components": {
           "description": "Thư mục, khóa registry, cài đặt thuộc app này (người dùng tích từng mục).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemId"
+          }
+        },
+        "guessed": {
+          "description": "Tập con của `components` do heuristic đoán: máy nguồn mặc định không tích.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ItemId"
@@ -143,6 +237,13 @@
         "name": {
           "type": "string"
         },
+        "notes": {
+          "description": "Ghi chú của quy tắc cho người dùng (tiếng Việt); máy đích chép thành việc làm tay.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "publisher": {
           "type": [
             "string",
@@ -154,6 +255,31 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "rule": {
+          "description": "`AppRule::name` của quy tắc đã khớp. Máy đích tra quy tắc trong bộ quy tắc của chính nó theo tên này.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):\napp `Reinstall` thành việc làm tay, không tự đoán scope.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InstallScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sensitive": {
+          "description": "Tập con của `components` lấy từ quy tắc `sensitive` (khóa SSH, token): mặc định không tích.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemId"
           }
         },
         "sources": {
@@ -180,6 +306,17 @@
             "string",
             "null"
           ]
+        },
+        "winget_match": {
+          "description": "Cách tìm ra `winget_id`. `None` với `winget_id` có = không biết (gói cũ): coi như độ tin cậy thấp.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WingetMatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -192,6 +329,53 @@
         "components"
       ]
     },
+    "AppResult": {
+      "description": "Kết quả một app trên máy đích (ADR 0013 mục 2).",
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/AppId"
+        },
+        "attempts": {
+          "description": "Số lần chạy `winget install`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "exit_code": {
+          "description": "Mã thoát winget của lần chạy cuối (HRESULT); `None` nếu không chạy.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "message": {
+          "description": "Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/AppOutcome"
+        },
+        "reversible": {
+          "description": "Hoàn tác sẽ tự gỡ bản cài này (journal có `AppInstalled` với danh tính bản cài).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "app",
+        "name",
+        "outcome",
+        "attempts"
+      ]
+    },
     "AppSource": {
       "type": "string",
       "enum": [
@@ -200,6 +384,58 @@
         "appx",
         "winget",
         "program_files"
+      ]
+    },
+    "AppState": {
+      "description": "Trạng thái một app trên máy đích (ADR 0013 mục 3).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "state": {
+              "type": "string",
+              "const": "installing"
+            }
+          },
+          "required": [
+            "state",
+            "attempt"
+          ]
+        },
+        {
+          "description": "Đang chép thành phần của app.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "applying"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/AppOutcome"
+            },
+            "state": {
+              "type": "string",
+              "const": "done"
+            }
+          },
+          "required": [
+            "state",
+            "outcome"
+          ]
+        }
       ]
     },
     "AppStrategy": {
@@ -309,6 +545,11 @@
           "description": "Sẽ tạo hồ sơ cho tài khoản đích chưa đăng nhập lần nào.",
           "type": "string",
           "const": "profile_create"
+        },
+        {
+          "description": "Có app cài lại mà máy đích không chạy được winget trong ngữ cảnh cần (ADR 0013 mục 5).",
+          "type": "string",
+          "const": "winget"
         }
       ]
     },
@@ -730,6 +971,35 @@
             "event",
             "data"
           ]
+        },
+        {
+          "description": "Máy đích: trạng thái một app trong lúc cài/chép (ADR 0013 mục 3). Tổng thể vẫn dùng\n`Progress { phase: Installing }` với số app đã xong/sẽ cài.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "app": {
+                  "$ref": "#/$defs/AppId"
+                },
+                "state": {
+                  "$ref": "#/$defs/AppState"
+                }
+              },
+              "required": [
+                "app",
+                "state"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "app"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
         }
       ]
     },
@@ -785,6 +1055,40 @@
         "created_ft",
         "modified_ft",
         "alt_streams"
+      ]
+    },
+    "InstallScope": {
+      "description": "App cài cho cả máy hay trong hồ sơ một user. Tag kề: `{\"type\":\"machine\"}`, `{\"type\":\"user\",\"user\":\"S-…\"}`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "machine"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Cài trong hồ sơ của user nguồn này.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "user"
+            },
+            "user": {
+              "$ref": "#/$defs/Sid"
+            }
+          },
+          "required": [
+            "type",
+            "user"
+          ]
+        }
       ]
     },
     "IpcError": {
@@ -1082,9 +1386,48 @@
           ]
         },
         {
-          "description": "App đã cài bằng winget: hoàn tác = gỡ.",
+          "description": "Sắp chạy winget install (ADR 0013 mục 4.5). Hoàn tác: không gỡ gì; thiếu `AppInstalled` theo sau thì\nbáo việc làm tay.",
           "type": "object",
           "properties": {
+            "scope": {
+              "$ref": "#/$defs/InstallScope"
+            },
+            "type": {
+              "type": "string",
+              "const": "app_install_started"
+            },
+            "winget_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "winget_id",
+            "scope"
+          ]
+        },
+        {
+          "description": "winget đã cài và hậu kiểm chứng minh `installed` là bản cài mới. Hoàn tác = gỡ, chỉ khi mọi mục còn,\nkhông đổi và không có bản khác của app (ADR 0013 mục 4.5).",
+          "type": "object",
+          "properties": {
+            "installed": {
+              "description": "Rỗng (journal cũ) = không có danh tính: hoàn tác không gỡ.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/UninstallEntry"
+              }
+            },
+            "match_names": {
+              "description": "Tiêu chí khớp app lúc cài (mẫu `display_match` của quy tắc hoặc tên chuẩn hóa). Hoàn tác dùng tiêu chí này,\nkhông dùng bộ quy tắc lúc hoàn tác. Rỗng (journal cũ) = hoàn tác không gỡ.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "scope": {
+              "description": "Thiếu trong JSON (journal cũ) = `Machine`.",
+              "$ref": "#/$defs/InstallScope"
+            },
             "type": {
               "type": "string",
               "const": "app_installed"
@@ -1899,6 +2242,14 @@
     "Report": {
       "type": "object",
       "properties": {
+        "apps": {
+          "description": "Kết quả từng app có trong Plan (ADR 0013 mục 2). Thiếu trong JSON = rỗng (báo cáo cũ).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AppResult"
+          }
+        },
         "finished_unix": {
           "type": "integer",
           "format": "int64"
@@ -2566,6 +2917,40 @@
         }
       ]
     },
+    "UninstallEntry": {
+      "description": "Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "display_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "install_location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Đường dẫn khóa đầy đủ, ví dụ `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{GUID}`.",
+          "type": "string"
+        },
+        "last_write": {
+          "description": "Thời điểm ghi khóa cuối (FILETIME). Chuỗi số trong JSON (vượt 2^53).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "display_name",
+        "last_write"
+      ]
+    },
     "UnpairReason": {
       "oneOf": [
         {
@@ -2660,6 +3045,31 @@
           "required": [
             "op",
             "entry"
+          ]
+        },
+        {
+          "description": "Máy đích: chạy winget trong phiên user này với `--scope user` (app `InstallScope::User`, ADR 0013 mục 4.7).\nGUI kiểm `winget_id`, SID phiên, dựng mảng đối số cố định theo `action`, không qua shell.",
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/WingetAction"
+            },
+            "app": {
+              "$ref": "#/$defs/AppId"
+            },
+            "op": {
+              "type": "string",
+              "const": "winget"
+            },
+            "winget_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "app",
+            "winget_id",
+            "action"
           ]
         }
       ]
@@ -2762,7 +3172,159 @@
             "type",
             "value"
           ]
+        },
+        {
+          "description": "`Install`/`Uninstall` đã chạy: mã thoát thô (`None` khi bị dừng vì quá hạn hay hủy).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "winget_ran"
+            },
+            "value": {
+              "type": "object",
+              "properties": {
+                "exit_code": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32"
+                },
+                "timed_out": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "timed_out"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Kết quả `Probe`: mã thoát của `list` (`None` = quá hạn) và ảnh chụp khóa Uninstall\n(`None` = đọc khóa lỗi, khác `Some(vec![])` = không có mục nào).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "winget_probe"
+            },
+            "value": {
+              "type": "object",
+              "properties": {
+                "entries": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "$ref": "#/$defs/UninstallEntry"
+                  }
+                },
+                "list_exit_code": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32"
+                }
+              }
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Không khởi chạy được winget trong phiên user này: tiếng Việt.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "winget_unavailable"
+            },
+            "value": {
+              "type": "object",
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
         }
+      ]
+    },
+    "WingetAction": {
+      "description": "Việc winget trong phiên user (ADR 0013 mục 4.7).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "install",
+            "uninstall"
+          ]
+        },
+        {
+          "description": "`list` có scope + ảnh chụp khóa Uninstall của HKCU user; cũng là hậu kiểm sau Install/Uninstall.",
+          "type": "string",
+          "const": "probe"
+        }
+      ]
+    },
+    "WingetHow": {
+      "oneOf": [
+        {
+          "description": "`winget export` trên máy nguồn khớp app với catalog nguồn `winget` (không chứng minh cài bằng winget).",
+          "type": "string",
+          "const": "catalog"
+        },
+        {
+          "description": "`winget_id` trong quy tắc `rules/apps`.",
+          "type": "string",
+          "const": "rule"
+        },
+        {
+          "description": "Bảng `rules/winget-map.json`.",
+          "type": "string",
+          "const": "map"
+        },
+        {
+          "description": "Tìm mờ theo tên/hãng; luôn < `WINGET_CONFIDENT`.",
+          "type": "string",
+          "const": "fuzzy"
+        }
+      ]
+    },
+    "WingetMatch": {
+      "type": "object",
+      "properties": {
+        "confidence": {
+          "description": "0–100.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "how": {
+          "$ref": "#/$defs/WingetHow"
+        }
+      },
+      "required": [
+        "how",
+        "confidence"
       ]
     }
   }

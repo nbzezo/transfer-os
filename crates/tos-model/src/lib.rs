@@ -2,6 +2,7 @@
 //! hợp đồng giữa các crate. Làn M. Đổi gì ở đây phải qua ADR (xem `docs/adr/0001-hop-dong.md`).
 
 mod apply;
+mod apps;
 mod manifest;
 mod narrow;
 mod path;

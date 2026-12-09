@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ConflictPolicy, Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot, RegHive,
-    RegView, RunContext, SettingKind, Sid, UserProfile,
+    ConflictPolicy, InstallScope, Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot,
+    RegHive, RegView, RunContext, SettingKind, Sid, UninstallEntry, UserProfile,
 };
 
 /// Một mục do collector tìm thấy; `tos-core` gán `ItemId`, nhóm và `context` của collector.
@@ -135,9 +135,29 @@ pub enum JournalAction {
         name: String,
         undo: serde_json::Value,
     },
-    /// App đã cài bằng winget: hoàn tác = gỡ.
+    /// Sắp chạy winget install (ADR 0013 mục 4.5). Hoàn tác: không gỡ gì; thiếu `AppInstalled` theo sau thì
+    /// báo việc làm tay.
+    AppInstallStarted {
+        winget_id: String,
+        scope: InstallScope,
+    },
+    /// winget đã cài và hậu kiểm chứng minh `installed` là bản cài mới. Hoàn tác = gỡ, chỉ khi mọi mục còn,
+    /// không đổi và không có bản khác của app (ADR 0013 mục 4.5).
     AppInstalled {
         winget_id: String,
+        /// Thiếu trong JSON (journal cũ) = `Machine`.
+        #[serde(
+            default = "InstallScope::machine",
+            skip_serializing_if = "InstallScope::is_machine"
+        )]
+        scope: InstallScope,
+        /// Rỗng (journal cũ) = không có danh tính: hoàn tác không gỡ.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        installed: Vec<UninstallEntry>,
+        /// Tiêu chí khớp app lúc cài (mẫu `display_match` của quy tắc hoặc tên chuẩn hóa). Hoàn tác dùng tiêu chí này,
+        /// không dùng bộ quy tắc lúc hoàn tác. Rỗng (journal cũ) = hoàn tác không gỡ.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        match_names: Vec<String>,
     },
     /// Hồ sơ do Transfer OS tạo (`CreateProfile`) cho tài khoản đích chưa đăng nhập lần nào:
     /// hoàn tác = `DeleteProfileW`, chỉ khi thư mục vẫn đúng là thư mục đã tạo (ADR 0009 mục 4).
@@ -197,9 +217,22 @@ impl fmt::Debug for JournalAction {
                 .field("name", name)
                 .field("undo", &crate::redacted::Hidden)
                 .finish(),
-            JournalAction::AppInstalled { winget_id } => f
+            JournalAction::AppInstallStarted { winget_id, scope } => f
+                .debug_struct("AppInstallStarted")
+                .field("winget_id", winget_id)
+                .field("scope", scope)
+                .finish(),
+            JournalAction::AppInstalled {
+                winget_id,
+                scope,
+                installed,
+                match_names,
+            } => f
                 .debug_struct("AppInstalled")
                 .field("winget_id", winget_id)
+                .field("scope", scope)
+                .field("installed", installed)
+                .field("match_names", match_names)
                 .finish(),
             JournalAction::ProfileCreated { sid, path, dir_id } => f
                 .debug_struct("ProfileCreated")
