@@ -954,3 +954,40 @@ fn user_settings_become_manual_tasks() {
     assert_eq!(*fake.undone.lock().unwrap(), ["MAY_VAR"]);
     assert_eq!(tree(&lab.dst), before);
 }
+
+/// ADR 0009 mục 4: bước `ProfileCreated` trong journal (do bản agent ghi) không làm `rollback` của
+/// tos-cli kẹt: hồ sơ được giữ nguyên, báo việc làm tay, journal đóng lại. Xóa thật thuộc C-2.
+#[test]
+fn rollback_leaves_created_profile_in_place() {
+    let lab = lab("olduser");
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    let profile = lab.root.join("Users").join("moi");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("NTUSER.DAT"), "hive").unwrap();
+    let dir = e.data_dir.join("journal");
+    fs::create_dir_all(&dir).unwrap();
+    let mut j = tos_core::FileJournal::resume(&dir).unwrap();
+    tos_model::Journal::record(
+        &mut j,
+        tos_model::JournalEntry {
+            owner: "profile".into(),
+            user: Some(Sid("S-1-5-21-1-2-3-1002".into())),
+            action: tos_model::JournalAction::ProfileCreated {
+                sid: Sid("S-1-5-21-1-2-3-1002".into()),
+                path: profile.to_string_lossy().into_owned(),
+                dir_id: format!("{:016x}-{:032x}", 1, 2),
+            },
+        },
+    )
+    .unwrap();
+    drop(j);
+    target::rollback(&mut e, true).unwrap();
+    assert!(profile.join("NTUSER.DAT").is_file(), "không được xóa hồ sơ");
+    assert!(
+        tos_core::FileJournal::resume(&dir)
+            .unwrap()
+            .entries()
+            .is_empty(),
+        "journal phải đóng sau khi hoàn tác"
+    );
+}

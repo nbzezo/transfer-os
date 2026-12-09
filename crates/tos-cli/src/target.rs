@@ -10,8 +10,8 @@ use anyhow::{Context, Result};
 use tos_core::win::{WinFs, WinSleep, create_profile, detect_target};
 use tos_core::{AwakeGuard, FileApplier, FileJournal, Job, Severity, TargetMachine, fmt_bytes};
 use tos_model::{
-    Applier, ConflictPolicy, Item, ItemKind, ItemResult, ItemStatus, ManualTask, Plan, Report,
-    UserMapping,
+    Applier, ApplyContext, ConflictPolicy, Item, ItemData, ItemKind, ItemResult, ItemStatus,
+    Journal, JournalAction, JournalEntry, ManualTask, ModelError, Plan, Report, UserMapping,
 };
 use tos_package::{PackageReader, PackageSource};
 use tos_transport::{FileSource, NetReceiver};
@@ -504,7 +504,8 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
     let applier = FileApplier::new(&fs_ops);
     let setting_appliers = settings::appliers(env);
     // Mục làm tay không có bước nào trong journal nên không có gì để hoàn tác.
-    let all: Vec<&dyn Applier> = std::iter::once(&applier as &dyn Applier)
+    let all: Vec<&dyn Applier> = [&applier as &dyn Applier, &ProfileLeftInPlace]
+        .into_iter()
         .chain(setting_appliers.iter().map(|a| a.as_ref()))
         .collect();
     let failures = journal.rollback(&all)?;
@@ -523,6 +524,50 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
             failures.len()
         ),
     ))
+}
+
+/// Hoàn tác bước `ProfileCreated` (`owner = "profile"`, ADR 0009 mục 4) ở `tos-cli`: **không xóa**
+/// hồ sơ, chỉ báo việc làm tay. Xóa thật bằng `DeleteProfileW` (kiểm `dir_id`, chạy sau cùng khi
+/// không có lỗi) thuộc C-2. Không có bước này thì `rollback` không bao giờ xong được.
+struct ProfileLeftInPlace;
+
+impl Applier for ProfileLeftInPlace {
+    fn name(&self) -> &'static str {
+        "profile"
+    }
+
+    fn can_apply(&self, _kind: &ItemKind) -> bool {
+        false // chỉ dùng để hoàn tác
+    }
+
+    fn apply(
+        &self,
+        item: &Item,
+        _data: Option<&mut dyn ItemData>,
+        _ctx: &ApplyContext,
+        _journal: &mut dyn Journal,
+    ) -> ItemResult {
+        ItemResult {
+            id: item.id,
+            status: ItemStatus::Failed,
+            message: Some("không áp được mục này".into()),
+        }
+    }
+
+    fn undo(&self, entry: &JournalEntry) -> std::result::Result<(), ModelError> {
+        let JournalAction::ProfileCreated { sid, path, .. } = &entry.action else {
+            return Err(ModelError::Other(
+                "bước của \"profile\" không phải tạo hồ sơ; không hoàn tác được".into(),
+            ));
+        };
+        tracing::warn!(sid = %sid.0, path = %path, "profile left in place on rollback");
+        println!(
+            "Việc cần làm tay: hồ sơ {path} (tài khoản {}) do lần chuyển này tạo ra chưa được xóa tự \
+             động. Nếu không cần, xóa trong System Properties → Advanced → User Profiles → Settings.",
+            sid.0
+        );
+        Ok(())
+    }
 }
 
 /// `accept`: giữ kết quả; lần chuyển này không hoàn tác được nữa.
