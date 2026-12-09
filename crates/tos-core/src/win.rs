@@ -3,14 +3,17 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tos_model::{ModelError, Sid};
-use tos_win::{backup, disk, locks, nofollow, privilege, profile, system};
+use tos_model::{ItemData, ItemKind, ModelError, Sid};
+use tos_win::nofollow::Open;
+use tos_win::{access, backup, disk, locks, nofollow, privilege, profile, staging, system};
 
 use crate::applier::{FsOps, Meta};
 use crate::planner::{DestProbe, TargetMachine, TargetUser, protected_drives, same_account};
 use crate::profile::{ProfileCreated, ProfileOps};
 use crate::run::SleepBlocker;
+use crate::streams::{DroppedStream, copy_exact, normalize_user_streams};
 
 /// `FsOps` trên NTFS thật: BackupRead/BackupWrite, SDDL, thuộc tính, không đi theo reparse point.
 /// Ghi file của user khác cần `privilege::enable_backup_restore()` trước.
@@ -291,6 +294,180 @@ pub fn fill_setting_space(
         out.insert(item.id, space);
     }
     target.setting_space = out;
+}
+
+/// `READ_CONTROL`: đủ để đọc security descriptor từ handle (`GetSecurityInfo`).
+const READ_CONTROL: u32 = 0x0002_0000;
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+const SHARE_ALL: u32 = 0x7;
+
+/// ADR 0010 mục 4 bước 2: user của `token` có đọc được file nguồn `root\rel` của một luồng không.
+/// `root` là gốc ổ **trong bản chụp**, `rel` là đường dẫn dưới gốc đó. Mở từng cấp không theo
+/// reparse point (`FILE_OPEN_FOR_BACKUP_INTENT`), kiểm là file thường dài đúng `size`, rồi
+/// `AccessCheck` trên security descriptor đọc **từ chính handle đó**. Lỗi bất kỳ → `false`
+/// (bỏ luồng); chỉ ghi log loại lỗi, không ghi đường dẫn nguồn hay nội dung.
+pub fn user_can_read(root: &Path, rel: &Path, size: u64, token: &access::UserToken) -> bool {
+    let check = || -> Result<bool, ModelError> {
+        let file = nofollow::open_beneath(root, rel, Open::File, READ_CONTROL, SHARE_ALL)?;
+        let md = file.metadata()?;
+        if !md.is_file() || md.len() != size {
+            return Ok(false);
+        }
+        Ok(access::can_read(&file, token)?)
+    };
+    match check() {
+        Ok(ok) => ok,
+        Err(e) => {
+            tracing::warn!(error = %e, "setting stream source check failed");
+            false
+        }
+    }
+}
+
+/// ADR 0010 mục 4: chuẩn hóa luồng của các mục phiên user thuộc `user` trước khi ghi gói.
+/// `token`: token của tiến trình GUI lấy khi nhận `UserTaskDone { Collected }`
+/// (`access::pipe_client_token`); `None` (không lấy được, SID khác) → bỏ mọi luồng của user đó.
+/// `locate`: gốc ổ trong bản chụp và đường dẫn dưới gốc của `source`; `None` → bỏ luồng.
+/// Nối vào agent ở C-4 (thu phiên user qua `UserTask Collect`, ADR 0011).
+pub fn normalize_with_token(
+    items: &mut [tos_model::Item],
+    user: &Sid,
+    token: Option<&access::UserToken>,
+    locate: impl Fn(&tos_model::LogicalPath) -> Option<(PathBuf, PathBuf)>,
+) -> Vec<DroppedStream> {
+    normalize_user_streams(items, user, |st| {
+        let (Some(token), Some((root, rel))) = (token, locate(&st.source)) else {
+            return false;
+        };
+        user_can_read(&root, &rel, st.size, token)
+    })
+}
+
+/// Staging của agent cho mục chạy trong phiên user (ADR 0010 mục 6): `staging\<run_id>\` mới mỗi
+/// lần chạy, mỗi task một thư mục con, file `0`, `1`, … theo thứ tự `streams`, DACL từ lúc tạo
+/// (Administrators + SYSTEM, user của task chỉ đọc). Thư mục task chưa xóa được (GUI còn giữ
+/// handle) vào danh sách chờ, thử lại khi task kế tiếp kết thúc và khi `Staging` bị hủy.
+/// Nối vào agent ở C-4 (job áp định tuyến mục user qua `UserTask Apply`).
+pub struct Staging {
+    run: staging::RunDir,
+    pending: Arc<Mutex<Vec<staging::Leftover>>>,
+    _root: staging::StagingRoot,
+}
+
+impl Staging {
+    /// Mở `data_dir\staging` (cần admin), xóa mọi run cũ (lần agent chạy trước), tạo run mới.
+    /// Lỗi dọn run cũ chỉ ghi log: không chặn lần chạy này.
+    pub fn open(data_dir: &Path) -> Result<Self, ModelError> {
+        let root = staging::StagingRoot::open(data_dir)?;
+        for e in root.cleanup_stale() {
+            tracing::warn!(error = %e, "stale staging not removed");
+        }
+        Ok(Self {
+            run: root.new_run()?,
+            pending: Arc::default(),
+            _root: root,
+        })
+    }
+
+    /// Đường dẫn `staging\<run_id>` của lần chạy này.
+    pub fn run_path(&self) -> &Path {
+        self.run.path()
+    }
+
+    /// Giải các luồng của `item` ra `<run_id>\<task_id>\` cho `user` (SID tài khoản user): tạo
+    /// file bằng handle, chép đúng `size` byte với bộ đệm cố định, flush, kiểm file thường một
+    /// liên kết. Lỗi bất kỳ → dọn ngay (qua `Drop` của [`Staged`]) và trả lỗi: không gửi
+    /// `UserTask`, mục `Failed`. Mục không có luồng → không tạo thư mục.
+    pub fn stage(
+        &self,
+        task_id: u64,
+        user: &Sid,
+        item: &tos_model::Item,
+        data: &mut dyn ItemData,
+    ) -> Result<Staged, ModelError> {
+        let streams = match &item.kind {
+            ItemKind::Setting(s) => s.streams.as_slice(),
+            _ => &[],
+        };
+        let mut staged = Staged {
+            task: None,
+            files: Vec::new(),
+            pending: self.pending.clone(),
+        };
+        if streams.is_empty() {
+            return Ok(staged);
+        }
+        let task = staged.task.insert(self.run.task(task_id, user)?);
+        for (i, st) in streams.iter().enumerate() {
+            let mut file = task.create_file(i)?;
+            copy_exact(&mut *data.stream(Some(&st.name))?, &mut file, st.size)?;
+            task.seal(&file)?;
+            drop(file);
+            staged.files.push((st.name.clone(), task.path_of(i)));
+        }
+        Ok(staged)
+    }
+
+    /// Thử xóa lại các thư mục task trong danh sách chờ; trả lỗi của mục vẫn còn.
+    pub fn retry_pending(&self) -> Vec<String> {
+        retry(&self.pending)
+    }
+}
+
+impl Drop for Staging {
+    /// Agent dừng: thử dọn lần cuối; còn sót thì lần khởi động sau `cleanup_stale` xóa.
+    fn drop(&mut self) {
+        for e in self.retry_pending() {
+            tracing::warn!(error = %e, "staging left behind at shutdown");
+        }
+    }
+}
+
+/// File staging của một task. Hủy (`Drop`) là dọn: trên mọi đường kết thúc task (`UserTaskDone`,
+/// lỗi trước khi gửi, hủy task, GUI mất kết nối) chỉ cần bỏ giá trị này.
+pub struct Staged {
+    task: Option<staging::TaskDir>,
+    files: Vec<(String, String)>,
+    pending: Arc<Mutex<Vec<staging::Leftover>>>,
+}
+
+impl Staged {
+    /// (tên luồng, đường dẫn tuyệt đối) theo thứ tự `streams`, cho `UserOp::Apply.stream_files`.
+    pub fn files(&self) -> &[(String, String)] {
+        &self.files
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take()
+            && let Err(left) = task.remove()
+        {
+            for e in &left.errors {
+                tracing::warn!(error = %e, "staging file not removed yet");
+            }
+            lock(&self.pending).push(left);
+        }
+        // Task kết thúc: thử lại các thư mục còn chờ.
+        retry(&self.pending);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Thử lại từng thư mục chờ; giữ lại cái còn lỗi.
+fn retry(pending: &Mutex<Vec<staging::Leftover>>) -> Vec<String> {
+    let mut list = lock(pending);
+    let mut errors = Vec::new();
+    for left in std::mem::take(&mut *list) {
+        if let Err(left) = left.retry() {
+            errors.extend(left.errors.iter().cloned());
+            list.push(left);
+        }
+    }
+    errors
 }
 
 #[cfg(test)]
@@ -574,5 +751,158 @@ mod tests {
     #[test]
     fn keep_awake_guard() {
         let _g = crate::AwakeGuard::new(&WinSleep).unwrap();
+    }
+
+    /// Luồng dữ liệu giả trong bộ nhớ: tên luồng → byte.
+    struct Mem(Vec<(&'static str, &'static [u8])>);
+
+    impl tos_model::ItemData for Mem {
+        fn stream(
+            &mut self,
+            name: Option<&str>,
+        ) -> Result<Box<dyn std::io::Read + '_>, ModelError> {
+            let (_, b) = self
+                .0
+                .iter()
+                .find(|(n, _)| Some(*n) == name)
+                .ok_or_else(|| ModelError::Other("không có luồng".into()))?;
+            Ok(Box::new(*b))
+        }
+    }
+
+    fn stream_item(owner: &Sid, streams: &[(&str, &str, u64)]) -> tos_model::Item {
+        use tos_model::{
+            Item, ItemId, LogicalPath, PathRoot, RunContext, SettingItem, SettingKind,
+        };
+        Item {
+            id: ItemId(5),
+            group: String::new(),
+            context: RunContext::User,
+            owner: Some(owner.clone()),
+            kind: ItemKind::Setting(SettingItem {
+                kind: SettingKind::Personalization,
+                name: "Hình nền".into(),
+                payload: serde_json::json!({}),
+                streams: streams
+                    .iter()
+                    .map(|(name, rel, size)| tos_model::SettingStream {
+                        name: (*name).into(),
+                        size: *size,
+                        source: LogicalPath::new(PathRoot::Drive('D'), *rel).unwrap(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    fn stream_names(item: &tos_model::Item) -> Vec<String> {
+        match &item.kind {
+            ItemKind::Setting(s) => s.streams.iter().map(|st| st.name.clone()).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Không cần admin. ADR 0010 mục 4: kiểm bằng token trên security descriptor của chính handle
+    /// file nguồn; chỉ được `READ_CONTROL` (không đọc dữ liệu), sai cỡ, thiếu file, không định vị
+    /// được, không có token → bỏ luồng.
+    #[test]
+    fn win_streams_are_checked_with_the_user_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = profile::current_user_sid().unwrap();
+        let token = access::UserToken::current_process().unwrap();
+        for (name, dacl) in [
+            ("doc.jpg", format!("D:P(A;;FA;;;SY)(A;;FR;;;{me})")),
+            // READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES: mở được, không đọc được dữ liệu.
+            ("cam.jpg", format!("D:P(A;;FA;;;SY)(A;;0x120080;;;{me})")),
+        ] {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, "abc").unwrap();
+            backup::set_sddl(&p, &dacl).unwrap();
+        }
+        let root = tmp.path().to_path_buf();
+        assert!(user_can_read(&root, Path::new("doc.jpg"), 3, &token));
+        assert!(!user_can_read(&root, Path::new("doc.jpg"), 4, &token));
+        assert!(!user_can_read(&root, Path::new("cam.jpg"), 3, &token));
+        assert!(!user_can_read(&root, Path::new("khong-co.jpg"), 3, &token));
+
+        let user = Sid(me);
+        let mut items = vec![stream_item(
+            &user,
+            &[
+                ("doc", "doc.jpg", 3),
+                ("cam", "cam.jpg", 3),
+                ("ngoai", "ngoai.jpg", 3),
+            ],
+        )];
+        let locate = |p: &tos_model::LogicalPath| {
+            (p.rel != "ngoai.jpg").then(|| (root.clone(), PathBuf::from(&p.rel)))
+        };
+        let dropped = normalize_with_token(&mut items, &user, Some(&token), locate);
+        let names: Vec<&str> = dropped.iter().map(|d| d.stream.as_str()).collect();
+        assert_eq!(names, ["cam", "ngoai"]);
+        assert_eq!(stream_names(&items[0]), ["doc"]);
+        // Không lấy được token của GUI → mọi luồng của user bị bỏ.
+        let dropped = normalize_with_token(&mut items, &user, None, locate);
+        assert_eq!(dropped.len(), 1);
+        assert!(stream_names(&items[0]).is_empty());
+    }
+
+    /// Cần admin (`staging\` có chủ sở hữu Administrators). ADR 0010 mục 6: run cũ bị xóa khi mở;
+    /// luồng giải ra `<run_id>\<task_id>\0,1` đúng byte; bỏ `Staged` là dọn; lỗi giữa chừng dọn
+    /// ngay; file GUI còn giữ không chia sẻ xóa → danh sách chờ, thử lại sau khi đóng.
+    /// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-core -- --ignored win_fs_`
+    #[test]
+    #[ignore = "cần quyền Administrator (chủ sở hữu BA của staging)"]
+    fn win_fs_staging_streams_and_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("staging").join("cu").join("1");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("0"), "cũ").unwrap();
+        let st = Staging::open(tmp.path()).unwrap();
+        assert!(
+            !tmp.path().join("staging").join("cu").exists(),
+            "run cũ bị xóa"
+        );
+
+        let user = Sid("S-1-5-21-1-2-3-1002".into());
+        let item = stream_item(&user, &[("a", "a.jpg", 3), ("b", "b.jpg", 2)]);
+        let good = || Mem(vec![("a", b"abc"), ("b", b"de")]);
+        let staged = st.stage(7, &user, &item, &mut good()).unwrap();
+        let files = staged.files().to_vec();
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[0].0.as_str(), files[1].0.as_str()), ("a", "b"));
+        let task7 = st.run_path().join("7");
+        assert_eq!(Path::new(&files[0].1), task7.join("0"));
+        assert_eq!(Path::new(&files[1].1), task7.join("1"));
+        assert_eq!(std::fs::read(&files[0].1).unwrap(), b"abc");
+        assert_eq!(std::fs::read(&files[1].1).unwrap(), b"de");
+        drop(staged);
+        assert!(!task7.exists(), "kết thúc task là dọn");
+
+        // Luồng dài khác cỡ đã khai: lỗi, thư mục task dọn ngay.
+        let mut bad = Mem(vec![("a", b"abcd"), ("b", b"de")]);
+        assert!(st.stage(8, &user, &item, &mut bad).is_err());
+        assert!(!st.run_path().join("8").exists());
+
+        // GUI còn giữ file không chia sẻ xóa: thư mục còn, vào danh sách chờ; đóng rồi thử lại.
+        let staged = st.stage(9, &user, &item, &mut good()).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&staged.files()[1].1)
+            .unwrap();
+        drop(staged);
+        assert!(st.run_path().join("9").exists());
+        assert_eq!(st.retry_pending().len(), 1);
+        drop(held);
+        assert!(st.retry_pending().is_empty());
+        assert!(!st.run_path().join("9").exists());
+
+        // Mục không có luồng: không tạo thư mục.
+        let none = stream_item(&user, &[]);
+        let staged = st.stage(10, &user, &none, &mut good()).unwrap();
+        assert!(staged.files().is_empty());
+        assert!(!st.run_path().join("10").exists());
     }
 }

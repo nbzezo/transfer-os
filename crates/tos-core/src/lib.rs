@@ -9,6 +9,7 @@ mod profile;
 mod report;
 mod rewrite;
 mod run;
+mod streams;
 #[cfg(windows)]
 pub mod win;
 
@@ -24,3 +25,4 @@ pub use profile::{
 pub use report::{render_html, status_label, write_report};
 pub use rewrite::{is_config_file, rewrite_bytes, rewrite_paths};
 pub use run::{AwakeGuard, SleepBlocker, init_file_log, init_screen_log};
+pub use streams::{DroppedStream, copy_exact, normalize_user_streams};
