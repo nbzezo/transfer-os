@@ -25,4 +25,4 @@ jobs:
       - name: tos-core admin tests
         run: cargo test -p tos-core -- --ignored --nocapture win_fs_
       - name: tos-cli admin tests
-        run: cargo test -p tos-cli -- --ignored --nocapture vss_
+        run: cargo test -p tos-cli -- --ignored --nocapture vss_ firewall_

@@ -34,6 +34,7 @@ pub struct ApplyOpts {
 
 /// `import --from <thư mục>`: thư mục gói, hoặc thư mục chứa đúng một gói (`--package` để chọn).
 pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpts) -> Result<()> {
+    env.log_to_data_dir();
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
     apply(env, &id, source, opts)
@@ -92,12 +93,15 @@ fn find_package(from: &Path, package: Option<&str>) -> Result<(PathBuf, String)>
 
 /// `receive`: nghe `addr`, ghép đôi (so mã 6 số), nhận gói vào `incoming\` rồi áp như `import`.
 /// `ready(địa chỉ đang nghe)` được gọi trước khi chờ máy gửi (in địa chỉ cho người dùng).
+/// Áp xong không lỗi thì xóa gói trong `incoming\` (hoàn tác dùng bản sao lưu của journal, không
+/// cần gói); có lỗi thì giữ để chạy lại bằng `import`.
 pub fn receive(
     env: &mut Env,
     addr: SocketAddr,
     opts: &ApplyOpts,
     ready: &mut dyn FnMut(SocketAddr),
 ) -> Result<()> {
+    env.log_to_data_dir();
     let incoming = env.incoming_dir();
     // Báo sớm, trước khi nhận cả gói qua mạng.
     if let Some((_, open)) = open_pending(env)? {
@@ -113,10 +117,10 @@ pub fn receive(
     fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
     let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
     let local = receiver.local_addr()?;
-    // Gỡ luật khi rời hàm, kể cả khi lỗi.
+    // Gỡ luật khi rời hàm, kể cả khi lỗi hoặc Ctrl+C (`drop_on_cancel`).
     let _rule = if env.test.is_none() {
         match tos_win::firewall::InboundRule::allow_tcp(local.port()) {
-            Ok(r) => Some(r),
+            Ok(r) => Some(crate::drop_on_cancel(r)),
             Err(e) => {
                 eprintln!(
                     "Cảnh báo: không mở được tường lửa cho cổng {} ({e}).\n\
@@ -154,7 +158,15 @@ pub fn receive(
         .context("thư mục gói không hợp lệ")?
         .to_string();
     println!("Đã nhận đủ gói {id}.");
-    apply(env, &id, FileSource::open(&incoming, &id)?, opts)
+    apply(env, &id, FileSource::open(&incoming, &id)?, opts)?;
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => println!("Đã xóa gói đã nhận ({}).", dir.display()),
+        Err(e) => eprintln!(
+            "Cảnh báo: không xóa được {} ({e}); xóa tay khi không cần nữa.",
+            dir.display()
+        ),
+    }
+    Ok(())
 }
 
 /// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
@@ -319,7 +331,11 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
     let started = unix_now();
     let mut results = Vec::with_capacity(job.items.len());
     let mut last = Instant::now();
+    let stop_at = env.test.as_ref().and_then(|t| t.stop_after);
     for (n, item) in job.items.iter().enumerate() {
+        if stop_at == Some(n) {
+            return Err(anyhow::anyhow!("test: dừng giữa lúc áp (mục {n})"));
+        }
         let r = match reader.item_data(item.id) {
             Some(mut data) => applier.apply(item, Some(&mut data), &job.ctx, &mut journal),
             None => applier.apply(item, None, &job.ctx, &mut journal),
@@ -424,6 +440,7 @@ fn open_pending(env: &Env) -> Result<Option<(FileJournal, String)>> {
 /// `rollback`: hoàn tác lần chuyển đang mở theo thứ tự ngược (xóa file/thư mục đã chép, trả lại
 /// file bị ghi đè). Lỗi giữa chừng thì chạy lại được.
 pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
+    env.log_to_data_dir();
     let Some((journal, id)) = open_pending(env)? else {
         println!("Không có lần chuyển nào để hoàn tác.");
         return Ok(());
@@ -460,6 +477,7 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
 
 /// `accept`: giữ kết quả; lần chuyển này không hoàn tác được nữa.
 pub fn accept(env: &mut Env) -> Result<()> {
+    env.log_to_data_dir();
     let Some((journal, id)) = open_pending(env)? else {
         println!("Không có lần chuyển nào đang chờ.");
         return Ok(());
@@ -474,10 +492,17 @@ pub fn accept(env: &mut Env) -> Result<()> {
 }
 
 /// `report`: tóm tắt báo cáo của gói (mặc định: lần gần nhất) và đường dẫn bản HTML.
-pub fn report(env: &Env, package: Option<&str>) -> Result<()> {
+/// Chỉ đọc (không cần admin, không ghi nhật ký ra file).
+pub fn report(env: &mut Env, package: Option<&str>) -> Result<()> {
+    (env.log)(None);
     let root = env.reports_dir();
     let dir = match package {
-        Some(id) => root.join(id),
+        Some(id) => {
+            // Mã gói người dùng gõ được nối vào đường dẫn: chặn `..`, đường dẫn tuyệt đối.
+            tos_transport::file::check_package_id(id)
+                .map_err(|e| fail(EXIT_ERROR, format!("mã gói không hợp lệ: {e}")))?;
+            root.join(id.to_ascii_lowercase())
+        }
         None => fs::read_dir(&root)
             .ok()
             .into_iter()

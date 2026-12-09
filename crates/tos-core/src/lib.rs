@@ -18,4 +18,4 @@ pub use planner::{
 };
 pub use report::{render_html, status_label, write_report};
 pub use rewrite::{is_config_file, rewrite_bytes, rewrite_paths};
-pub use run::{AwakeGuard, SleepBlocker, init_file_log};
+pub use run::{AwakeGuard, SleepBlocker, init_file_log, init_screen_log};

@@ -1,17 +1,17 @@
 //! Test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm (`TestMachine`), cùng SID của
 //! user chạy test. Kiểm export → import, send → receive qua loopback, rồi rollback về như cũ.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use tos_cli::target::{ApplyOpts, test_target};
 use tos_cli::{
-    EXIT_BLOCKED, EXIT_ERROR, Env, PACKAGE_UNENCRYPTED_WARNING, TestMachine, exit_code, source,
-    target,
+    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, PACKAGE_UNENCRYPTED_WARNING,
+    TestMachine, exit_code, source, target,
 };
 use tos_core::TargetUser;
 use tos_model::{Sid, UserProfile};
@@ -24,6 +24,8 @@ struct Lab {
     src: PathBuf,
     dst: PathBuf,
     machine: TestMachine,
+    /// Nhật ký mỗi lệnh đã mở: `Some(file)` hoặc `None` = chỉ màn hình.
+    logs: Arc<Mutex<Vec<Option<PathBuf>>>>,
 }
 
 /// Máy cũ `olduser`, máy mới `dst_name`; cùng SID (user chạy test) để không cần SeRestore.
@@ -85,6 +87,7 @@ fn lab(dst_name: &str) -> Lab {
             drive.to_ascii_uppercase(),
         ),
         vss: false,
+        stop_after: None,
     };
     Lab {
         _tmp: tmp,
@@ -92,6 +95,7 @@ fn lab(dst_name: &str) -> Lab {
         src,
         dst,
         machine,
+        logs: Arc::new(Mutex::new(vec![])),
     }
 }
 
@@ -107,6 +111,7 @@ fn env_warned(
     asked: Arc<Mutex<Vec<String>>>,
     warned: Arc<Mutex<Vec<String>>>,
 ) -> Env {
+    let logs = lab.logs.clone();
     Env {
         data_dir: lab.root.join(data),
         test: Some(lab.machine.clone()),
@@ -115,7 +120,61 @@ fn env_warned(
             true
         }),
         warn: Box::new(move |m| warned.lock().unwrap().push(m.to_string())),
+        // Như máy thật: nhật ký file được tạo ngay khi mở.
+        log: Box::new(move |file| {
+            if let Some(f) = file {
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(f, "log").unwrap();
+            }
+            logs.lock().unwrap().push(file.map(Path::to_path_buf));
+        }),
     }
+}
+
+/// Như [`env`] nhưng trả lời "không" khi được hỏi mã ghép đôi.
+fn env_declining_code(lab: &Lab, data: &str, asked: Arc<Mutex<Vec<String>>>) -> Env {
+    let mut e = env(lab, data, Arc::new(Mutex::new(vec![])));
+    e.ask = Box::new(move |q| {
+        asked.lock().unwrap().push(q.to_string());
+        !q.starts_with("Mã ghép đôi")
+    });
+    e
+}
+
+/// Mọi đường dẫn (file và thư mục) dưới `dir`.
+fn all_paths(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p.clone());
+            }
+            out.insert(p);
+        }
+    }
+    out
+}
+
+/// Chạy `receive` ở luồng riêng; trả địa chỉ đang nghe và luồng (trả lại `Env` khi xong).
+fn spawn_receiver(
+    mut dst_env: Env,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<anyhow::Result<Env>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let h = std::thread::spawn(move || {
+        target::receive(
+            &mut dst_env,
+            "127.0.0.1:0".parse().unwrap(),
+            &ApplyOpts::default(),
+            &mut |addr| tx.send(addr).unwrap(),
+        )
+        .map(|()| dst_env)
+    });
+    (rx.recv_timeout(Duration::from_secs(30)).unwrap(), h)
 }
 
 fn warnings(v: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
@@ -136,16 +195,21 @@ fn tree(dir: &Path) -> BTreeMap<String, (Option<Vec<u8>>, bool)> {
                 stack.push(p);
                 out.insert(rel, (None, ro));
             } else {
-                let mut data = fs::read(&p).unwrap();
-                if let Ok(z) = fs::read(format!("{}:Zone.Identifier", p.display())) {
-                    data.extend_from_slice(b"|ADS|");
-                    data.extend(z);
-                }
-                out.insert(rel, (Some(data), ro));
+                out.insert(rel, (Some(with_ads(&p)), ro));
             }
         }
     }
     out
+}
+
+/// Nội dung file kèm luồng ADS Zone.Identifier (nếu có).
+fn with_ads(p: &Path) -> Vec<u8> {
+    let mut data = fs::read(p).unwrap();
+    if let Ok(z) = fs::read(format!("{}:Zone.Identifier", p.display())) {
+        data.extend_from_slice(b"|ADS|");
+        data.extend(z);
+    }
+    data
 }
 
 fn check_transferred(lab: &Lab) {
@@ -171,7 +235,7 @@ fn check_transferred(lab: &Lab) {
     let t = tree(d);
     assert_eq!(
         t["Desktop\\x.txt"].0.as_deref(),
-        tree(s)["Desktop\\x.txt"].0.as_deref(),
+        Some(&with_ads(&s.join(r"Desktop\x.txt"))[..]),
         "ADS"
     );
     assert_eq!(
@@ -205,7 +269,7 @@ fn export_import_rollback_with_user_rename() {
     let after = tree(&lab.dst);
     target::import(&mut e, &usb, None, &opts).unwrap();
     assert_eq!(tree(&lab.dst), after);
-    target::report(&e, None).unwrap();
+    target::report(&mut e, None).unwrap();
 
     // Gói khác khi lần trước chưa xong: từ chối, không đụng máy.
     let usb2 = lab.root.join("usb2");
@@ -302,6 +366,13 @@ fn send_receive_loopback_then_rollback() {
     .unwrap();
     let mut dst_env = receiver.join().unwrap().unwrap();
     check_transferred(&lab);
+    // Áp xong không lỗi: gói đã nhận bị xóa (hoàn tác không cần gói).
+    let incoming = lab.root.join(r"dst-data\incoming");
+    assert_eq!(
+        fs::read_dir(&incoming).unwrap().count(),
+        0,
+        "còn gói trong incoming"
+    );
 
     let code = |v: &Arc<Mutex<Vec<String>>>| {
         v.lock()
@@ -408,4 +479,304 @@ fn two_source_users_into_one_account_is_blocked() {
     assert_eq!(exit_code(&err), EXIT_BLOCKED, "{err:#}");
     assert!(format!("{err:#}").contains("cùng vào tài khoản"), "{err:#}");
     assert_eq!(tree(&lab.dst), before);
+}
+
+/// R-P1-6: máy cũ chỉ được đọc. `export` chỉ ghi vào thư mục gói (kể cả nhật ký), `send` và `scan`
+/// không ghi gì (nhật ký chỉ ra màn hình); máy mới vẫn ghi nhật ký vào thư mục dữ liệu.
+#[test]
+fn source_side_writes_only_into_package() {
+    let lab = lab("olduser");
+    let usb = lab.root.join("usb");
+    let before = all_paths(&lab.root);
+    let mut e = env(&lab, "src-data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+    let new: Vec<_> = all_paths(&lab.root).difference(&before).cloned().collect();
+    assert!(
+        new.iter().all(|p| p.starts_with(&pkg) || p == &usb),
+        "export ghi ngoài thư mục gói: {new:?}"
+    );
+    assert_eq!(
+        *lab.logs.lock().unwrap(),
+        [None, Some(pkg.join("tos-export.log"))]
+    );
+    assert!(pkg.join("tos-export.log").is_file());
+
+    // send: máy gửi (src-data) không có file nào; chỉ máy nhận ghi.
+    lab.logs.lock().unwrap().clear();
+    let before = all_paths(&lab.root);
+    let dst_env = env(&lab, "dst-data", Arc::new(Mutex::new(vec![])));
+    let (addr, receiver) = spawn_receiver(dst_env);
+    let mut src_env = env(&lab, "src-data", Arc::new(Mutex::new(vec![])));
+    source::send(
+        &mut src_env,
+        &addr.to_string(),
+        &[],
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    let mut dst_env = receiver.join().unwrap().unwrap();
+    let (dst_data, dst) = (lab.root.join("dst-data"), lab.dst.clone());
+    let new: Vec<_> = all_paths(&lab.root).difference(&before).cloned().collect();
+    assert!(
+        new.iter()
+            .all(|p| p.starts_with(&dst_data) || p.starts_with(&dst)),
+        "send ghi lên máy cũ: {new:?}"
+    );
+    assert!(!lab.root.join("src-data").exists());
+    let logs = lab.logs.lock().unwrap().clone();
+    assert!(logs.contains(&None), "send: chỉ màn hình");
+    assert!(
+        logs.contains(&Some(dst_data.join(r"logs\tos.log"))),
+        "{logs:?}"
+    );
+    target::rollback(&mut dst_env, true).unwrap();
+}
+
+/// R-P1-10: file không đọc được trên máy cũ (bị giữ độc quyền, không VSS) không phải mất kết nối:
+/// bỏ file đó, cảnh báo, gửi tiếp ngay (không vào vòng thử lại), thoát mã 6.
+#[test]
+fn unreadable_source_file_is_skipped_not_retried() {
+    let lab = lab("olduser");
+    let locked = lab.src.join(r"Pictures\dang-mo.txt");
+    fs::write(&locked, "bị khóa").unwrap();
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    let before = tree(&lab.dst);
+
+    // export
+    let warned = Arc::new(Mutex::new(vec![]));
+    let mut e = env_warned(&lab, "data", Arc::new(Mutex::new(vec![])), warned.clone());
+    let usb = lab.root.join("usb");
+    let err = source::export(&mut e, &usb, &[]).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_PARTIAL, "{err:#}");
+    assert!(format!("{err:#}").contains("dang-mo.txt"), "{err:#}");
+    let w = warnings(&warned);
+    assert!(
+        w.iter()
+            .any(|m| m.contains("dang-mo.txt") && m.contains("bỏ qua")),
+        "{w:?}"
+    );
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    check_transferred(&lab);
+    assert!(!lab.dst.join(r"Pictures\dang-mo.txt").exists());
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(tree(&lab.dst), before);
+
+    // send: thời gian thử lại 0 → nếu bị coi là mất kết nối thì đã thoát mã 1 ngay.
+    let src_asked = Arc::new(Mutex::new(vec![]));
+    let (addr, receiver) = spawn_receiver(env(&lab, "dst-data", Arc::new(Mutex::new(vec![]))));
+    let mut src_env = env(&lab, "src-data", src_asked.clone());
+    let err = source::send(&mut src_env, &addr.to_string(), &[], Duration::ZERO, None).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_PARTIAL, "{err:#}");
+    let codes = src_asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| q.starts_with("Mã ghép đôi"))
+        .count();
+    // File lỗi nằm trước khối đầu tiên: máy nhận chưa ghim máy gửi nên giao thức bắt so mã lại
+    // đúng một lần (đã có khối tới máy nhận thì nối lại không hỏi mã).
+    assert_eq!(codes, 2, "so mã lại đúng một lần");
+    let mut dst_env = receiver.join().unwrap().unwrap();
+    check_transferred(&lab);
+    assert!(!lab.dst.join(r"Pictures\dang-mo.txt").exists());
+    target::rollback(&mut dst_env, true).unwrap();
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// R-P1-11: `report --package` chỉ nhận mã gói hợp lệ (không đi ra ngoài thư mục báo cáo).
+#[test]
+fn report_rejects_bad_package_id() {
+    let lab = lab("olduser");
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    let outside = lab.root.join("ngoai");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("report.json"), "{}").unwrap();
+    for bad in [
+        r"..\..\ngoai",
+        "../ngoai",
+        outside.to_str().unwrap(),
+        "a.b",
+        "",
+    ] {
+        let err = target::report(&mut e, Some(bad)).unwrap_err();
+        assert_eq!(exit_code(&err), EXIT_ERROR, "{bad}: {err:#}");
+        assert!(
+            format!("{err:#}").contains("mã gói không hợp lệ"),
+            "{bad}: {err:#}"
+        );
+    }
+    // Mã hợp lệ nhưng chưa có báo cáo: lỗi đọc, không phải lỗi mã.
+    let err = target::report(&mut e, Some("abc123")).unwrap_err();
+    assert!(!format!("{err:#}").contains("không hợp lệ"), "{err:#}");
+}
+
+/// R-P1-13a: mất điện giữa lúc áp rồi chạy lại cùng gói: làm tiếp, không tạo bản trùng, hoàn tác
+/// về như cũ.
+#[test]
+fn interrupted_apply_resumes_same_package() {
+    let mut lab = lab("olduser");
+    let before = tree(&lab.dst);
+    let usb = lab.root.join("usb");
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::export(&mut e, &usb, &[]).unwrap();
+    for stop in [4, 7] {
+        lab.machine.stop_after = Some(stop);
+        let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+        assert!(target::import(&mut e, &usb, None, &ApplyOpts::default()).is_err());
+        assert_ne!(tree(&lab.dst), before, "phải đã áp một phần");
+    }
+    lab.machine.stop_after = None;
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    check_transferred(&lab);
+    let t = tree(&lab.dst);
+    assert!(
+        !t.keys()
+            .any(|k| k.contains("(máy cũ) (") || k.contains("(máy cũ)(")),
+        "bản trùng: {t:?}"
+    );
+    assert_eq!(
+        t.keys().filter(|k| k.contains("(máy cũ)")).count(),
+        1,
+        "{t:?}"
+    );
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// ACE `(…;;;sid)` trong DACL của SDDL.
+fn aces_of(sddl: &str, sid: &str) -> Vec<String> {
+    let dacl = sddl.split("D:").nth(1).unwrap_or_default();
+    let dacl = dacl.split("S:").next().unwrap_or_default();
+    dacl.split('(')
+        .filter_map(|a| a.strip_suffix(')').or(a.split(')').next()))
+        .filter(|a| a.ends_with(&format!(";;;{sid}")))
+        .map(|a| a.trim_end_matches(&format!(";;;{sid}")).to_string())
+        .collect()
+}
+
+/// R-P1-13b: user cũ và user mới khác SID: quyền cấp cho user cũ trong ACL được đổi sang user mới.
+#[test]
+fn different_sid_acl_is_remapped() {
+    const OLD_SID: &str = "S-1-5-21-111-222-333-1001";
+    let mut lab = lab("newuser");
+    lab.machine.source_users[0].sid = Sid(OLD_SID.into());
+    let (me, _) = tos_core::win::current_user().unwrap();
+    let file = lab.src.join(r"Documents\sub\b.bin");
+    // Thêm ACE tường minh (đứng trước ACE kế thừa) cấp quyền đọc cho SID cũ.
+    let sddl = tos_win::walk::read_sddl(&file).unwrap();
+    let at = sddl.find("D:").unwrap() + sddl[sddl.find("D:").unwrap()..].find('(').unwrap();
+    let sddl = format!("{}(A;;FR;;;{OLD_SID}){}", &sddl[..at], &sddl[at..]);
+    tos_win::backup::set_sddl(&file, &sddl).unwrap();
+    let src_sddl = tos_win::walk::read_sddl(&file).unwrap();
+    let granted = aces_of(&src_sddl, OLD_SID);
+    assert_eq!(granted.len(), 1, "{src_sddl}");
+
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let opts = ApplyOpts {
+        maps: vec![("olduser".into(), "newuser".into())],
+        ..Default::default()
+    };
+    target::import(&mut e, &usb, None, &opts).unwrap();
+    check_transferred(&lab);
+    let dst_sddl = tos_win::walk::read_sddl(&lab.dst.join(r"Documents\sub\b.bin")).unwrap();
+    assert!(!dst_sddl.contains(OLD_SID), "còn SID cũ: {dst_sddl}");
+    let mine_after = aces_of(&dst_sddl, &me.0);
+    assert!(
+        mine_after.contains(&granted[0]),
+        "quyền {} phải chuyển sang SID mới: {dst_sddl}",
+        granted[0]
+    );
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// R-P1-13c: từ chối mã ghép đôi. Máy cũ gõ "n": thoát mã 5, máy mới không nhận khối nào, không
+/// chép gì. Máy mới gõ "n": máy cũ không ghép được (không phải mã 5), máy mới tiếp tục chờ.
+#[test]
+fn declined_pairing_code_changes_nothing() {
+    let lab = lab("olduser");
+    let before = tree(&lab.dst);
+
+    // Máy cũ từ chối.
+    let (addr, _receiver) = spawn_receiver(env(&lab, "dst-data", Arc::new(Mutex::new(vec![]))));
+    let asked = Arc::new(Mutex::new(vec![]));
+    let mut src_env = env_declining_code(&lab, "src-data", asked.clone());
+    let err = source::send(
+        &mut src_env,
+        &addr.to_string(),
+        &[],
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_DECLINED, "{err:#}");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+
+    // Máy mới từ chối.
+    let dst_asked = Arc::new(Mutex::new(vec![]));
+    let mut dst_env = env_declining_code(&lab, "dst2-data", dst_asked.clone());
+    let (tx, rx) = mpsc::channel();
+    let _receiver2 = std::thread::spawn(move || {
+        target::receive(
+            &mut dst_env,
+            "127.0.0.1:0".parse().unwrap(),
+            &ApplyOpts::default(),
+            &mut |a| tx.send(a).unwrap(),
+        )
+    });
+    let addr2 = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let mut src_env = env(&lab, "src-data", Arc::new(Mutex::new(vec![])));
+    let err = source::send(
+        &mut src_env,
+        &addr2.to_string(),
+        &[],
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap_err();
+    assert_ne!(exit_code(&err), EXIT_DECLINED, "{err:#}");
+    assert!(
+        dst_asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.starts_with("Mã ghép đôi")),
+        "máy mới phải được hỏi mã"
+    );
+
+    // Không bên nào ghi gói hay chép gì.
+    for data in ["dst-data", "dst2-data"] {
+        let inc = lab.root.join(data).join("incoming");
+        assert_eq!(
+            fs::read_dir(&inc).unwrap().count(),
+            0,
+            "{data}: đã nhận khối"
+        );
+    }
+    assert!(!lab.root.join(r"dst-data\journal").exists());
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// R-P1-8, cần admin: Ctrl+C (handler gọi `cancel_cleanup`) gỡ luật tường lửa tạm của `receive`.
+/// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-cli -- --ignored firewall_`
+#[test]
+#[ignore = "cần quyền Administrator (tường lửa)"]
+fn firewall_rule_removed_on_cancel() {
+    let rule = tos_win::firewall::InboundRule::allow_tcp(47_999).unwrap();
+    let name = rule.name().to_string();
+    assert!(tos_win::firewall::rule_enabled(&name).unwrap());
+    let _guard = tos_cli::drop_on_cancel(rule);
+    tos_cli::cancel_cleanup(); // như khi bấm Ctrl+C
+    assert!(!tos_win::firewall::rule_enabled(&name).unwrap());
 }

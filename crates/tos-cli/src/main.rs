@@ -2,7 +2,11 @@
 //!
 //! Chạy trực tiếp bằng quyền admin (Phase 1, chưa qua agent). Mã thoát: 0 xong, 1 lỗi,
 //! 2 sai tham số, 3 thiếu quyền admin, 4 kiểm tra trước không đạt / còn lần chuyển dở,
-//! 5 người dùng từ chối, 6 chép xong nhưng có mục lỗi.
+//! 5 người dùng từ chối, 6 chép xong nhưng có mục lỗi (máy cũ: có file đọc lỗi bị bỏ qua),
+//! 130 bấm Ctrl+C.
+//!
+//! Nhật ký: máy mới ghi `%ProgramData%\TransferOS\logs\tos.log`; máy cũ chỉ được đọc nên `scan`,
+//! `send` chỉ in ra màn hình, `export` ghi `tos-export.log` trong thư mục gói trên ổ rời.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -11,7 +15,9 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tos_cli::target::ApplyOpts;
-use tos_cli::{EXIT_NOT_ADMIN, Env, ask_stdin, exit_code, fail, source, target};
+use tos_cli::{
+    EXIT_CANCELLED, EXIT_NOT_ADMIN, Env, ask_stdin, cancel_cleanup, exit_code, fail, source, target,
+};
 use tos_model::ConflictPolicy;
 use tos_transport::net::DEFAULT_PORT;
 
@@ -146,14 +152,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             "cần chạy bằng quyền quản trị: mở PowerShell bằng \"Run as administrator\" rồi chạy lại lệnh",
         ));
     }
-    let mut env = Env::real(Box::new(ask_stdin));
-    let log = env.data_dir.join("logs").join("tos.log");
-    if let Err(e) = tos_core::init_file_log(&log) {
-        eprintln!("Cảnh báo: {e}");
+    // Ctrl+C kết thúc tiến trình mà không chạy Drop: gỡ luật tường lửa tạm trước khi thoát.
+    // Journal và gói dở chịu được dừng đột ngột (chạy lại lệnh để làm tiếp).
+    if let Err(e) = ctrlc::set_handler(|| {
+        cancel_cleanup();
+        eprintln!("\nĐã dừng (Ctrl+C). Chạy lại lệnh để làm tiếp.");
+        std::process::exit(EXIT_CANCELLED);
+    }) {
+        eprintln!("Cảnh báo: không bắt được Ctrl+C ({e})");
     }
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-cli start");
+    let mut env = Env::real(Box::new(ask_stdin));
     match cli.cmd {
-        Cmd::Scan { users } => source::scan(&env, &users),
+        Cmd::Scan { users } => source::scan(&mut env, &users),
         Cmd::Export { to, users } => source::export(&mut env, &to, &users),
         Cmd::Send {
             to,
@@ -180,7 +190,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         ),
         Cmd::Rollback { yes } => target::rollback(&mut env, yes),
         Cmd::Accept => target::accept(&mut env),
-        Cmd::Report { package } => target::report(&env, package.as_deref()),
+        Cmd::Report { package } => target::report(&mut env, package.as_deref()),
     }
 }
 
