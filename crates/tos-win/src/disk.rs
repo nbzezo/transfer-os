@@ -3,7 +3,7 @@
 use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -18,7 +18,7 @@ use windows::Win32::System::Ioctl::{
 use windows::core::HSTRING;
 
 use crate::walk::SHARE_ALL;
-use crate::{Ctx, Result};
+use crate::{Ctx, Result, WinError};
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
@@ -147,9 +147,58 @@ fn device_descriptor(letter: char) -> Result<(BusType, bool)> {
     Ok((bus, d.RemovableMedia))
 }
 
+/// Chữ ổ (hoa) chứa `path`. Nhận `C:\...`, `\\?\C:\...` và đường dẫn tương đối (theo thư mục
+/// hiện tại). UNC, `\\?\Volume{...}` hay thiết bị không có chữ ổ → lỗi. Thư mục gắn volume khác
+/// (`C:\mnt\d2`) vẫn trả chữ ổ của đường dẫn, không theo điểm gắn.
+pub fn volume_of(path: &Path) -> Result<char> {
+    let abs = std::path::absolute(path).ctx(format!("đường dẫn {}", path.display()))?;
+    match abs.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(l) | Prefix::VerbatimDisk(l) => Ok(char::from(l).to_ascii_uppercase()),
+            _ => Err(WinError::Invalid(format!(
+                "{} không nằm trên ổ có chữ (đường dẫn mạng hoặc thiết bị)",
+                path.display()
+            ))),
+        },
+        _ => Err(WinError::Invalid(format!(
+            "đường dẫn không có ổ đĩa: {}",
+            abs.display()
+        ))),
+    }
+}
+
+/// Số byte trống tiến trình này dùng được trên ổ chứa `path` (đã trừ hạn mức, như
+/// `VolumeInfo::free`).
+pub fn free_bytes_of(path: &Path) -> Result<u64> {
+    let letter = volume_of(path)?;
+    let root = HSTRING::from(format!(r"{letter}:\"));
+    let mut free = 0u64;
+    // SAFETY: NUL-terminated root alive for the call; out-pointer is a local.
+    unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), None, None) }
+        .ctx(format!("đọc chỗ trống ổ {letter}:"))?;
+    Ok(free)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_letter_of_paths() {
+        let v = |s: &str| volume_of(Path::new(s));
+        assert_eq!(v(r"c:\Users\a").unwrap(), 'C');
+        assert_eq!(v(r"\\?\d:\x").unwrap(), 'D');
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(v(r"rel\x").unwrap(), volume_of(&cwd).unwrap());
+        for bad in [
+            r"\\srv\share\x",
+            r"\\?\UNC\srv\share",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x",
+            r"\\.\pipe\x",
+        ] {
+            assert!(v(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn lists_system_drive_with_space() {
@@ -160,5 +209,7 @@ mod tests {
         assert!(c.total > 0 && c.free > 0 && c.free <= c.total, "{c:?}");
         assert!(c.bus.is_some(), "không hỏi được loại bus ổ hệ thống: {c:?}");
         assert!(!c.is_external(), "{c:?}");
+        let free = free_bytes_of(Path::new(&format!(r"{letter}:\Windows"))).unwrap();
+        assert!(free > 0 && free <= c.total, "{free}");
     }
 }
