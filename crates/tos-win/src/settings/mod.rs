@@ -13,8 +13,12 @@
 //!   Hoàn tác mục user có thể chạy ở nơi khác (agent): ghi vào hive của `JournalEntry::user`
 //!   (`HKEY_USERS\<SID>` nếu đã nạp, không thì nạp `NTUSER.DAT` rồi gỡ; `hive.rs`,
 //!   `common::UserRegistry`), không bao giờ vào HKCU của tiến trình hoàn tác; thiếu SID → lỗi.
-//! - Không có luồng dữ liệu cho mục `Setting` trong gói: file đi kèm (hình nền, font) nằm trong
-//!   payload dạng base64 (`common::Blob`) có trần kích thước; quá trần → `Manual`.
+//! - Nội dung file đi kèm cài đặt (font, hình nền, `rasphone.pbk`) đi bằng luồng của mục
+//!   (`SettingItem::streams`, ADR 0010; `stream.rs`), payload chỉ giữ metadata và tên luồng.
+//!   Payload nhắc luồng không có trong `streams` → `Manual`. Base64 cũ (`common::Blob`) chỉ đọc
+//!   khi `ApplyContext::manifest_version == 1`. Chỗ trống trên máy đích: `space::setting_space`.
+//! - Mục chạy bằng API của phiên user (máy in, ổ mạng, VPN; ADR 0007): applier và `undo` chỉ
+//!   chạy trong phiên của user đó (`common::require_session_user`), hoàn tác đi qua `UserOp::Undo`.
 //! - Collector/applier là hàm thư viện, không giả định chạy trong agent: mọi lần ghi journal đi
 //!   qua `&mut dyn Journal` được truyền vào (GUI cài Journal chuyển tiếp qua IPC).
 //! - Thứ tự: đọc trạng thái hiện tại → `JournalAction::Setting { kind, name, undo }` → mới sửa máy.
@@ -27,14 +31,17 @@
 pub mod cloud;
 pub(crate) mod common;
 pub mod devconfig;
+pub mod drive;
 pub mod env;
 pub mod font;
 pub(crate) mod hive;
 pub mod hosts;
 pub mod personalization;
 pub mod power;
+pub mod printer;
 pub mod proxy;
 pub mod regional;
 pub mod space;
 pub(crate) mod stream;
+pub mod vpn;
 pub mod wifi;

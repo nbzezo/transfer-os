@@ -23,6 +23,7 @@ pub fn setting_space(
     match s.kind {
         SettingKind::Font => super::font::space(item, target_user),
         SettingKind::Personalization => super::personalization::space(item, target_user),
+        SettingKind::Vpn => super::vpn::space(item, target_user),
         other => Err(ModelError::Other(format!(
             "chưa ước lượng được chỗ cho cài đặt loại {other:?}"
         ))),
