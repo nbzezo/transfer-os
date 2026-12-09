@@ -18,10 +18,10 @@
 //! - đặt thời gian: `File::set_times` của std trên `File` mở bằng `open_beneath` với
 //!   `FILE_WRITE_ATTRIBUTES` (có test), không cần hàm riêng.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::ErrorKind;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
@@ -35,19 +35,25 @@ use windows::Wdk::Storage::FileSystem::{
     NtSetInformationFile,
 };
 use windows::Win32::Foundation::{
-    HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_NO_MORE_FILES, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    UNICODE_STRING,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, FILE_TRAVERSE, SYNCHRONIZE,
+    FILE_FULL_DIR_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, FILE_TRAVERSE,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
-use windows::core::PWSTR;
+use windows::core::{HSTRING, PWSTR};
 
 use crate::walk::{REPARSE, SHARE_ALL};
-use crate::{Ctx, Result, WinError, verbatim};
+use crate::{Ctx, LocalMem, Result, WinError, verbatim};
 
 /// Cách mở cấp cuối của đường dẫn. Các cấp giữa luôn là thư mục có sẵn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,6 +452,225 @@ fn nt_open(
     nt_io(status).ctx(format!("mở {}", shown.display()))?;
     // SAFETY: NtCreateFile succeeded, so `handle` is an open handle we now own.
     Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Theo handle thư mục cha: tạo có security descriptor, xóa, liệt kê (staging, ADR 0010 mục 6)
+// ---------------------------------------------------------------------------------------------
+
+/// Loại mục tạo mới bằng [`create_child_secure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum New {
+    File,
+    Dir,
+}
+
+/// Tạo mới `name` ngay dưới thư mục `parent` (`FILE_CREATE`: đã có, kể cả liên kết cùng tên →
+/// lỗi `ErrorKind::AlreadyExists`, không mở cái có sẵn), với security descriptor `sddl` gắn
+/// **ngay lúc tạo** (`OBJECT_ATTRIBUTES.SecurityDescriptor`): không có lúc nào mục mới mang ACL
+/// kế thừa từ cha. Bên tạo vẫn nhận đủ quyền `access` đã xin, kể cả khi `sddl` không cho.
+pub fn create_child_secure(
+    parent: &File,
+    name: &OsStr,
+    kind: New,
+    access: u32,
+    share: u32,
+    sddl: &str,
+) -> Result<File> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: HSTRING is NUL-terminated and alive; `sd` receives a LocalAlloc'd descriptor.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .ctx(format!("SDDL không hợp lệ: {sddl}"))?;
+    let _sd = LocalMem(sd.0);
+    let options = match kind {
+        New::File => FILE_NON_DIRECTORY_FILE,
+        New::Dir => FILE_DIRECTORY_FILE,
+    };
+    nt_create_with_sd(
+        parent,
+        name,
+        access,
+        share,
+        options,
+        sd.0.cast_const().cast(),
+        Path::new(name),
+    )
+}
+
+/// `NtCreateFile` một tên mới tương đối `parent` với `FILE_CREATE` và security descriptor `sd`
+/// (sống tới hết lời gọi).
+fn nt_create_with_sd(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    kind: NTCREATEFILE_CREATE_OPTIONS,
+    sd: *const SECURITY_DESCRIPTOR,
+    shown: &Path,
+) -> Result<File> {
+    let wide = check_name(name, shown)?;
+    let bytes = (wide.len() * 2) as u16;
+    let uname = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: PWSTR(wide.as_ptr().cast_mut()),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &uname,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: sd,
+        ..Default::default()
+    };
+    let options =
+        kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT;
+    let mut handle = HANDLE::default();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: `uname` points into `wide`; `uname`, `attrs` and the descriptor behind `sd` outlive
+    // the call; the parent handle is open; on success `handle` is a new handle owned below.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_ACCESS_RIGHTS(access | SYNCHRONIZE.0 | FILE_READ_ATTRIBUTES.0),
+            &attrs,
+            &mut iosb,
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_MODE(share),
+            FILE_CREATE,
+            options,
+            None,
+            0,
+        )
+    };
+    nt_io(status).ctx(format!("tạo {}", shown.display()))?;
+    // SAFETY: NtCreateFile succeeded, so `handle` is an open handle we now own.
+    Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+
+/// Xóa `name` ngay dưới thư mục `parent` qua handle, như cấp cuối của [`remove_beneath`]:
+/// không có → `Ok`; là liên kết → xóa chính liên kết; sai loại → lỗi, không xóa; xóa kiểu POSIX,
+/// bỏ qua cờ chỉ đọc. Tiến trình khác giữ file mà không chia sẻ xóa → lỗi (vi phạm chia sẻ).
+pub fn remove_child(parent: &File, name: &OsStr, kind: Remove) -> Result<()> {
+    let shown = Path::new(name);
+    let file = match nt_open(
+        parent,
+        name,
+        DELETE.0,
+        SHARE_ALL,
+        FILE_OPEN,
+        NTCREATEFILE_CREATE_OPTIONS(0),
+        shown,
+    ) {
+        Ok(f) => f,
+        Err(e) if is_not_found(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let md = file
+        .metadata()
+        .ctx(format!("đọc thuộc tính {}", shown.display()))?;
+    if md.file_attributes() & REPARSE == 0 {
+        match (kind, md.is_dir()) {
+            (Remove::File, true) => {
+                return Err(WinError::Invalid(format!(
+                    "{} là thư mục, không xóa",
+                    shown.display()
+                )));
+            }
+            (Remove::EmptyDir, false) => {
+                return Err(WinError::Invalid(format!(
+                    "{} là file, không phải thư mục",
+                    shown.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    delete_opened(&file).ctx(format!("xóa {}", shown.display()))
+}
+
+/// Đánh dấu xóa (POSIX, bỏ qua cờ chỉ đọc) mục mà `file` đang mở; `file` phải có quyền `DELETE`.
+/// Tên biến mất khi đóng handle này, kể cả khi handle khác (có chia sẻ xóa) còn mở. Thư mục còn
+/// mục con → lỗi `ErrorKind::DirectoryNotEmpty`.
+pub fn delete_opened(file: &File) -> std::io::Result<()> {
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    nt_set(
+        file,
+        FileDispositionInformationEx,
+        (&raw const info).cast(),
+        size_of::<FILE_DISPOSITION_INFO_EX>(),
+    )
+}
+
+/// Một mục con của thư mục, đọc từ handle; chưa mở, chưa theo liên kết.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub name: OsString,
+    /// `FILE_ATTRIBUTE_*` lúc liệt kê (có thể đổi trước khi mở: bên gọi mở lại bằng hàm không
+    /// theo liên kết và kiểm lại).
+    pub attributes: u32,
+}
+
+/// Liệt kê mục con của thư mục `dir` (mở với `FILE_LIST_DIRECTORY`) theo handle, bỏ `.` và `..`.
+pub fn list_children(dir: &File) -> Result<Vec<Child>> {
+    let mut buf = vec![0u64; 8 * 1024];
+    let mut out = Vec::new();
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        // SAFETY: 8-byte aligned buffer of the size passed; the handle is an open directory.
+        let got = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(dir.as_raw_handle()),
+                class,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+            )
+        };
+        match got {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(out),
+            Err(e) => return Err(e).ctx("liệt kê thư mục"),
+        }
+        class = FileFullDirectoryInfo;
+        let base = buf.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+        loop {
+            // SAFETY: the call filled the buffer with a chain of FILE_FULL_DIR_INFO records, each
+            // 8-byte aligned at `offset`, whose names lie inside the buffer.
+            let (next, attributes, name) = unsafe {
+                let entry = base.add(offset).cast::<FILE_FULL_DIR_INFO>();
+                let len = (*entry).FileNameLength as usize / 2;
+                let name =
+                    std::slice::from_raw_parts((&raw const (*entry).FileName).cast::<u16>(), len);
+                (
+                    (*entry).NextEntryOffset as usize,
+                    (*entry).FileAttributes,
+                    OsString::from_wide(name),
+                )
+            };
+            if name != "." && name != ".." {
+                out.push(Child { name, attributes });
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
 }
 
 #[cfg(test)]

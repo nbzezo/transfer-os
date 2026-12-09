@@ -9,11 +9,14 @@
 //! - [`nofollow`]: mở file/thư mục từng cấp từ một gốc, không đi qua liên kết (R-P1-14).
 //! - [`locks`]: tiến trình đang giữ file (Restart Manager, ADR 0009).
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
+//! - [`access`]: token user ở đầu kia pipe, kiểm quyền đọc thay user (ADR 0010 mục 4).
+//! - [`staging`]: file tạm cho mục cài đặt phiên user, tạo/xóa bằng handle (ADR 0010 mục 6).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
 compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối tiến trình 32-bit.");
 
+pub mod access;
 pub mod backup;
 pub mod disk;
 pub mod firewall;
@@ -24,6 +27,7 @@ pub mod pipe;
 pub mod privilege;
 pub mod profile;
 pub mod settings;
+pub mod staging;
 pub mod system;
 pub mod vss;
 pub mod walk;
