@@ -5,6 +5,7 @@ use std::sync::mpsc;
 
 use tos_core::TargetUser;
 use tos_core::win::WinFs;
+use tos_ipc::StreamFile;
 use tos_model::{
     Arch, CheckCode, CheckSeverity, ConflictPolicy, DirItem, FileItem, ItemData, ItemId,
     LogicalPath, MachineInfo, PathRoot, SCHEMA_VERSION, SettingItem, SettingKind, UserMapping,
@@ -1150,7 +1151,14 @@ fn reserve_backup_and_user_task_done_rules() {
         fails(&mut l.agent, Call::ReserveBackup { task_id: apply }).code,
         ErrorCode::Failed
     );
-    l.agent.tasks.get_mut(&apply).unwrap().backups = MAX_BACKUPS_PER_TASK;
+    l.agent
+        .tasks
+        .lock()
+        .unwrap()
+        .open
+        .get_mut(&apply)
+        .unwrap()
+        .backups = MAX_BACKUPS_PER_TASK;
     assert_eq!(
         fails(&mut l.agent, Call::ReserveBackup { task_id: apply }).code,
         ErrorCode::InvalidState
@@ -1404,4 +1412,295 @@ fn target_set_plan_follows_package_stage() {
     let mut plan = test_plan(r"MAYMOI\an");
     plan.package_id = "goi-hai".into();
     ok(&mut l.agent, Call::SetPlan { plan });
+}
+
+// ---- Mục user qua việc phiên user (ADR 0007 mục 4, ADR 0010 mục 6) ---------------------------
+
+/// Staging giả: chép luồng ra `<dir>\<task>\<i>` (đúng cỡ), ghi nhật ký giải/dọn; bỏ là dọn.
+#[derive(Clone, Default)]
+struct FakeStage {
+    dir: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
+    fail: bool,
+}
+
+impl StageArea for FakeStage {
+    fn stage(
+        &self,
+        task_id: u64,
+        user: &Sid,
+        item: &Item,
+        data: &mut dyn ItemData,
+    ) -> Result<Box<dyn StagedFiles>, ModelError> {
+        if self.fail {
+            return Err(ModelError::Other("đĩa đầy".into()));
+        }
+        let ItemKind::Setting(s) = &item.kind else {
+            unreachable!()
+        };
+        let dir = self.dir.join(task_id.to_string());
+        fs::create_dir_all(&dir)?;
+        let mut files = Vec::new();
+        for (i, st) in s.streams.iter().enumerate() {
+            let path = dir.join(i.to_string());
+            let mut f = fs::File::create(&path)?;
+            tos_core::copy_exact(&mut *data.stream(Some(&st.name))?, &mut f, st.size)?;
+            files.push(StreamFile {
+                stream: st.name.clone(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("giải {task_id} {}", user.0));
+        Ok(Box::new(FakeStaged {
+            dir,
+            files,
+            log: self.log.clone(),
+        }))
+    }
+}
+
+struct FakeStaged {
+    dir: PathBuf,
+    files: Vec<StreamFile>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl StagedFiles for FakeStaged {
+    fn files(&self) -> Vec<StreamFile> {
+        self.files.clone()
+    }
+}
+
+impl Drop for FakeStaged {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        self.log.lock().unwrap().push("dọn".into());
+    }
+}
+
+/// Mục cài đặt của user có một luồng `wallpaper` (dữ liệu trong gói = `CONTENT`).
+fn wallpaper(id: u64) -> Item {
+    let mut s = setting(
+        id,
+        RunContext::User,
+        SettingKind::Personalization,
+        "Hình nền",
+    );
+    if let ItemKind::Setting(st) = &mut s.kind {
+        st.streams.push(tos_model::SettingStream {
+            name: "wallpaper".into(),
+            size: CONTENT.len() as u64,
+            source: LogicalPath::new(PathRoot::Drive('D'), r"Pictures\a.jpg").unwrap(),
+        });
+    }
+    s
+}
+
+/// Mở gói có mục user 3 (có luồng) và 4 (không luồng), chọn cả hai, `start`.
+fn start_with_user_items(l: &mut Lab) {
+    let dir = write_test_package_with(
+        &l.root,
+        vec![
+            wallpaper(3),
+            setting(4, RunContext::User, SettingKind::Personalization, "Màu"),
+        ],
+    );
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4)]);
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start);
+}
+
+/// Đợi `Event::UserTask` kế tiếp.
+fn next_user_task(l: &mut Lab) -> (u64, Sid, UserOp) {
+    loop {
+        match l.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::UserTask { task_id, user, op } => return (task_id, user, op),
+            Event::Finished { .. } => panic!("xong mà chưa có việc phiên user"),
+            _ => {}
+        }
+    }
+}
+
+fn report_status(l: &mut Lab, id: u64) -> (ItemStatus, Option<String>) {
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: PKG.into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    let x = r.results.iter().find(|x| x.id == ItemId(id)).unwrap();
+    (x.status, x.message.clone())
+}
+
+/// Mục user của tài khoản đích = user GUI: luồng giải ra staging, `UserTask { Apply }` mang
+/// `stream_files`; GUI ghi journal trong lúc job chờ (không khóa chết), trả kết quả; staging dọn
+/// khi task xong; task đã đóng không nhận kết quả lần hai.
+#[test]
+fn user_items_go_through_user_tasks_with_staging() {
+    let mut l = lab();
+    let stage = FakeStage {
+        dir: l.root.join("staging"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), Some(Arc::new(stage.clone())));
+    start_with_user_items(&mut l);
+
+    let (task, user, op) = next_user_task(&mut l);
+    assert_eq!(user, Sid(NEW.into()));
+    let UserOp::Apply {
+        item,
+        data_file,
+        stream_files,
+    } = op
+    else {
+        panic!("{op:?}")
+    };
+    assert_eq!((item.id, data_file), (ItemId(3), None));
+    assert_eq!(stream_files.len(), 1);
+    assert_eq!(stream_files[0].stream, "wallpaper");
+    assert_eq!(fs::read(&stream_files[0].path).unwrap(), CONTENT);
+    ok(
+        &mut l.agent,
+        Call::JournalRecord {
+            task_id: task,
+            entry: setting_entry(NEW, SettingKind::Personalization),
+        },
+    );
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Applied(ItemResult {
+                id: ItemId(3),
+                status: ItemStatus::Done,
+                message: None,
+            }),
+        },
+    );
+    let (task2, _, op) = next_user_task(&mut l);
+    assert!(
+        matches!(&op, UserOp::Apply { item, stream_files, .. } if item.id == ItemId(4) && stream_files.is_empty()),
+        "{op:?}"
+    );
+    assert!(
+        !Path::new(&stream_files[0].path).exists(),
+        "staging của task trước đã dọn"
+    );
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task2,
+            outcome: UserTaskOutcome::Failed {
+                message: "không đặt được màu".into(),
+            },
+        },
+    );
+    until_finished(&mut l);
+    assert_eq!(report_status(&mut l, 3).0, ItemStatus::Done);
+    assert_eq!(
+        report_status(&mut l, 4),
+        (ItemStatus::Failed, Some("không đặt được màu".into()))
+    );
+    assert_eq!(
+        *stage.log.lock().unwrap(),
+        [format!("giải {task} {NEW}"), "dọn".to_string()]
+    );
+    let e = fails(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    // Journal có bước GUI ghi (hoàn tác được sau này).
+    let entries = l
+        .agent
+        .journal
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .entries()
+        .len();
+    assert!(entries >= 1, "{entries}");
+}
+
+/// Dừng việc khi GUI chưa trả kết quả: task đóng, staging dọn, mục `Failed`; kết quả muộn bị từ
+/// chối. User đích khác user GUI → việc làm tay, không giải luồng. Giải luồng lỗi → `Failed`,
+/// không gửi task.
+#[test]
+fn user_items_cancel_other_user_and_staging_errors() {
+    let mut l = lab();
+    let stage = FakeStage {
+        dir: l.root.join("staging"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), Some(Arc::new(stage.clone())));
+    start_with_user_items(&mut l);
+    let (task, _, op) = next_user_task(&mut l);
+    let UserOp::Apply { stream_files, .. } = op else {
+        unreachable!()
+    };
+    ok(&mut l.agent, Call::Cancel);
+    until_finished(&mut l);
+    assert!(!Path::new(&stream_files[0].path).exists(), "dọn khi dừng");
+    assert_eq!(stage.log.lock().unwrap().last().unwrap(), "dọn");
+    let (status, msg) = report_status(&mut l, 3);
+    assert_eq!(status, ItemStatus::Failed);
+    assert!(msg.unwrap().contains("đã dừng"));
+    let e = fails(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    assert_eq!(e.code, ErrorCode::InvalidState);
+
+    for (gui, fail, want) in [
+        ("S-1-5-21-9-8-7-1500", false, ItemStatus::Manual),
+        (NEW, true, ItemStatus::Failed),
+    ] {
+        let mut l = lab();
+        let stage = FakeStage {
+            dir: l.root.join("staging"),
+            fail,
+            ..Default::default()
+        };
+        l.agent
+            .set_session(Some(Sid(gui.into())), Some(Arc::new(stage.clone())));
+        let dir = write_test_package_with(&l.root, vec![wallpaper(3)]);
+        ok(
+            &mut l.agent,
+            Call::ImportFrom {
+                dir: dir.to_string_lossy().into_owned(),
+            },
+        );
+        let mut plan = test_plan("an");
+        plan.selected.push(ItemId(3));
+        ok(&mut l.agent, Call::SetPlan { plan });
+        ok(&mut l.agent, Call::Start);
+        let evs = until_finished(&mut l);
+        assert!(
+            !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
+            "{evs:?}"
+        );
+        assert_eq!(report_status(&mut l, 3).0, want, "gui {gui}");
+        assert!(stage.log.lock().unwrap().is_empty());
+    }
 }
