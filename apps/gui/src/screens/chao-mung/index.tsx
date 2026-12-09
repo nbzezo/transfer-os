@@ -1,13 +1,11 @@
 import { useEffect, useState } from "react";
 import { HardDrive, Laptop, LoaderCircle, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import { t } from "../../i18n";
-import { call, expect, IpcFailure } from "../../ipc";
+import { call, expect, IpcFailure, PROTOCOL } from "../../ipc";
 import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { setMachineLink, setMachineRole } from "./role";
 import "./style.css";
-
-const PROTOCOL = 1; // tos_ipc::PROTOCOL_VERSION
 
 const ROLES = [
   { id: "old", icon: Laptop },

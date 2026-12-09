@@ -72,7 +72,7 @@
   --glass-blur: blur(24px) saturate(180%);
   --text: #1d1d1f;
   --text-2: #5b5b63;
-  --text-3: #86868e;
+  --text-3: #6e6e76; /* 4.5:1 on --surface-2 (WCAG AA), checked by axe in e2e/a11y.spec.ts */
   --separator: rgb(0 0 0 / 0.08);
   --control: rgb(0 0 0 / 0.05);
   --control-border: rgb(0 0 0 / 0.1);
@@ -108,7 +108,7 @@
     --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.1);
     --text: #f5f5f7;
     --text-2: #b4b4bc;
-    --text-3: #8c8c94;
+    --text-3: #9c9ca4;
     --separator: rgb(255 255 255 / 0.09);
     --control: rgb(255 255 255 / 0.08);
     --control-border: rgb(255 255 255 / 0.12);

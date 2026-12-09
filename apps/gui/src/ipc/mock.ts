@@ -1,5 +1,5 @@
 // Mock agent: answers calls and pushes events like tos-agent would, from sample data. No Tauri, no pipe.
-import { IpcFailure, type Backend, type Call } from "./core.ts";
+import { IpcFailure, PROTOCOL, type Backend, type Call } from "./core.ts";
 import type { ErrorCode, Event, Phase, Plan, Reply } from "./types";
 import { MANIFEST, report } from "./mock-data.ts";
 
@@ -48,8 +48,8 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): Backend {
   function handle(c: Call): Promise<Reply> | Reply {
     switch (c.method) {
       case "hello":
-        return c.params.protocol === 1
-          ? { type: "hello", value: { protocol: 1, elevated: true } }
+        return c.params.protocol === PROTOCOL
+          ? { type: "hello", value: { protocol: PROTOCOL, elevated: true } }
           : fail("protocol_mismatch", "Phiên bản giao diện và agent không khớp. Hãy cài lại Transfer OS.");
       case "ping":
         return { type: "pong" };

@@ -233,25 +233,28 @@ function Chooser({ m }: { m: Manifest }) {
             disabled={!movable(a)}
             onChange={(e) => setApp(a, e.target.checked)}
           />
+          {/* Named by its visible text (WCAG 2.5.3 Label in Name); the reasons are read as its description. */}
           <button
             className="row--button select__app"
-            aria-label={t("select.details", { name: a.name })}
-            aria-describedby={`tag-${a.id} why-${a.id}`}
+            aria-haspopup="dialog"
+            aria-describedby={`why-${a.id}`}
             title={a.reasons.join("\n")}
             onClick={() => setOpenApp(a)}
           >
-            <span className="tile">{a.name.charAt(0)}</span>
+            <span className="tile" aria-hidden="true">
+              {a.name.charAt(0)}
+            </span>
             <span className="row__main">
               <span className="row__title select__line">{a.name}</span>
               <span className="row__sub">{[a.publisher, a.version].filter(Boolean).join(" · ")}</span>
             </span>
-            <span id={`why-${a.id}`} className="sr-only">
-              {a.reasons.join(". ")}
-            </span>
-            <Tag id={`tag-${a.id}`} color={a.tier} />
+            <Tag color={a.tier} />
             <span className="row__meta select__size">{appBytes(a) ? formatBytes(appBytes(a)) : "—"}</span>
             <ChevronRight size={16} className="faint" aria-hidden="true" />
           </button>
+          <span id={`why-${a.id}`} className="sr-only">
+            {a.reasons.join(". ")}
+          </span>
         </>
       );
     }

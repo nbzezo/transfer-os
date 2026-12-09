@@ -3,7 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mockBackend } from "../src/ipc/mock.ts";
 import { MANIFEST } from "../src/ipc/mock-data.ts";
-import { IpcFailure } from "../src/ipc/core.ts";
+import { IpcFailure, PROTOCOL } from "../src/ipc/core.ts";
+import { readFileSync } from "node:fs";
 import type { Event, Plan } from "../src/ipc/types";
 
 const STEPS = 3;
@@ -30,6 +31,11 @@ const plan = (selected: number[]): Plan => ({
 });
 
 const failsWith = (code: string) => (e: unknown) => e instanceof IpcFailure && e.code === code;
+
+test("PROTOCOL matches tos_ipc::PROTOCOL_VERSION", () => {
+  const rust = readFileSync(new URL("../../../crates/tos-ipc/src/lib.rs", import.meta.url), "utf8");
+  assert.equal(Number(/PROTOCOL_VERSION: u32 = (\d+);/.exec(rust)?.[1]), PROTOCOL);
+});
 
 test("hello and ping", async () => {
   const { b } = setup();
