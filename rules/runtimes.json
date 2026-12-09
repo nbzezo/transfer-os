@@ -1,0 +1,214 @@
+[
+  {
+    "id": "Microsoft.VCRedist.2015+.x64",
+    "name": "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+    "kind": "vcredist",
+    "arch": "x64",
+    "imports": ["vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "concrt140.dll", "vcomp140.dll", "vcamp140.dll", "vccorlib140.dll", "mfc140.dll", "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2015+.x86",
+    "name": "Microsoft Visual C++ 2015-2022 Redistributable (x86)",
+    "kind": "vcredist",
+    "arch": "x86",
+    "imports": ["vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "concrt140.dll", "vcomp140.dll", "vcamp140.dll", "vccorlib140.dll", "mfc140.dll", "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2015+.arm64",
+    "name": "Microsoft Visual C++ 2015-2022 Redistributable (arm64)",
+    "kind": "vcredist",
+    "arch": "arm64",
+    "imports": ["vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "concrt140.dll", "vcomp140.dll", "vcamp140.dll", "vccorlib140.dll", "mfc140.dll", "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2013.x64",
+    "name": "Microsoft Visual C++ 2013 Redistributable (x64)",
+    "kind": "vcredist",
+    "arch": "x64",
+    "imports": ["msvcr120.dll", "msvcp120.dll", "vcomp120.dll", "vcamp120.dll", "vccorlib120.dll", "mfc120.dll", "mfc120u.dll", "mfcm120.dll", "mfcm120u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2013.x86",
+    "name": "Microsoft Visual C++ 2013 Redistributable (x86)",
+    "kind": "vcredist",
+    "arch": "x86",
+    "imports": ["msvcr120.dll", "msvcp120.dll", "vcomp120.dll", "vcamp120.dll", "vccorlib120.dll", "mfc120.dll", "mfc120u.dll", "mfcm120.dll", "mfcm120u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2012.x64",
+    "name": "Microsoft Visual C++ 2012 Redistributable (x64)",
+    "kind": "vcredist",
+    "arch": "x64",
+    "imports": ["msvcr110.dll", "msvcp110.dll", "vcomp110.dll", "vcamp110.dll", "vccorlib110.dll", "mfc110.dll", "mfc110u.dll", "mfcm110.dll", "mfcm110u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2012.x86",
+    "name": "Microsoft Visual C++ 2012 Redistributable (x86)",
+    "kind": "vcredist",
+    "arch": "x86",
+    "imports": ["msvcr110.dll", "msvcp110.dll", "vcomp110.dll", "vcamp110.dll", "vccorlib110.dll", "mfc110.dll", "mfc110u.dll", "mfcm110.dll", "mfcm110u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2010.x64",
+    "name": "Microsoft Visual C++ 2010 Redistributable (x64)",
+    "kind": "vcredist",
+    "arch": "x64",
+    "imports": ["msvcr100.dll", "msvcp100.dll", "vcomp100.dll", "mfc100.dll", "mfc100u.dll", "mfcm100.dll", "mfcm100u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2010.x86",
+    "name": "Microsoft Visual C++ 2010 Redistributable (x86)",
+    "kind": "vcredist",
+    "arch": "x86",
+    "imports": ["msvcr100.dll", "msvcp100.dll", "vcomp100.dll", "mfc100.dll", "mfc100u.dll", "mfcm100.dll", "mfcm100u.dll"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2008.x64",
+    "name": "Microsoft Visual C++ 2008 Redistributable (x64)",
+    "kind": "vcredist",
+    "arch": "x64",
+    "imports": ["msvcr90.dll", "msvcp90.dll", "msvcm90.dll", "vcomp90.dll", "mfc90.dll", "mfc90u.dll", "mfcm90.dll", "mfcm90u.dll"],
+    "app_local_dirs": ["Microsoft.VC90.CRT", "Microsoft.VC90.MFC", "Microsoft.VC90.OpenMP"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2008.x86",
+    "name": "Microsoft Visual C++ 2008 Redistributable (x86)",
+    "kind": "vcredist",
+    "arch": "x86",
+    "imports": ["msvcr90.dll", "msvcp90.dll", "msvcm90.dll", "vcomp90.dll", "mfc90.dll", "mfc90u.dll", "mfcm90.dll", "mfcm90u.dll"],
+    "app_local_dirs": ["Microsoft.VC90.CRT", "Microsoft.VC90.MFC", "Microsoft.VC90.OpenMP"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2005.x64",
+    "name": "Microsoft Visual C++ 2005 Redistributable (x64)",
+    "kind": "vcredist",
+    "arch": "x64",
+    "imports": ["msvcr80.dll", "msvcp80.dll", "msvcm80.dll", "vcomp.dll", "mfc80.dll", "mfc80u.dll", "mfcm80.dll", "mfcm80u.dll"],
+    "app_local_dirs": ["Microsoft.VC80.CRT", "Microsoft.VC80.MFC", "Microsoft.VC80.OpenMP"]
+  },
+  {
+    "id": "Microsoft.VCRedist.2005.x86",
+    "name": "Microsoft Visual C++ 2005 Redistributable (x86)",
+    "kind": "vcredist",
+    "arch": "x86",
+    "imports": ["msvcr80.dll", "msvcp80.dll", "msvcm80.dll", "vcomp.dll", "mfc80.dll", "mfc80u.dll", "mfcm80.dll", "mfcm80u.dll"],
+    "app_local_dirs": ["Microsoft.VC80.CRT", "Microsoft.VC80.MFC", "Microsoft.VC80.OpenMP"]
+  },
+  {
+    "id": "Microsoft.DotNet.DesktopRuntime.6",
+    "name": ".NET Desktop Runtime 6",
+    "kind": "dotnet",
+    "framework": "Microsoft.WindowsDesktop.App",
+    "major": 6
+  },
+  {
+    "id": "Microsoft.DotNet.DesktopRuntime.7",
+    "name": ".NET Desktop Runtime 7",
+    "kind": "dotnet",
+    "framework": "Microsoft.WindowsDesktop.App",
+    "major": 7
+  },
+  {
+    "id": "Microsoft.DotNet.DesktopRuntime.8",
+    "name": ".NET Desktop Runtime 8",
+    "kind": "dotnet",
+    "framework": "Microsoft.WindowsDesktop.App",
+    "major": 8
+  },
+  {
+    "id": "Microsoft.DotNet.DesktopRuntime.9",
+    "name": ".NET Desktop Runtime 9",
+    "kind": "dotnet",
+    "framework": "Microsoft.WindowsDesktop.App",
+    "major": 9
+  },
+  {
+    "id": "Microsoft.DotNet.DesktopRuntime.10",
+    "name": ".NET Desktop Runtime 10",
+    "kind": "dotnet",
+    "framework": "Microsoft.WindowsDesktop.App",
+    "major": 10
+  },
+  {
+    "id": "Microsoft.DotNet.Runtime.6",
+    "name": ".NET Runtime 6",
+    "kind": "dotnet",
+    "framework": "Microsoft.NETCore.App",
+    "major": 6
+  },
+  {
+    "id": "Microsoft.DotNet.Runtime.7",
+    "name": ".NET Runtime 7",
+    "kind": "dotnet",
+    "framework": "Microsoft.NETCore.App",
+    "major": 7
+  },
+  {
+    "id": "Microsoft.DotNet.Runtime.8",
+    "name": ".NET Runtime 8",
+    "kind": "dotnet",
+    "framework": "Microsoft.NETCore.App",
+    "major": 8
+  },
+  {
+    "id": "Microsoft.DotNet.Runtime.9",
+    "name": ".NET Runtime 9",
+    "kind": "dotnet",
+    "framework": "Microsoft.NETCore.App",
+    "major": 9
+  },
+  {
+    "id": "Microsoft.DotNet.Runtime.10",
+    "name": ".NET Runtime 10",
+    "kind": "dotnet",
+    "framework": "Microsoft.NETCore.App",
+    "major": 10
+  },
+  {
+    "id": "Microsoft.DotNet.AspNetCore.6",
+    "name": "ASP.NET Core Runtime 6",
+    "kind": "dotnet",
+    "framework": "Microsoft.AspNetCore.App",
+    "major": 6,
+    "requires": ["Microsoft.DotNet.Runtime.6"]
+  },
+  {
+    "id": "Microsoft.DotNet.AspNetCore.7",
+    "name": "ASP.NET Core Runtime 7",
+    "kind": "dotnet",
+    "framework": "Microsoft.AspNetCore.App",
+    "major": 7,
+    "requires": ["Microsoft.DotNet.Runtime.7"]
+  },
+  {
+    "id": "Microsoft.DotNet.AspNetCore.8",
+    "name": "ASP.NET Core Runtime 8",
+    "kind": "dotnet",
+    "framework": "Microsoft.AspNetCore.App",
+    "major": 8,
+    "requires": ["Microsoft.DotNet.Runtime.8"]
+  },
+  {
+    "id": "Microsoft.DotNet.AspNetCore.9",
+    "name": "ASP.NET Core Runtime 9",
+    "kind": "dotnet",
+    "framework": "Microsoft.AspNetCore.App",
+    "major": 9,
+    "requires": ["Microsoft.DotNet.Runtime.9"]
+  },
+  {
+    "id": "Microsoft.DotNet.AspNetCore.10",
+    "name": "ASP.NET Core Runtime 10",
+    "kind": "dotnet",
+    "framework": "Microsoft.AspNetCore.App",
+    "major": 10,
+    "requires": ["Microsoft.DotNet.Runtime.10"]
+  },
+  {
+    "id": "Microsoft.EdgeWebView2Runtime",
+    "name": "Microsoft Edge WebView2 Runtime",
+    "kind": "webview2",
+    "imports": ["WebView2Loader.dll"],
+    "files": ["WebView2Loader.dll", "EmbeddedBrowserWebView.dll"]
+  }
+]
