@@ -1,7 +1,7 @@
 //! Máy thật (Windows): `Machine` bằng `tos_core::win` và `tos_win::disk`.
 
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -13,12 +13,16 @@ use tos_core::{DestProbe, FsOps, ProfileOps, TargetMachine};
 use tos_ipc::DriveSpace;
 use tos_model::ModelError;
 
-use tos_ipc::{Role, UnpairReason};
-use tos_transport::NetReceiver;
-use tos_transport::net::{CancelHandle, DEFAULT_PORT, EventKind, advertise, space_check};
+use tos_ipc::{LinkKind, Role, UnpairReason};
+use tos_transport::net::{
+    CancelHandle, DEFAULT_PORT, EventKind, advertise, discover_with, space_check,
+};
+use tos_transport::{NetReceiver, NetSender};
 use tos_win::firewall::InboundRule;
 
-use crate::{Deliver, Machine, Pairing, PairingEvent, StageArea, StagedFiles};
+use crate::{
+    Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea, StagedFiles,
+};
 
 pub struct WinMachine {
     fs: WinFs,
@@ -136,8 +140,17 @@ struct Run {
     generation: u64,
     cancel: CancelHandle,
     decide: mpsc::Sender<bool>,
+    /// Máy nguồn: việc gửi gói giao cho luồng giữ kết nối.
+    orders: Option<mpsc::Sender<SendOrder>>,
     thread: JoinHandle<()>,
 }
+
+/// Máy nguồn: thời gian tối đa cố nối lại sau khi đứt trong lúc gửi (như `tos-cli send --retry`).
+const SEND_RETRY: Duration = Duration::from_secs(10 * 60);
+/// Máy nguồn: chờ giữa hai lần nối lại.
+const RECONNECT_EVERY: Duration = Duration::from_secs(5);
+/// Máy nguồn: một lượt dò mDNS khi `pair` không có địa chỉ.
+const DISCOVER_FOR: Duration = Duration::from_secs(3);
 
 impl NetPairing {
     pub fn new(deliver: Deliver, incoming: PathBuf) -> Self {
@@ -164,10 +177,136 @@ impl NetPairing {
 
     fn stop(&mut self) {
         if let Some(run) = self.run.take() {
-            let _ = run.decide.send(false);
-            run.cancel.cancel();
-            let _ = run.thread.join();
+            let Run {
+                decide,
+                cancel,
+                orders,
+                thread,
+                ..
+            } = run;
+            let _ = decide.send(false);
+            cancel.cancel();
+            drop(orders); // luồng đang chờ việc gửi thì thôi chờ
+            let _ = thread.join();
         }
+    }
+
+    /// Máy nguồn, chưa có địa chỉ: dò máy nhận bằng mDNS, phát `PeerFound` cho mỗi máy mới thấy,
+    /// tới khi `cancel`. GUI chọn máy rồi gọi `pair` lại kèm địa chỉ.
+    fn start_discovery(&mut self, generation: u64) {
+        let cancel = CancelHandle::new();
+        let (decide, _) = mpsc::channel();
+        let (deliver, stop) = (self.deliver.clone(), cancel.clone());
+        let thread = std::thread::spawn(move || {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut warned = false;
+            while !stop.is_cancelled() {
+                match discover_with(DISCOVER_FOR, &stop) {
+                    Ok(peers) => {
+                        for p in peers {
+                            let Some(addr) = p.addrs.first() else {
+                                continue;
+                            };
+                            if seen.insert(addr.to_string()) {
+                                let name = p.name.split('.').next().unwrap_or(&p.name).to_string();
+                                deliver(
+                                    generation,
+                                    PairingEvent::PeerFound {
+                                        name,
+                                        addr: addr.to_string(),
+                                        link: LinkKind::Other,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Err(_) if stop.is_cancelled() => return,
+                    Err(e) => {
+                        if !warned {
+                            tracing::warn!(error = %e, "mdns discover");
+                            warned = true;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
+        self.run = Some(Run {
+            generation,
+            cancel,
+            decide,
+            orders: None,
+            thread,
+        });
+    }
+
+    /// Máy nguồn có địa chỉ máy nhận: ghép đôi (so mã), nhận `info`, giữ kết nối chờ việc gửi
+    /// (ADR 0011 mục 3). Gửi: `open` trên kết nối đó; đứt thì nối lại máy đã ghim (không hỏi mã),
+    /// `open` lại cùng gói, bỏ khối máy nhận đã có.
+    fn start_source(&mut self, generation: u64, peer: &str) -> Result<(), String> {
+        let addr = resolve(peer)?;
+        let mut sender = NetSender::new().map_err(|e| format!("Chuẩn bị kết nối: {e}"))?;
+        let cancel = sender.cancel_handle();
+        // R-P1-17: máy nhận hủy trong lúc người dùng máy này còn đang so mã.
+        let deliver = self.deliver.clone();
+        sender.on_event(move |ev| {
+            if let EventKind::PeerCancelled(_) | EventKind::Declined(_) = ev.kind {
+                deliver(generation, PairingEvent::Lost(UnpairReason::PeerCancelled));
+            }
+        });
+        let (decide, decided) = mpsc::channel();
+        let (orders, ordered) = mpsc::channel::<SendOrder>();
+        let (deliver, stopped) = (self.deliver.clone(), cancel.clone());
+        let thread = std::thread::spawn(move || {
+            let fail = |e: &std::io::Error| match EventKind::of(e) {
+                EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
+                    PairingEvent::Lost(UnpairReason::PeerCancelled)
+                }
+                EventKind::ConnectionLost => PairingEvent::Lost(UnpairReason::ConnectionLost),
+                _ => PairingEvent::Failed(format!("Ghép đôi dừng: {e}")),
+            };
+            let mut confirm = |code: &str| {
+                deliver(generation, PairingEvent::Code(code.into()));
+                decided.recv().unwrap_or(false)
+            };
+            let link = match sender.pair(addr, &mut confirm) {
+                Ok(l) => l,
+                Err(_) if stopped.is_cancelled() => return,
+                Err(e) => return deliver(generation, fail(&e)),
+            };
+            deliver(
+                generation,
+                PairingEvent::Paired {
+                    peer: addr.to_string(),
+                },
+            );
+            deliver(
+                generation,
+                PairingEvent::TargetInfo(link.target_info().to_vec()),
+            );
+            let Ok(mut order) = ordered.recv() else {
+                // Hủy ghép đôi trước khi gửi: báo máy nhận.
+                let _ = link.cancel();
+                return;
+            };
+            send_loop(
+                &mut sender,
+                addr,
+                link,
+                &mut order,
+                &deliver,
+                generation,
+                &stopped,
+            );
+        });
+        self.run = Some(Run {
+            generation,
+            cancel,
+            decide,
+            orders: Some(orders),
+            thread,
+        });
+        Ok(())
     }
 }
 
@@ -178,13 +317,16 @@ impl Drop for NetPairing {
 }
 
 impl Pairing for NetPairing {
-    fn start(&mut self, generation: u64, role: Role, _peer: Option<&str>) -> Result<(), String> {
+    fn start(&mut self, generation: u64, role: Role, peer: Option<&str>) -> Result<(), String> {
         self.stop();
-        if role != Role::Target {
-            // TODO(C-3): máy nguồn qua agent cần `scan`/`export_to` trong agent.
-            return Err(
-                "Agent này chỉ nhận dữ liệu qua mạng; trên máy cũ dùng `tos-cli send`.".into(),
-            );
+        if role == Role::Source {
+            match peer {
+                Some(p) => return self.start_source(generation, p),
+                None => {
+                    self.start_discovery(generation);
+                    return Ok(());
+                }
+            }
         }
         fs::create_dir_all(&self.incoming).map_err(|e| format!("Tạo thư mục nhận: {e}"))?;
         let mut rx = NetReceiver::bind(self.addr).map_err(|e| format!("Mở cổng nhận: {e}"))?;
@@ -282,9 +424,23 @@ impl Pairing for NetPairing {
             generation,
             cancel,
             decide,
+            orders: None,
             thread,
         });
         Ok(())
+    }
+
+    fn send(&mut self, generation: u64, order: SendOrder) -> Result<(), String> {
+        match &self.run {
+            Some(Run {
+                generation: g,
+                orders: Some(orders),
+                ..
+            }) if *g == generation => orders
+                .send(order)
+                .map_err(|_| "Kết nối với máy mới đã đóng; ghép đôi lại.".to_string()),
+            _ => Err("Chưa ghép đôi với máy mới.".into()),
+        }
     }
 
     fn confirm(&mut self, generation: u64) -> Result<(), String> {
@@ -300,5 +456,129 @@ impl Pairing for NetPairing {
     fn cancel(&mut self, _generation: u64) -> Result<(), String> {
         self.stop();
         Ok(())
+    }
+}
+
+/// Gửi gói trên kết nối đã ghép; đứt thì nối lại máy đã ghim tới [`SEND_RETRY`]. Kết cục:
+/// `Sent` (máy nhận đã kiểm, `done`) hoặc `SendFailed`; bị hủy từ máy này thì im lặng.
+fn send_loop(
+    sender: &mut NetSender,
+    addr: SocketAddr,
+    link: tos_transport::net::PairedLink,
+    order: &mut SendOrder,
+    deliver: &Deliver,
+    generation: u64,
+    stopped: &CancelHandle,
+) {
+    let mut link = Some(link);
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let opened = match link.take() {
+            Some(l) => Ok(l),
+            // Máy đã ghim: không hỏi mã lại.
+            None => sender.pair(addr, &mut |_| false),
+        }
+        .and_then(|l| l.open(&order.package_id, order.total_bytes));
+        let r = match opened {
+            Ok(mut sink) => {
+                let (d, mut last) = (deliver.clone(), None::<Instant>);
+                sink.on_progress(move |done, total| {
+                    let now = Instant::now();
+                    if done < total && last.is_some_and(|t| now - t < PROGRESS_EVERY) {
+                        return;
+                    }
+                    last = Some(now);
+                    d(
+                        generation,
+                        PairingEvent::Progress {
+                            done_bytes: done,
+                            total_bytes: total,
+                        },
+                    );
+                });
+                (order.pack)(&mut sink)
+            }
+            Err(e) => Err(SendError::Sink(e)),
+        };
+        let e = match r {
+            Ok(()) => {
+                return deliver(
+                    generation,
+                    PairingEvent::Sent {
+                        package_id: order.package_id.clone(),
+                    },
+                );
+            }
+            Err(SendError::Retry) => continue,
+            Err(_) if stopped.is_cancelled() => return,
+            Err(SendError::Fatal(m)) => return deliver(generation, PairingEvent::SendFailed(m)),
+            Err(SendError::Sink(e)) => e,
+        };
+        if let EventKind::PeerCancelled(_) | EventKind::Declined(_) = EventKind::of(&e) {
+            return deliver(
+                generation,
+                PairingEvent::SendFailed(format!("Máy mới dừng nhận gói: {e}")),
+            );
+        }
+        let end = *deadline.get_or_insert_with(|| Instant::now() + SEND_RETRY);
+        if Instant::now() >= end {
+            return deliver(
+                generation,
+                PairingEvent::SendFailed(format!(
+                    "Mất kết nối với máy mới quá lâu ({e}); quét lại để gửi lại."
+                )),
+            );
+        }
+        deliver(generation, PairingEvent::Interrupted(e.to_string()));
+        let wake = Instant::now() + RECONNECT_EVERY;
+        while Instant::now() < wake {
+            if stopped.is_cancelled() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// `máy`, `máy:cổng`, IPv4/IPv6 trần (cổng mặc định) hoặc `[IPv6]:cổng` (như `tos-cli send --to`).
+fn resolve(to: &str) -> Result<SocketAddr, String> {
+    let to = to.trim();
+    if let Ok(a) = to.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    let bare = to
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(to);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok((ip, DEFAULT_PORT).into());
+    }
+    let found = match to.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => {
+            to.to_socket_addrs()
+        }
+        _ => (to, DEFAULT_PORT).to_socket_addrs(),
+    };
+    found
+        .ok()
+        .and_then(|mut a| a.next())
+        .ok_or_else(|| format!("Không tìm thấy máy \"{to}\"."))
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_addresses() {
+        let p = DEFAULT_PORT;
+        assert_eq!(
+            resolve("192.168.1.20").unwrap(),
+            SocketAddr::from(([192, 168, 1, 20], p))
+        );
+        assert_eq!(resolve("[::1]:5000").unwrap().port(), 5000);
+        assert_eq!(resolve("::1").unwrap().port(), p);
+        assert!(resolve("127.0.0.1:47821").unwrap().ip().is_loopback());
+        assert!(resolve("khong-co-may-nay.invalid").is_err());
     }
 }

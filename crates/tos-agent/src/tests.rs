@@ -281,7 +281,9 @@ fn lab() -> Lab {
 
 /// Như vòng lặp pipe: trả lời rồi mới phát sự kiện hoãn (`after_reply`).
 fn send(agent: &mut Agent, call: Call) -> Response {
-    let r = agent.handle(Request { id: 1, call });
+    let r = agent
+        .handle(Request { id: 1, call })
+        .expect("lệnh trả lời ngay");
     agent.after_reply();
     r
 }
@@ -478,12 +480,13 @@ fn bad_frames_are_bad_request_not_crash() {
             9,
         ),
     ] {
-        let Frame::Response(Response::Err { id: got, error }) = l.agent.handle_frame(line) else {
+        let Some(Frame::Response(Response::Err { id: got, error })) = l.agent.handle_frame(line)
+        else {
             panic!("phải là lỗi: {line:?}");
         };
         assert_eq!((got, error.code), (id, ErrorCode::BadRequest), "{line:?}");
     }
-    let Frame::Response(r) = l
+    let Some(Frame::Response(r)) = l
         .agent
         .handle_frame(br#"{"frame":"request","id":3,"method":"ping"}"#)
     else {
@@ -1312,12 +1315,15 @@ fn import_from_emits_package_ready_and_replaces_package() {
         ErrorCode::InvalidState
     );
     let a = write_test_package(&l.root);
-    let r = l.agent.handle(Request {
-        id: 7,
-        call: Call::ImportFrom {
-            dir: a.to_string_lossy().into_owned(),
-        },
-    });
+    let r = l
+        .agent
+        .handle(Request {
+            id: 7,
+            call: Call::ImportFrom {
+                dir: a.to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
     assert!(matches!(r, Response::Ok { id: 7, .. }), "{r:?}");
     assert!(l.events.try_recv().is_err(), "chưa phát trước lời trả lời");
     l.agent.after_reply();
@@ -1702,5 +1708,277 @@ fn user_items_cancel_other_user_and_staging_errors() {
         );
         assert_eq!(report_status(&mut l, 3).0, want, "gui {gui}");
         assert!(stage.log.lock().unwrap().is_empty());
+    }
+}
+
+// ---- Máy nguồn (ADR 0011 phần C) -------------------------------------------------------------
+
+/// Collector giả: trả sẵn mục.
+struct FakeCollector {
+    name: &'static str,
+    context: RunContext,
+    items: Vec<tos_model::Collected>,
+}
+
+impl tos_model::Collector for FakeCollector {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn context(&self) -> RunContext {
+        self.context
+    }
+    fn collect(&self, _: &[UserProfile]) -> Result<Vec<tos_model::Collected>, ModelError> {
+        Ok(self.items.clone())
+    }
+}
+
+/// Máy nguồn giả: một user (`OLD`) có hồ sơ là thư mục tạm, không VSS, không kiểm ổ ghi gói.
+struct FakeSource {
+    user: UserProfile,
+}
+
+impl source::SourceEnv for FakeSource {
+    fn profiles(
+        &self,
+        _: &mut dyn tos_core::source::Notes,
+    ) -> Result<Vec<(UserProfile, Vec<tos_win::profile::KnownFolder>)>, ModelError> {
+        let folders = tos_win::profile::known_folders(None, &self.user);
+        Ok(vec![(self.user.clone(), folders)])
+    }
+    fn cloud(&self, _: &[UserProfile]) -> Vec<tos_win::settings::cloud::CloudFolder> {
+        vec![]
+    }
+    fn collectors(&self) -> Vec<Box<dyn tos_model::Collector>> {
+        let setting = |name: &str, owner: Option<&str>| tos_model::Collected {
+            owner: owner.map(|o| Sid(o.into())),
+            kind: ItemKind::Setting(SettingItem {
+                kind: SettingKind::EnvVar,
+                name: name.into(),
+                payload: serde_json::json!({}),
+                streams: vec![],
+            }),
+        };
+        vec![
+            Box::new(FakeCollector {
+                name: "env_var",
+                context: RunContext::Admin,
+                items: vec![setting("PATH", None)],
+            }),
+            // Loại theo phiên: agent không tự chạy (nhờ GUI).
+            Box::new(FakeCollector {
+                name: "credential",
+                context: RunContext::User,
+                items: vec![setting("không được chạy trong agent", Some(OLD))],
+            }),
+        ]
+    }
+    fn vss(&self) -> bool {
+        false
+    }
+    fn user_token(&self, _: &Sid) -> Option<tos_win::access::UserToken> {
+        None
+    }
+    fn system_drive(&self) -> Option<char> {
+        None
+    }
+    fn guard_export(&self) -> bool {
+        false
+    }
+}
+
+/// Agent nguồn: hồ sơ `OLD` có `Documents\a.txt`, `Documents\b.txt`; user GUI = `OLD`; lời trả
+/// lời trễ vào kênh.
+fn source_lab(l: &mut Lab) -> mpsc::Receiver<Response> {
+    let home = l.root.join("nguon");
+    fs::create_dir_all(home.join("Documents")).unwrap();
+    fs::write(home.join("Documents").join("a.txt"), CONTENT).unwrap();
+    fs::write(home.join("Documents").join("b.txt"), b"khac").unwrap();
+    let user = UserProfile {
+        sid: Sid(OLD.into()),
+        account: r"MAY-CU\an".into(),
+        profile_dir: home.to_string_lossy().into_owned(),
+        is_domain: false,
+    };
+    let (tx, rx) = mpsc::channel();
+    l.agent.set_responder(Arc::new(move |r| {
+        let _ = tx.send(r);
+    }));
+    l.agent.set_session(Some(Sid(OLD.into())), None);
+    l.agent.set_source(Arc::new(FakeSource { user }));
+    rx
+}
+
+fn scan_request(l: &mut Lab) {
+    let r = l.agent.handle(Request {
+        id: 41,
+        call: Call::Scan { users: None },
+    });
+    assert!(r.is_none(), "scan trả lời trễ: {r:?}");
+}
+
+/// Quét trả lời trễ (manifest) sau khi GUI trả kết quả thu trong phiên; chỉ nhận cài đặt của chính
+/// user GUI. `set_plan` máy nguồn: `user_map` → `BadRequest`, mục lạ → `BadRequest`, gọi lại được.
+/// `start` chưa ghép đôi → `InvalidState`. `export_to` ghi gói thu hẹp, kiểm được, rồi
+/// `PackageSent`; sau đó `set_plan`/`export_to` → `InvalidState` tới khi quét lại (mã gói mới).
+#[test]
+fn source_scan_choose_and_export() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    scan_request(&mut l);
+    // Việc thu trong phiên user GUI.
+    let (task, user, op) = next_user_task(&mut l);
+    assert_eq!(user, Sid(OLD.into()));
+    assert_eq!(
+        op,
+        UserOp::Collect {
+            collector: "credential".into()
+        }
+    );
+    // Đang quét: chỉ lệnh được phép khi bận.
+    assert_eq!(
+        fails(&mut l.agent, Call::ExportTo { dir: "x".into() }).code,
+        ErrorCode::InvalidState
+    );
+    let mine = tos_model::Collected {
+        owner: Some(Sid(OLD.into())),
+        kind: ItemKind::Setting(SettingItem {
+            kind: SettingKind::Credential,
+            name: "mang-noi-bo".into(),
+            payload: serde_json::json!({}),
+            streams: vec![],
+        }),
+    };
+    let theirs = tos_model::Collected {
+        owner: Some(Sid(NEW.into())),
+        ..mine.clone()
+    };
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Collected(vec![mine, theirs]),
+        },
+    );
+    let Response::Ok {
+        id: 41,
+        result: Reply::Manifest(m),
+    } = replies.recv_timeout(Duration::from_secs(30)).unwrap()
+    else {
+        panic!("phải là manifest")
+    };
+    let names: Vec<String> = m
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Setting(s) => Some(s.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["PATH", "mang-noi-bo"],
+        "chỉ cài đặt của chính user GUI"
+    );
+    let file = |name: &str| {
+        m.items
+            .iter()
+            .find(|i| matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with(name)))
+            .unwrap()
+            .id
+    };
+    let a = file("a.txt");
+
+    let plan = |selected: Vec<ItemId>| Plan {
+        package_id: m.package_id.clone(),
+        selected,
+        user_map: vec![],
+        apps: vec![],
+        on_conflict: ConflictPolicy::default(),
+    };
+    let mut mapped = plan(vec![a]);
+    mapped.user_map.push(UserMapping {
+        source: Sid(OLD.into()),
+        target_account: "an".into(),
+    });
+    assert_eq!(
+        fails(&mut l.agent, Call::SetPlan { plan: mapped }).code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::SetPlan {
+                plan: plan(vec![ItemId(9999)])
+            }
+        )
+        .code,
+        ErrorCode::BadRequest
+    );
+    ok(&mut l.agent, Call::SetPlan { plan: plan(vec![]) });
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: plan(vec![a]),
+        },
+    );
+    assert_eq!(
+        fails(&mut l.agent, Call::Start).code,
+        ErrorCode::InvalidState,
+        "chưa ghép đôi"
+    );
+
+    let out = l.root.join("usb-nguon");
+    ok(
+        &mut l.agent,
+        Call::ExportTo {
+            dir: out.to_string_lossy().into_owned(),
+        },
+    );
+    let evs = until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::PackageSent { package_id } if package_id == &m.package_id)),
+        "{evs:?}"
+    );
+    FileSink::create(&out, &m.package_id)
+        .unwrap()
+        .verify()
+        .unwrap();
+    let (got, _) = PackageReader::open(FileSource::open(&out, &m.package_id).unwrap()).unwrap();
+    let ids: Vec<ItemId> = got.items.iter().map(|i| i.id).collect();
+    assert_eq!(ids, [a], "gói chỉ có mục đã chọn");
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::SetPlan {
+                plan: plan(vec![a])
+            }
+        )
+        .code,
+        ErrorCode::InvalidState,
+        "đã xuất: quét lại để chọn lại"
+    );
+
+    // Quét lại: mã gói mới; không có việc thu trong phiên nào được trả → dừng quét.
+    scan_request(&mut l);
+    let _ = next_user_task(&mut l);
+    ok(&mut l.agent, Call::Cancel);
+    let Response::Err { id: 41, error } = replies.recv_timeout(Duration::from_secs(30)).unwrap()
+    else {
+        panic!("phải là lỗi")
+    };
+    assert_eq!(error.code, ErrorCode::Cancelled);
+}
+
+/// Đợi tới sự kiện thỏa `stop`; trả mọi sự kiện đã thấy.
+fn until(l: &mut Lab, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let e = l.events.recv_timeout(Duration::from_secs(30)).unwrap();
+        let end = stop(&e);
+        seen.push(e);
+        if end {
+            return seen;
+        }
     }
 }

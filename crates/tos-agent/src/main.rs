@@ -138,6 +138,22 @@ mod win {
         let gui_user = peer.user_sid().ok().map(tos_model::Sid);
         let mut agent = Agent::new(cfg, machine, Box::new(pairing), emit);
         agent.set_session(gui_user, staging);
+        // Máy nguồn (ADR 0011 phần C): `scan` trả lời trễ; token GUI cho AccessCheck luồng của mục
+        // phiên user (ADR 0010 mục 4) lấy từ client của pipe này.
+        let respond = {
+            let send = send.clone();
+            Arc::new(move |r| send(&Frame::Response(r)))
+        };
+        agent.set_responder(respond);
+        let token_pipe = pipe.clone();
+        agent.set_source(Arc::new(tos_agent::source::RealSource {
+            vss: elevated,
+            token: Box::new(move |user| {
+                tos_win::access::pipe_client_token(&token_pipe, user)
+                    .map_err(|e| tracing::warn!(error = %e, "không lấy được token GUI"))
+                    .ok()
+            }),
+        }));
         let agent = Arc::new(Mutex::new(agent));
         deliver_to(agent.clone(), inbox);
         let lock = || agent.lock().unwrap_or_else(|p| p.into_inner());
@@ -147,8 +163,9 @@ mod win {
             match reader.read_frame() {
                 Ok(Some(bytes)) => {
                     let mut agent = lock();
-                    let reply = agent.handle_frame(&bytes);
-                    send(&reply);
+                    if let Some(reply) = agent.handle_frame(&bytes) {
+                        send(&reply);
+                    }
                     // Sự kiện phải tới sau lời trả lời (`import_from` → `PackageReady`).
                     agent.after_reply();
                 }
