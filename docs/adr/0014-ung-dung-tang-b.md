@@ -174,7 +174,7 @@ quyết định ngay từ đầu mọi phần chạy quyền cao của app là `
 thừa từ máy đích).
 
 **2.3 Chỉ tạo mới; phân biệt "đã giống" với "xung đột".** Thứ cùng tên đã có trên máy đích thì không sửa, không ghi
-journal, không đi qua pha `Activate`, và applier xếp loại:
+bản ghi nhận sở hữu (riêng xung đột phát hiện lúc áp ghi bản ghi bảo vệ, dưới), không đi qua pha `Activate`, và applier xếp loại:
 - **Đã giống** (`AlreadyEquivalent`) → `Skipped` ("máy mới đã có, giống"), tính như đạt khi tổng hợp `AppOutcome` (mục 8).
   Chỉ cho thứ có sẵn **không tham chiếu thư mục cài** (hoàn tác không phải giữ gì cho nó): gốc Classes không có giá trị
   `path` mà mọi khóa/giá trị của payload có mặt với dữ liệu trùng; shortcut (file đã có, không chạy quyền cao, luôn coi là
@@ -188,8 +188,9 @@ journal, không đi qua pha `Activate`, và applier xếp loại:
 trị `path` cùng tên với một mục của app đã có trên máy đích → app bị chặn "Đã có trên máy đích" (mục 7), không chép file
 nào; (b) còn lại ca bên khác tạo đúng lúc giữa kiểm trước và áp: applier gặp xung đột lúc áp (bước "đã có" hoặc lỗi "đã
 tồn tại" khi tạo) ghi **bản ghi bảo vệ** `{"guard": tên, "install_dir"}` (không nhận sở hữu, `undo` không bao giờ xóa
-gì): `undo` của nó mở đối tượng theo tên — không còn hoặc không trỏ vào thư mục cài → `Ok`; còn trỏ vào, hoặc lỗi khi
-kiểm → `UndoBlocked` loại "không chứng minh được sở hữu". Bản ghi bảo vệ mới hơn các bản ghi file của app nên chạy trước
+gì): `undo` của nó mở đối tượng theo tên — không còn hoặc không trỏ vào thư mục cài → `Ok`; xác minh được còn trỏ vào →
+`UndoBlocked` loại "không chứng minh được sở hữu"; lỗi khi mở/truy vấn → `UndoBlocked` loại "lỗi khi kiểm/gỡ" kèm mã lỗi
+(cả hai giữ `keep = [install_dir]`). Bản ghi bảo vệ mới hơn các bản ghi file của app nên chạy trước
 chúng khi hoàn tác. Pha `Activate` không đụng đối tượng có sẵn; nó có tự chạy hay không là việc của chính nó (ghi trong
 `ManualTask` xung đột).
 
@@ -796,3 +797,5 @@ dòng lệnh đầy đủ (7, mục 2.1); lõi khớp `UndoBlocked` trước khi
 Lượt 7 (kiểm cách sửa lượt 6) nêu 1 điểm chặn và 2 điểm nên sửa, đã sửa: kiểm trùng tên service/task/gốc Classes trước khi
 chép và chặn app, ca chạy đua còn lại có bản ghi bảo vệ chỉ đọc trả `UndoBlocked` (1, mục 2.3, 7); mở lại sau
 `DeleteService` tách ba kết quả, đánh dấu xóa → `UndoBlocked` (2, mục 3); thêm loại `reason` "lỗi khi kiểm/gỡ" (3, mục 2.4).
+Lượt 8: không còn điểm chặn; hai điểm nên sửa (bản ghi bảo vệ là ngoại lệ của "không ghi journal", tách lỗi khi kiểm của
+bản ghi bảo vệ sang loại "lỗi khi kiểm/gỡ") đã sửa.
