@@ -184,6 +184,15 @@ journal, không đi qua pha `Activate`, và applier xếp loại:
   Classes có giá trị `path` cũng vậy: chúng trỏ vào thư mục cài, mà thư mục cài đích chưa tồn tại trước lần chuyển (mục 7),
   nên thứ có sẵn đó là đồ sót lại hoặc của bên khác, không phải bản tương đương.
 
+Để xung đột không làm hỏng hoàn tác: (a) planner máy đích kiểm **trước khi chép** — service, task hay gốc Classes có giá
+trị `path` cùng tên với một mục của app đã có trên máy đích → app bị chặn "Đã có trên máy đích" (mục 7), không chép file
+nào; (b) còn lại ca bên khác tạo đúng lúc giữa kiểm trước và áp: applier gặp xung đột lúc áp (bước "đã có" hoặc lỗi "đã
+tồn tại" khi tạo) ghi **bản ghi bảo vệ** `{"guard": tên, "install_dir"}` (không nhận sở hữu, `undo` không bao giờ xóa
+gì): `undo` của nó mở đối tượng theo tên — không còn hoặc không trỏ vào thư mục cài → `Ok`; còn trỏ vào, hoặc lỗi khi
+kiểm → `UndoBlocked` loại "không chứng minh được sở hữu". Bản ghi bảo vệ mới hơn các bản ghi file của app nên chạy trước
+chúng khi hoàn tác. Pha `Activate` không đụng đối tượng có sẵn; nó có tự chạy hay không là việc của chính nó (ghi trong
+`ManualTask` xung đột).
+
 Riêng đuôi file: mục 6.
 
 **2.4 Dấu sở hữu và hoàn tác.** Mỗi thứ applier tạo mang dấu `TransferOS:<run_id>` ở chỗ Windows cho phép (mục 3–6), ghi
@@ -205,10 +214,12 @@ UndoBlocked { reason: String, keep: Vec<PathBuf> },
 ```
 
 Applier tầng B trả `UndoBlocked` với `keep = [install_dir]` (ghi sẵn trong `undo` của bản ghi) theo nguyên tắc trên
-(mục 3, 4). `reason` nói **nguyên nhân và cách gỡ kẹt**, hai loại:
+(mục 3, 4). `reason` nói **nguyên nhân và cách gỡ kẹt**, ba loại:
 - **còn chạy** ("dịch vụ/tác vụ X còn chạy: dừng nó rồi chạy lại hoàn tác");
 - **không chứng minh được sở hữu** ("dịch vụ/tác vụ X trỏ vào thư mục của <app> nhưng không mang dấu của Transfer OS: tự
-  kiểm tra và xóa nó nếu không cần, rồi chạy lại hoàn tác") — người dùng xóa xong thì lần chạy lại thấy "không còn" → `Ok`.
+  kiểm tra và xóa nó nếu không cần, rồi chạy lại hoàn tác") — người dùng xóa xong thì lần chạy lại thấy "không còn" → `Ok`;
+- **lỗi khi kiểm/gỡ** ("không <thao tác> được dịch vụ/tác vụ X: <mã lỗi Win32/HRESULT>; kiểm tra rồi chạy lại hoàn tác"),
+  dùng khi một lời gọi API lỗi mà chưa biết đối tượng còn chạy hay của ai; không khẳng định nguyên nhân khác.
 
 Lõi (`FileJournal::rollback`, `undo_step`) khớp `ModelError::UndoBlocked` **trước khi** đổi lỗi thành chuỗi, gom `keep`
 theo thứ tự ngược journal. `keep` chỉ chặn bốn hành động file: với mỗi bản ghi **cũ hơn** bản ghi đã chặn có
@@ -308,9 +319,11 @@ dùng bật).
   điện giữa bước 4 và 5 (service vừa tạo chưa kịp mang dấu): không suy sở hữu từ dòng lệnh hay `disabled`, vì bên khác có
   thể tạo đúng như thế giữa bước 3 và 4; người dùng xóa bằng tay rồi chạy lại;
 - dấu khớp → nếu đang chạy/`STOP_PENDING`: `ControlService(STOP)`, chờ `STOPPED` tối đa 30 giây; còn chạy (ví dụ service
-  phụ thuộc đang chạy) → `UndoBlocked` loại "còn chạy". Đã dừng → `DeleteService`, đóng handle, rồi mở lại: còn (kể cả
-  `ERROR_SERVICE_MARKED_FOR_DELETE`, service chưa gỡ hẳn) mà trạng thái không phải `STOPPED` → `UndoBlocked` loại "còn
-  chạy"; đã dừng hoặc không còn → `Ok`.
+  phụ thuộc đang chạy) → `UndoBlocked` loại "còn chạy". Đã dừng → `DeleteService`, đóng handle, rồi mở lại
+  (`SERVICE_QUERY_STATUS`): `ERROR_SERVICE_DOES_NOT_EXIST` → `Ok`; mở được → truy vấn trạng thái, `STOPPED` → `Ok` (SCM gỡ
+  hẳn khi handle cuối đóng), khác → `UndoBlocked` loại "còn chạy"; `ERROR_SERVICE_MARKED_FOR_DELETE` hay lỗi khác (không
+  có handle để xác minh) → `UndoBlocked` loại "lỗi khi kiểm/gỡ". Chạy lại khi service đã đánh dấu xóa: bước mở đầu tiên
+  cũng theo ba nhánh này.
 
 ### 4. `scheduled_task`
 
@@ -516,7 +529,8 @@ App `CopyWhole` theo bảng sau (ADR 0013 ghi chú tham chiếu tới đây):
 - **Không chạy được**: kiến trúc PE của `main_exe` (P5-1 ghi vào `AppRecord.arch`) không chạy được trên máy đích
   (ARM64 → x64; x86/x64 → ARM64 chạy được qua giả lập).
 - **Đã có trên máy đích**: khóa Uninstall máy đích (HKLM, WOW6432Node, HKCU của user đích) khớp `DisplayName` +
-  `Publisher` (không phân biệt hoa thường), hoặc cùng mã winget trong `winget list`, hoặc **thư mục cài đích đã tồn tại**.
+  `Publisher` (không phân biệt hoa thường), hoặc cùng mã winget trong `winget list`, hoặc **thư mục cài đích đã tồn tại**, hoặc **service, task, gốc Classes có
+  `path` cùng tên** với một thành phần của app đã có (mục 2.3).
   Cùng phiên bản cũng chặn; muốn thì chọn `Reinstall`. (Thư mục cài đích không tồn tại ⇒ không có trùng tên file trong đó,
   `KeepBoth` không đổi tên exe.)
 - **Runtime không cài được**: một mã trong `runtimes` (mục 9), có trong bảng tin cậy của chương trình, cài lỗi hoặc máy
@@ -779,3 +793,6 @@ cách gỡ kẹt, xóa bằng tay rồi chạy lại thì xong (3, mục 2.4); s
 xung đột, "đã giống" chỉ cho thứ không tham chiếu thư mục cài, không qua `Activate` (4, 6, mục 2.3); `keep` chỉ chặn
 `FileCreated`/`FileReplaced`/`DirCreated`/`DirMetadataChanged`, mọi `undo` khác vẫn chạy (5, mục 2.4); thuật toán dựng
 dòng lệnh đầy đủ (7, mục 2.1); lõi khớp `UndoBlocked` trước khi đổi lỗi thành chuỗi, không cần đọc `undo` của `Setting` (8).
+Lượt 7 (kiểm cách sửa lượt 6) nêu 1 điểm chặn và 2 điểm nên sửa, đã sửa: kiểm trùng tên service/task/gốc Classes trước khi
+chép và chặn app, ca chạy đua còn lại có bản ghi bảo vệ chỉ đọc trả `UndoBlocked` (1, mục 2.3, 7); mở lại sau
+`DeleteService` tách ba kết quả, đánh dấu xóa → `UndoBlocked` (2, mục 3); thêm loại `reason` "lỗi khi kiểm/gỡ" (3, mục 2.4).
