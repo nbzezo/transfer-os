@@ -156,7 +156,12 @@ chạy mã bằng `SYSTEM`. Vì vậy phần chạy quyền cao (định nghĩa 
 
 Gói không mã hóa nhập từ ổ rời hay thư mục đồng bộ (`ImportFrom` không mật khẩu) → các mục đó thành `Manual` ("gói không mã
 hóa: không tự tạo dịch vụ/tác vụ chạy quyền cao"), không gọi applier; phần không chạy quyền cao vẫn áp; `AppOutcome` theo
-mục 8 (`CopiedPartly`). Đây là kiểm ở lõi (làn C): lõi biết nguồn gói. Để lõi không phải hiểu payload, làn W cung cấp
+mục 8 (`CopiedPartly`). Đây là kiểm ở lõi (làn C). Nguồn gốc do **bên mở gói đặt**, không suy từ gói hay thư mục: kiểu
+nội bộ của lõi `PackageOrigin { Paired, EncryptedFile, PlainFile }`; `Paired` chỉ khi chính agent này vừa nhận gói qua
+`NetReceiver` đã ghép đôi trong phiên (không suy từ thư mục `incoming\`); `EncryptedFile` khi
+`PackageReader::encrypted()` (ADR 0015, P6-2a: theo hàm dựng đã dùng, `open_encrypted`) là đúng; còn lại `PlainFile`.
+Giới hạn nói rõ: "mã hóa" chỉ chứng minh người tạo gói biết mật khẩu người dùng vừa gõ, không chứng minh danh tính máy
+nguồn; mật khẩu yếu thì người có ổ dò offline được rồi tự làm gói. Chấp nhận cho ranh giới tự tạo/làm tay này. Để lõi không phải hiểu payload, làn W cung cấp
 `tos_win::settings::runs_elevated(&SettingItem) -> bool` (service: luôn đúng; task: principal tài khoản máy hoặc
 `run_level = highest`; class: `scope = machine`; shortcut: sai; payload hỏng → đúng). ADR 0015 mặc định mã hóa khi xuất ra ổ
 rời nên luồng thường không bị ảnh hưởng; `--no-encrypt` (ADR 0015) thì app có phần chạy quyền cao phải làm tay một phần.
