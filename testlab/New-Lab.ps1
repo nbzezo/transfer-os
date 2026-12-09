@@ -34,6 +34,8 @@ param(
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# Id của integration service có dạng 'Microsoft:<VMId>\<GUID>'; GUID này là Guest Service Interface.
+$GuestServiceInterfaceId = '6C09BB55-D683-4DA0-8931-C9BF705F6480'
 
 $vms = @(
     $(if ($Win10Iso) { @{ Name = 'TOS-SRC'; Iso = $Win10Iso; Label = 'Windows 10 22H2' } }
@@ -90,9 +92,11 @@ foreach ($v in $vms) {
     # Win11 bắt buộc TPM 2.0; bật cho cả hai để giống máy thật.
     Set-VMKeyProtector -VMName $name -NewLocalKeyProtector
     Enable-VMTPM -VMName $name
-    # Cho phép Copy-VMFile đưa script vào VM không cần mạng.
-    # shortcut: tên dịch vụ tiếng Anh, host Windows bản địa hóa thì đổi tên cho đúng.
-    Enable-VMIntegrationService -VMName $name -Name 'Guest Service Interface'
+    # Cho phép Copy-VMFile đưa script vào VM không cần mạng. Tìm theo GUID: tên hiển thị
+    # ('Guest Service Interface') bị dịch theo ngôn ngữ của host.
+    $gsi = @(Get-VMIntegrationService -VMName $name | Where-Object { $_.Id -like "*\$GuestServiceInterfaceId" })
+    if ($gsi.Count -ne 1) { throw "Không tìm thấy Guest Service Interface ($GuestServiceInterfaceId) trên $name." }
+    $gsi | Enable-VMIntegrationService
     Start-VM -Name $name
     Write-Host "Đã tạo và bật $name từ $($v.Label). Mở Hyper-V Manager > Connect, bấm phím để boot từ DVD."
 }

@@ -26,3 +26,63 @@ jobs:
         run: cargo test -p tos-core -- --ignored --nocapture win_fs_
       - name: tos-cli admin tests
         run: cargo test -p tos-cli -- --ignored --nocapture vss_ firewall_
+
+  # Spike Phase 0 có Cargo workspace riêng (gốc exclude "spikes"), nên `cargo test` ở gốc không chạy tới.
+  spikes:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        spike: [p0-4-vss, p0-5-agent-pipe, p0-6-transport]
+    timeout-minutes: 40
+    env:
+      # p0-6: loopback 2 GB mặc định quá lâu cho CI. Khối 64 MB, test cần ≥ 8 khối để ngắt giữa chừng:
+      # 512 MB (+ file nhỏ) = 9 khối. 256 MB như ADR 0004 gợi ý chỉ được 4 khối, test tự báo lỗi.
+      XFER_TEST_MB: 512
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spikes/${{ matrix.spike }} -> target
+      - run: cargo test --manifest-path spikes/${{ matrix.spike }}/Cargo.toml
+
+  gui:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/gui
+    steps:
+      - uses: actions/checkout@v5
+      # Node 24: `node --test` chạy thẳng file .ts (type stripping mặc định).
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/gui/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      # src-tauri cần ../dist (frontendDist) lúc biên dịch: chạy sau `npm run build`.
+      # WebView2 có sẵn trên windows-latest.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/gui/src-tauri -> target
+      - name: cargo fmt --check (src-tauri)
+        working-directory: apps/gui/src-tauri
+        run: cargo fmt --check
+      - name: cargo clippy (src-tauri)
+        working-directory: apps/gui/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+  # Runner là VM dùng một lần nên được ghi HKCU: chạy tự kiểm tra testlab (cấm chạy trên máy dev thật).
+  testlab:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test-Scripts.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\testlab\Test-Scripts.ps1

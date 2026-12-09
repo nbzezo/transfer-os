@@ -1,13 +1,16 @@
 ﻿<#
 .SYNOPSIS
-  Tự kiểm tra testlab trên máy dev (không cần VM):
+  Tự kiểm tra testlab không cần VM lab (chạy trong một VM bất kỳ hoặc runner CI dùng một lần):
     1. parse mọi script + có BOM UTF-8 (PowerShell 5.1 đọc file không BOM theo ANSI, hỏng tên tiếng Việt);
-    2. seed vào thư mục tạm;
-    3. verify cùng thư mục, không ánh xạ -> phải PASS;
+    2. seed vào thư mục tạm; giả SID máy/user nguồn là của máy khác (để kiểm ACL như khi khác máy);
+    3. verify cùng thư mục, không ánh xạ -> phải PASS hết;
     4. giả lập chuyển sang hồ sơ khác tên (đổi tên thư mục, đổi đường dẫn trong registry/biến môi trường,
-       tạo lại junction) -> verify với ánh xạ cũ -> mới phải PASS;
-    5. xóa 1 file, gỡ 1 ADS, sửa 1 giá trị registry -> verify phải FAIL, mã thoát khác 0.
+       tạo lại junction) -> verify với ánh xạ cũ -> mới phải PASS hết;
+    5. làm hỏng đúng 6 mục (xóa file, khóa file đang đọc, đổi thời gian sửa, thêm ACE của SID máy cũ,
+       gỡ ADS, sửa registry) -> verify phải thoát mã khác 0 và FAIL ĐÚNG 6 mục đó, mọi mục khác PASS
+       (lỗi IO ở một file không được làm dừng cả lượt).
   Ghi tạm HKCU\Software\TOSTest và biến TOS_TEST_* của người đang chạy, xóa lại khi xong.
+  KHÔNG chạy trên máy thật (ghi HKCU).
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\testlab\Test-Scripts.ps1
@@ -22,11 +25,29 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $RegKey = 'HKCU:\Software\TOSTest'
 $fail = 0
+# SID giả của "máy cũ": không tồn tại trên máy nào, chỉ để verify coi là SID lạ.
+$FakeMachineSid = 'S-1-5-21-1111111111-2222222222-3333333333'
+$FakeUserSid = "$FakeMachineSid-1001"
 
-function Invoke-Verify([string]$root, [int]$wantExit) {
-    & $ps -NoProfile -ExecutionPolicy Bypass -File "$here\verify-target.ps1" -Root $root
-    $ok = if ($wantExit -eq 0) { $LASTEXITCODE -eq 0 } else { $LASTEXITCODE -ne 0 }
-    Write-Host ("Mã thoát: {0} -> bước {1}" -f $LASTEXITCODE, $(if ($ok) { 'ĐẠT' } else { 'KHÔNG ĐẠT' }))
+# Chạy verify rồi so tập mục FAIL (dạng 'loại|mục') với tập mong đợi; không mong FAIL nào thì mã thoát phải 0.
+function Assert-Verify([string]$root, [string]$expectedPath, [string[]]$wantFail) {
+    $resultPath = "$root-verify-result.json"
+    & $ps -NoProfile -ExecutionPolicy Bypass -File "$here\verify-target.ps1" -Root $root `
+        -ExpectedPath $expectedPath -ResultPath $resultPath
+    $code = $LASTEXITCODE
+    $res = [IO.File]::ReadAllText($resultPath) | ConvertFrom-Json
+    $gotFail = @($res.results | Where-Object { $_.status -eq 'FAIL' } | ForEach-Object { "$($_.type)|$($_.item)" })
+    $missing = @($wantFail | Where-Object { $gotFail -notcontains $_ })
+    $extra = @($gotFail | Where-Object { $wantFail -notcontains $_ })
+    $types = @($res.results | ForEach-Object { $_.type } | Select-Object -Unique)
+    $codeOk = if ($wantFail.Count) { $code -ne 0 } else { $code -eq 0 }
+    $ok = $codeOk -and -not $missing.Count -and -not $extra.Count -and $res.aclChecked -and
+    ($types -contains 'time') -and ($types -contains 'acl')
+    Write-Host ("Mã thoát {0}; {1} mục, {2} FAIL -> bước {3}" -f $code, $res.total, $gotFail.Count,
+        $(if ($ok) { 'ĐẠT' } else { 'KHÔNG ĐẠT' }))
+    $missing | ForEach-Object { Write-Host "   lẽ ra FAIL mà không: $_" -ForegroundColor Red }
+    $extra | ForEach-Object { Write-Host "   FAIL ngoài dự kiến: $_" -ForegroundColor Red }
+    if (-not $res.aclChecked) { Write-Host '   verify không kiểm ACL (expected.json thiếu SID nguồn)' -ForegroundColor Red }
     if (-not $ok) { $script:fail++ }
 }
 
@@ -44,15 +65,24 @@ foreach ($f in Get-ChildItem -LiteralPath $here -Filter *.ps1) {
 $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $old = Join-Path ([IO.Path]::GetTempPath()) "tos-olduser-$tag"
 $new = Join-Path ([IO.Path]::GetTempPath()) "tos-newuser-$tag"
+# expected.json để ngoài hồ sơ giả: verify không được thấy nó như một file dữ liệu.
+$expPath = Join-Path ([IO.Path]::GetTempPath()) "tos-expected-$tag.json"
+$lock = $null
 try {
     Write-Host "`n== 2. Seed vào $old =="
-    & $ps -NoProfile -ExecutionPolicy Bypass -File "$here\seed-source.ps1" -Root $old -BigFileSizeMB $BigFileSizeMB
+    & $ps -NoProfile -ExecutionPolicy Bypass -File "$here\seed-source.ps1" -Root $old -ExpectedPath $expPath -BigFileSizeMB $BigFileSizeMB
     if ($LASTEXITCODE -ne 0) { throw "seed-source.ps1 lỗi, mã $LASTEXITCODE" }
+    $exp = [IO.File]::ReadAllText($expPath) | ConvertFrom-Json
+    if ($exp.schema -ne 2 -or -not $exp.sourceUserSid -or -not $exp.sourceMachineSid) { throw 'expected.json thiếu schema 2 / SID nguồn' }
+    if (@($exp.files | Where-Object { -not $_.modifiedFt -or -not $_.createdFt }).Count) { throw 'expected.json thiếu thời gian file' }
+    $exp.sourceUserSid = $FakeUserSid
+    $exp.sourceMachineSid = $FakeMachineSid
+    [IO.File]::WriteAllText($expPath, ($exp | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
 
-    Write-Host "`n== 3. Verify cùng thư mục, không ánh xạ (mong PASS) =="
-    Invoke-Verify $old 0
+    Write-Host "`n== 3. Verify cùng thư mục, không ánh xạ (mong PASS hết) =="
+    Assert-Verify $old $expPath @()
 
-    Write-Host "`n== 4. Giả lập chuyển $old -> $new, verify có ánh xạ (mong PASS) =="
+    Write-Host "`n== 4. Giả lập chuyển $old -> $new, verify có ánh xạ (mong PASS hết) =="
     [IO.Directory]::Move($old, $new)
     $j = "$new\Documents\TOSTest\Application Data"
     [IO.Directory]::Delete($j, $false)
@@ -65,18 +95,37 @@ try {
         New-ItemProperty -Path $RegKey -Name $n -PropertyType $kind -Value $v -Force | Out-Null
     }
     [Environment]::SetEnvironmentVariable('TOS_TEST_DIR', "$new\Documents\TOSTest", 'User')
-    Invoke-Verify $new 0
+    Assert-Verify $new $expPath @()
 
-    Write-Host "`n== 5. Xóa 1 file, gỡ 1 ADS, sửa 1 registry, verify lại (mong FAIL, mã khác 0) =="
+    Write-Host "`n== 5. Làm hỏng 6 mục, verify lại (mong FAIL đúng 6 mục đó, mã khác 0) =="
     Remove-Item -LiteralPath "$new\Documents\TOSTest\report.txt"
+    # Khóa độc quyền: verify (tiến trình khác) gặp lỗi IO khi băm file này và phải đi tiếp.
+    $lock = [IO.File]::Open("$new\Pictures\TOSTest\photo-001.bin", 'Open', 'Read', 'None')
+    [IO.File]::SetLastWriteTimeUtc("$new\Desktop\ghi-chu.txt", [DateTime]::UtcNow)
+    $aclFile = "$new\Documents\TOSTest\empty.txt"
+    $acl = Get-Acl -LiteralPath $aclFile
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule (
+                (New-Object Security.Principal.SecurityIdentifier $FakeUserSid), 'Read', 'Allow')))
+    Set-Acl -LiteralPath $aclFile -AclObject $acl
     Remove-Item -LiteralPath "$new\Documents\TOSTest\ads.txt" -Stream 'tos.meta'
     Set-ItemProperty -Path $RegKey -Name Count -Value 7 -Type DWord
-    Invoke-Verify $new 1
+    Assert-Verify $new $expPath @(
+        'file|Documents\TOSTest\report.txt',
+        'file|Pictures\TOSTest\photo-001.bin',
+        'time|Desktop\ghi-chu.txt',
+        'acl|Documents\TOSTest\empty.txt',
+        'ads|Documents\TOSTest\ads.txt:tos.meta',
+        'registry|HKCU:\Software\TOSTest\Count'
+    )
 } finally {
+    if ($lock) { $lock.Dispose() }
     Remove-Item -Path $RegKey -Recurse -ErrorAction SilentlyContinue
     'TOS_TEST_DIR', 'TOS_TEST_TEXT' | ForEach-Object { [Environment]::SetEnvironmentVariable($_, $null, 'User') }
     # rd /s không đi theo junction và chịu được đường dẫn > 260 ký tự; Directory.Delete của .NET Framework thì không.
     foreach ($d in $old, $new) { if (Test-Path -LiteralPath $d) { cmd /c rd /s /q "\\?\$d" } }
+    foreach ($f in $expPath, "$old-verify-result.json", "$new-verify-result.json") {
+        Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+    }
 }
 
 if ($fail) { Write-Host "`nTỰ KIỂM TRA: FAIL ($fail bước sai)" -ForegroundColor Red; exit 1 }

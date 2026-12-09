@@ -81,14 +81,24 @@ function Initialize-Target([string]$p) {
     if ([IO.File]::Exists($p)) { [IO.File]::SetAttributes($p, 'Normal') }
 }
 
+# Thời gian tạo/sửa cố định, cách xa "bây giờ": bản chuyển không giữ thời gian sẽ lộ ra ngay.
+$TimeBase = New-Object DateTime 2021, 3, 4, 5, 6, 7, ([DateTimeKind]::Utc)
+
 function Add-FileRecord([string]$rel, [switch]$ReadOnly) {
     $p = Get-LongPath $rel
+    # Đặt thời gian trước thuộc tính chỉ đọc (.NET mở file để ghi khi đặt thời gian).
+    $modified = $TimeBase.AddMinutes($files.Count)
+    [IO.File]::SetCreationTimeUtc($p, $modified.AddDays(-1))
+    [IO.File]::SetLastWriteTimeUtc($p, $modified)
     if ($ReadOnly) { [IO.File]::SetAttributes($p, 'ReadOnly') }
+    # Mọi giá trị đọc lại từ đĩa, không lấy từ thứ vừa ghi.
     [void]$files.Add([ordered]@{
-            path     = $rel
-            sha256   = Get-Sha256File $p
-            size     = (New-Object IO.FileInfo $p).Length
-            readOnly = [bool]$ReadOnly
+            path       = $rel
+            sha256     = Get-Sha256File $p
+            size       = (New-Object IO.FileInfo $p).Length
+            readOnly   = ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReadOnly) -ne 0
+            createdFt  = [IO.File]::GetCreationTimeUtc($p).ToFileTimeUtc()
+            modifiedFt = [IO.File]::GetLastWriteTimeUtc($p).ToFileTimeUtc()
         })
 }
 
@@ -106,7 +116,18 @@ function Write-SeedText([string]$rel, [string]$text, [switch]$ReadOnly) {
 function Write-SeedStream([string]$rel, [string]$stream, [string]$text) {
     $bytes = $utf8.GetBytes($text)
     Set-Content -LiteralPath "$Root\$rel" -Stream $stream -Value $bytes -Encoding Byte
-    [void]$streams.Add([ordered]@{ path = $rel; stream = $stream; sha256 = Get-Sha256Bytes $bytes })
+    # Băm bản đọc lại từ đĩa: Set-Content ghi sai (thêm xuống dòng, đổi mã hóa) phải lộ ngay ở đây.
+    $disk = Get-Content -LiteralPath "$Root\$rel" -Stream $stream -Encoding Byte -Raw
+    if ($null -eq $disk) { $disk = New-Object byte[] 0 }
+    if ((Get-Sha256Bytes $disk) -ne (Get-Sha256Bytes $bytes)) { throw "ADS $rel`:$stream đọc lại khác dữ liệu đã ghi" }
+    [void]$streams.Add([ordered]@{ path = $rel; stream = $stream; sha256 = Get-Sha256Bytes $disk })
+    # Ghi ADS đổi thời gian sửa của file: đặt lại đúng giá trị đã ghi trong expected.
+    $rec = @($files | Where-Object { $_.path -eq $rel })
+    if ($rec.Count -eq 1) {
+        $p = Get-LongPath $rel
+        [IO.File]::SetLastWriteTimeUtc($p, [DateTime]::FromFileTimeUtc($rec[0].modifiedFt))
+        [IO.File]::SetCreationTimeUtc($p, [DateTime]::FromFileTimeUtc($rec[0].createdFt))
+    }
 }
 
 # --- File thường, thư mục lồng nhau ---
@@ -199,11 +220,15 @@ foreach ($k in $envDefs.Keys) {
 }
 
 # --- expected.json ---
+# SID user cũ và SID máy cũ (tài khoản cục bộ: SID máy = SID user bỏ RID) để máy đích kiểm ACL (T1-4).
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $expected = [ordered]@{
-    schema        = 1
-    createdBy     = 'testlab/seed-source.ps1'
-    sourceProfile = $Root
-    sourceUser    = $env:USERNAME
+    schema           = 2
+    createdBy        = 'testlab/seed-source.ps1'
+    sourceProfile    = $Root
+    sourceUser       = $env:USERNAME
+    sourceUserSid    = $me.Value
+    sourceMachineSid = $(if ($me.AccountDomainSid) { $me.AccountDomainSid.Value } else { $null })
     files         = $files
     streams       = $streams
     junctions     = $junctions
