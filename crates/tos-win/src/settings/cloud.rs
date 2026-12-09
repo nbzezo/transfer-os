@@ -3,11 +3,12 @@
 //! Không chép dữ liệu của chúng: loại khỏi lượt duyệt và nhắc người dùng đăng nhập trên máy
 //! mới để tự đồng bộ. Chỉ đọc registry của user và file cấu hình, không chạy công cụ nào.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
-use tos_model::{LogicalPath, ManualTask, UserProfile};
+use tos_model::{LogicalPath, ManualTask, PathRoot, Sid, UserProfile};
 
 use crate::profile::{UserHive, known_folders, to_logical};
 
@@ -184,19 +185,52 @@ fn drivefs_mounts(json: &str) -> Vec<String> {
     out
 }
 
-/// Mẫu cho `Exclusions::new`: đường dẫn logic tương đối với gốc của thư mục đồng bộ (gốc hồ sơ
-/// hoặc gốc ổ). Mẫu chỉ khớp mục con của gốc duyệt; gốc nằm trong thư mục đồng bộ thì dùng
-/// `CloudFolder::covers` để bỏ cả gốc.
-pub fn exclusion_patterns(folders: &[CloudFolder]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for rel in folders
-        .iter()
-        .filter_map(|f| f.logical.as_ref())
-        .map(|l| l.rel.clone())
-        .filter(|r| !r.is_empty())
-    {
-        if !out.iter().any(|o| o.eq_ignore_ascii_case(&rel)) {
-            out.push(rel);
+/// Mẫu loại trừ thư mục đồng bộ, tách theo loại gốc logic. Mỗi mẫu là đường dẫn tương đối với
+/// gốc của chính nó, nên chỉ dùng khi duyệt đúng gốc đó: `Dropbox` của `D:\Dropbox` không được
+/// loại `C:\Users\an\Dropbox`.
+///
+/// Mẫu chỉ khớp mục con của gốc duyệt; gốc nằm trong thư mục đồng bộ (Documents đã chuyển vào
+/// OneDrive) thì dùng `CloudFolder::covers` để bỏ cả gốc.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudExclusions {
+    /// Tương đối với gốc hồ sơ `PathRoot::Profile(sid)`, theo SID.
+    pub profile: BTreeMap<Sid, Vec<String>>,
+    /// Tương đối với gốc ổ `PathRoot::Drive(chữ ổ)`, theo chữ ổ viết hoa.
+    pub drive: BTreeMap<char, Vec<String>>,
+}
+
+impl CloudExclusions {
+    /// Mẫu cho `Exclusions::new` khi duyệt một gốc thuộc `root`; gốc khác (Program Files...) → rỗng.
+    pub fn patterns_for(&self, root: &PathRoot) -> &[String] {
+        let list = match root {
+            PathRoot::Profile(sid) => self.profile.get(sid),
+            PathRoot::Drive(letter) => self.drive.get(&letter.to_ascii_uppercase()),
+            _ => None,
+        };
+        list.map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_empty() && self.drive.is_empty()
+    }
+}
+
+/// Gom mẫu loại trừ của `folders` (một hoặc nhiều user) theo gốc. Bỏ thư mục không có đường
+/// dẫn logic và thư mục chính là gốc (rel rỗng: dùng `covers`). Trùng (không phân biệt hoa
+/// thường) trong cùng gốc chỉ giữ một.
+pub fn exclusion_patterns(folders: &[CloudFolder]) -> CloudExclusions {
+    let mut out = CloudExclusions::default();
+    for logical in folders.iter().filter_map(|f| f.logical.as_ref()) {
+        if logical.rel.is_empty() {
+            continue;
+        }
+        let list = match &logical.root {
+            PathRoot::Profile(sid) => out.profile.entry(sid.clone()).or_default(),
+            PathRoot::Drive(letter) => out.drive.entry(letter.to_ascii_uppercase()).or_default(),
+            _ => continue,
+        };
+        if !list.iter().any(|o| o.eq_ignore_ascii_case(&logical.rel)) {
+            list.push(logical.rel.clone());
         }
     }
     out
@@ -233,7 +267,6 @@ mod tests {
     use super::*;
     use crate::TempDir;
     use crate::walk::Exclusions;
-    use tos_model::{PathRoot, Sid};
 
     fn user(dir: &str) -> UserProfile {
         UserProfile {
@@ -306,13 +339,19 @@ mod tests {
         assert_eq!(found[1].account, None);
 
         let patterns = exclusion_patterns(&found);
+        let profile_root = PathRoot::Profile(u.sid.clone());
         assert_eq!(
-            patterns,
+            patterns.patterns_for(&profile_root),
             ["OneDrive", "OneDrive - Cty", "My Drive", "Dropbox"]
         );
-        let ex = Exclusions::new(&patterns);
+        assert!(patterns.drive.is_empty());
+        let ex = Exclusions::new(patterns.patterns_for(&profile_root));
         assert!(ex.matches("onedrive") && ex.matches("Dropbox"));
         assert!(!ex.matches(r"Documents\OneDrive") && !ex.matches("OneDrive2"));
+        // Gốc của user khác hoặc gốc ổ không nhận mẫu của hồ sơ này.
+        let other = PathRoot::Profile(Sid("S-1-5-21-9".into()));
+        assert!(patterns.patterns_for(&other).is_empty());
+        assert!(patterns.patterns_for(&PathRoot::Drive('C')).is_empty());
 
         let docs_in_onedrive =
             LogicalPath::new(PathRoot::Profile(u.sid.clone()), r"OneDrive\Documents").unwrap();
@@ -347,6 +386,42 @@ mod tests {
         assert_eq!(found[0].provider, CloudProvider::GoogleDrive);
         assert!(exclusion_patterns(&found).is_empty());
         assert_eq!(manual_tasks(&found)[0].title, "Đăng nhập Google Drive");
+    }
+
+    /// R-P2-3: mẫu của thư mục trên ổ khác không được trộn vào mẫu của gốc hồ sơ.
+    #[test]
+    fn separates_profile_and_drive_patterns() {
+        let a = user(r"C:\Users\an");
+        let mut b = user(r"C:\Users\binh");
+        b.sid = Sid("S-1-5-21-1-2-3-1002".into());
+        let f = |u: &UserProfile, provider, path: &str| CloudFolder {
+            provider,
+            logical: to_logical(path, u),
+            path: Some(path.into()),
+            account: None,
+        };
+        let folders = [
+            f(&a, CloudProvider::OneDrive, r"C:\Users\an\OneDrive"),
+            f(&a, CloudProvider::Dropbox, r"d:\Dropbox"),
+            f(&a, CloudProvider::GoogleDrive, r"G:\"),
+            f(&b, CloudProvider::OneDrive, r"C:\Users\binh\onedrive"),
+            f(&b, CloudProvider::Dropbox, r"D:\DROPBOX"),
+        ];
+        let ex = exclusion_patterns(&folders);
+        let pa = PathRoot::Profile(a.sid.clone());
+        let pb = PathRoot::Profile(b.sid.clone());
+        assert_eq!(ex.patterns_for(&pa), ["OneDrive"]);
+        assert_eq!(ex.patterns_for(&pb), ["onedrive"]);
+        // Hai user cùng một thư mục trên ổ D (khác hoa thường): một mẫu.
+        assert_eq!(ex.patterns_for(&PathRoot::Drive('D')), ["Dropbox"]);
+        assert_eq!(ex.patterns_for(&PathRoot::Drive('d')), ["Dropbox"]);
+        // `G:\` là cả gốc ổ: không thành mẫu, dùng `covers`.
+        assert!(ex.patterns_for(&PathRoot::Drive('G')).is_empty());
+        assert!(ex.patterns_for(&PathRoot::ProgramData).is_empty());
+        let docs_on_g = LogicalPath::new(PathRoot::Drive('G'), "Docs").unwrap();
+        assert!(folders[2].covers(&docs_on_g));
+        // Trước R-P2-3: "Dropbox" của ổ D bị dùng cả khi duyệt hồ sơ.
+        assert!(!Exclusions::new(ex.patterns_for(&pa)).matches("Dropbox"));
     }
 
     #[test]

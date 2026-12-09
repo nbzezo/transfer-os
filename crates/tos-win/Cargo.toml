@@ -9,6 +9,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Dữ liệu nhị phân trong payload cài đặt (file hình nền, font, value registry), P2-5..P2-9.
+base64 = "0.22"
+# Băm file do applier cài đặt tạo: hoàn tác chỉ xóa khi nội dung còn khớp (font, hình nền).
+blake3 = "1.8.9"
+# Đọc XML hồ sơ Wi-Fi (R-P2-4): chỉ đọc, không phụ thuộc gì, mặc định từ chối DTD.
+roxmltree = "0.21.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
@@ -18,10 +24,13 @@ windows = { version = "0.62", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_WinHttp",
+    "Win32_Networking_WinInet",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
@@ -36,7 +45,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
