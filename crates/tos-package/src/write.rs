@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 
-use tos_model::{FileItem, Item, ItemData, ItemKind, Manifest, ModelError};
+use tos_model::{Item, ItemData, ItemKind, Manifest, ModelError, SCHEMA_VERSION};
 
 use crate::{
     CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, PackageIndex, PackageSink, Segment,
@@ -18,10 +18,12 @@ const ZSTD_LEVEL: i32 = 1;
 /// (tên blob, blake3 hex, dữ liệu)
 type Blob = (String, String, Vec<u8>);
 
-/// Đóng gói mọi mục `File` của `manifest` vào `sink`, rồi ghi `index.json`, `manifest.json`, `finish()`.
+/// Đóng gói dữ liệu mọi mục `File` và mọi luồng của mục `Setting` (`SettingItem::streams`) của
+/// `manifest` vào `sink`, rồi ghi `index.json`, `manifest.json`, `finish()`. `manifest` phải là bản
+/// `SCHEMA_VERSION` và không đổi trong lúc ghi (ADR 0010).
 ///
-/// `open(item)` mở dữ liệu của một mục (đọc từ snapshot); mỗi luồng phải dài **đúng** kích thước
-/// trong manifest, khác thì báo lỗi. Gọi lại với cùng dữ liệu sau khi đứt: khối giống hệt sẽ có
+/// `open(item)` mở dữ liệu của một mục (đọc từ snapshot); với mục cài đặt, `stream(Some(tên))` trả
+/// luồng tên đó. Mỗi luồng phải dài **đúng** kích thước trong manifest, khác thì báo lỗi. Gọi lại với cùng dữ liệu sau khi đứt: khối giống hệt sẽ có
 /// cùng băm, khối bên nhận đã có (`has`) thì không gửi lại. Khối sau được đọc + nén trong lúc
 /// khối trước đang gửi.
 pub fn write_package<D: ItemData>(
@@ -44,6 +46,12 @@ pub(crate) fn write_with<D: ItemData>(
         chunks: vec![],
         segments: vec![],
     };
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err(ModelError::Other(format!(
+            "chỉ ghi được manifest bản {SCHEMA_VERSION}, không phải {}",
+            manifest.schema_version
+        )));
+    }
     validate(manifest, &index)?;
 
     let (tx, rx) = sync_channel::<Blob>(1);
@@ -59,7 +67,19 @@ pub(crate) fn write_with<D: ItemData>(
         });
         let mut packer = Packer::new(chunk_size, tx)?;
         let packed = manifest.items.iter().try_for_each(|item| match &item.kind {
-            ItemKind::File(f) => packer.add(item, f, &mut open, &mut index),
+            ItemKind::File(f) => {
+                let streams = std::iter::once((None, f.size)).chain(
+                    f.alt_streams
+                        .iter()
+                        .map(|s| (Some(s.name.as_str()), s.size)),
+                );
+                packer.add(item, &f.path.rel, streams, &mut open, &mut index)
+            }
+            ItemKind::Setting(s) if !s.streams.is_empty() => {
+                let what = format!("cài đặt \"{}\"", s.name);
+                let streams = s.streams.iter().map(|st| (Some(st.name.as_str()), st.size));
+                packer.add(item, &what, streams, &mut open, &mut index)
+            }
             _ => Ok(()),
         });
         let packed = packed.and_then(|()| packer.flush(&mut index));
@@ -100,25 +120,17 @@ impl Packer {
         })
     }
 
-    fn add<D: ItemData>(
+    /// Nối các luồng `(tên, kích thước)` của một mục vào dòng khối. `what`: tên mục cho thông báo lỗi.
+    fn add<'m, D: ItemData>(
         &mut self,
         item: &Item,
-        file: &FileItem,
+        what: &str,
+        streams: impl Iterator<Item = (Option<&'m str>, u64)>,
         open: &mut impl FnMut(&Item) -> Result<D, ModelError>,
         index: &mut PackageIndex,
     ) -> Result<(), ModelError> {
-        let changed = || {
-            ModelError::Other(format!(
-                "{} đã đổi kích thước so với lúc quét",
-                file.path.rel
-            ))
-        };
+        let changed = || ModelError::Other(format!("{what} đã đổi kích thước so với lúc quét"));
         let mut data = open(item)?;
-        let streams = std::iter::once((None, file.size)).chain(
-            file.alt_streams
-                .iter()
-                .map(|s| (Some(s.name.as_str()), s.size)),
-        );
         for (name, size) in streams {
             let mut r = data.stream(name)?;
             let mut file_offset = 0;

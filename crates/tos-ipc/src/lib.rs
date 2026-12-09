@@ -105,10 +105,23 @@ pub enum UserOp {
     Apply {
         item: Box<Item>,
         data_file: Option<String>,
+        /// Mỗi luồng tên có dữ liệu trong gói (`SettingItem::streams`): agent giải ra file tạm,
+        /// user của task chỉ đọc được (ADR 0010 mục 6). Thiếu trong JSON = rỗng.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stream_files: Vec<StreamFile>,
     },
     Undo {
         entry: JournalEntry,
     },
+}
+
+/// File tạm chứa một luồng của mục cài đặt cho applier phiên user (ADR 0010 mục 6).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct StreamFile {
+    /// Tên logic, trùng `SettingStream::name`. Không phải tên file.
+    pub stream: String,
+    /// Đường dẫn tuyệt đối do agent đặt; GUI dùng nguyên văn, chỉ đọc.
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -483,6 +496,7 @@ mod tests {
                 kind: SettingKind::WifiProfile,
                 name: "NhaRieng".into(),
                 payload: serde_json::json!({ "key": SECRET }),
+                streams: vec![],
             }),
         };
         let frames = [
@@ -496,6 +510,7 @@ mod tests {
                 op: UserOp::Apply {
                     item: Box::new(item),
                     data_file: None,
+                    stream_files: vec![],
                 },
             }),
         ];

@@ -5,8 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::LogicalPath;
 
-/// Tăng khi đổi manifest theo cách bản cũ không đọc được.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Tăng khi đổi manifest theo cách bản cũ không đọc được. Writer luôn ghi bản này.
+/// 2: mục cài đặt có luồng dữ liệu trong gói (`SettingItem::streams`, ADR 0010).
+pub const SCHEMA_VERSION: u32 = 2;
+/// Bản cũ nhất bên đọc còn nhận (1: nội dung file của cài đặt nằm trong payload dạng base64).
+pub const MIN_SCHEMA_VERSION: u32 = 1;
+/// Trần payload JSON (tuần tự hóa gọn) của một `SettingItem`, áp cho manifest bản ≥ 2.
+pub const MAX_SETTING_PAYLOAD: usize = 64 * 1024;
+/// Trần số luồng của một `SettingItem`.
+pub const MAX_SETTING_STREAMS: usize = 16;
 
 /// "Cái gì" được chuyển. "Nằm ở đâu trong gói" thuộc `tos-package` (index).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -196,8 +203,37 @@ pub struct SettingItem {
     pub kind: SettingKind,
     /// Tên hiển thị, ví dụ tên mạng Wi-Fi.
     pub name: String,
-    /// Dữ liệu riêng của từng loại; làn W định nghĩa khi làm Phase 2.
+    /// Dữ liệu riêng của từng loại; làn W định nghĩa khi làm Phase 2. Chỉ metadata
+    /// (≤ `MAX_SETTING_PAYLOAD` byte khi manifest bản ≥ 2), không chứa nội dung file: nội dung
+    /// đi bằng `streams`, payload nhắc tên luồng. Tên luồng không có trong `streams` = dữ liệu
+    /// không đi kèm (applier trả `Manual`).
     pub payload: serde_json::Value,
+    /// Luồng dữ liệu của mục trong gói (nội dung file đi kèm cài đặt). Thiếu trong JSON = rỗng.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<SettingStream>,
+}
+
+/// Một luồng dữ liệu của mục cài đặt (ADR 0010). Không chứa nội dung.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct SettingStream {
+    /// Tên logic trong mục, ví dụ "file", "wallpaper": 1–32 ký tự `a-z`, `0-9`, `_`, `-`.
+    /// Không bao giờ dùng làm tên file.
+    pub name: String,
+    /// Số byte.
+    pub size: u64,
+    /// File trên máy nguồn để đọc khi đóng gói (trong bản chụp, như `FileItem::path`).
+    /// Máy đích không dùng trường này để ghi.
+    pub source: LogicalPath,
+}
+
+impl SettingStream {
+    /// Tên luồng hợp lệ: 1–32 ký tự `a-z`, `0-9`, `_`, `-`.
+    pub fn valid_name(name: &str) -> bool {
+        (1..=32).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    }
 }
 
 impl fmt::Debug for RegData {
@@ -237,6 +273,7 @@ impl fmt::Debug for SettingItem {
             .field("kind", &self.kind)
             .field("name", &self.name)
             .field("payload", &crate::redacted::Hidden)
+            .field("streams", &self.streams)
             .finish()
     }
 }

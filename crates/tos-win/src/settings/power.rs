@@ -738,6 +738,7 @@ mod tests {
                 kind: SettingKind::PowerPlan,
                 name: p.name.clone(),
                 payload: serde_json::to_value(p).unwrap(),
+                streams: vec![],
             }),
         }
     }

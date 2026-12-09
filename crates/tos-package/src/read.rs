@@ -33,12 +33,21 @@ impl<S: PackageSource> PackageReader<S> {
 
         let mut streams = BTreeMap::new();
         for item in &manifest.items {
-            if let ItemKind::File(f) = &item.kind {
-                let ads = f.alt_streams.iter().map(|s| (Some(s.name.clone()), s.size));
-                for (name, size) in std::iter::once((None, f.size)).chain(ads) {
-                    let segments = vec![];
-                    streams.insert((item.id, name), Stream { size, segments });
-                }
+            let declared: Vec<(Option<String>, u64)> = match &item.kind {
+                ItemKind::File(f) => std::iter::once((None, f.size))
+                    .chain(f.alt_streams.iter().map(|s| (Some(s.name.clone()), s.size)))
+                    .collect(),
+                // Mục cài đặt không có luồng chính, chỉ có luồng tên (ADR 0010).
+                ItemKind::Setting(s) => s
+                    .streams
+                    .iter()
+                    .map(|st| (Some(st.name.clone()), st.size))
+                    .collect(),
+                _ => continue,
+            };
+            for (name, size) in declared {
+                let segments = vec![];
+                streams.insert((item.id, name), Stream { size, segments });
             }
         }
         for (i, s) in index.segments.iter().enumerate() {
@@ -60,11 +69,16 @@ impl<S: PackageSource> PackageReader<S> {
         Ok((manifest, reader))
     }
 
-    /// Dữ liệu của mục `id` cho `Applier::apply`; `None` nếu mục không phải file.
+    /// Dữ liệu của mục `id` cho `Applier::apply`; `None` nếu mục không khai báo luồng nào
+    /// (thư mục, registry, cài đặt không có `streams`).
     pub fn item_data(&mut self, id: ItemId) -> Option<ItemReader<'_, S>> {
-        self.streams
-            .contains_key(&(id, None))
-            .then_some(ItemReader { pkg: self, id })
+        // `None` < `Some(_)`: khóa nhỏ nhất của mục `id` (nếu có) đứng đầu khoảng này.
+        let has = self
+            .streams
+            .range((id, None)..)
+            .next()
+            .is_some_and(|((i, _), _)| *i == id);
+        has.then_some(ItemReader { pkg: self, id })
     }
 
     fn chunk(&mut self, n: u32) -> Result<&[u8], ModelError> {
@@ -98,7 +112,7 @@ impl<S: PackageSource> PackageReader<S> {
     }
 }
 
-/// Dữ liệu một mục file trong gói.
+/// Dữ liệu một mục (file hoặc cài đặt có luồng) trong gói.
 pub struct ItemReader<'a, S> {
     pkg: &'a mut PackageReader<S>,
     id: ItemId,

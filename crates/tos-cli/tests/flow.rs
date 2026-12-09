@@ -813,6 +813,7 @@ impl tos_model::Collector for FakeCollector {
                     kind: self.kind,
                     name: n.to_string(),
                     payload: serde_json::json!({ "value": format!("FAKE-SECRET-{n}") }),
+                    streams: vec![],
                 }),
             })
             .collect())

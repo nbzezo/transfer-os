@@ -826,6 +826,7 @@ mod tests {
                 kind: SettingKind::Personalization,
                 name: ITEM_NAME.into(),
                 payload,
+                streams: vec![],
             }),
         }
     }

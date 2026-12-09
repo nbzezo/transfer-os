@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use tos_model::{ItemId, ItemKind, LogicalPath, Manifest, ModelError};
+use tos_model::{
+    ItemId, ItemKind, LogicalPath, MAX_SETTING_PAYLOAD, MAX_SETTING_STREAMS, Manifest, ModelError,
+    SettingStream,
+};
 
 mod read;
 mod write;
@@ -92,8 +95,9 @@ pub struct Segment {
 /// Khi giải nén, bên đọc còn phải chặn kích thước ra ở `ChunkInfo::raw_size` (≤ `CHUNK_SIZE`).
 pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelError> {
     let bad = |why: String| Err(ModelError::InvalidPackage(why));
-    if manifest.schema_version != tos_model::SCHEMA_VERSION {
-        return bad(format!("phiên bản manifest {}", manifest.schema_version));
+    let version = manifest.schema_version;
+    if !(tos_model::MIN_SCHEMA_VERSION..=tos_model::SCHEMA_VERSION).contains(&version) {
+        return bad(format!("phiên bản manifest {version}"));
     }
     if index.package_id != manifest.package_id {
         return bad("index không thuộc gói này".into());
@@ -137,7 +141,34 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
                 }
             }
             ItemKind::Directory(d) => unique_path(&d.path)?,
-            ItemKind::RegistryKey(_) | ItemKind::Setting(_) => {}
+            ItemKind::Setting(s) => {
+                // Bản 1: nội dung nằm trong payload (base64), chưa có luồng, không có trần.
+                if version < 2 {
+                    if !s.streams.is_empty() {
+                        return bad(format!("manifest bản {version} không có luồng cài đặt"));
+                    }
+                    continue;
+                }
+                let payload = serde_json::to_vec(&s.payload)
+                    .map_err(|_| ModelError::InvalidPackage(format!("payload {:?}", item.id)))?;
+                if payload.len() > MAX_SETTING_PAYLOAD {
+                    return bad(format!("payload của {:?} quá lớn", item.id));
+                }
+                if s.streams.len() > MAX_SETTING_STREAMS {
+                    return bad(format!("{:?} có quá nhiều luồng", item.id));
+                }
+                for st in &s.streams {
+                    if !SettingStream::valid_name(&st.name) {
+                        return bad(format!("tên luồng cài đặt không hợp lệ: {:?}", st.name));
+                    }
+                    // Đường dẫn nguồn: chỉ kiểm cú pháp, không phải chỗ ghi trên máy đích.
+                    st.source.validate()?;
+                    if streams.insert((item.id, Some(&st.name)), st.size).is_some() {
+                        return bad(format!("trùng luồng {:?} ở {:?}", st.name, item.id));
+                    }
+                }
+            }
+            ItemKind::RegistryKey(_) => {}
         }
     }
 

@@ -36,6 +36,7 @@ fn setting_payload_is_hidden() {
         kind: SettingKind::WifiProfile,
         name: "NhaRieng".into(),
         payload: json!({ "xml": format!("<keyMaterial>{SECRET}</keyMaterial>"), "key": SECRET }),
+        streams: vec![],
     }));
     let d = format!("{it:?}");
     assert_hidden(&d);

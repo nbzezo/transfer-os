@@ -9,6 +9,9 @@ use tos_model::*;
 use crate::write::{compressor, write_with};
 use crate::*;
 
+#[path = "setting_tests.rs"]
+mod setting_tests;
+
 /// Gói trong bộ nhớ, đóng vai cả sink lẫn source.
 #[derive(Clone, Default)]
 struct Mem {
