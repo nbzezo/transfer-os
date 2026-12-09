@@ -58,12 +58,23 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
 /// Câu hỏi có/không cho người dùng (mã ghép đôi, xác nhận). `true` = đồng ý.
 pub type Ask = Box<dyn FnMut(&str) -> bool + Send>;
 
+/// Nơi in cảnh báo cố định cho người dùng: máy thật in ra stderr, test thu lại để kiểm.
+pub type Warn = Box<dyn FnMut(&str) + Send>;
+
+/// Cảnh báo khi ghi gói xuống đĩa (`export` ra ổ rời, `receive` vào `incoming\`), cho tới khi gói
+/// được mã hóa (P6-2). ADR 0008 mục 5: luôn hiện, không dò nội dung gói, không chặn chuyển.
+pub const PACKAGE_UNENCRYPTED_WARNING: &str = "Cảnh báo: gói chuyển máy CHƯA được mã hóa và có thể \
+     chứa mật khẩu Wi-Fi, token đăng nhập. Hãy giữ ổ đĩa và thư mục chứa gói cẩn thận, và xóa gói \
+     sau khi chuyển xong.";
+
 pub struct Env {
     /// `%ProgramData%\TransferOS`: `journal\`, `reports\<gói>\`, `incoming\`, `logs\`.
     pub data_dir: PathBuf,
     /// `None` = máy thật (luôn như vậy trong `tos-cli.exe`).
     pub test: Option<TestMachine>,
     pub ask: Ask,
+    /// Cảnh báo cố định ([`PACKAGE_UNENCRYPTED_WARNING`]); máy thật: `eprintln!`.
+    pub warn: Warn,
 }
 
 /// Cấu hình thử cho test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm; bỏ VSS (trừ khi
@@ -84,6 +95,7 @@ impl Env {
             data_dir: PathBuf::from(base).join("TransferOS"),
             test: None,
             ask,
+            warn: Box::new(|m| eprintln!("{m}")),
         }
     }
 
@@ -102,6 +114,11 @@ impl Env {
 
     fn ask(&mut self, question: &str) -> bool {
         (self.ask)(question)
+    }
+
+    /// In cảnh báo gói chưa mã hóa, ngay trước khi bắt đầu ghi gói xuống đĩa.
+    fn warn_unencrypted_package(&mut self) {
+        (self.warn)(PACKAGE_UNENCRYPTED_WARNING)
     }
 }
 
@@ -166,5 +183,20 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
         tos_transport::file::check_package_id(&a).unwrap();
+    }
+
+    /// ADR 0008 mục 5: nội dung cảnh báo gói chưa mã hóa.
+    #[test]
+    fn package_warning_text() {
+        let w = PACKAGE_UNENCRYPTED_WARNING;
+        for part in [
+            "CHƯA được mã hóa",
+            "mật khẩu Wi-Fi",
+            "token",
+            "cẩn thận",
+            "xóa gói",
+        ] {
+            assert!(w.contains(part), "thiếu \"{part}\": {w}");
+        }
     }
 }

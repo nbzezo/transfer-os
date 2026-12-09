@@ -260,6 +260,7 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
     if env.test.is_none() {
         check_export_target(to)?;
     }
+    env.warn_unencrypted_package();
     fs::create_dir_all(to).with_context(|| format!("tạo {}", to.display()))?;
     let id = match unfinished_package(to) {
         Some(id) => {
