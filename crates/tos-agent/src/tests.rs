@@ -1,0 +1,1089 @@
+//! Bộ xử lý lệnh trên máy giả: thư mục tạm, `WinFs` thật (không cần admin), hồ sơ và ghép đôi giả.
+
+use std::io::Read;
+use std::sync::mpsc;
+
+use tos_core::TargetUser;
+use tos_core::win::WinFs;
+use tos_model::{
+    Arch, CheckCode, CheckSeverity, ConflictPolicy, DirItem, FileItem, ItemData, ItemId,
+    LogicalPath, MachineInfo, PathRoot, SCHEMA_VERSION, SettingItem, SettingKind, UserMapping,
+    UserProfile,
+};
+use tos_package::write_package;
+use tos_transport::FileSink;
+
+use super::*;
+
+const OLD: &str = "S-1-5-21-1-2-3-1001";
+const NEW: &str = "S-1-5-21-9-8-7-1002";
+const PKG: &str = "goi-thu-1";
+
+/// Hồ sơ giả: tạo thư mục thật trong thư mục tạm.
+#[derive(Default)]
+struct FakeProfiles {
+    root: PathBuf,
+    existing: Mutex<BTreeMap<String, String>>,
+    deleted: Mutex<Vec<String>>,
+    fail_read: bool,
+}
+
+impl ProfileOps for FakeProfiles {
+    fn find(&self, sid: &Sid) -> Result<Option<String>, ModelError> {
+        if self.fail_read {
+            return Err(ModelError::Other("đọc ProfileList lỗi (giả lập)".into()));
+        }
+        Ok(self.existing.lock().unwrap().get(&sid.0).cloned())
+    }
+    fn create(&self, sid: &Sid, name: &str) -> Result<tos_core::ProfileCreated, ModelError> {
+        let path = self.root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        self.existing
+            .lock()
+            .unwrap()
+            .insert(sid.0.clone(), path.clone());
+        Ok(tos_core::ProfileCreated::Created {
+            path,
+            dir_id: format!("{:016x}-{:032x}", 1, 2),
+        })
+    }
+    fn delete(&self, sid: &Sid, path: &str, _: &str) -> Result<(), ModelError> {
+        fs::remove_dir_all(path).map_err(|e| ModelError::Other(e.to_string()))?;
+        self.deleted.lock().unwrap().push(sid.0.clone());
+        Ok(())
+    }
+}
+
+struct FakeMachine {
+    target: Mutex<TargetMachine>,
+    profiles: FakeProfiles,
+}
+
+impl Machine for FakeMachine {
+    fn target(&self, accounts: &[&str], _: &Path) -> Result<TargetMachine, ModelError> {
+        let mut t = self.target.lock().unwrap().clone();
+        // Như `detect_target`: hồ sơ đã tạo thì có `profile_dir`.
+        for u in &mut t.users {
+            if u.profile_dir.is_none() {
+                u.profile_dir = self.profiles.find(&u.sid)?;
+            }
+        }
+        let _ = accounts;
+        Ok(t)
+    }
+    fn drives(&self) -> Result<Vec<DriveSpace>, ModelError> {
+        Ok(vec![
+            DriveSpace {
+                letter: 'C',
+                free_bytes: 86_436_216_832,
+                total_bytes: 511_101_108_224,
+                removable: false,
+            },
+            DriveSpace {
+                letter: 'E',
+                free_bytes: 1,
+                total_bytes: 2,
+                removable: true,
+            },
+        ])
+    }
+    fn profiles(&self) -> &dyn ProfileOps {
+        &self.profiles
+    }
+    fn fs(&self) -> &dyn FsOps {
+        &WinFs
+    }
+}
+
+/// Ghi lại các lần gọi ghép đôi.
+#[derive(Clone, Default)]
+struct FakePairing(Arc<Mutex<Vec<String>>>);
+
+impl Pairing for FakePairing {
+    fn start(&mut self, g: u64, role: Role, _: Option<&str>) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("start {g} {role:?}"));
+        Ok(())
+    }
+    fn confirm(&mut self, g: u64) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("confirm {g}"));
+        Ok(())
+    }
+    fn cancel(&mut self, g: u64) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("cancel {g}"));
+        Ok(())
+    }
+}
+
+struct Lab {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    agent: Agent,
+    machine: Arc<FakeMachine>,
+    pairing: FakePairing,
+    events: mpsc::Receiver<Event>,
+    /// Thư mục hồ sơ đích của user `an`.
+    profile: PathBuf,
+}
+
+fn machine_info(build: u32) -> MachineInfo {
+    MachineInfo {
+        hostname: "MAY".into(),
+        os_product: "Windows 11 Pro".into(),
+        os_build: build,
+        os_display_version: "24H2".into(),
+        arch: Arch::X64,
+        locale: "vi-VN".into(),
+    }
+}
+
+fn lab_with(profile_exists: bool) -> Lab {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let drive = drive_of(&root.to_string_lossy()).unwrap();
+    let users = root.join("Users");
+    let profile = users.join("an");
+    let profiles = FakeProfiles {
+        root: users.clone(),
+        ..Default::default()
+    };
+    if profile_exists {
+        fs::create_dir_all(&profile).unwrap();
+        profiles
+            .existing
+            .lock()
+            .unwrap()
+            .insert(NEW.into(), profile.to_string_lossy().into_owned());
+    }
+    let target = TargetMachine {
+        info: machine_info(26100),
+        is_admin: true,
+        users: vec![TargetUser {
+            account: r"MAYMOI\an".into(),
+            sid: Sid(NEW.into()),
+            profile_dir: profile_exists.then(|| profile.to_string_lossy().into_owned()),
+        }],
+        free_bytes: BTreeMap::from([(drive, u64::MAX / 4)]),
+        program_files: r"C:\Program Files".into(),
+        program_files_x86: r"C:\Program Files (x86)".into(),
+        program_data: r"D:\ProgramData".into(),
+        protected_drives: Default::default(),
+        journal_drive: drive,
+        profiles_dir: users.to_string_lossy().into_owned(),
+        onedrive_folders: BTreeMap::new(),
+    };
+    let machine = Arc::new(FakeMachine {
+        target: Mutex::new(target),
+        profiles,
+    });
+    let pairing = FakePairing::default();
+    let (tx, events) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |e| {
+        let _ = tx.lock().unwrap().send(e);
+    });
+    let mut agent = Agent::new(
+        Config {
+            data_dir: root.join("data"),
+            elevated: true,
+        },
+        machine.clone(),
+        Box::new(pairing.clone()),
+        emit,
+    );
+    ok(
+        &mut agent,
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    );
+    Lab {
+        _tmp: tmp,
+        root,
+        agent,
+        machine,
+        pairing,
+        events,
+        profile,
+    }
+}
+
+fn lab() -> Lab {
+    lab_with(true)
+}
+
+fn send(agent: &mut Agent, call: Call) -> Response {
+    agent.handle(Request { id: 1, call })
+}
+
+fn ok(agent: &mut Agent, call: Call) -> Reply {
+    match send(agent, call) {
+        Response::Ok { result, .. } => result,
+        Response::Err { error, .. } => panic!("lỗi: {error:?}"),
+    }
+}
+
+fn fails(agent: &mut Agent, call: Call) -> IpcError {
+    match send(agent, call) {
+        Response::Err { error, .. } => error,
+        Response::Ok { result, .. } => panic!("không lỗi: {result:?}"),
+    }
+}
+
+struct Mem(Vec<u8>);
+
+impl ItemData for Mem {
+    fn stream(&mut self, _: Option<&str>) -> Result<Box<dyn Read + '_>, ModelError> {
+        Ok(Box::new(&self.0[..]))
+    }
+}
+
+const CONTENT: &[u8] = "xin chào máy mới".as_bytes();
+
+/// Gói thật trên đĩa: thư mục `Documents` và file `Documents\a.txt` của user cũ.
+fn write_test_package(root: &Path) -> PathBuf {
+    let p = || PathRoot::Profile(Sid(OLD.into()));
+    let item = |id, kind| Item {
+        id: ItemId(id),
+        group: "Tài liệu".into(),
+        context: RunContext::Admin,
+        owner: Some(Sid(OLD.into())),
+        kind,
+    };
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        package_id: PKG.into(),
+        created_unix: 0,
+        source: machine_info(19045),
+        users: vec![UserProfile {
+            sid: Sid(OLD.into()),
+            account: r"MAYCU\an".into(),
+            profile_dir: r"C:\Users\an".into(),
+            is_domain: false,
+        }],
+        items: vec![
+            item(
+                1,
+                ItemKind::Directory(DirItem {
+                    path: LogicalPath::new(p(), "Documents").unwrap(),
+                    attributes: 0x10,
+                    sddl: None,
+                }),
+            ),
+            item(
+                2,
+                ItemKind::File(FileItem {
+                    path: LogicalPath::new(p(), r"Documents\a.txt").unwrap(),
+                    size: CONTENT.len() as u64,
+                    attributes: 0x20,
+                    created_ft: 0,
+                    modified_ft: 0,
+                    sddl: None,
+                    alt_streams: vec![],
+                    blake3: None,
+                }),
+            ),
+        ],
+        apps: vec![],
+    };
+    let usb = root.join("usb");
+    let mut sink = FileSink::create(&usb, PKG).unwrap();
+    write_package(&manifest, |_| Ok(Mem(CONTENT.to_vec())), &mut sink).unwrap();
+    usb.join(PKG)
+}
+
+fn test_plan(account: &str) -> Plan {
+    Plan {
+        package_id: PKG.into(),
+        selected: vec![ItemId(1), ItemId(2)],
+        user_map: vec![UserMapping {
+            source: Sid(OLD.into()),
+            target_account: account.into(),
+        }],
+        apps: vec![],
+        on_conflict: ConflictPolicy::KeepBoth,
+    }
+}
+
+/// `import_from` + `set_plan`.
+fn load(l: &mut Lab, account: &str) {
+    let dir = write_test_package(&l.root);
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+        },
+    );
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: test_plan(account),
+        },
+    );
+}
+
+/// Đợi `Finished`, trả mọi sự kiện đã nhận.
+fn until_finished(l: &mut Lab) -> Vec<Event> {
+    let mut got = Vec::new();
+    loop {
+        let e = l
+            .events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("chờ Finished quá lâu");
+        let done = matches!(e, Event::Finished { .. });
+        got.push(e);
+        if done {
+            break;
+        }
+    }
+    while l.agent.is_busy() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    got
+}
+
+// ---- Khung, chào hỏi -------------------------------------------------------------------------
+
+#[test]
+fn hello_checks_protocol_and_gates_other_calls() {
+    let mut l = lab();
+    let mut fresh = Agent::new(
+        Config {
+            data_dir: l.root.join("x"),
+            elevated: false,
+        },
+        l.machine.clone(),
+        Box::new(NoPairing),
+        Arc::new(|_| {}),
+    );
+    assert_eq!(ok(&mut fresh, Call::Ping), Reply::Pong);
+    assert_eq!(
+        fails(&mut fresh, Call::TargetInfo).code,
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        fails(&mut fresh, Call::Hello { protocol: 99 }).code,
+        ErrorCode::ProtocolMismatch
+    );
+    assert_eq!(
+        ok(
+            &mut fresh,
+            Call::Hello {
+                protocol: PROTOCOL_VERSION
+            }
+        ),
+        Reply::Hello {
+            protocol: PROTOCOL_VERSION,
+            elevated: false
+        }
+    );
+    assert_eq!(ok(&mut l.agent, Call::Ping), Reply::Pong);
+}
+
+#[test]
+fn bad_frames_are_bad_request_not_crash() {
+    let mut l = lab();
+    for (line, id) in [
+        (&b"khong phai json"[..], 0),
+        (b"\xff\xfe", 0),
+        (br#"{"frame":"request","id":7,"method":"lenh_la"}"#, 7),
+        (br#"{"frame":"request","id":8,"method":"pair","params":{"role":"x"}}"#, 8),
+        (br#"{"frame":"event","event":"finished","data":{"package_id":"a"}}"#, 0),
+        // ADR 0009 mục 4: bước lạ trong journal_record cũng không giải mã được.
+        (
+            br#"{"frame":"request","id":9,"method":"journal_record","params":{"task_id":1,"entry":{"owner":"x","user":null,"action":{"type":"tuong_lai"}}}}"#,
+            9,
+        ),
+    ] {
+        let Frame::Response(Response::Err { id: got, error }) = l.agent.handle_frame(line) else {
+            panic!("phải là lỗi: {line:?}");
+        };
+        assert_eq!((got, error.code), (id, ErrorCode::BadRequest), "{line:?}");
+    }
+    let Frame::Response(r) = l
+        .agent
+        .handle_frame(br#"{"frame":"request","id":3,"method":"ping"}"#)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        r,
+        Response::Ok {
+            id: 3,
+            result: Reply::Pong
+        }
+    );
+}
+
+// ---- Kiểm tra trước, chỗ trống ----------------------------------------------------------------
+
+#[test]
+fn preflight_needs_manifest_and_plan() {
+    let mut l = lab();
+    assert_eq!(
+        fails(&mut l.agent, Call::Preflight).code,
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::SetPlan {
+                plan: test_plan("an")
+            }
+        )
+        .code,
+        ErrorCode::InvalidState
+    );
+    load(&mut l, "an");
+    let Reply::Preflight(p) = ok(&mut l.agent, Call::Preflight) else {
+        unreachable!()
+    };
+    assert!(
+        p.checks.iter().all(|c| c.severity == CheckSeverity::Ok),
+        "{:?}",
+        p.checks
+    );
+    assert_eq!(p.total_bytes, CONTENT.len() as u64);
+    assert!(
+        !l.profile.join("Documents").exists(),
+        "preflight không sửa máy"
+    );
+
+    // Trạng thái máy lúc nhận lệnh: tài khoản biến mất thì lần sau báo lỗi.
+    l.machine.target.lock().unwrap().users.clear();
+    let Reply::Preflight(p) = ok(&mut l.agent, Call::Preflight) else {
+        unreachable!()
+    };
+    assert_eq!(p.checks[0].code, CheckCode::TargetAccount);
+    assert_eq!(p.checks[0].severity, CheckSeverity::Error);
+}
+
+#[test]
+fn target_info_from_machine_sources() {
+    let mut l = lab();
+    let Reply::TargetInfo(t) = ok(&mut l.agent, Call::TargetInfo) else {
+        unreachable!()
+    };
+    let drive = drive_of(&l.root.to_string_lossy()).unwrap();
+    assert_eq!(t.drives.len(), 2);
+    assert!(t.drives[1].removable);
+    assert_eq!(
+        (
+            t.program_files_drive,
+            t.program_files_x86_drive,
+            t.program_data_drive,
+            t.profiles_drive,
+            t.journal_drive
+        ),
+        ('C', 'C', 'D', drive, drive)
+    );
+    // Có việc đang chạy vẫn trả lời.
+    let (_tx, rx) = mpsc::channel::<()>();
+    l.agent.spawn(move |_| {
+        let _ = rx.recv();
+    });
+    assert!(matches!(
+        ok(&mut l.agent, Call::TargetInfo),
+        Reply::TargetInfo(_)
+    ));
+}
+
+// ---- Bảng lệnh khi có việc (ADR 0009 cuối mục 1) ----------------------------------------------
+
+fn every_call() -> Vec<Call> {
+    let entry = JournalEntry {
+        owner: "x".into(),
+        user: None,
+        action: JournalAction::FileCreated { path: "x".into() },
+    };
+    vec![
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+        Call::Ping,
+        Call::Scan { users: None },
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+        Call::ConfirmCode { matches: true },
+        Call::CancelPair,
+        Call::SetPlan {
+            plan: test_plan("an"),
+        },
+        Call::Preflight,
+        Call::TargetInfo,
+        Call::ExportTo { dir: "x".into() },
+        Call::ImportFrom { dir: "x".into() },
+        Call::Start,
+        Call::Pause,
+        Call::Resume,
+        Call::Cancel,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+        Call::GetReport {
+            package_id: PKG.into(),
+        },
+        Call::JournalRecord { task_id: 1, entry },
+        Call::ReserveBackup { task_id: 1 },
+        Call::UserTaskDone {
+            task_id: 1,
+            outcome: UserTaskOutcome::Undone,
+        },
+    ]
+}
+
+#[test]
+fn busy_agent_accepts_only_listed_calls() {
+    let mut l = lab();
+    let (tx, rx) = mpsc::channel::<()>();
+    l.agent.spawn(move |_| {
+        let _ = rx.recv();
+    });
+    let busy = "Đang có việc chạy";
+    let allowed = [
+        "hello",
+        "ping",
+        "pause",
+        "resume",
+        "cancel",
+        "journal_record",
+        "reserve_backup",
+        "user_task_done",
+        "target_info",
+        "get_report",
+    ];
+    let calls = every_call();
+    assert_eq!(calls.len(), 20, "thêm lệnh mới thì thêm vào bảng");
+    for call in calls {
+        let name = serde_json::to_value(&call).unwrap()["method"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let blocked = match send(&mut l.agent, call) {
+            Response::Err { error, .. } => {
+                error.code == ErrorCode::InvalidState && error.message.starts_with(busy)
+            }
+            Response::Ok { .. } => false,
+        };
+        assert_eq!(blocked, !allowed.contains(&name.as_str()), "{name}");
+    }
+    tx.send(()).unwrap();
+    while l.agent.is_busy() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Hết việc: pause/resume/cancel không còn gì để làm.
+    for c in [Call::Pause, Call::Resume, Call::Cancel] {
+        assert_eq!(fails(&mut l.agent, c).code, ErrorCode::InvalidState);
+    }
+}
+
+// ---- Ghép đôi (ADR 0009 mục 2) ----------------------------------------------------------------
+
+#[test]
+fn cancel_pair_generations_and_lock() {
+    let mut l = lab();
+    let log = l.pairing.0.clone();
+    // Chưa ghép: Ok, lặp lại được, không gọi gì.
+    ok(&mut l.agent, Call::CancelPair);
+    ok(&mut l.agent, Call::CancelPair);
+    assert!(log.lock().unwrap().is_empty());
+
+    let pair = Call::Pair {
+        role: Role::Target,
+        peer: None,
+    };
+    ok(&mut l.agent, pair.clone());
+    ok(&mut l.agent, Call::CancelPair);
+    assert_eq!(*log.lock().unwrap(), ["start 1 Target", "cancel 1"]);
+    // Kết quả muộn của lần đã hủy: bỏ, không phát gì.
+    assert!(
+        !l.agent
+            .pairing_event(1, PairingEvent::Code("123456".into()))
+    );
+
+    ok(&mut l.agent, pair.clone());
+    assert!(
+        !l.agent
+            .pairing_event(1, PairingEvent::Code("111111".into()))
+    );
+    assert!(
+        l.agent
+            .pairing_event(2, PairingEvent::Code("222222".into()))
+    );
+    assert_eq!(
+        l.events.try_recv().unwrap(),
+        Event::PairingCode {
+            code: "222222".into()
+        }
+    );
+    // Mã không khớp: dọn như cancel_pair, không phát Unpaired cho chính GUI này.
+    ok(&mut l.agent, Call::ConfirmCode { matches: false });
+    assert_eq!(log.lock().unwrap().last().unwrap(), "cancel 2");
+    assert!(l.events.try_recv().is_err());
+    assert_eq!(
+        fails(&mut l.agent, Call::ConfirmCode { matches: true }).code,
+        ErrorCode::InvalidState
+    );
+
+    // Máy kia hủy: dọn và phát Unpaired.
+    ok(&mut l.agent, pair.clone());
+    ok(&mut l.agent, Call::ConfirmCode { matches: true });
+    assert!(l.agent.pairing_event(
+        3,
+        PairingEvent::Paired {
+            peer: "MAY-CU".into()
+        }
+    ));
+    assert!(
+        l.agent
+            .pairing_event(3, PairingEvent::Lost(UnpairReason::PeerCancelled))
+    );
+    let evs: Vec<Event> = l.events.try_iter().collect();
+    assert_eq!(
+        evs,
+        [
+            Event::Paired {
+                peer: "MAY-CU".into()
+            },
+            Event::Unpaired {
+                reason: UnpairReason::PeerCancelled
+            }
+        ]
+    );
+
+    // `start` bị từ chối không khóa cancel_pair.
+    ok(&mut l.agent, pair);
+    assert_eq!(
+        fails(&mut l.agent, Call::Start).code,
+        ErrorCode::InvalidState
+    );
+    ok(&mut l.agent, Call::CancelPair);
+    // Đã nhận việc (import_from trả Ok): cancel_pair bị từ chối, chỉ còn Dừng chuyển.
+    load(&mut l, "an");
+    let e = fails(&mut l.agent, Call::CancelPair);
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    assert!(e.message.contains("Dừng chuyển"), "{e:?}");
+}
+
+#[test]
+fn no_network_pairing_fails_clearly() {
+    let l = lab();
+    let mut a = Agent::new(
+        Config {
+            data_dir: l.root.join("x"),
+            elevated: true,
+        },
+        l.machine.clone(),
+        Box::new(NoPairing),
+        Arc::new(|_| {}),
+    );
+    ok(
+        &mut a,
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    );
+    let e = fails(
+        &mut a,
+        Call::Pair {
+            role: Role::Source,
+            peer: None,
+        },
+    );
+    assert_eq!(e.code, ErrorCode::Failed);
+    ok(&mut a, Call::CancelPair);
+}
+
+// ---- start, hoàn tác, báo cáo -----------------------------------------------------------------
+
+#[test]
+fn start_applies_in_background_then_rollback() {
+    let mut l = lab();
+    load(&mut l, "an");
+    ok(&mut l.agent, Call::Start);
+    let evs = until_finished(&mut l);
+    assert!(
+        evs.iter().any(|e| matches!(e, Event::Progress(p)
+            if p.phase == Phase::Applying && p.done_items == 2 && p.total_items == 2)),
+        "{evs:?}"
+    );
+    assert_eq!(
+        fs::read(l.profile.join(r"Documents\a.txt")).unwrap(),
+        CONTENT
+    );
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: PKG.into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    assert!(
+        r.results.iter().all(|r| r.status == ItemStatus::Done),
+        "{r:?}"
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::GetReport {
+                package_id: "khac".into()
+            }
+        )
+        .code,
+        ErrorCode::Failed
+    );
+
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::Rollback {
+                package_id: "khac".into()
+            }
+        )
+        .code,
+        ErrorCode::InvalidState
+    );
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert!(!l.profile.join("Documents").exists());
+}
+
+/// ADR 0009 mục 1 bước 2 + mục 4: tạo hồ sơ trước, ghi `ProfileCreated` sau; hoàn tác xóa hồ sơ
+/// sau cùng.
+#[test]
+fn start_creates_missing_profile_and_journals_it() {
+    let mut l = lab_with(false);
+    load(&mut l, "an");
+    let Reply::Preflight(p) = ok(&mut l.agent, Call::Preflight) else {
+        unreachable!()
+    };
+    assert!(
+        p.checks
+            .iter()
+            .any(|c| c.code == CheckCode::ProfileCreate && c.severity == CheckSeverity::Info)
+    );
+    assert!(!l.profile.exists(), "preflight không tạo hồ sơ");
+    ok(&mut l.agent, Call::Start);
+    until_finished(&mut l);
+    assert_eq!(
+        fs::read(l.profile.join(r"Documents\a.txt")).unwrap(),
+        CONTENT
+    );
+    let j = FileJournal::resume(&l.root.join(r"data\journal")).unwrap();
+    assert_eq!(
+        j.entries()[0],
+        JournalEntry {
+            owner: "profile".into(),
+            user: Some(Sid(NEW.into())),
+            action: JournalAction::ProfileCreated {
+                sid: Sid(NEW.into()),
+                path: l.profile.to_string_lossy().into_owned(),
+                dir_id: format!("{:016x}-{:032x}", 1, 2),
+            },
+        }
+    );
+    drop(j);
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    until_finished(&mut l);
+    assert!(!l.profile.exists());
+    assert_eq!(*l.machine.profiles.deleted.lock().unwrap(), [NEW]);
+}
+
+#[test]
+fn start_refused_by_errors_changes_nothing() {
+    let mut l = lab();
+    load(&mut l, "khach");
+    let e = fails(&mut l.agent, Call::Start);
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    assert_eq!(e.message, "Máy mới chưa có tài khoản khach");
+    assert!(!l.root.join(r"data\journal").exists(), "chưa mở journal");
+    assert!(!l.agent.is_busy());
+}
+
+#[test]
+fn start_stops_on_profile_read_error() {
+    let l = lab_with(false);
+    // Máy giả riêng có ProfileList đọc lỗi.
+    let tmp = tempfile::tempdir().unwrap();
+    let m = Arc::new(FakeMachine {
+        target: Mutex::new(l.machine.target.lock().unwrap().clone()),
+        profiles: FakeProfiles {
+            root: tmp.path().into(),
+            fail_read: true,
+            ..Default::default()
+        },
+    });
+    let mut a = Agent::new(
+        Config {
+            data_dir: l.root.join("data2"),
+            elevated: true,
+        },
+        m,
+        Box::new(NoPairing),
+        Arc::new(|_| {}),
+    );
+    ok(
+        &mut a,
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    );
+    let dir = write_test_package(&l.root);
+    ok(
+        &mut a,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+        },
+    );
+    ok(
+        &mut a,
+        Call::SetPlan {
+            plan: test_plan("an"),
+        },
+    );
+    let e = fails(&mut a, Call::Start);
+    assert_eq!(e.code, ErrorCode::Failed, "{e:?}");
+    assert!(
+        FileJournal::resume(&l.root.join(r"data2\journal"))
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+    assert!(!a.is_busy());
+}
+
+#[test]
+fn pause_resume_cancel_control_running_job() {
+    let mut l = lab();
+    let (tx, rx) = mpsc::channel::<()>();
+    let (seen_tx, seen) = mpsc::channel::<(bool, bool)>();
+    l.agent.spawn(move |ctrl| {
+        let _ = rx.recv();
+        let _ = seen_tx.send((
+            ctrl.paused.load(Ordering::Acquire),
+            ctrl.cancel.load(Ordering::Acquire),
+        ));
+    });
+    ok(&mut l.agent, Call::Pause);
+    tx.send(()).unwrap();
+    assert_eq!(seen.recv().unwrap(), (true, false));
+    while l.agent.is_busy() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tx, rx) = mpsc::channel::<()>();
+    let (seen_tx, seen) = mpsc::channel::<(bool, bool)>();
+    l.agent.spawn(move |ctrl| {
+        let _ = rx.recv();
+        let _ = seen_tx.send((
+            ctrl.paused.load(Ordering::Acquire),
+            ctrl.cancel.load(Ordering::Acquire),
+        ));
+    });
+    ok(&mut l.agent, Call::Pause);
+    ok(&mut l.agent, Call::Resume);
+    ok(&mut l.agent, Call::Cancel);
+    tx.send(()).unwrap();
+    assert_eq!(seen.recv().unwrap(), (false, true));
+}
+
+#[test]
+fn source_side_calls_fail_clearly() {
+    let mut l = lab();
+    assert_eq!(
+        fails(&mut l.agent, Call::Scan { users: None }).code,
+        ErrorCode::Failed
+    );
+    assert_eq!(
+        fails(&mut l.agent, Call::ExportTo { dir: "x".into() }).code,
+        ErrorCode::Failed
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::ImportFrom {
+                dir: r"C:\khong\CON".into()
+            }
+        )
+        .code,
+        ErrorCode::BadRequest
+    );
+}
+
+// ---- Việc phiên user (ADR 0007 mục 4, ADR 0009 mục 4) -----------------------------------------
+
+fn env_item() -> Item {
+    Item {
+        id: ItemId(50),
+        group: "Biến môi trường (user)".into(),
+        context: RunContext::User,
+        owner: Some(Sid(NEW.into())),
+        kind: ItemKind::Setting(SettingItem {
+            kind: SettingKind::EnvVar,
+            name: "GOPATH".into(),
+            payload: serde_json::json!({}),
+        }),
+    }
+}
+
+fn setting_entry(user: &str, kind: SettingKind) -> JournalEntry {
+    JournalEntry {
+        owner: "env_var".into(),
+        user: Some(Sid(user.into())),
+        action: JournalAction::Setting {
+            kind,
+            name: "GOPATH".into(),
+            undo: serde_json::json!({}),
+        },
+    }
+}
+
+#[test]
+fn journal_record_rules() {
+    let mut l = lab();
+    let record = |task_id, entry| Call::JournalRecord { task_id, entry };
+    // ProfileCreated từ GUI: BadRequest, kể cả khi không có task.
+    let profile = JournalEntry {
+        owner: "profile".into(),
+        user: Some(Sid(NEW.into())),
+        action: JournalAction::ProfileCreated {
+            sid: Sid(NEW.into()),
+            path: r"C:\Users\x".into(),
+            dir_id: "0-0".into(),
+        },
+    };
+    assert_eq!(
+        fails(&mut l.agent, record(1, profile.clone())).code,
+        ErrorCode::BadRequest
+    );
+    // Không có task: InvalidState.
+    let good = setting_entry(NEW, SettingKind::EnvVar);
+    assert_eq!(
+        fails(&mut l.agent, record(1, good.clone())).code,
+        ErrorCode::InvalidState
+    );
+    // Task Collect (không phải Apply): InvalidState.
+    let collect = l.agent.open_user_task(
+        Sid(NEW.into()),
+        UserOp::Collect {
+            collector: "env_var".into(),
+        },
+    );
+    assert!(
+        matches!(l.events.try_recv().unwrap(), Event::UserTask { task_id, .. } if task_id == collect)
+    );
+    assert_eq!(
+        fails(&mut l.agent, record(collect, good.clone())).code,
+        ErrorCode::InvalidState
+    );
+    let apply = l.agent.open_user_task(
+        Sid(NEW.into()),
+        UserOp::Apply {
+            item: Box::new(env_item()),
+            data_file: None,
+        },
+    );
+    assert_ne!(apply, collect, "task_id không dùng lại");
+    assert_eq!(
+        fails(&mut l.agent, record(apply, profile)).code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            record(apply, setting_entry(OLD, SettingKind::EnvVar))
+        )
+        .code,
+        ErrorCode::BadRequest,
+        "sai user"
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            record(apply, setting_entry(NEW, SettingKind::Printer))
+        )
+        .code,
+        ErrorCode::BadRequest,
+        "sai loại"
+    );
+    // Chưa mở journal: InvalidState; mở rồi thì ghi được.
+    assert_eq!(
+        fails(&mut l.agent, record(apply, good.clone())).code,
+        ErrorCode::InvalidState
+    );
+    let dir = l.root.join("j");
+    *l.agent.journal.lock().unwrap() = Some(FileJournal::resume(&dir).unwrap());
+    ok(&mut l.agent, record(apply, good.clone()));
+    *l.agent.journal.lock().unwrap() = None;
+    assert_eq!(FileJournal::resume(&dir).unwrap().entries(), [good]);
+}
+
+#[test]
+fn reserve_backup_and_user_task_done_rules() {
+    let mut l = lab();
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: 1 }).code,
+        ErrorCode::InvalidState
+    );
+    let undo = l.agent.open_user_task(
+        Sid(NEW.into()),
+        UserOp::Undo {
+            entry: setting_entry(NEW, SettingKind::EnvVar),
+        },
+    );
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: undo }).code,
+        ErrorCode::InvalidState,
+        "chỉ trong task Apply"
+    );
+    let apply = l.agent.open_user_task(
+        Sid(NEW.into()),
+        UserOp::Apply {
+            item: Box::new(env_item()),
+            data_file: None,
+        },
+    );
+    // Chưa có hàm DACL theo SID (W2-2): báo lỗi, không tạo file.
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: apply }).code,
+        ErrorCode::Failed
+    );
+    l.agent.tasks.get_mut(&apply).unwrap().backups = MAX_BACKUPS_PER_TASK;
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: apply }).code,
+        ErrorCode::InvalidState
+    );
+
+    let done = |task_id| Call::UserTaskDone {
+        task_id,
+        outcome: UserTaskOutcome::Undone,
+    };
+    assert_eq!(fails(&mut l.agent, done(999)).code, ErrorCode::InvalidState);
+    ok(&mut l.agent, done(undo));
+    assert_eq!(l.agent.task_results[&undo], UserTaskOutcome::Undone);
+    assert_eq!(
+        fails(&mut l.agent, done(undo)).code,
+        ErrorCode::InvalidState,
+        "task đã đóng"
+    );
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: undo }).code,
+        ErrorCode::InvalidState
+    );
+}

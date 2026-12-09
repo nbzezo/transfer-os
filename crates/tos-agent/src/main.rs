@@ -1,4 +1,133 @@
-//! Tiến trình chạy quyền admin: chạy tos-core, nghe mạng, báo tiến độ qua named pipe. Làn C.
+//! Tiến trình quyền admin (R-P3-4): nối pipe của ADR 0003 vào bộ xử lý lệnh `tos_agent::Agent`.
+//!
+//! `tos-agent --pipe tos-<hex> --client-pid <PID> [--no-elevate] [--data-dir <thư mục>]`
+//!
+//! - Một client: đúng tiến trình `--client-pid` (kiểm PID; SID lấy từ token của nó, ADR 0003).
+//! - `--no-elevate`: chế độ test (`launch_agent(.., false)`), **chỉ có ở bản debug**: không đòi quyền
+//!   admin, không kiểm thư mục exe của client (test chạy từ `target\debug\deps`).
+//! - `--data-dir`: thư mục dữ liệu (mặc định `%ProgramData%\TransferOS`, chung với `tos-cli`).
+//!
+//! Mã thoát: 0 = client ngắt bình thường; 2 = sai tham số hoặc không đủ quyền; 1 = lỗi khác.
+
+#[cfg(windows)]
 fn main() {
-    println!("tos-agent {}", env!("CARGO_PKG_VERSION"));
+    std::process::exit(match win::run() {
+        Ok(()) => 0,
+        Err((code, msg)) => {
+            eprintln!("tos-agent: {msg}");
+            code
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("tos-agent chỉ chạy trên Windows");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+mod win {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use tos_agent::real::WinMachine;
+    use tos_agent::{Agent, Config, NoPairing};
+    use tos_ipc::Frame;
+    use tos_win::pipe::{DEFAULT_MAX_FRAME, FrameReader, Peer, PipeServer, write_frame};
+
+    struct Args {
+        pipe: String,
+        client_pid: u32,
+        no_elevate: bool,
+        data_dir: Option<PathBuf>,
+    }
+
+    fn args() -> Result<Args, String> {
+        let mut it = std::env::args().skip(1);
+        let (mut pipe, mut pid, mut no_elevate, mut data_dir) = (None, None, false, None);
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--pipe" => pipe = it.next(),
+                "--client-pid" => pid = it.next().and_then(|p| p.parse().ok()),
+                // Chỉ bản debug (test): bản phát hành không bỏ kiểm tra client được (review PR #3).
+                "--no-elevate" if cfg!(debug_assertions) => no_elevate = true,
+                "--data-dir" => data_dir = it.next().map(PathBuf::from),
+                // Không có `--user-sid`: SID lấy từ token của client (review PR #3).
+                _ => return Err(format!("tham số lạ {a:?}")),
+            }
+        }
+        Ok(Args {
+            pipe: pipe.ok_or("thiếu --pipe")?,
+            client_pid: pid.ok_or("thiếu hoặc sai --client-pid")?,
+            no_elevate,
+            data_dir,
+        })
+    }
+
+    pub fn run() -> Result<(), (i32, String)> {
+        tos_win::pipe::harden_dll_search().map_err(|e| (1, e.to_string()))?;
+        let a = args().map_err(|e| (2, e))?;
+        let elevated = tos_win::privilege::is_elevated().map_err(|e| (1, e.to_string()))?;
+        if !elevated && !a.no_elevate {
+            return Err((2, "cần chạy với quyền quản trị".into()));
+        }
+        let peer = Peer::open(a.client_pid).map_err(|e| (1, e.to_string()))?;
+        if !a.no_elevate {
+            let exe = std::env::current_exe().map_err(|e| (1, e.to_string()))?;
+            let dir = exe
+                .parent()
+                .ok_or((1, "không rõ thư mục agent".to_string()))?;
+            peer.check_launcher(dir).map_err(|e| (2, e.to_string()))?;
+        }
+        let pipe = PipeServer::create(&a.pipe, &peer)
+            .and_then(|s| s.accept(&peer))
+            .map_err(|e| (1, e.to_string()))?;
+        let pipe = Arc::new(pipe);
+        let data_dir = a.data_dir.unwrap_or_else(|| {
+            let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+            PathBuf::from(base).join("TransferOS")
+        });
+
+        // Một khóa cho mọi lần ghi để khung trả lời và khung sự kiện không xen nhau.
+        let writer = Arc::new(Mutex::new(()));
+        let send = {
+            let (pipe, writer) = (pipe.clone(), writer.clone());
+            move |frame: &Frame| {
+                let Ok(bytes) = serde_json::to_vec(frame) else {
+                    return;
+                };
+                let _g = writer.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(e) = write_frame(&*pipe, &bytes, DEFAULT_MAX_FRAME) {
+                    tracing::warn!(error = %e, "ghi pipe lỗi");
+                }
+            }
+        };
+        let send = Arc::new(send);
+        let emit = {
+            let send = send.clone();
+            Arc::new(move |ev| send(&Frame::Event(ev)))
+        };
+        let mut agent = Agent::new(
+            Config { data_dir, elevated },
+            Arc::new(WinMachine::new()),
+            // TODO(C-2b, T-2): ghép đôi qua mạng.
+            Box::new(NoPairing),
+            emit,
+        );
+        let mut reader = FrameReader::new(&*pipe, DEFAULT_MAX_FRAME);
+        loop {
+            match reader.read_frame() {
+                Ok(Some(bytes)) => send(&agent.handle_frame(&bytes)),
+                Ok(None) => break,
+                Err(e) => {
+                    // Khung quá dài hoặc đứt giữa chừng: luồng byte không còn tin được.
+                    tracing::warn!(error = %e, "đọc pipe lỗi; đóng kết nối");
+                    break;
+                }
+            }
+        }
+        agent.shutdown();
+        Ok(())
+    }
 }

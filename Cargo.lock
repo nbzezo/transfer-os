@@ -1309,6 +1309,17 @@ dependencies = [
 [[package]]
 name = "tos-agent"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tos-core",
+ "tos-ipc",
+ "tos-model",
+ "tos-package",
+ "tos-transport",
+ "tos-win",
+ "tracing",
+]
 
 [[package]]
 name = "tos-apps"

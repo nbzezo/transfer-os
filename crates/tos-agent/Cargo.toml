@@ -9,3 +9,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde_json = "1.0.157"
+tos-core = { path = "../tos-core" }
+tos-ipc = { path = "../tos-ipc" }
+tos-model = { path = "../tos-model" }
+tos-package = { path = "../tos-package" }
+tos-transport = { path = "../tos-transport" }
+tracing = "0.1.44"
+
+[target.'cfg(windows)'.dependencies]
+tos-win = { path = "../tos-win" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
