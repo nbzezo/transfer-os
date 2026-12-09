@@ -4,8 +4,69 @@ on:
     branches: [main]
   pull_request:
 
+# PR: lần đẩy mới hủy lần chạy cũ của cùng nhánh. main: chạy hết từng commit, không hủy.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: read # dorny/paths-filter đọc danh sách file của PR
+
 jobs:
+  # Quyết định job nào cần chạy theo file đổi. Không dùng `paths-ignore` ở `on:` vì workflow bị bỏ qua
+  # thì check bắt buộc treo mãi; ở đây workflow luôn chạy, job không cần thì bị skip và `ci-ok` vẫn báo xanh.
+  # Đẩy vào main: chạy mọi job (xem `if:` từng job).
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.any.outputs.rust == 'true' || steps.code.outputs.rust_code == 'true' }}
+      spikes: ${{ steps.any.outputs.spikes }}
+      gui: ${{ steps.any.outputs.gui }}
+      testlab: ${{ steps.any.outputs.testlab }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: any
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            ci: &ci
+              - .github/workflows/**
+              - rust-toolchain.toml
+            rust:
+              - *ci
+              - Cargo.toml
+              - Cargo.lock
+              - docs/schema/** # tos-ipc/tests/schema.rs đọc schema
+            spikes:
+              - *ci
+              - spikes/**
+            gui:
+              - *ci
+              - apps/gui/**
+              - docs/schema/** # gen:types sinh kiểu TS từ schema
+            testlab:
+              - *ci
+              - testlab/**
+      # Mã Rust của workspace gốc: mọi file trừ tài liệu và các thư mục có job riêng.
+      - id: code
+        uses: dorny/paths-filter@v3
+        with:
+          predicate-quantifier: every
+          filters: |
+            rust_code:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+              - '!apps/gui/**'
+              - '!spikes/**'
+              - '!testlab/**'
+              - '!.github/**'
+              - '!.claude/**'
+
   rust:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -29,6 +90,8 @@ jobs:
 
   # Spike Phase 0 có Cargo workspace riêng (gốc exclude "spikes"), nên `cargo test` ở gốc không chạy tới.
   spikes:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.spikes == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -48,6 +111,8 @@ jobs:
       - run: cargo test --manifest-path spikes/${{ matrix.spike }}/Cargo.toml
 
   gui:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.gui == 'true'
     runs-on: windows-latest
     defaults:
       run:
@@ -63,6 +128,21 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      # Playwright trên backend giả (P3-7): tự chạy vite ở cổng 1430. Trình duyệt cache theo package-lock.
+      - uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/gui/package-lock.json') }}
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            apps/gui/playwright-report
+            apps/gui/test-results
+          retention-days: 7
       # src-tauri cần ../dist (frontendDist) lúc biên dịch: chạy sau `npm run build`.
       # WebView2 có sẵn trên windows-latest.
       - uses: dtolnay/rust-toolchain@stable
@@ -80,9 +160,30 @@ jobs:
 
   # Runner là VM dùng một lần nên được ghi HKCU: chạy tự kiểm tra testlab (cấm chạy trên máy dev thật).
   testlab:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.testlab == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - name: Test-Scripts.ps1 (Windows PowerShell 5.1)
         shell: powershell
         run: .\testlab\Test-Scripts.ps1
+
+  # Một check duy nhất để đặt làm "required": xanh khi mọi job cần chạy đều xanh, job bị skip vì không
+  # liên quan không tính là hỏng. Hỏng hoặc bị hủy ở bất kỳ job nào (kể cả `changes`) thì đỏ.
+  ci-ok:
+    needs: [changes, rust, spikes, gui, testlab]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tổng hợp kết quả
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Kết quả: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "Có job $r"; exit 1 ;;
+            esac
+          done
