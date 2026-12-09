@@ -54,6 +54,8 @@ const TIME_ZONES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zon
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
+/// Trần độ dài dữ liệu một value trong payload.
+const MAX_VALUE: usize = 4 * 1024;
 
 /// Value REG_SZ chuyển được dưới `Control Panel\International`.
 const INTL_VALUES: &[&str] = &[
@@ -553,7 +555,7 @@ impl RegionalApplier {
             .filter(|e| {
                 e.value
                     .as_ref()
-                    .is_some_and(|v| is_allowed(&e.key, &e.name, v))
+                    .is_some_and(|v| is_allowed(&e.key, &e.name, v) && v.is_well_formed(MAX_VALUE))
             })
             .collect();
 
@@ -668,6 +670,16 @@ impl RegionalApplier {
             ));
         }
         let current = self.tz.current()?;
+        // Không ghi được múi giờ cũ hợp lệ vào journal thì hoàn tác sẽ không trả lại được: không đổi.
+        if !is_time_zone_key(&current.time_zone) {
+            return Ok((
+                ItemStatus::Manual,
+                format!(
+                    "Không đọc được múi giờ hiện tại của máy mới nên chưa đổi sang \"{tz}\": hãy \
+                     chọn múi giờ trong Cài đặt > Thời gian và ngôn ngữ."
+                ),
+            ));
+        }
         if current.same_as(&wanted) {
             return Ok((
                 ItemStatus::Skipped,
@@ -724,14 +736,9 @@ impl Applier for RegionalApplier {
         let (_, undo) = undo_of(entry, SettingKind::Regional)?;
         match decode::<RegionalUndo>(undo, "hoàn tác vùng và ngôn ngữ")? {
             RegionalUndo::User { values } => {
-                // Chỉ khóa/value thuộc loại này (kiểm theo tên, kiểu bất kỳ vì có thể là null).
-                let ok = values.iter().all(|e| {
-                    let probe = e
-                        .value
-                        .clone()
-                        .unwrap_or_else(|| probe_value(&e.key, &e.name));
-                    is_allowed(&e.key, &e.name, &probe)
-                });
+                // Chỉ kiểm khóa + tên: giá trị cũ là của chính máy đích, có thể khác kiểu hoặc
+                // (bàn phím) tên lạ; từ chối nó thì mất cả bản ghi hoàn tác.
+                let ok = values.iter().all(|e| is_known_name(&e.key, &e.name));
                 if !ok {
                     return Err(ModelError::Other(
                         "bản ghi hoàn tác vùng chứa value không thuộc cài đặt vùng và ngôn ngữ"
@@ -752,28 +759,26 @@ impl Applier for RegionalApplier {
     }
 }
 
-/// Giá trị mẫu đúng kiểu để kiểm tên `(key, name)` của bản ghi "chưa có" bằng [`is_allowed`].
-fn probe_value(key: &str, name: &str) -> RawValue {
-    let kb = key.eq_ignore_ascii_case(PRELOAD) || key.eq_ignore_ascii_case(SUBSTITUTES);
-    if kb {
-        return RawValue::sz("00000409");
-    }
-    let multi =
-        name.eq_ignore_ascii_case("Languages") || name.eq_ignore_ascii_case(UI_LANGUAGES_VALUE);
-    if multi {
-        return RawValue {
-            vtype: REG_MULTI_SZ,
-            data: Blob(Vec::new()),
-        };
-    }
-    let dword = USER_PROFILE_DWORDS
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(name))
-        || is_input_method(name);
-    if dword {
-        RawValue::dword(0)
+/// `(khóa, tên value)` thuộc loại này, không xét kiểu/dữ liệu (dùng khi hoàn tác).
+/// `Keyboard Layout\Preload`/`Substitutes`: chỉ cần đúng khóa.
+fn is_known_name(key: &str, name: &str) -> bool {
+    let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    if eq(key, INTL) {
+        INTL_VALUES.iter().any(|n| eq(n, name))
+    } else if eq(key, GEO) {
+        eq(name, "Nation") || eq(name, "Name")
+    } else if eq(key, USER_PROFILE) {
+        eq(name, "Languages") || USER_PROFILE_DWORDS.iter().any(|n| eq(n, name))
+    } else if let Some(tag) = key
+        .get(..USER_PROFILE.len() + 1)
+        .filter(|head| eq(head, &format!(r"{USER_PROFILE}\")))
+        .map(|_| &key[USER_PROFILE.len() + 1..])
+    {
+        is_lang_tag(tag) && (is_input_method(name) || eq(name, "CachedLanguageName"))
+    } else if eq(key, PRELOAD) || eq(key, SUBSTITUTES) {
+        true
     } else {
-        RawValue::sz("")
+        eq(key, DESKTOP) && eq(name, UI_LANGUAGES_VALUE)
     }
 }
 
@@ -1227,6 +1232,92 @@ mod tests {
         assert_eq!(built.Bias, real.Bias);
         assert_eq!(wide_to_string(&built.TimeZoneKeyName), cur.time_zone);
         assert!(!SystemTimeZone.exists("Khong Co Mui Gio"));
+    }
+
+    /// Máy đích có múi giờ hiện tại rỗng/lạ: không đổi (hoàn tác sẽ không trả lại được).
+    #[test]
+    fn invalid_current_time_zone_is_manual_and_unchanged() {
+        let fx = Fixture::new("regional-tz-bad");
+        *fx.tz.borrow_mut() = tz("", false);
+        let applier = fx.applier();
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &item(None, encode(&tz("UTC", false)).unwrap()),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+        assert!(journal.entries.is_empty());
+        assert_eq!(*fx.tz.borrow(), tz("", false));
+    }
+
+    /// Value sai dạng (chuỗi không NUL, DWORD thiếu byte, quá 4 KiB) bị bỏ; value đúng vẫn ghi.
+    #[test]
+    fn drops_malformed_values() {
+        let fx = Fixture::new("regional-malformed");
+        let raw = |vtype, data: &[u8]| RawValue {
+            vtype,
+            data: Blob(data.to_vec()),
+        };
+        let payload = encode(&RegionalPayload {
+            values: vec![
+                entry(INTL, "sShortDate", raw(REG_SZ, b"d\0")),
+                entry(INTL, "sLongDate", RawValue::sz(&"d".repeat(3000))),
+                entry(USER_PROFILE, "ShowCasing", raw(REG_DWORD, &[1, 0])),
+                entry(GEO, "Nation", RawValue::sz("251")),
+            ],
+        })
+        .unwrap();
+        let mut journal = RecJournal::new(String::new);
+        let r = fx
+            .applier()
+            .apply(&item(Some(SOURCE), payload), None, &ctx(), &mut journal);
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let root = fx.tk.key("session");
+        assert_eq!(
+            read_raw(&root.open_subkey(GEO).unwrap(), "Nation").unwrap(),
+            Some(RawValue::sz("251"))
+        );
+        // `Geo` là khóa con của `International`: khóa có, nhưng không có value nào.
+        assert_eq!(root.open_subkey(INTL).unwrap().enum_values().count(), 0);
+        assert!(root.open_subkey(USER_PROFILE).is_err());
+    }
+
+    /// Giá trị cũ trên máy đích khác kiểu hoặc Preload tên lạ ("01"): hoàn tác vẫn trả lại.
+    #[test]
+    fn undo_accepts_odd_previous_values() {
+        let fx = Fixture::new("regional-undo-odd");
+        let applier = fx.applier();
+        let e = JournalEntry {
+            owner: NAME.into(),
+            user: Some(Sid(TARGET.into())),
+            action: JournalAction::Setting {
+                kind: SettingKind::Regional,
+                name: USER_ITEM_NAME.into(),
+                undo: encode(&RegionalUndo::User {
+                    values: vec![
+                        entry(INTL, "iMeasure", RawValue::dword(1)),
+                        entry(PRELOAD, "01", RawValue::sz("weird")),
+                        entry(SUBSTITUTES, "x", RawValue::dword(3)),
+                    ],
+                })
+                .unwrap(),
+            },
+        };
+        for _ in 0..2 {
+            applier.undo(&e).unwrap();
+        }
+        let root = fx.tk.key("session");
+        assert_eq!(
+            read_raw(&root.open_subkey(INTL).unwrap(), "iMeasure").unwrap(),
+            Some(RawValue::dword(1))
+        );
+        assert_eq!(
+            read_raw(&root.open_subkey(PRELOAD).unwrap(), "01").unwrap(),
+            Some(RawValue::sz("weird"))
+        );
+        assert!(is_known_name(PRELOAD, "anything") && !is_known_name(INTL, "sFoo"));
     }
 
     #[test]
