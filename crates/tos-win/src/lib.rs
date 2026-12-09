@@ -5,6 +5,8 @@
 //! - [`backup`], [`privilege`], [`vss`]: đọc/ghi giữ metadata, đặc quyền, bản chụp VSS (P1-3).
 //! - [`system`] (thông tin máy, chống ngủ), [`disk`] (ổ, bus USB), [`net`] (card mạng),
 //!   [`firewall`] (luật tạm cho cổng nhận): phần nối cho `tos-cli` (P1-11).
+//! - [`pipe`]: named pipe GUI ↔ agent, khởi động agent qua UAC (ADR 0003, R-P3-3).
+//! - [`nofollow`]: mở file/thư mục từng cấp từ một gốc, không đi qua liên kết (R-P1-14).
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
@@ -15,12 +17,15 @@ pub mod backup;
 pub mod disk;
 pub mod firewall;
 pub mod net;
+pub mod nofollow;
+pub mod pipe;
 pub mod privilege;
 pub mod profile;
 pub mod settings;
 pub mod system;
 pub mod vss;
 pub mod walk;
+mod wlan;
 
 use std::path::{Component, Path, PathBuf, Prefix};
 
@@ -44,6 +49,10 @@ pub enum WinError {
     Invalid(String),
     #[error("bản chụp ổ đĩa (VSS): {0}")]
     Vss(String),
+    #[error(
+        "Bạn đã chọn \"Không\" ở hộp thoại UAC. Transfer OS cần quyền quản trị để chạy phần xử lý nền; hãy chạy lại và chọn \"Có\"."
+    )]
+    UacCancelled,
 }
 
 pub type Result<T> = std::result::Result<T, WinError>;

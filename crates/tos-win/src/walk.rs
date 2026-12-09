@@ -561,7 +561,7 @@ pub(crate) mod tests {
     }
 
     /// `mklink /J` không cần admin.
-    fn junction(link: &Path, target: &Path) {
+    pub(crate) fn junction(link: &Path, target: &Path) {
         let ok = Command::new("cmd")
             .args(["/c", "mklink", "/J"])
             .arg(link)
