@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use tos_cli::target::{ApplyOpts, test_target};
-use tos_cli::{EXIT_BLOCKED, Env, TestMachine, exit_code, source, target};
+use tos_cli::{
+    EXIT_BLOCKED, EXIT_ERROR, Env, PACKAGE_UNENCRYPTED_WARNING, TestMachine, exit_code, source,
+    target,
+};
 use tos_core::TargetUser;
 use tos_model::{Sid, UserProfile};
 
@@ -94,6 +97,16 @@ fn lab(dst_name: &str) -> Lab {
 
 /// Câu hỏi đã hỏi (để lấy mã ghép đôi); luôn trả lời có.
 fn env(lab: &Lab, data: &str, asked: Arc<Mutex<Vec<String>>>) -> Env {
+    env_warned(lab, data, asked, Arc::new(Mutex::new(vec![])))
+}
+
+/// Như [`env`], thu thêm các cảnh báo cố định đã in (`warned`).
+fn env_warned(
+    lab: &Lab,
+    data: &str,
+    asked: Arc<Mutex<Vec<String>>>,
+    warned: Arc<Mutex<Vec<String>>>,
+) -> Env {
     Env {
         data_dir: lab.root.join(data),
         test: Some(lab.machine.clone()),
@@ -101,7 +114,12 @@ fn env(lab: &Lab, data: &str, asked: Arc<Mutex<Vec<String>>>) -> Env {
             asked.lock().unwrap().push(q.to_string());
             true
         }),
+        warn: Box::new(move |m| warned.lock().unwrap().push(m.to_string())),
     }
+}
+
+fn warnings(v: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    v.lock().unwrap().clone()
 }
 
 /// Mọi file/thư mục dưới `dir`: nội dung (cả ADS Zone.Identifier) và cờ chỉ đọc.
@@ -215,6 +233,27 @@ fn export_import_rollback_with_user_rename() {
     );
 }
 
+/// ADR 0008 mục 5: `export` luôn in cảnh báo gói chưa mã hóa trước khi ghi; không chặn chuyển,
+/// không đổi mã thoát. `import` chỉ đọc gói nên không in.
+#[test]
+fn export_warns_unencrypted_package() {
+    let lab = lab("olduser");
+    let warned = Arc::new(Mutex::new(vec![]));
+    let mut e = env_warned(&lab, "data", Arc::new(Mutex::new(vec![])), warned.clone());
+    let usb = lab.root.join("usb");
+
+    source::export(&mut e, &usb, &[]).unwrap(); // thành công = mã thoát 0
+    assert_eq!(warnings(&warned), [PACKAGE_UNENCRYPTED_WARNING]);
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    check_transferred(&lab);
+    assert_eq!(warnings(&warned).len(), 1, "import không in cảnh báo gói");
+
+    // Lỗi sau khi đã cảnh báo vẫn giữ mã thoát riêng của lỗi.
+    let err = source::export(&mut e, &lab.root.join("usb2"), &["khongco".into()]).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_ERROR, "{err:#}");
+    assert_eq!(warnings(&warned).len(), 2);
+}
+
 #[test]
 fn interrupted_export_resumes_same_package() {
     let lab = lab("olduser");
@@ -239,8 +278,9 @@ fn send_receive_loopback_then_rollback() {
     let lab = lab("olduser"); // cùng tên user, không cần --map
     let before = tree(&lab.dst);
     let (src_asked, dst_asked) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
-    let mut src_env = env(&lab, "src-data", src_asked.clone());
-    let mut dst_env = env(&lab, "dst-data", dst_asked.clone());
+    let (src_warned, dst_warned) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    let mut src_env = env_warned(&lab, "src-data", src_asked.clone(), src_warned.clone());
+    let mut dst_env = env_warned(&lab, "dst-data", dst_asked.clone(), dst_warned.clone());
     let (tx, rx) = mpsc::channel();
     let receiver = std::thread::spawn(move || {
         target::receive(
@@ -274,6 +314,21 @@ fn send_receive_loopback_then_rollback() {
     let (a, b) = (code(&src_asked), code(&dst_asked));
     assert_eq!(a.len(), 6);
     assert_eq!(a, b, "hai máy phải hiện cùng mã");
+
+    // ADR 0008 mục 5: máy nhận ghi gói xuống đĩa nên cảnh báo; máy gửi không ghi gói nên không.
+    assert_eq!(warnings(&dst_warned), [PACKAGE_UNENCRYPTED_WARNING]);
+    assert!(warnings(&src_warned).is_empty());
+
+    // Bị chặn trước khi ghi gói (lần chuyển trước chưa xong): không cảnh báo, giữ mã thoát.
+    let err = target::receive(
+        &mut dst_env,
+        "127.0.0.1:0".parse().unwrap(),
+        &ApplyOpts::default(),
+        &mut |_| panic!("không được mở cổng khi bị chặn"),
+    )
+    .unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_BLOCKED, "{err:#}");
+    assert_eq!(warnings(&dst_warned).len(), 1);
 
     target::rollback(&mut dst_env, true).unwrap();
     assert_eq!(tree(&lab.dst), before);

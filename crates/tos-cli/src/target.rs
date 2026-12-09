@@ -109,6 +109,7 @@ pub fn receive(
             ),
         ));
     }
+    env.warn_unencrypted_package();
     fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
     let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
     let local = receiver.local_addr()?;
