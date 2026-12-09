@@ -94,6 +94,9 @@ impl Machine for FakeMachine {
     fn fs(&self) -> &dyn FsOps {
         &WinFs
     }
+    fn probe(&self) -> &dyn DestProbe {
+        &tos_core::win::WinProbe
+    }
 }
 
 /// Ghi lại các lần gọi ghép đôi.

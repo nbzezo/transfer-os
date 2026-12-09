@@ -5,9 +5,9 @@
 //! → ghi dữ liệu, thời gian, ACL vào file tạm → `FileCreated(<tên>)` → đổi tên **không ghi đè**.
 //! Tên thật không bao giờ chứa bản ghi dở, và file mang tên thật luôn đủ ACL.
 //!
-//! shortcut: kiểm liên kết bằng `symlink_metadata` rồi mới thao tác theo đường dẫn có khe hở
-//! (race) nếu ai đó cài junction đúng lúc đó; thay bằng mở từng cấp theo handle (`NtCreateFile`
-//! tương đối thư mục cha + `FILE_FLAG_OPEN_REPARSE_POINT`) khi tos-win (làn W) có API đó.
+//! Kiểm, tạo, đọc, xóa (và `WinFs::rename_no_replace`) mở từng cấp từ gốc ổ theo handle
+//! (`tos_win::nofollow`, R-P1-14): cấp nào là liên kết thì từ chối, và junction cài vào giữa lúc
+//! kiểm và lúc ghi cũng không kéo việc ghi ra ngoài gốc.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -195,7 +195,7 @@ impl<'a> FileApplier<'a> {
                         path: path_str(&target),
                     },
                 )?;
-                fs::create_dir(&target).map_err(io_at(&target))?;
+                disk::create_dir(&target)?;
                 self.ops.write_meta(&target, sddl.as_deref(), attributes)?;
                 Ok((ItemStatus::Done, None))
             }
@@ -322,15 +322,10 @@ enum Existing {
     File(fs::Metadata),
 }
 
-/// Không đi theo liên kết: `is_symlink` của std đúng với cả symlink và junction (mount point).
+/// Mục ở `path`, không đi theo liên kết. Trên Windows mọi cấp cha cũng được mở theo handle: một
+/// cấp cha là liên kết → lỗi.
 fn existing(path: &Path) -> Result<Existing, ModelError> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Ok(Existing::Link),
-        Ok(m) if m.is_dir() => Ok(Existing::Dir),
-        Ok(m) => Ok(Existing::File(m)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Existing::None),
-        Err(e) => Err(io_at(path)(e)),
-    }
+    disk::existing(path)
 }
 
 fn link_error(path: &Path) -> ModelError {
@@ -403,7 +398,7 @@ fn prepare_parents(
                         path: path_str(&cur),
                     },
                 )?;
-                fs::create_dir(&cur).map_err(io_at(&cur))?;
+                disk::create_dir(&cur)?;
             }
         }
     }
@@ -431,7 +426,7 @@ fn identical(
         return Ok(true);
     };
     let mut hasher = blake3::Hasher::new();
-    let mut file = File::open(path).map_err(io_at(path))?;
+    let mut file = disk::open_read(path)?;
     io::copy(&mut file, &mut hasher).map_err(io_at(path))?;
     Ok(hasher.finalize().to_hex().eq_ignore_ascii_case(want))
 }
@@ -517,7 +512,7 @@ fn write_file(
     ctx: &ApplyContext,
     rewritable: bool,
 ) -> Result<(), ModelError> {
-    let mut out = create_new(dest).map_err(io_at(dest))?;
+    let mut out = disk::create_new(dest)?;
     {
         let mut main = data.stream(None)?;
         if rewritable {
@@ -552,7 +547,10 @@ fn write_file(
         let mut stream_path = dest.as_os_str().to_owned();
         stream_path.push(format!(":{}", ads.name));
         let stream_path = PathBuf::from(stream_path);
-        let mut s = create_new(&stream_path).map_err(io_at(&stream_path))?;
+        // shortcut: luồng ADS mở theo đường dẫn (`nofollow` của tos-win không nhận tên có `:`);
+        // file chính vừa tạo theo handle nên chỉ còn khe hở ở cấp cha. Đổi khi tos-win mở được
+        // ADS theo handle của file.
+        let mut s = create_new_path(&stream_path).map_err(io_at(&stream_path))?;
         io::copy(&mut data.stream(Some(&ads.name))?, &mut s).map_err(io_at(&stream_path))?;
         s.sync_all().map_err(io_at(&stream_path))?;
     }
@@ -560,10 +558,10 @@ fn write_file(
     out.sync_all().map_err(io_at(dest))
 }
 
-/// Tạo file mới để ghi; `create_new` không ghi xuyên liên kết và không đè file có sẵn. Trên
-/// Windows mở với `FILE_FLAG_BACKUP_SEMANTICS`: đã bật SeRestore thì ghi được cả khi ACL thư mục
-/// đích (vừa đặt theo máy cũ) không cho admin ghi.
-fn create_new(path: &Path) -> io::Result<File> {
+/// Tạo file theo đường dẫn (chỉ còn dùng cho luồng ADS); `create_new` không ghi xuyên liên kết
+/// ở cấp cuối và không đè file có sẵn. `FILE_FLAG_BACKUP_SEMANTICS`: đã bật SeRestore thì ghi
+/// được cả khi ACL vừa đặt theo máy cũ không cho admin ghi.
+fn create_new_path(path: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(windows)]
@@ -574,45 +572,146 @@ fn create_new(path: &Path) -> io::Result<File> {
     o.open(path)
 }
 
-/// Xóa file (bỏ cờ chỉ đọc nếu có); không có thì thôi. Liên kết chỉ bị xóa chính nó.
+/// Xóa file (kể cả khi chỉ đọc); không có thì thôi. Liên kết chỉ bị xóa chính nó; thư mục → lỗi.
 fn remove_file_force(path: &Path) -> Result<(), ModelError> {
-    match existing(path)? {
-        Existing::None => Ok(()),
-        Existing::Dir => Err(ModelError::Other(format!(
-            "{} là thư mục, không xóa",
-            path.display()
-        ))),
-        Existing::Link => fs::remove_file(path)
-            .or_else(|_| fs::remove_dir(path))
-            .map_err(io_at(path)),
-        Existing::File(m) => {
-            if m.permissions().readonly() {
-                let mut p = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)] // chỉ bỏ cờ READONLY của Windows
-                p.set_readonly(false);
-                fs::set_permissions(path, p).map_err(io_at(path))?;
-            }
-            fs::remove_file(path).map_err(io_at(path))
-        }
-    }
+    disk::remove_file(path)
 }
 
 /// Thư mục còn file (của người dùng thêm sau, hoặc bước khác chưa hoàn tác được) thì để nguyên.
 fn remove_dir_if_empty(path: &Path) -> Result<(), ModelError> {
-    match existing(path)? {
-        Existing::None => Ok(()),
-        Existing::Link => fs::remove_dir(path).map_err(io_at(path)),
-        Existing::File(_) => Err(ModelError::Other(format!(
-            "{} là file, không phải thư mục đã tạo",
-            path.display()
-        ))),
-        Existing::Dir => match fs::remove_dir(path) {
-            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                tracing::warn!(path = %path.display(), "undo: directory not empty, kept");
-                Ok(())
+    match disk::remove_empty_dir(path) {
+        Err(ModelError::Io(e)) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            tracing::warn!(path = %path.display(), "undo: directory not empty, kept");
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// Thao tác đĩa của applier, không đi theo liên kết. Windows: mở từng cấp từ gốc ổ theo handle.
+#[cfg(windows)]
+mod disk {
+    use super::*;
+    use tos_win::nofollow::{self, Open, Remove, Stat};
+
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, như `OpenOptions` của std.
+    const SHARE: u32 = 0x7;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+
+    fn split(path: &Path) -> Result<(PathBuf, PathBuf), ModelError> {
+        Ok(nofollow::split_volume(path)?)
+    }
+
+    pub(super) fn existing(path: &Path) -> Result<Existing, ModelError> {
+        let (root, rel) = split(path)?;
+        if rel.as_os_str().is_empty() {
+            return Ok(Existing::Dir); // gốc ổ
+        }
+        Ok(match nofollow::stat_beneath(&root, &rel)? {
+            None => Existing::None,
+            Some(Stat::Link) => Existing::Link,
+            Some(Stat::Dir(_)) => Existing::Dir,
+            Some(Stat::File(m)) => Existing::File(m),
+        })
+    }
+
+    /// File mới để ghi; đã có (kể cả liên kết cùng tên) → lỗi. Mở với
+    /// `FILE_OPEN_FOR_BACKUP_INTENT` (như `FILE_FLAG_BACKUP_SEMANTICS`).
+    pub(super) fn create_new(path: &Path) -> Result<File, ModelError> {
+        let (root, rel) = split(path)?;
+        Ok(nofollow::open_beneath(
+            &root,
+            &rel,
+            Open::NewFile,
+            FILE_GENERIC_WRITE,
+            SHARE,
+        )?)
+    }
+
+    pub(super) fn open_read(path: &Path) -> Result<File, ModelError> {
+        let (root, rel) = split(path)?;
+        Ok(nofollow::open_beneath(
+            &root,
+            &rel,
+            Open::File,
+            FILE_GENERIC_READ,
+            SHARE,
+        )?)
+    }
+
+    pub(super) fn create_dir(path: &Path) -> Result<(), ModelError> {
+        let (root, rel) = split(path)?;
+        nofollow::open_beneath(&root, &rel, Open::DirOrCreate, 0, SHARE)?;
+        Ok(())
+    }
+
+    pub(super) fn remove_file(path: &Path) -> Result<(), ModelError> {
+        let (root, rel) = split(path)?;
+        Ok(nofollow::remove_beneath(&root, &rel, Remove::File)?)
+    }
+
+    /// Còn mục con → `ModelError::Io` với `DirectoryNotEmpty`.
+    pub(super) fn remove_empty_dir(path: &Path) -> Result<(), ModelError> {
+        let (root, rel) = split(path)?;
+        match nofollow::remove_beneath(&root, &rel, Remove::EmptyDir) {
+            Err(tos_win::WinError::Io { source, .. })
+                if source.kind() == io::ErrorKind::DirectoryNotEmpty =>
+            {
+                Err(ModelError::Io(source))
             }
-            r => r.map_err(io_at(path)),
-        },
+            r => Ok(r?),
+        }
+    }
+}
+
+/// Ngoài Windows (chỉ để biên dịch): kiểm cấp cuối bằng `symlink_metadata`.
+#[cfg(not(windows))]
+mod disk {
+    use super::*;
+
+    pub(super) fn existing(path: &Path) -> Result<Existing, ModelError> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => Ok(Existing::Link),
+            Ok(m) if m.is_dir() => Ok(Existing::Dir),
+            Ok(m) => Ok(Existing::File(m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Existing::None),
+            Err(e) => Err(io_at(path)(e)),
+        }
+    }
+
+    pub(super) fn create_new(path: &Path) -> Result<File, ModelError> {
+        create_new_path(path).map_err(io_at(path))
+    }
+
+    pub(super) fn open_read(path: &Path) -> Result<File, ModelError> {
+        File::open(path).map_err(io_at(path))
+    }
+
+    pub(super) fn create_dir(path: &Path) -> Result<(), ModelError> {
+        fs::create_dir(path).map_err(io_at(path))
+    }
+
+    pub(super) fn remove_file(path: &Path) -> Result<(), ModelError> {
+        match existing(path)? {
+            Existing::None => Ok(()),
+            Existing::Dir => Err(ModelError::Other(format!(
+                "{} là thư mục, không xóa",
+                path.display()
+            ))),
+            _ => fs::remove_file(path).map_err(io_at(path)),
+        }
+    }
+
+    pub(super) fn remove_empty_dir(path: &Path) -> Result<(), ModelError> {
+        match existing(path)? {
+            Existing::None => Ok(()),
+            Existing::File(_) => Err(ModelError::Other(format!(
+                "{} là file, không phải thư mục đã tạo",
+                path.display()
+            ))),
+            _ => fs::remove_dir(path).map_err(ModelError::Io),
+        }
     }
 }
 

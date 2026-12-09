@@ -2,13 +2,14 @@
 //! Không có `unsafe` ở đây.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tos_model::{ModelError, Sid};
-use tos_win::{backup, disk, privilege, profile, system};
+use tos_win::{backup, disk, locks, nofollow, privilege, profile, system};
 
 use crate::applier::{FsOps, Meta};
-use crate::planner::{TargetMachine, TargetUser, protected_drives, same_account};
+use crate::planner::{DestProbe, TargetMachine, TargetUser, protected_drives, same_account};
+use crate::profile::{ProfileCreated, ProfileOps};
 use crate::run::SleepBlocker;
 
 /// `FsOps` trên NTFS thật: BackupRead/BackupWrite, SDDL, thuộc tính, không đi theo reparse point.
@@ -43,8 +44,22 @@ impl FsOps for WinFs {
         Ok(())
     }
 
+    /// Mở từng cấp theo handle (R-P1-14), rồi flush thư mục để tên mới còn sau mất điện.
     fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
-        Ok(backup::rename_no_replace(from, to)?)
+        let (root, from_rel) = nofollow::split_volume(from)?;
+        let (to_root, to_rel) = nofollow::split_volume(to)?;
+        if root != to_root {
+            return Err(ModelError::Other(format!(
+                "đổi tên khác ổ: {} → {}",
+                from.display(),
+                to.display()
+            )));
+        }
+        nofollow::rename_no_replace_beneath(&root, &from_rel, &to_rel)?;
+        match to.parent() {
+            Some(dir) => sync_dir(dir),
+            None => Ok(()),
+        }
     }
 
     fn protect_dir(&self, dir: &Path) -> Result<(), ModelError> {
@@ -107,14 +122,15 @@ pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMach
             && !users.iter().any(|u| u.sid == sid)
         {
             users.push(TargetUser {
-                profile_dir: profile::profile_dir(&sid),
+                profile_dir: WinProfiles.find(&sid)?,
                 account,
                 sid,
             });
         }
     }
     let vols = disk::volumes()?;
-    let free_bytes: BTreeMap<char, u64> = vols.iter().map(|v| (v.letter, v.free)).collect();
+    let mut free_bytes: BTreeMap<char, u64> = vols.iter().map(|v| (v.letter, v.free)).collect();
+    let profiles_dir = profile::profiles_directory()?;
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     let journal_drive = journal_dir
         .to_str()
@@ -131,6 +147,24 @@ pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMach
                 journal_dir.display()
             ))
         })?;
+    // Ổ journal và ổ hồ sơ luôn có số chỗ trống (kể cả khi gắn kiểu thư mục, không có trong
+    // `volumes()`): planner cộng bản sao lưu và hồ sơ mới vào hai ổ này.
+    for dir in [journal_dir, profiles_dir.as_path()] {
+        if let Ok(letter) = disk::volume_of(dir)
+            && !free_bytes.contains_key(&letter)
+        {
+            free_bytes.insert(letter, disk::free_bytes_of(dir)?);
+        }
+    }
+    // OneDrive (b): chỉ dò user đích được chọn có hồ sơ (đọc hive tốn công); lỗi → cảnh báo.
+    let onedrive_folders = users
+        .iter()
+        .filter(|u| u.profile_dir.is_some() && accounts.iter().any(|a| same_account(&u.account, a)))
+        .map(|u| {
+            let r = profile::known_folders_in_onedrive(&u.sid).map_err(|e| e.to_string());
+            (u.sid.clone(), r)
+        })
+        .collect();
     Ok(TargetMachine {
         info: system::machine_info()?,
         is_admin: privilege::is_elevated()?,
@@ -141,19 +175,61 @@ pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMach
         program_data: env("ProgramData", r"C:\ProgramData"),
         protected_drives: protected_drives(vols.iter().map(|v| v.letter)),
         journal_drive,
-        // TODO(C-2b, W2-2): `profiles_directory()` (ProfilesDirectory thật); tạm %SystemDrive%\Users.
-        profiles_dir: format!(r"{}\Users", env("SystemDrive", "C:")),
-        // TODO(C-2b, W2-2): `known_folders_in_onedrive(sid)` cho từng user đích; chưa dò thì không
-        // sinh kiểm tra `onedrive` (b).
-        onedrive_folders: BTreeMap::new(),
+        profiles_dir: profiles_dir.to_string_lossy().into_owned(),
+        onedrive_folders,
     })
 }
 
-/// Tạo hồ sơ (CreateProfile) cho tài khoản đích chưa đăng nhập lần nào; trả thư mục hồ sơ.
-/// Không ghi journal: hoàn tác không xóa hồ sơ này (xem mô tả PR, đề xuất `ProfileCreated`).
-pub fn create_profile(user: &TargetUser) -> Result<String, ModelError> {
-    let name = user.account.rsplit('\\').next().unwrap_or(&user.account);
-    Ok(profile::create_profile(&user.sid, name)?)
+/// Đọc file đích cho planner (ADR 0009 mục 1): kích thước theo handle không đi qua liên kết
+/// (R-P1-14), tiến trình đang giữ file bằng Restart Manager.
+pub struct WinProbe;
+
+impl DestProbe for WinProbe {
+    fn size(&self, path: &Path) -> Result<Option<u64>, String> {
+        let (root, rel) = nofollow::split_volume(path).map_err(|e| e.to_string())?;
+        match nofollow::stat_beneath(&root, &rel).map_err(|e| e.to_string())? {
+            None => Ok(None),
+            Some(nofollow::Stat::File(m)) => Ok(Some(m.len())),
+            Some(_) => Err(format!("{} không phải file thường", path.display())),
+        }
+    }
+
+    fn locked_by(&self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+        locks::locked_by(paths).map_err(|e| e.to_string())
+    }
+}
+
+/// Hồ sơ trên máy thật (ADR 0009 mục 4): ProfileList, `CreateProfile`, `DeleteProfileW`. Tạo và
+/// xóa cần admin.
+pub struct WinProfiles;
+
+impl ProfileOps for WinProfiles {
+    /// Lỗi đọc ProfileList → `Err` (không coi là "chưa có").
+    fn find(&self, sid: &Sid) -> Result<Option<String>, ModelError> {
+        match profile::profile_state(sid)? {
+            None => Ok(None),
+            Some(profile::ProfileEntry { path: Some(p) }) => Ok(Some(p)),
+            Some(profile::ProfileEntry { path: None }) => Err(ModelError::Other(format!(
+                "ProfileList có khóa của {} nhưng không ghi thư mục hồ sơ",
+                sid.0
+            ))),
+        }
+    }
+
+    /// `name`: tên tài khoản, có thể kèm `MÁY\`; Windows đặt tên thư mục theo phần sau.
+    fn create(&self, sid: &Sid, name: &str) -> Result<ProfileCreated, ModelError> {
+        let name = name.rsplit('\\').next().unwrap_or(name);
+        Ok(match profile::create_profile_ex(sid, name)? {
+            profile::ProfileCreate::Created { path, dir_id } => {
+                ProfileCreated::Created { path, dir_id }
+            }
+            profile::ProfileCreate::Existed { path } => ProfileCreated::Existed { path },
+        })
+    }
+
+    fn delete(&self, sid: &Sid, path: &str, dir_id: &str) -> Result<(), ModelError> {
+        Ok(profile::delete_profile(sid, path, dir_id)?)
+    }
 }
 
 /// SID của user chạy tiến trình (test và cấu hình thử).
@@ -347,6 +423,81 @@ mod tests {
         assert_journal_dacl(&sddls, "BA", &["BA", "SY"]);
         // Mở lại journal đã khóa vẫn được (admin có toàn quyền).
         assert_eq!(crate::FileJournal::resume(&dir).unwrap().entries().len(), 1);
+    }
+
+    /// Kích thước theo handle; liên kết ở giữa → lỗi; file đang mở bởi chính tiến trình này thì
+    /// Restart Manager nêu tên nó.
+    #[test]
+    fn win_probe_sizes_and_locks() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.txt");
+        fs::write(&a, "12345").unwrap();
+        assert_eq!(WinProbe.size(&a), Ok(Some(5)));
+        assert_eq!(WinProbe.size(&d.path().join("khong")), Ok(None));
+        assert!(WinProbe.size(d.path()).is_err(), "thư mục");
+        let link = d.path().join("lk");
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(d.path())
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+        let e = WinProbe.size(&link.join("a.txt")).unwrap_err();
+        assert!(e.contains("liên kết"), "{e}");
+
+        assert_eq!(WinProbe.locked_by(std::slice::from_ref(&a)), Ok(vec![]));
+        let _open = fs::File::open(&a).unwrap();
+        let by = WinProbe.locked_by(std::slice::from_ref(&a)).unwrap();
+        assert_eq!(by.len(), 1, "{by:?}");
+    }
+
+    /// Đọc ProfileList không cần admin: user đang chạy có hồ sơ, SID lạ thì không.
+    #[test]
+    fn win_profiles_find() {
+        let (me, dir) = current_user().unwrap();
+        let found = WinProfiles.find(&me).unwrap().unwrap();
+        assert!(found.eq_ignore_ascii_case(&dir), "{found} / {dir}");
+        assert_eq!(
+            WinProfiles
+                .find(&Sid("S-1-5-21-1-2-3-999999".into()))
+                .unwrap(),
+            None
+        );
+    }
+
+    /// ADR 0009 mục 4 trên máy thật: tạo hồ sơ cho một tài khoản cục bộ chưa đăng nhập lần nào
+    /// (tên trong `TOS_TEST_NEW_ACCOUNT`, người chạy tự tạo trên VM), ghi `ProfileCreated`, rồi
+    /// hoàn tác xóa cả khóa ProfileList lẫn thư mục.
+    #[test]
+    #[ignore = "cần admin và một tài khoản chưa đăng nhập — gom vào lượt VM"]
+    fn win_profiles_create_then_rollback_deletes() {
+        let name = std::env::var("TOS_TEST_NEW_ACCOUNT").expect("TOS_TEST_NEW_ACCOUNT");
+        let (sid, _) = profile::lookup_account_name(&name).unwrap();
+        assert_eq!(
+            WinProfiles.find(&sid).unwrap(),
+            None,
+            "tài khoản đã có hồ sơ"
+        );
+        let jdir = tempfile::tempdir().unwrap();
+        let mut j = crate::FileJournal::resume(jdir.path()).unwrap();
+        let dir = crate::create_profile_journaled(&WinProfiles, &mut j, &sid, &name).unwrap();
+        assert!(Path::new(&dir).is_dir());
+        assert!(matches!(
+            j.entries(),
+            [tos_model::JournalEntry {
+                action: tos_model::JournalAction::ProfileCreated { .. },
+                ..
+            }]
+        ));
+        let fails = j
+            .rollback(&[&crate::ProfileApplier::new(&WinProfiles)])
+            .unwrap();
+        assert!(fails.is_empty(), "{fails:?}");
+        assert_eq!(WinProfiles.find(&sid).unwrap(), None);
+        assert!(!Path::new(&dir).exists());
     }
 
     #[test]
