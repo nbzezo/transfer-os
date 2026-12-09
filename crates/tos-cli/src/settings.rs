@@ -18,20 +18,6 @@ use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
     Journal, JournalEntry, ManualTask, ModelError, PathRoot, RunContext, SettingKind, Sid,
 };
-use tos_win::settings::certificate::CertificateCollector;
-use tos_win::settings::credential::CredentialCollector;
-use tos_win::settings::devconfig::DevConfigCollector;
-use tos_win::settings::drive::DriveCollector;
-use tos_win::settings::env::EnvCollector;
-use tos_win::settings::font::FontCollector;
-use tos_win::settings::hosts::HostsCollector;
-use tos_win::settings::personalization::PersonalizationCollector;
-use tos_win::settings::power::PowerCollector;
-use tos_win::settings::printer::PrinterCollector;
-use tos_win::settings::proxy::ProxyCollector;
-use tos_win::settings::regional::RegionalCollector;
-use tos_win::settings::vpn::VpnCollector;
-use tos_win::settings::wifi::WifiCollector;
 
 use crate::Env;
 
@@ -47,27 +33,7 @@ pub(crate) fn collectors(env: &Env) -> Vec<Box<dyn Collector>> {
             .map(|c| Box::new(SharedC(c.clone())) as Box<dyn Collector>)
             .collect(),
         // Mục của user vẫn thu vào gói (GUI áp sau); tos-cli biến chúng thành việc làm tay.
-        None => vec![
-            Box::new(WifiCollector),
-            Box::new(EnvCollector::system()),
-            Box::new(EnvCollector::users()),
-            Box::new(DevConfigCollector),
-            Box::new(RegionalCollector::system()),
-            Box::new(RegionalCollector::users()),
-            Box::new(PowerCollector),
-            Box::new(HostsCollector::new()),
-            Box::new(ProxyCollector::system()),
-            Box::new(ProxyCollector::users()),
-            Box::new(FontCollector::system()),
-            Box::new(FontCollector::users()),
-            Box::new(PersonalizationCollector),
-            Box::new(PrinterCollector::local()),
-            Box::new(PrinterCollector::connections()),
-            Box::new(DriveCollector::new()),
-            Box::new(VpnCollector),
-            Box::new(CredentialCollector),
-            Box::new(CertificateCollector),
-        ],
+        None => tos_core::source::setting_collectors(),
     }
 }
 
@@ -86,34 +52,6 @@ pub(crate) fn appliers(env: &Env) -> Vec<Box<dyn Applier>> {
 /// Bảng applier của máy thật, chung với agent.
 fn real_appliers() -> Vec<Box<dyn Applier>> {
     tos_core::win::setting_appliers()
-}
-
-/// Nhóm hiển thị của mục do collector `name` thu.
-pub(crate) fn group_of(collector: &str, context: RunContext) -> String {
-    let base = match collector {
-        "wifi_profile" => "Wi-Fi",
-        "env_var" => "Biến môi trường",
-        "dev_config" => "Cấu hình lập trình",
-        "regional" if context == RunContext::Admin => "Múi giờ",
-        "regional" => "Vùng và ngôn ngữ",
-        "power_plan" => "Gói điện năng",
-        "hosts" => "File hosts",
-        "proxy" => "Proxy",
-        "font" => "Phông chữ",
-        "personalization" => "Cá nhân hóa",
-        "printer" if context == RunContext::Admin => "Máy in cài trên máy",
-        "printer" => "Máy in mạng",
-        "mapped_drive" => "Ổ mạng",
-        "vpn" => "VPN",
-        "credential" => "Thông tin đăng nhập đã lưu",
-        "certificate" => "Chứng chỉ cá nhân",
-        other => other,
-    };
-    match (collector, context) {
-        ("env_var" | "proxy" | "font", RunContext::Admin) => format!("{base} (máy)"),
-        ("env_var" | "proxy" | "font", RunContext::User) => format!("{base} (user)"),
-        _ => base.to_string(),
-    }
 }
 
 /// R-P2-11: mục `RunContext::User` mà một tiến trình admin vẫn áp đúng cho user đích. Chỉ những
@@ -340,6 +278,7 @@ mod tests {
     }
 
     use super::*;
+    use tos_core::source::group_of;
     use tos_model::{ItemId, LogicalPath, SettingItem};
 
     fn item(id: u64, context: RunContext, owner: Option<&str>, kind: ItemKind) -> Item {
