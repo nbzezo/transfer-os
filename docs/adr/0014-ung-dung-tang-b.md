@@ -68,11 +68,19 @@ vào `tos-model`; mục 3–6 là hợp đồng struct đó phải theo. Applier
 
 ### 2. Quy tắc chung của 4 loại
 
-**2.1 Đường dẫn là `LogicalPath`, không phải chuỗi thật.** Exe, DLL, thư mục làm việc, biểu tượng trong payload là
-`LogicalPath` (gốc + đường dẫn tương đối, ADR 0001 mục 2), kèm đối số riêng. Applier giải bằng `ApplyContext::resolve`
-rồi **tự dựng** chuỗi lệnh (đặt trong ngoặc kép khi có dấu cách). Không thay chuỗi thô trong dòng lệnh, không dùng
-`path_rewrites` cho exe. Collector đổi đường dẫn thật trên máy nguồn sang `LogicalPath` theo gốc của máy nguồn; không đổi
-được (ổ khác, mạng, `%SystemRoot%`) → không thu mục đó.
+**2.1 Đường dẫn là `LogicalPath`, đối số là danh sách token.** Exe, DLL, thư mục làm việc, biểu tượng trong payload là
+`LogicalPath` (gốc + đường dẫn tương đối, ADR 0001 mục 2). Đối số (`args` của service, action task, shortcut, giá trị
+`path` của Classes) là **danh sách token có kiểu**, không phải một chuỗi:
+
+```json
+"args":[{"type":"text","value":"-service"},{"type":"path","path":{"root":{"kind":"program_files"},"rel":"Acme\\acme.conf"}}]
+```
+
+Collector tách dòng lệnh nguồn theo quy tắc `CommandLineToArgvW`; token là đường dẫn tuyệt đối đổi được sang
+`LogicalPath` → token `path`; token **trông như đường dẫn** (chứa `:\`, `:/`, bắt đầu `\\` hoặc `//`, hoặc chứa `%`) mà
+không đổi được (ổ khác, mạng, `%SystemRoot%`) → không thu mục đó. Applier giải `path` bằng `ApplyContext::resolve` rồi
+**tự dựng** chuỗi lệnh: mỗi token đặt ngoặc kép khi có dấu cách/tab/`"`, thoát `\` trước `"` theo quy tắc của
+`CommandLineToArgvW`. Không thay chuỗi thô trong dòng lệnh, không dùng `path_rewrites` cho exe.
 
 **2.2 Chỉ trỏ vào file của chính app, vừa chép xong.** `ApplyContext` thêm (làn M):
 
@@ -87,19 +95,44 @@ pub struct ApplyContext {
     /// mà lần chạy này đã ghi xong (`ItemResult` `Done`). Lõi điền trước khi áp các mục `Setting` tầng B của app; rỗng
     /// với mọi mục khác.
     pub app_files: BTreeSet<String>,
+    /// Thư mục cài đích của app đang áp (`AppRecord.install_dir` đã giải, chuẩn hóa như trên). `None` với mục khác.
+    pub install_dir: Option<String>,
+    /// Pha áp (mục 2.10). Mọi mục khác luôn `Create`.
+    pub phase: ApplyPhase,
 }
+#[derive(Default)]
+pub enum ApplyPhase { #[default] Create, Activate }
 ```
 
-Mọi exe/DLL mà service, task, shortcut, COM trỏ tới phải nằm trong `app_files`; không → `Failed` ("tệp chương trình chưa
-được chép"). Hệ quả: payload không thể trỏ vào exe có sẵn của app khác hay file hệ thống; exe chép lỗi thì không đăng ký
-gì trỏ vào nó. Thêm: thứ chạy bằng tài khoản máy (service mọi loại, task `system`/`local_service`/`network_service`,
-COM `scope = machine`) chỉ được trỏ vào file dưới gốc `ProgramFiles`/`ProgramFilesX86` (ACL mặc định chỉ admin ghi);
-dưới `ProgramData` hay hồ sơ user → `Manual`. Applier kiểm lại bằng handle mở từng cấp không đi qua liên kết (`nofollow`)
-rằng file tồn tại và không phải reparse point.
+**Đường dẫn theo vai trò.** Phạm vi là **`install_dir` của chính app** (không phải "cùng gốc"), kiểm bằng handle mở từng
+cấp không đi qua liên kết (`nofollow`): tồn tại, không phải reparse point, nằm dưới `install_dir`.
+
+| Vai trò | Ở đâu | Ràng buộc |
+|---|---|---|
+| Mã chạy | exe của service/action task/đích shortcut, `InprocServer32`, `LocalServer32`, `shell\…\command` | file trong `app_files`, dưới `install_dir`, **là PE** (đọc header từ handle) |
+| Thư viện kiểu | `TypeLib\…\win32`/`win64` | file trong `app_files`, dưới `install_dir`; `.tlb` không cần là PE; là PE thì kiểm kiến trúc (mục 6) |
+| Tài nguyên | biểu tượng shortcut, `DefaultIcon` | file trong `app_files`, dưới `install_dir` |
+| Thư mục | `working_dir`, `HELPDIR` | thư mục thật dưới `install_dir` (tính cả chính nó) |
+| Token đối số `path` | `args` | giải được và tồn tại (phần chạy quyền cao: thêm mục 2.2a) |
+
+Không đạt → `Failed` ("tệp chương trình chưa được chép" / "đường dẫn ngoài thư mục cài"). Hệ quả: payload không thể trỏ vào
+exe có sẵn của app khác hay file hệ thống; exe chép lỗi thì không đăng ký gì trỏ vào nó.
 
 **2.2a Phần chạy quyền cao và ACL của cả cây chương trình.** "Phần chạy quyền cao" = mọi service; task có principal
-`system`/`local_service`/`network_service`, **hoặc** `user` với `run_level = highest`; COM `scope = machine`. Exe/DLL của
-chúng phải dưới gốc `ProgramFiles`/`ProgramFilesX86` (mục 2.2), kể cả task user `highest`.
+`system`/`local_service`/`network_service`, **hoặc** `user` với `run_level = highest`; COM `scope = machine`. Thêm vào
+mục 2.2, với chúng (không đạt → `Manual`, không gọi API tạo):
+- `install_dir` phải dưới gốc `ProgramFiles`/`ProgramFilesX86` (không `ProgramData`, không hồ sơ user), kể cả task user
+  `highest`;
+- exe không phải trình thông dịch/host: tên file (không phân biệt hoa thường) không thuộc `rundll32`, `regsvr32`, `cmd`,
+  `powershell`, `pwsh`, `wscript`, `cscript`, `mshta`, `msiexec`, `conhost`, `wsl`, `bash`, `python*`, `pythonw*`,
+  `node`, `java`, `javaw` (`.exe`), kể cả bản đi kèm trong thư mục cài — mã thật chạy là script/tham số, nằm ngoài kiểm PE;
+- mọi token `path` của `args` dưới `install_dir`; token `text` không trông như đường dẫn (định nghĩa mục 2.1);
+- `working_dir` dưới `install_dir`;
+- giá trị `Parameters` của service (mục 3) kiểu chuỗi trông như đường dẫn phải đổi được sang `LogicalPath` dưới
+  `install_dir` (collector đã đổi, applier kiểm lại).
+
+Giới hạn nói rõ: thứ tự tìm DLL của exe đã nằm trong kiểm ACL cây chương trình (dưới); `PATH` hệ thống và tệp cấu hình mà
+app tự đọc từ nơi khác (ngoài `args`/`Parameters`) nằm ngoài phạm vi.
 
 Gốc `ProgramFiles` không chứng minh ACL: file chép sang mang SDDL và chủ sở hữu của máy nguồn (đã đổi SID), có thể cho
 `Users` ghi. Trước khi tạo phần chạy quyền cao đầu tiên của một app, applier (qua hàm của làn W, kết quả lõi lưu cho cả
@@ -126,13 +159,36 @@ user `limited`) không cần kiểm này. Test (làn W): DACL null; chủ sở h
 trong khi exe an toàn; thư mục con `plugins\` cho `Users` `FILE_DELETE_CHILD`; tổ tiên cho `Users` `DELETE`; ACL mặc định
 của `C:\` và `C:\Program Files` trên Windows 11 → đạt.
 
-**2.3 Chỉ tạo mới.** Thứ cùng tên đã có trên máy đích → `Skipped` ("máy mới đã có …"), không sửa, không ghi journal.
+**ACL từ máy nguồn không bao giờ đặt lên gốc dùng chung.** Thành phần của app `CopyWhole` chỉ gồm `install_dir` và mục bên
+dưới; mục `Directory`/`File` có đích là tổ tiên của `install_dir` hay chính gốc (`ProgramFiles`…) → kiểm gói từ chối
+(mục 10). Applier `Directory` gặp thư mục đích đã có thì không đổi SDDL/chủ sở hữu của nó (yêu cầu với làn C/W, áp cho
+mọi gói). **Kiểm trước khi ghi**: planner máy đích, với app có phần chạy quyền cao, xét SDDL của mọi mục dưới
+`install_dir` trong manifest (sau khi đổi SID theo `sid_map`) bằng đúng luật "cây chương trình" ở trên; có mục không đạt →
+quyết định ngay từ đầu mọi phần chạy quyền cao của app là `Manual` (không chờ chép xong) và thêm vào `CheckCode::CopyBlocked`
+(`Warning`, lý do "quyền tệp từ máy cũ cho người dùng thường sửa"). File vẫn chép; kiểm sau khi ghi vẫn chạy (bắt ACE kế
+thừa từ máy đích).
+
+**2.3 Chỉ tạo mới; phân biệt "đã giống" với "xung đột".** Thứ cùng tên đã có trên máy đích thì không sửa, không ghi
+journal, và applier so với payload:
+- **Đã giống** (`AlreadyEquivalent`) → `Skipped` ("máy mới đã có, giống"), tính như đạt khi tổng hợp `AppOutcome` (mục 8).
+  Tiêu chí theo loại: service — dòng lệnh đã dựng, `service_type`, tài khoản trùng; task — action (exe, đối số, thư mục
+  làm việc) và principal trùng; gốc Classes — mọi khóa/giá trị của payload có mặt với dữ liệu đã dựng trùng; shortcut —
+  file đã có (không chạy quyền cao, luôn coi là giống).
+- **Xung đột** (`Conflict`) → `Manual` ("máy mới đã có … cùng tên, khác cấu hình"); app thành `CopiedPartly`; mọi thứ phụ
+  thuộc nó (service phụ thuộc, pha bật mục 2.10) bị chặn như thiếu phụ thuộc.
+
 Riêng đuôi file: mục 6.
 
 **2.4 Dấu sở hữu và hoàn tác.** Mỗi thứ applier tạo mang dấu `TransferOS:<run_id>` ở chỗ Windows cho phép (mục 3–6), ghi
-vào `undo` trước khi tạo. `undo` chỉ gỡ khi dấu còn khớp; dấu không khớp hoặc mất → không đụng, `Ok`, `tracing::warn!`
-theo tên. Thứ được tạo bằng nhiều bước (thư mục task, thư mục Start Menu, khóa con) ghi **một bản ghi journal riêng cho
-mỗi bước tạo, trước bước đó** (journal không có thao tác sửa bản ghi). `undo()` lặp lại được: thứ đã không còn → `Ok`.
+vào `undo` trước khi tạo. `undo` chỉ gỡ khi dấu còn khớp. Dấu không khớp hoặc mất: thứ đó **không trỏ vào thư mục cài**
+của app → không đụng, `Ok`, `tracing::warn!` theo tên; **có trỏ vào** (không chứng minh được của ai mà đang dùng file sắp bị
+gỡ) → `Err`, trừ ca riêng ghi ở mục 3. Thứ được tạo bằng nhiều bước (thư mục task, thư mục Start Menu, khóa con) ghi **một
+bản ghi journal riêng cho mỗi bước tạo, trước bước đó** (journal không có thao tác sửa bản ghi). `undo()` lặp lại được:
+thứ đã không còn → `Ok`.
+
+**Hoàn tác thận trọng (yêu cầu với làn C, mọi loại mục).** Một `undo` trả `Err` → lõi **dừng toàn bộ** hoàn tác tại bản ghi
+đó: không chạy các bản ghi cũ hơn (file, thư mục mà thứ còn sống có thể đang dùng), báo hoàn tác chưa xong kèm tên mục, giữ
+journal để chạy lại. Lõi hiện tiếp tục sau lỗi thì PR C đổi.
 
 **2.5 Máy nguồn chỉ đọc.** SCM mở với `SC_MANAGER_ENUMERATE_SERVICE`, service với `SERVICE_QUERY_CONFIG`; Task Scheduler
 chỉ `GetFolder`/`GetFolders`/`GetTasks`/`get_Xml`; `.lnk` đọc từ bản chụp bằng `IPersistFile::Load(STGM_READ)` và **không**
@@ -166,6 +222,19 @@ nguồn; mật khẩu yếu thì người có ổ dò offline được rồi t�
 `run_level = highest`; class: `scope = machine`; shortcut: sai; payload hỏng → đúng). ADR 0015 mặc định mã hóa khi xuất ra ổ
 rời nên luồng thường không bị ảnh hưởng; `--no-encrypt` (ADR 0015) thì app có phần chạy quyền cao phải làm tay một phần.
 
+**2.10 Hai pha: tạo ở trạng thái tắt, rồi bật.** Service và task được tạo **không chạy được** (pha `Create`: service
+`start = disabled`, task `Enabled = FALSE`) và chỉ bật ở pha `Activate`, lõi gọi lại applier của đúng mục đó với
+`ctx.phase = Activate` sau khi xong pha `Create` của cả app. Lõi bật khi **mọi** thành phần thực thi của app là `Done`
+hoặc đã giống (mục 2.3) và cổng mục 8 mở; không thì không bật gì của app, mỗi service/task thành `Manual` ("đã tạo ở trạng
+thái tắt, bật sau khi kiểm tra"). Pha `Activate` không ghi journal (hoàn tác pha `Create` gỡ cả thứ đã bật); lỗi →
+`ItemResult` của mục đổi thành `Failed` ("đã tạo nhưng chưa bật được"), app `CopiedPartly`. Classes và shortcut không có
+pha bật.
+
+**Phụ thuộc.** Lõi dựng đồ thị `dependencies` giữa các service trong gói, sắp topo cho cả hai pha (tạo và bật phụ thuộc
+trước). Có chu trình → mọi service trong chu trình `Failed`. Phụ thuộc không có trên máy đích và không có trong gói, hoặc
+có trong gói nhưng bị bỏ chọn, `Failed`, `Manual` hay xung đột → service phụ thuộc thành `Manual`, không tạo. Task được bật
+sau mọi service của app.
+
 ### 3. `service`
 
 `SettingItem.name` = tên service (tên khóa dưới `Services`). `owner = None`, `context = Admin`.
@@ -173,7 +242,7 @@ rời nên luồng thường không bị ảnh hưởng; `--no-encrypt` (ADR 001
 ```json
 {"name":"AcmeSync","display_name":"Acme Sync Service","description":"Đồng bộ dữ liệu Acme",
  "service_type":"own_process","start":"auto_delayed","error_control":"normal",
- "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},"args":"-service",
+ "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},"args":[{"type":"text","value":"-service"}],
  "load_order_group":null,"dependencies":["Tcpip"],
  "account":{"kind":"local_system"},"sid_type":"unrestricted","required_privileges":[],
  "parameters":[{"name":"Port","data":{"type":"dword","value":8080}}],"parameters_truncated":false}
@@ -185,26 +254,33 @@ rời nên luồng thường không bị ảnh hưởng; `--no-encrypt` (ADR 001
 - `start`: `auto` | `auto_delayed` | `demand` | `disabled`.
 - `account.kind`: `local_system` | `local_service` | `network_service` | `virtual` (`NT SERVICE\<tên>`) | `user` (kèm
   `account`). Mật khẩu không đọc được → `user` thì applier trả `Manual`, không tạo bằng tài khoản khác.
-- `dependencies`: tên service; tên bắt đầu bằng `+` là nhóm. Dependency không có trên máy đích và không có trong gói →
-  `Failed`.
+- `dependencies`: tên service; tên bắt đầu bằng `+` là nhóm (nhóm phải có trên máy đích, không thì `Manual`). Thứ tự,
+  chu trình, phụ thuộc thiếu: mục 2.10.
 - `parameters`: giá trị trực tiếp của `Services\<tên>\Parameters`; có khóa con → `parameters_truncated = true`, applier
   thêm câu nhắc vào `message`. Không chép `FailureActions`, `Security`, trigger: `message` ghi rõ.
 
-Applier (`Admin`):
-1. Kiểm payload; giải `exe` (mục 2.1, 2.2).
-2. `OpenServiceW(name)` có → `Skipped`.
-3. Journal `undo = {"name", "marker": "TransferOS:<run_id>"}`.
-4. `CreateServiceW` (lệnh = exe trong ngoặc kép + đối số; mật khẩu null). Lỗi `ERROR_SERVICE_EXISTS` (bên khác tạo giữa
-   bước 2 và 4) → `Skipped`; bản ghi journal còn đó nhưng service không mang dấu nên hoàn tác không đụng.
+Applier (`Admin`), pha `Create`:
+1. Kiểm payload; giải `exe`, `args` (mục 2.1, 2.2, 2.2a); dựng dòng lệnh.
+2. `OpenServiceW(name)` có → so theo mục 2.3: giống → `Skipped`; khác → `Manual` (xung đột).
+3. Journal `undo = {"name", "marker": "TransferOS:<run_id>", "image_path": <dòng lệnh đã dựng>}`.
+4. `CreateServiceW` với **`SERVICE_DISABLED`** (bất kể `start` của payload), lệnh đã dựng, mật khẩu null. Lỗi
+   `ERROR_SERVICE_EXISTS` (bên khác tạo giữa bước 2 và 4) → `Manual` (xung đột).
 5. Ghi dấu: giá trị `TransferOSMarker` (REG_SZ = marker) vào khóa `HKLM\SYSTEM\CurrentControlSet\Services\<tên>` (SCM bỏ
    qua giá trị lạ). Rồi `ChangeServiceConfig2W` (mô tả, delayed auto-start, SID type, required privileges), `Parameters`.
-6. **Không khởi động** service.
 
-`undo`: không còn hoặc `ERROR_SERVICE_MARKED_FOR_DELETE` → `Ok`. Dấu không khớp/mất → `Ok`, không đụng (gồm ca mất điện
-giữa bước 4 và 5: service thừa, cảnh báo theo tên). Dấu khớp → nếu đang chạy/`STOP_PENDING`: `ControlService(STOP)`,
-chờ trạng thái `STOPPED` tối đa 30 giây; còn chạy (ví dụ có service phụ thuộc đang chạy) → `Err` (hoàn tác báo lỗi, chạy
-lại được, **không** gỡ tiếp các mục của app trước nó trong journal sẽ làm xóa exe đang chạy — lõi dừng hoàn tác app đó và
-báo). Đã dừng → `DeleteService`, đóng mọi handle.
+Pha `Activate`: service còn mang đúng marker → `ChangeServiceConfigW(dwStartType = start của payload)` (bỏ qua khi
+`start = disabled`); marker không khớp → `Failed`. **Không khởi động** service ở pha nào (chạy khi khởi động lại hoặc người
+dùng bật).
+
+`undo`:
+- không còn hoặc `ERROR_SERVICE_MARKED_FOR_DELETE` → `Ok`;
+- dấu khớp → nếu đang chạy/`STOP_PENDING`: `ControlService(STOP)`, chờ `STOPPED` tối đa 30 giây; còn chạy (ví dụ service
+  phụ thuộc đang chạy) → `Err` (lõi dừng toàn bộ hoàn tác, mục 2.4). Đã dừng → `DeleteService`, đóng mọi handle;
+- dấu mất, `ImagePath` **đúng bằng** `image_path` đã ghi và start type `disabled` → ca mất điện giữa bước 4 và 5: service
+  của lần chạy này, `DeleteService`;
+- dấu mất/không khớp, `ImagePath` khác `image_path` và không trỏ vào thư mục cài → của bên khác, `Ok`, `tracing::warn!`;
+- còn lại (dấu không chứng minh, mà dòng lệnh trỏ vào thư mục cài) → `Err`: giữ service và file nó dùng, báo hoàn tác
+  chưa xong.
 
 ### 4. `scheduled_task`
 
@@ -215,7 +291,8 @@ user trong `Manifest.users`, ngược lại `None`.
 {"path":"\\Acme\\Acme Updater","xml":"<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task …>…</Task>",
  "principal":{"kind":"user","sid":"S-1-5-21-1-2-3-1001"},"logon_type":"interactive_token","run_level":"limited",
  "enabled":true,
- "actions":[{"exe":{"root":{"kind":"program_files"},"rel":"Acme\\update.exe"},"args":"/silent","working_dir":null}]}
+ "actions":[{"exe":{"root":{"kind":"program_files"},"rel":"Acme\\update.exe"},"args":[{"type":"text","value":"/silent"}],
+              "working_dir":null}]}
 ```
 
 - `xml`: `IRegisteredTask::get_Xml`. Là nguồn sự thật cho trigger, setting; `principal`, `logon_type`, `run_level`,
@@ -231,11 +308,11 @@ user trong `Manifest.users`, ngược lại `None`.
 
 Applier (`Admin`, COM `ITaskService`):
 1. Kiểm payload: `path` bắt đầu `\`, không `..`, không thuộc `\Microsoft\`.
-2. Task cùng `path` có → `Skipped`.
+2. Task cùng `path` có → so theo mục 2.3: giống → `Skipped`; khác → `Manual` (xung đột).
 3. `NewTask` + `ITaskDefinition::put_XmlText(xml)`. Đọc lại từ definition: mọi action phải là `IExecAction`, principal/
    logon type/run level/số action phải **khớp** payload; lệch → `Failed` (không tin metadata riêng).
 4. Ghi lại qua COM (không sửa chuỗi XML): mỗi `IExecAction` đặt `Path`/`Arguments`/`WorkingDirectory` từ `actions` đã giải
-   (mục 2.1, 2.2); `IPrincipal::put_UserId` = SID đích theo `ctx.sid_map` (thiếu → `Failed`); mọi trigger có `UserId`
+   (mục 2.1, 2.2; phần chạy quyền cao thêm 2.2a); `IPrincipal::put_UserId` = SID đích theo `ctx.sid_map` (thiếu → `Failed`); mọi trigger có `UserId`
    (`LogonTrigger`, `SessionStateChangeTrigger`) cũng ánh xạ (thiếu → `Failed`); `IRegistrationInfo::put_Source(
    "TransferOS:<run_id>")`.
 5. Thư mục task chưa có: mỗi cấp một bản ghi journal `{"folder": "\\Acme", "marker"}` rồi `CreateFolder` (mục 2.4).
@@ -244,14 +321,15 @@ Applier (`Admin`, COM `ITaskService`):
    TASK_IGNORE_REGISTRATION_TRIGGERS, user, password = null, logon)`, với `user` = SID đích (`user`) hoặc tên tài khoản máy
    tường minh (`SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`). Task đăng ký ở trạng thái **tắt** nên không trigger nào
    (kể cả time trigger) chạy giữa chừng. Mã thành công kèm cảnh báo (ví dụ `SCHED_S_BATCH_LOGON_PROBLEM` với `s4u`) →
-   `Done` kèm `message`.
-8. `enabled = true` ở máy nguồn → `IRegisteredTask::put_Enabled(TRUE)` ngay sau đó (thứ tự mục 8: mọi file, khóa,
-   đăng ký COM, service của app đã xong trước bước task). Không cần bản ghi riêng: hoàn tác xóa cả task.
+   `Done` kèm `message`. Lỗi "đã có" (bên khác tạo giữa bước 2 và 7) → `Manual` (xung đột).
 
-`undo`: task không còn → `Ok`; `Source` khác marker → `Ok`, không đụng. `Source` khớp: `put_Enabled(FALSE)` (chặn lần chạy
-mới), `IRegisteredTask::Stop`, chờ `GetInstances` rỗng tối đa 30 giây; còn instance → `Err` (như service: lõi dừng hoàn
-tác app đó, không xóa file đang chạy); rỗng → `DeleteTask`. Bản ghi thư mục: thư mục còn, rỗng và do lần chạy này tạo (có
-bản ghi) → `DeleteFolder`; còn task → giữ.
+Pha `Activate` (mục 2.10): `enabled = true` ở máy nguồn và task còn `Source` = marker → `IRegisteredTask::put_Enabled(TRUE)`;
+`Source` khác → `Failed`. Không cần bản ghi riêng: hoàn tác xóa cả task.
+
+`undo`: task không còn → `Ok`. `Source` khác marker: không action nào trỏ vào thư mục cài → `Ok`, không đụng; có → `Err`
+(mục 2.4). `Source` khớp: `put_Enabled(FALSE)` (chặn lần chạy mới), `IRegisteredTask::Stop`, chờ `GetInstances` rỗng tối
+đa 30 giây; còn instance → `Err` (lõi dừng toàn bộ hoàn tác, mục 2.4); rỗng → `DeleteTask`. Bản ghi thư mục: thư mục còn,
+rỗng và do lần chạy này tạo (có bản ghi) → `DeleteFolder`; còn task → giữ.
 
 ### 5. `shortcut`
 
@@ -259,7 +337,7 @@ bản ghi) → `DeleteFolder`; còn task → giữ.
 
 ```json
 {"location":"user_start_menu","rel":"Acme\\Acme.lnk",
- "target":{"root":{"kind":"program_files"},"rel":"Acme\\Acme.exe"},"arguments":"",
+ "target":{"root":{"kind":"program_files"},"rel":"Acme\\Acme.exe"},"arguments":[],
  "working_dir":{"root":{"kind":"program_files"},"rel":"Acme"},
  "icon":{"path":{"root":{"kind":"program_files"},"rel":"Acme\\Acme.exe"},"index":0},
  "description":"Acme","show_cmd":1,"hotkey":0,"app_user_model_id":null}
@@ -269,14 +347,14 @@ bản ghi) → `DeleteFolder`; còn task → giữ.
   (`FOLDERID_CommonPrograms`), `common_desktop` (`FOLDERID_PublicDesktop`). `user_*` → `owner` = SID nguồn,
   `context = User` (giải bằng `SHGetKnownFolderPath` trong phiên user đích nên Desktop chuyển OneDrive vẫn đúng);
   `common_*` → `owner = None`, `context = Admin`.
-- `rel`: kiểm như `LogicalPath::rel`, kết thúc `.lnk`. `target` phải trong `app_files`; `icon.path`, `working_dir` phải
-  dưới cùng gốc với thư mục cài của app.
+- `rel`: kiểm như `LogicalPath::rel`, kết thúc `.lnk`. `target`, `icon.path`, `working_dir`, `arguments` (token, mục
+  2.1) theo bảng vai trò mục 2.2.
 - Không thu shortcut trỏ URL hay mục shell không phải file. Ghim taskbar, ô Start Win11 (`start2.bin`) không chuyển: việc
   làm tay.
 
 Applier:
 1. Kiểm payload, giải vị trí và đường dẫn.
-2. File đích có → `Skipped`.
+2. File đích có → `Skipped` (mục 2.3: shortcut luôn coi là đã giống).
 3. Thư mục cha còn thiếu: mỗi cấp một bản ghi journal `{"dir": …}` rồi tạo (mở từng cấp bằng `nofollow`).
 4. Dựng `.lnk` bằng `IShellLinkW` + `IPersistFile::Save` vào file do `Journal::reserve_backup()` cấp, flush, băm blake3.
 5. Journal `undo = {"path", "temp": "<thư mục đích>\\~tos-<run_id>.lnk.tmp", "blake3"}`.
@@ -307,7 +385,8 @@ Một mục = một gốc dưới `Software\Classes` kèm khóa con **trong bả
 - `view`: chỉ có nghĩa với `clsid` (nhánh bị WOW64 chuyển hướng: `native` | `wow64_32`, ghi bằng cờ `KEY_WOW64_*`, không
   ghép `Wow6432Node` tay). Loại khác dùng chung giữa hai view → luôn `native`.
 - Giá trị: `{"type":"text","value": "…"}` (ghi `REG_SZ`), `{"type":"dword","value": n}`, hoặc `{"type":"path","path":
-  LogicalPath, "args": "…", "index": n}` (applier dựng chuỗi: ngoặc kép, `,index`, đối số; ghi `REG_SZ`). Không có kiểu
+  LogicalPath, "args": [token…], "index": n}` (applier dựng chuỗi: ngoặc kép, `,index`, đối số theo mục 2.1; ghi
+  `REG_SZ`). Không có kiểu
   khác (không `REG_EXPAND_SZ`, nhị phân).
 
 **Bảng cho phép** (khóa, tên giá trị, kiểu **bắt buộc**). Applier kiểm theo bảng, không theo nhãn payload tự khai: khóa,
@@ -338,7 +417,8 @@ tên hay kiểu không có trong bảng → `Failed` cả mục; collector gặp
 Không có trong bảng (bị từ chối): `TreatAs`, `AutoConvertTo`, `InprocHandler32`, `Elevation`, `DelegateExecute`,
 `DropTarget`, `ddeexec`, `ShellEx`, mọi `REG_EXPAND_SZ`.
 
-- Mọi giá trị `path` phải trong `app_files` (mục 2.2); `scope = machine` còn qua kiểm ACL mục 2.2a.
+- Mọi giá trị `path` theo bảng vai trò mục 2.2 (mã chạy, thư viện kiểu, tài nguyên, thư mục `HELPDIR`); `scope =
+  machine` còn theo mục 2.2a.
 - **Kiến trúc DLL** (`InprocServer32`, `TypeLib\…\win32|win64`): applier đọc header PE của **file thật trên máy đích** (không
   có trường kiến trúc trong payload), so với view: `wow64_32` / `win32` cần DLL x86; `native` / `win64` cần DLL x64 (máy
   x64) hoặc ARM64/ARM64EC/x64 (máy ARM64: client x64 giả lập dùng view native). Không khớp → `Skipped` kèm lý do.
@@ -347,10 +427,10 @@ Không có trong bảng (bị từ chối): `TreatAs`, `AutoConvertTo`, `InprocH
 
 Applier, **gốc chưa có** (mọi `class`):
 1. Gốc đã có ở phạm vi đang ghi hoặc phạm vi có hiệu lực hơn (`machine`: HKLM; `user`: HKCU **và** HKLM, để đăng ký user
-   không che đăng ký máy) → `Skipped`, trừ `file_ext` (dưới).
+   không che đăng ký máy) → so theo mục 2.3: giống → `Skipped`, khác → `Manual` (xung đột); trừ `file_ext` (dưới).
 2. Bản ghi journal **sở hữu gốc** `{"owner_of": root, "marker": "TransferOS:<run_id>"}`.
-3. `RegCreateKeyExW` gốc; `lpdwDisposition` = `REG_OPENED_EXISTING_KEY` (bên khác vừa tạo) → dừng, `Skipped`, không ghi
-   gì. Vừa tạo → ghi ngay giá trị `TransferOSMarker` = marker (giá trị đầu tiên).
+3. `RegCreateKeyExW` gốc; `lpdwDisposition` = `REG_OPENED_EXISTING_KEY` (bên khác vừa tạo) → dừng, `Manual` (xung
+   đột), không ghi gì. Vừa tạo → ghi ngay giá trị `TransferOSMarker` = marker (giá trị đầu tiên).
 4. Mỗi khóa con (cha trước con) một bản ghi `{"key": path, "values": [tên, dữ liệu đã dựng]}` rồi tạo; khóa con mở ra
    đã có → `Failed`, dừng. Giá trị của gốc cũng có bản ghi như một khóa (`path` rỗng) trước khi ghi.
 
@@ -397,6 +477,7 @@ App `CopyWhole` theo bảng sau (ADR 0013 ghi chú tham chiếu tới đây):
 |---|---|---|
 | Không bị chặn, cổng mục 8 mở | áp | áp theo `selected` |
 | Không bị chặn, cổng đóng | file đã chép giữ; 4 loại mới `Skipped` | áp theo `selected` |
+| Không bị chặn, cổng mở nhưng có thành phần `Failed`/`Manual`/xung đột | áp; service/task không bật (mục 2.10) | áp theo `selected` |
 | Bị chặn (nguồn hoặc đích) | `Skipped` | áp theo `selected` |
 
 **Máy đích** (planner, làn C) cho mỗi app `CopyWhole`:
@@ -407,7 +488,8 @@ App `CopyWhole` theo bảng sau (ADR 0013 ghi chú tham chiếu tới đây):
   `Publisher` (không phân biệt hoa thường), hoặc cùng mã winget trong `winget list`, hoặc **thư mục cài đích đã tồn tại**.
   Cùng phiên bản cũng chặn; muốn thì chọn `Reinstall`. (Thư mục cài đích không tồn tại ⇒ không có trùng tên file trong đó,
   `KeepBoth` không đổi tên exe.)
-- **Runtime không cài được**: một mã trong `runtimes` (mục 9) cài lỗi hoặc máy đích không chạy được winget (lúc chạy).
+- **Runtime không cài được**: một mã trong `runtimes` (mục 9), có trong bảng tin cậy của chương trình, cài lỗi hoặc máy
+  đích không chạy được winget (lúc chạy). Mã không có trong bảng không chặn (mục 9).
 
 Thêm `CheckCode::CopyBlocked` (sau `Winget` của ADR 0013), `Warning`: "N ứng dụng không chép nguyên khối được", `detail`
 liệt kê tên và lý do. Lúc chạy app bị chặn: `AppResult.outcome = Manual`, `message` = lý do; thành phần thực thi →
@@ -423,19 +505,21 @@ liệt kê tên và lý do. Lúc chạy app bị chặn: `AppResult.outcome = Ma
   bị chặn, lần lượt:
   1. đóng tiến trình của app trên máy đích theo ADR 0013 (nếu có);
   2. `Directory`/`File` của thư mục cài, rồi dữ liệu; `RegistryKey`;
-  3. **cổng**: số `File` dưới `install_dir` có kết quả `Done` phải **bằng** `AppRecord.install_file_count` (mục 9), con số
-     máy nguồn ghi trên manifest đầy đủ trước khi thu hẹp (ADR 0011 `narrowed()` bỏ mục không chọn nên máy đích không tự
-     biết file nào bị bỏ). Thiếu hoặc lỗi → bỏ bước 4–5 của app (`Skipped`, "chưa chép đủ tệp chương trình"),
-     `AppOutcome::CopiedPartly`. Máy nguồn cũng từ chối xuất (`PlanInvalid`) khi app `CopyWhole` mà người dùng bỏ chọn
-     một file dưới `install_dir`;
-  4. lõi điền `app_files`; `class_registration` (thứ tự mục 6) → `service` → `scheduled_task` → `shortcut`;
-  5. kiểm sau chép (mục 9).
+  3. **cổng**: **mọi** mục `File` và `Directory` dưới `install_dir` (tính cả chính nó) trong manifest có kết quả `Done`,
+     và số mục mỗi loại **bằng** `AppRecord.install_tree` (`files`, `dirs`; mục 9), con số máy nguồn ghi trên manifest đầy
+     đủ trước khi thu hẹp (ADR 0011 `narrowed()` bỏ mục không chọn nên máy đích không tự biết mục nào bị bỏ). Thiếu hoặc
+     lỗi → bỏ bước 4–6 của app (`Skipped`, "chưa chép đủ tệp chương trình"), `AppOutcome::CopiedPartly`. Máy nguồn cũng từ
+     chối xuất (`PlanInvalid`) khi app `CopyWhole` mà người dùng bỏ chọn một `File`/`Directory` dưới `install_dir`;
+  4. lõi điền `app_files`, `install_dir`; pha `Create`: `class_registration` (thứ tự mục 6) → `service` (topo, mục 2.10)
+     → `scheduled_task` → `shortcut`;
+  5. pha `Activate` (mục 2.10): service (topo) → task, chỉ khi điều kiện bật thỏa;
+  6. kiểm sau chép (mục 9).
   Mỗi mục áp một lần dù thuộc nhiều app.
 - `AppOutcome` (ADR 0013) thêm `Copied` và `CopiedPartly`. Tổng hợp theo thành phần thực thi của app:
   - `CopiedPartly` khi cổng bước 3 đóng, hoặc có thành phần thực thi `Failed` hoặc `Manual` (service tài khoản user, task
-    `password`, ACL yếu…; mỗi mục `Manual` đã có `ManualTask` riêng);
-  - `Copied` khi mọi thành phần thực thi `Done`, hoặc `Skipped` vì máy đích đã giống/đã có (`Skipped` vì kiến trúc DLL không
-    khớp tính như `Manual`).
+    `password`, ACL yếu, xung đột, chưa bật…; mỗi mục `Manual` đã có `ManualTask` riêng);
+  - `Copied` khi mọi thành phần thực thi `Done` (service/task đã bật nếu nguồn bật), hoặc `Skipped` vì đã giống (mục 2.3)
+    (`Skipped` vì kiến trúc DLL không khớp tính như `Manual`).
   Thành phần dữ liệu không ảnh hưởng `AppOutcome`. `AppState` (ADR 0013) thêm `Checking`.
 
 ### 9. Runtime (P5-4) và kiểm sau chép (P5-6)
@@ -450,13 +534,19 @@ pub runtimes: Vec<String>,
 /// Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử.
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub main_exe: Option<LogicalPath>,
-/// Số `File` dưới `install_dir` trên manifest đầy đủ của máy nguồn (cổng mục 8). 0 = app không `CopyWhole` được.
+/// Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng mục 8).
+/// `files == 0` (kể cả gói cũ thiếu trường) = app không `CopyWhole` được.
 #[serde(default)]
-pub install_file_count: u32,
+pub install_tree: InstallTree,
 ```
 
+`InstallTree { files: u32, dirs: u32 }` (`tos-model`, `Default` = 0, 0).
+
 `tos-apps/src/runtime.rs` dò trên máy nguồn (DLL/manifest trong thư mục cài, `*.runtimeconfig.json`, Java đi kèm) theo
-bảng `rules/runtimes.json`. Máy đích cài runtime ở pha `Installing` của ADR 0013 như app `scope = Machine` (cùng kiểm có
+bảng `rules/runtimes.json`, nhúng vào chương trình lúc biên dịch (`include_str!`), không đọc từ đĩa hay từ gói. **Máy đích
+không tin danh sách trong gói**: chỉ cài mã có trong bảng nhúng của chính chương trình đang chạy
+(`tos_apps::runtime::is_trusted(id)`); mã lạ → bỏ qua, ghi vào `AppResult.message` ("runtime không có trong danh sách tin
+cậy"), không chặn app (chạy thử mục 9 sẽ báo nếu thiếu). Máy đích cài runtime ở pha `Installing` của ADR 0013 như app `scope = Machine` (cùng kiểm có
 sẵn, journal hai bước `AppInstallStarted` → `AppInstalled`, thử lại, thời gian chờ), trước mọi app, mỗi mã một lần. Kết quả ghi vào
 `AppResult.message` của app cần nó; lỗi → app bị chặn (mục 7).
 
@@ -471,7 +561,7 @@ pub enum UserOp {
     Apply {
         // ... item, data_file, stream_files hiện có ...
         /// Ngữ cảnh tầng B do agent dựng (mục 2.2); chỉ có với mục `shortcut`/`class_registration` của user.
-        /// GUI đặt `ApplyContext.{package_id, run_id, app_files}` đúng từ đây, không tự suy ra. Thiếu = rỗng (applier
+        /// GUI đặt `ApplyContext.{package_id, run_id, app_files, install_dir}` đúng từ đây, không tự suy ra. Thiếu = rỗng (applier
         /// tầng B khi đó trả `Failed`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<AppApplyContext>,
@@ -494,7 +584,8 @@ GUI gọi `tos_win::launch::launch_check(exe, timeout)` (làn W; GUI không có 
 giây, `TerminateJobObject`. Job không phải sandbox: chạy thử có thể ghi cấu hình như lần mở app đầu tiên của người dùng,
 không có journal; ADR chấp nhận vì đó là việc người dùng sẽ làm, và người dùng tắt được (dưới).
 
-`AppApplyContext { package_id: String, run_id: String, app_files: Vec<String> }` (`tos-ipc`). Agent là bên tin cậy của
+`AppApplyContext { package_id: String, run_id: String, app_files: Vec<String>, install_dir: String }` (`tos-ipc`; mục
+user luôn pha `Create`). Agent là bên tin cậy của
 pipe (ADR 0003, 0007); GUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.
 
 `tos-model` (`plan.rs`):
@@ -522,14 +613,15 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
 
 ### 10. Phiên bản và kiểm gói
 
-- `SCHEMA_VERSION` giữ nguyên, `PROTOCOL_VERSION` giữ 1, theo lý lẽ ADR 0013 mục 8 (hai máy cùng bản, giao thức mạng
-  VERSION 3 chặn khác bản). Rủi ro biết trước: 4 `SettingKind` mới là biến thể enum, bản cũ đọc gói ổ rời của bản mới sẽ
-  lỗi giải mã (không phải bỏ qua như trường mới). Chấp nhận vì chưa phát hành; từ bản phát hành đầu (P6-6) thêm biến thể
-  phải tăng phiên bản.
+- **`SCHEMA_VERSION` 2 → 3.** Bản đọc nhận `1..=3`. Manifest `schema_version < 3` không được chứa 4 `SettingKind` mới
+  hay trường mới của mục 9 (kiểm gói báo lỗi); `install_tree` thiếu = 0 nên app `CopyWhole` của gói cũ tự bị chặn (mục
+  9). Bản cũ gặp gói 3 thì từ chối rõ ràng theo số phiên bản, không lỗi giải mã giữa chừng. `PROTOCOL_VERSION` giữ 1
+  (giao thức mạng VERSION 3 đã chặn khác bản). ADR 0016 (Lead-P6), nếu đổi manifest, tăng tiếp lên 4.
 - Biến thể thêm vào enum của ADR 0013: `AppBlock::InstallDirUnmapped`, `AppOutcome::{Copied, CopiedPartly}`,
   `AppState::Checking`, `CheckCode::CopyBlocked`.
 - Kiểm gói (cùng chỗ ADR 0013 kiểm `AppRecord`): `main_exe` hợp lệ và là `File` trong `components` dưới `install_dir`;
-  `install_file_count` không nhỏ hơn số `File` dưới `install_dir` còn trong manifest;
+  `install_tree.files`/`dirs` không nhỏ hơn số `File`/`Directory` dưới `install_dir` còn trong manifest; app `CopyWhole`
+  không có mục `File`/`Directory` có đích là tổ tiên của `install_dir` hay chính gốc (mục 2.2a);
   `runtimes` đúng ràng buộc; app có mã chặn mà `strategy = CopyWhole` → lỗi; mục `Setting` của 4 loại mới và `File` dưới
   `install_dir` của app `CopyWhole` thuộc đúng một app. Payload 4 loại không kiểm ở đây (applier tự kiểm).
 - Tạo lại `docs/schema/`; `types.ts` GUI sinh lại.
@@ -550,12 +642,19 @@ mục `RegistryKey`.
 
 | PR | Làn | Nội dung | Phụ thuộc |
 |---|---|---|---|
-| M | M | 4 `SettingKind`; `ApplyContext.{package_id, run_id, app_files}`; `AppRecord.{main_exe, runtimes}`; `AppRecord.install_file_count`; `AppChoice.launch_check`; biến thể enum ADR 0013 (mục 10); `UserOp::Apply.app` + `AppApplyContext`; `LaunchOutcome`, `LAUNCH_TIMEOUT_SECS`, `AppResult.launch`; `UserOp::LaunchCheck`, `UserTaskOutcome::Launched`; kiểm gói; schema. Ngoài làn, tối thiểu để workspace biên dịch (ghi rõ trong PR): nhánh `SettingKind` ở `tos-cli/src/settings.rs::what`, nhánh `UserOp::LaunchCheck` trả `Failed { "chưa hỗ trợ" }` ở `apps/gui/src-tauri/src/agent.rs::user_task`, `SettingKind` trong `apps/gui/src/ipc/types.ts` | PR cài ADR 0013 gộp; C-4 gộp |
-| W1 | W | `settings/service.rs` (P5-2), `settings/task.rs` (P5-3): lớp API kiểu nội bộ trước, nối `SettingKind` + `Applier` sau PR M | — / PR M |
-| W2 | W | `settings/shortcut.rs`, `settings/classes.rs`, `launch.rs`, hàm kiểm ACL mục 2.2a, `runs_elevated` mục 2.9 (P5-1, P5-6) | như trên; rebase tuần tự trên W1 (`settings/mod.rs`, `Cargo.toml`) |
-| A | A | P5-1 gắn thành phần; P5-4 `runtime.rs` + `rules/runtimes.json` | ADR 0013 P4-1, P4-3; #70 (tách module) gộp |
-| C | C | planner: nguồn gốc gói (mục 2.9), chặn (mục 7), cổng và thứ tự (mục 8), `app_files`, `run_id`, `LaunchCheck` qua `UserTask`, `ManualTask` đuôi file; `setting_appliers()` thêm 4 applier | PR M, W1, W2, C-4; P4-5, P4-6 |
-| U | U | tên nhóm 4 loại, hiện lý do chặn, `AppResult.launch` ở màn Hoàn tất, công tắc `launch_check`, `UserOp::LaunchCheck` gọi `launch_check` | PR M, W2 |
+| M | M | 4 `SettingKind`; `ApplyContext.{package_id, run_id, app_files, install_dir, phase}` + `ApplyPhase`; `AppRecord.{main_exe, runtimes, install_tree}` + `InstallTree`; `AppChoice.launch_check`; biến thể enum ADR 0013 (mục 10); `UserOp::Apply.app` + `AppApplyContext` (thêm `install_dir`); `LaunchOutcome`, `LAUNCH_TIMEOUT_SECS`, `AppResult.launch`; `UserOp::LaunchCheck`, `UserTaskOutcome::Launched`; `SCHEMA_VERSION = 3` và kiểm gói; schema. Ngoài làn, tối thiểu để workspace biên dịch (ghi rõ trong PR): nhánh `SettingKind` ở `tos-cli/src/settings.rs::what`, nhánh `UserOp::LaunchCheck` trả `Failed { "chưa hỗ trợ" }` ở `apps/gui/src-tauri/src/agent.rs::user_task`, `SettingKind` trong `apps/gui/src/ipc/types.ts` | PR cài ADR 0013 gộp; C-4 gộp |
+| W0 | W | `settings/guard.rs`: kiểm ACL mục 2.2a (cây + tổ tiên), kiểm SDDL trước khi ghi, `runs_elevated` (mục 2.9), kiểm đường dẫn theo vai trò + PE + danh sách trình thông dịch + token đối số (mục 2.1, 2.2) | PR M |
+| W1 | W | `settings/service.rs` (P5-2), `settings/task.rs` (P5-3): lớp API kiểu nội bộ trước; nối `SettingKind` + `Applier` (hai pha, so giống/xung đột) chỉ sau W0 | — / PR M, W0 |
+| W2 | W | `settings/shortcut.rs`, `settings/classes.rs`, `launch.rs` (P5-1, P5-6) | PR M, W0; rebase tuần tự trên W1 (`settings/mod.rs`, `Cargo.toml`) |
+| A | A | P5-1 gắn thành phần, `install_tree`; P5-4 `runtime.rs` + `rules/runtimes.json` nhúng, `is_trusted` | ADR 0013 P4-1, P4-3; #70 (tách module) gộp |
+| C | C | planner: nguồn gốc gói (mục 2.9), kiểm SDDL trước khi ghi và không đặt ACL lên gốc dùng chung (2.2a), chặn (mục 7), cổng `install_tree`, hai pha và đồ thị phụ thuộc (2.10, 8), hoàn tác dừng ở `Err` đầu tiên (2.4), `app_files`, `run_id`, runtime chỉ theo bảng tin cậy (9), `LaunchCheck` qua `UserTask`, `ManualTask` đuôi file; `setting_appliers()` thêm 4 applier | PR M, W0, W1, W2, C-4; P4-5, P4-6 |
+| U | U | tên nhóm 4 loại, hiện lý do chặn/xung đột/chưa bật, `AppResult.launch` ở màn Hoàn tất, công tắc `launch_check`, `UserOp::LaunchCheck` gọi `launch_check` | PR M, W2 |
+
+**Mỗi điểm gộp đều biên dịch và mặc định từ chối.** Thứ tự: PR cài ADR 0013 → M → W0 → W1, W2 → A, C, U. Từ PR M tới
+PR C, lõi coi mọi mục của 4 loại mới là `Manual` ("chưa hỗ trợ"): `setting_appliers()` chưa đăng ký applier nào cho chúng,
+và mục `Setting` không có applier phải ra `Manual`, không `Done`/`Skipped` (PR M thêm test cho điều này nếu lõi đang làm
+khác). Applier W1/W2 chỉ được đăng ký trong PR C, sau khi W0 đã gộp; không PR nào đăng ký applier chạy quyền cao mà thiếu
+kiểm ở W0.
 
 Test tự động bắt buộc (không chờ VM): bản giả SCM/Task Scheduler/registry trong bộ nhớ cho từng applier: journal lỗi →
 không tạo gì; mất điện sau từng bước (journal có, đối tượng chưa/đã có, dấu chưa ghi) → `undo` đúng; đối tượng bị tạo lại
@@ -564,7 +663,17 @@ payload → `Failed`; exe ngoài `app_files` → `Failed`; khóa Classes ngoài 
 của app bị chặn → `Skipped`; `Debug` không lộ bí mật giả; khóa Classes vị trí server mang `text` thay `path` → `Failed`;
 `RegCreateKeyExW` trả `REG_OPENED_EXISTING_KEY` → không ghi gì; mất điện trước/sau khi xóa marker; thêm
 `OpenWithProgids` vào đuôi có sẵn rồi hoàn tác; exe chạy quyền cao trong thư mục cho `Users` sửa → `Manual`; task đăng
-ký tắt rồi bật, hoàn tác khi còn instance → `Err`; bỏ chọn một DLL ở máy nguồn → xuất bị từ chối, và gói thu hẹp thiếu
+ký tắt rồi bật, hoàn tác khi còn instance → `Err`; service tạo ở `disabled`, chỉ đổi start type ở pha `Activate`; mất điện
+giữa `CreateServiceW` và ghi dấu → hoàn tác nhận ra qua `image_path` + `disabled` và xóa; service/task không mang dấu mà
+trỏ vào thư mục cài → `undo` `Err` và lõi dừng toàn bộ hoàn tác, không xóa file; một thành phần `Failed` → không bật
+service/task nào của app; chu trình phụ thuộc → `Failed`, phụ thuộc bị bỏ chọn → `Manual`; cùng tên đã giống → `Skipped`
+tính đạt, khác cấu hình → `Manual` và chặn thứ phụ thuộc; exe quyền cao là `cmd.exe`/`python.exe` đi kèm → `Manual`; token
+`path` ngoài `install_dir`, token `text` trông như đường dẫn, `working_dir` ngoài `install_dir` ở phần quyền cao → `Manual`;
+dựng dòng lệnh có dấu cách, `"`, `\` cuối token đúng theo `CommandLineToArgvW` (tách lại ra đúng token); DLL không phải PE
+ở vị trí mã chạy → `Failed`, `.tlb` không PE được nhận; SDDL trong manifest cho `Users` sửa → phần quyền cao `Manual`
+trước khi chép; mục `Directory` là tổ tiên của `install_dir` → kiểm gói từ chối; mã runtime ngoài bảng nhúng → không
+cài; manifest `schema_version = 2` có loại mới → từ chối, gói 2 có app `CopyWhole` → bị chặn; thiếu một `Directory` dưới
+`install_dir` → cổng đóng; trước PR C mục 4 loại mới → `Manual`; bỏ chọn một DLL ở máy nguồn → xuất bị từ chối, và gói thu hẹp thiếu
 file → cổng đóng; DLL x86 dưới `wow64_32` trên máy x64 được nhận; gói không mã hóa từ ổ rời → service, task
 `system`/`highest`, COM `machine` thành `Manual`, shortcut và dữ liệu vẫn áp, còn gói mạng/gói mã hóa đã `unlock` thì tạo; app có dữ liệu được chọn nhưng bị chặn → dữ liệu vẫn áp.
 
@@ -576,7 +685,8 @@ OneDrive; đăng ký COM 32/64 bit; chạy thử exe thật trong phiên user; 5
 
 ## Hệ quả
 
-- Không đổi `ItemKind`, định dạng `tos-package` (index, luồng) và `JournalAction`.
+- Không đổi `ItemKind`, định dạng `tos-package` (index, luồng) và `JournalAction`. `SCHEMA_VERSION` lên 3 (mục 10).
+- Lõi đổi hai hành vi chung: hoàn tác dừng ở `undo` lỗi đầu tiên; `Directory` đã có không bị đổi bảo mật.
 - Applier tầng B phụ thuộc lõi điền `app_files`; gọi ngoài lõi (test) phải tự điền.
 - Không làm: driver, service trong `svchost` của Windows, task `password`/`group`/`ComHandler`, `AppID`, ghim taskbar/Start,
   `UserChoice`, `FailureActions`/SDDL/trigger của service. Đều thành việc làm tay hoặc ghi trong `message`/`notes`.
@@ -613,3 +723,12 @@ Lượt 5 (chỉ mục 2.2a): không còn điểm chặn.
 
 Lead chính (2026-12-10) duyệt thiết kế kèm 2 điều kiện: (1) có hiệu lực sau khi ADR 0013 duyệt với hai điều kiện ở mục 7, 11
 và tên enum khớp; (2) thêm mục 2.9 nguồn gốc gói (đã thêm).
+
+Agent PM dự án (2026-12-10) nêu 11 điểm trên bản đã duyệt thiết kế, đã sửa (đổi thiết kế mục 2–10, đã báo lead chính):
+service tạo ở `disabled`, bật ở pha sau, hoàn tác nhận ca mất điện qua `image_path` (1, mục 3); hoàn tác dừng toàn bộ ở
+`Err` đầu tiên, thứ không mang dấu mà trỏ vào thư mục cài → `Err` (2, mục 2.4); đối số là token có kiểu, cấm trình thông
+dịch, `working_dir` và `Parameters` trong thư mục cài cho phần quyền cao (3, mục 2.1, 2.2a); không đặt ACL nguồn lên gốc
+dùng chung, kiểm SDDL trước khi ghi (4, mục 2.2a); hai pha tạo/bật và đồ thị phụ thuộc (5, mục 2.10); "đã giống" khác
+"xung đột" (6, mục 2.3); runtime chỉ theo bảng nhúng tin cậy (7, mục 9); đường dẫn theo vai trò, phạm vi là `install_dir`
+của app (8, mục 2.2); `SCHEMA_VERSION` 3 (9, mục 10); cổng đếm cả `File` lẫn `Directory` (10, mục 8); thứ tự PR có W0 kiểm
+an toàn trước, mỗi điểm gộp mặc định từ chối (11).
