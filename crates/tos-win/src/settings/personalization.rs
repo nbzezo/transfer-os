@@ -672,6 +672,14 @@ impl Applier for PersonalizationApplier {
     }
 }
 
+/// Chỗ trên máy đích cho mục có luồng (ADR 0010 mục 5), gọi từ `space::setting_space`.
+pub(crate) fn space(
+    _item: &Item,
+    _target_user: Option<&tos_model::Sid>,
+) -> Result<Vec<(char, u64)>, ModelError> {
+    Err(ModelError::Other("chưa ước lượng được chỗ".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

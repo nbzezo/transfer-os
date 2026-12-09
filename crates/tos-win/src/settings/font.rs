@@ -640,6 +640,14 @@ fn delete_on_reboot(path: &Path) -> io::Result<()> {
     .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
+/// Chỗ trên máy đích cho mục có luồng (ADR 0010 mục 5), gọi từ `space::setting_space`.
+pub(crate) fn space(
+    _item: &Item,
+    _target_user: Option<&tos_model::Sid>,
+) -> Result<Vec<(char, u64)>, ModelError> {
+    Err(ModelError::Other("chưa ước lượng được chỗ".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::common::testing::{RecJournal, TestKey};
