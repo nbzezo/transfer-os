@@ -252,7 +252,9 @@ pub struct UninstallEntry {
     pub display_name: String,
     pub display_version: Option<String>,
     pub install_location: Option<String>,
-    /// Thời điểm ghi khóa cuối (FILETIME, `RegQueryInfoKey`), chuỗi số trong JSON như `RegData::Qword`.
+    /// Thời điểm ghi khóa cuối (FILETIME, `RegQueryInfoKey`). Chuỗi số trong JSON (vượt 2^53), như `RegData::Qword`.
+    #[serde(with = "crate::u64_str")]
+    #[schemars(with = "String")]
     pub last_write: u64,
 }
 
@@ -456,3 +458,5 @@ Codex vòng 2 (2026-12-10): ý 2, 3, 5–10, 12–14 đủ; còn chặn, đã s�
 | Quá hạn/hủy vẫn suy kết quả từ khóa; `_MSIExecute` không chứng minh installer xong | Quá hạn/hủy luôn `Uncertain`, không journal, không thử lại; mutex chỉ để tránh chạy chồng (mục 4.6) |
 | `Installed` mà không có journal mâu thuẫn định nghĩa | `AppResult::reversible` tách "cài được" với "tự hoàn tác được" (mục 2) |
 | `check_apps` chưa kiểm `AppId` trùng | Thêm (mục 1) |
+
+Codex vòng 3 (2026-12-10): 6 ý vòng 2 đủ; một ý chặn mới — `UninstallEntry::last_write` thiếu `serde(with = "crate::u64_str")` + `schemars(with = "String")` — đã sửa. Không còn ý chặn.
