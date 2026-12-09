@@ -6,7 +6,11 @@ use std::io::{self, Read};
 
 use tos_model::{ItemData, ItemId, ItemKind, Manifest, ModelError};
 
-use crate::{INDEX, MANIFEST, PackageIndex, PackageSource, chunk_name, validate};
+use crate::crypt::{self, ReadKey};
+use crate::{
+    INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, PackageKey, PackageSource, chunk_name,
+    is_encrypted_blob, validate,
+};
 
 pub struct PackageReader<S> {
     source: S,
@@ -16,6 +20,8 @@ pub struct PackageReader<S> {
     streams: BTreeMap<(ItemId, Option<String>), Stream>,
     /// Khối vừa giải nén: mục đọc theo thứ tự nên phần lớn lần đọc trúng khối này.
     cache: Option<(u32, Vec<u8>)>,
+    /// `Some` = gói mã hóa (ADR 0015): mọi khối phải mã hóa với cùng thông tin khóa.
+    key: Option<ReadKey>,
 }
 
 struct Stream {
@@ -25,12 +31,30 @@ struct Stream {
 }
 
 impl<S: PackageSource> PackageReader<S> {
-    /// Đọc và kiểm manifest + index. Trả manifest riêng để bên gọi duyệt mục trong lúc đọc dữ liệu.
+    /// Đọc và kiểm manifest + index của gói **không mã hóa**. Trả manifest riêng để bên gọi duyệt
+    /// mục trong lúc đọc dữ liệu. Gói mã hóa → lỗi "cần mật khẩu" (dùng `open_encrypted`).
     pub fn open(mut source: S) -> Result<(Manifest, Self), ModelError> {
-        let manifest: Manifest = parse(&source.get(MANIFEST)?, MANIFEST)?;
-        let index: PackageIndex = parse(&source.get(INDEX)?, INDEX)?;
-        validate(&manifest, &index)?;
+        let manifest_blob = get_meta(&mut source, MANIFEST)?;
+        let (manifest, index) = read_plain(&mut source, &manifest_blob)?;
+        let reader = Self::build(source, &manifest, index, None);
+        Ok((manifest, reader))
+    }
 
+    /// Mở gói **đã mã hóa** bằng khóa (từ `unlock`): xác thực lại manifest + index với khóa, kiểm
+    /// salt theo `package_id` và khóa đúng gói. Gói không mã hóa → lỗi, không bao giờ hạ cấp.
+    pub fn open_encrypted(mut source: S, key: &PackageKey) -> Result<(Manifest, Self), ModelError> {
+        let (manifest, index, key) = crypt::open_encrypted_parts(&mut source, key)?;
+        let reader = Self::build(source, &manifest, index, Some(key));
+        Ok((manifest, reader))
+    }
+
+    /// Gói mở bằng `open_encrypted` (true) hay `open` (false). Theo hàm dựng đã dùng, không đọc
+    /// từ gói.
+    pub fn encrypted(&self) -> bool {
+        self.key.is_some()
+    }
+
+    fn build(source: S, manifest: &Manifest, index: PackageIndex, key: Option<ReadKey>) -> Self {
         let mut streams = BTreeMap::new();
         for item in &manifest.items {
             let declared: Vec<(Option<String>, u64)> = match &item.kind {
@@ -59,14 +83,14 @@ impl<S: PackageSource> PackageReader<S> {
             st.segments.sort_by_key(|&i| index.segments[i].file_offset);
         }
         let chunks = index.chunks.iter().enumerate().map(|(i, c)| (c.n, i));
-        let reader = Self {
+        Self {
             chunks: chunks.collect(),
             source,
             index,
             streams,
             cache: None,
-        };
-        Ok((manifest, reader))
+            key,
+        }
     }
 
     /// Dữ liệu của mục `id` cho `Applier::apply`; `None` nếu mục không khai báo luồng nào
@@ -90,18 +114,29 @@ impl<S: PackageSource> PackageReader<S> {
                 .get(&n)
                 .map(|&i| &self.index.chunks[i])
                 .ok_or_else(|| bad("không có trong index"))?;
-            let blob = self.source.get(&chunk_name(n))?;
-            let hash = blake3::hash(&blob);
-            if blob.len() as u64 != info.stored_size
-                || !hash.to_hex().eq_ignore_ascii_case(&info.blake3)
-            {
+            let mut blob = self.source.get(&chunk_name(n))?;
+            if !crypt::stored_matches(info, &blob) {
                 return Err(bad("sai băm"));
             }
+            // ADR 0015 mục 6: cỡ + băm → header → thẻ GCM → giải nén → `raw_len` của header.
+            let (frame, header_raw) = match &self.key {
+                Some(key) => {
+                    let (plain, raw_len) = crypt::open_chunk(key, n, &mut blob)?;
+                    (plain, Some(raw_len))
+                }
+                None if is_encrypted_blob(&blob) => {
+                    return Err(bad("đã mã hóa trong khi gói không mã hóa (gói bị trộn)"));
+                }
+                None => (0..blob.len(), None),
+            };
             // Chống bom nén: không bao giờ giải ra quá raw_size (≤ CHUNK_SIZE, validate đã kiểm).
-            let raw = zstd::bulk::decompress(&blob, info.raw_size as usize)
+            let raw = zstd::bulk::decompress(&blob[frame], info.raw_size as usize)
                 .map_err(|_| bad("giải nén lỗi hoặc vượt kích thước khai báo"))?;
             if raw.len() as u64 != info.raw_size {
                 return Err(bad("sai kích thước sau giải nén"));
+            }
+            if header_raw.is_some_and(|r| r != info.raw_size) {
+                return Err(bad("có header sai kích thước gốc"));
             }
             self.cache = Some((n, raw));
         }
@@ -170,9 +205,38 @@ impl<S: PackageSource> Read for StreamReader<'_, S> {
     }
 }
 
+/// Manifest (byte đã đọc) + index của gói không mã hóa, đã qua `validate`.
+pub(crate) fn read_plain(
+    source: &mut impl PackageSource,
+    manifest_blob: &[u8],
+) -> Result<(Manifest, PackageIndex), ModelError> {
+    if is_encrypted_blob(manifest_blob) {
+        return Err(ModelError::InvalidPackage(
+            "gói đã mã hóa, cần mật khẩu".into(),
+        ));
+    }
+    let manifest: Manifest = parse(manifest_blob, MANIFEST)?;
+    let index: PackageIndex = parse(&get_meta(source, INDEX)?, INDEX)?;
+    validate(&manifest, &index)?;
+    Ok((manifest, index))
+}
+
+/// Đọc `index.json`/`manifest.json`, từ chối ngay nếu lớn hơn `MAX_METADATA_BLOB` (trước khi
+/// parse hay giải mã, ADR 0015 mục 2).
+pub(crate) fn get_meta(source: &mut impl PackageSource, name: &str) -> Result<Vec<u8>, ModelError> {
+    let blob = source.get(name)?;
+    if blob.len() > MAX_METADATA_BLOB {
+        return Err(ModelError::InvalidPackage(format!("{name} quá lớn")));
+    }
+    Ok(blob)
+}
+
 /// Lỗi chỉ ghi loại lỗi và vị trí: `Display` của lỗi serde có thể trích dữ liệu đầu vào
 /// (mật khẩu Wi-Fi trong payload...), ADR 0008 mục 2.
-fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8], name: &str) -> Result<T, ModelError> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    name: &str,
+) -> Result<T, ModelError> {
     serde_json::from_slice(bytes).map_err(|e| {
         let kind = match e.classify() {
             serde_json::error::Category::Io => "lỗi đọc",
