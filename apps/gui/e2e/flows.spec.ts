@@ -24,11 +24,10 @@ for (const { path, warns } of CASES) {
   });
 }
 
-test("start without a plan shows the agent's error", async ({ page }) => {
+test("Kiểm tra trước without a plan shows the agent's error and cannot start", async ({ page }) => {
   await page.goto("/#/kiem-tra");
-  await page.getByRole("button", { name: vi.preflight.item.low_space.action }).click();
-  await page.getByRole("button", { name: vi.preflight.start }).click();
   await expect(page.getByRole("alert")).toHaveText("Chưa chọn mục nào để chuyển.");
+  await expect(page.getByRole("button", { name: vi.preflight.start })).toBeDisabled();
 });
 
 test("Hoàn tất without a transfer says so", async ({ page }) => {

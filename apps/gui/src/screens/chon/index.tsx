@@ -12,14 +12,35 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
-import { call, IpcFailure, type AppRecord, type Item, type ItemId, type Manifest, type Sid } from "../../ipc";
+import {
+  call,
+  expect,
+  IpcFailure,
+  type AppRecord,
+  type Item,
+  type ItemId,
+  type Manifest,
+  type Sid,
+  type TargetInfo,
+} from "../../ipc";
 import { formatBytes, formatNumber, t } from "../../i18n";
 import { step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
 import { Tag } from "../../ui/Tag";
 import { scan, scanned } from "../quet/scan";
-import { accountName, buildPlan, fileSize, groups, initial, itemLabel, movable, withIds, type Group } from "./model";
+import {
+  accountName,
+  buildPlan,
+  fileSize,
+  groups,
+  initial,
+  itemLabel,
+  movable,
+  needByDrive,
+  withIds,
+  type Group,
+} from "./model";
 import { VirtualList } from "./VirtualList";
 import "./style.css";
 
@@ -111,6 +132,16 @@ function Chooser({ m }: { m: Manifest }) {
   const userIds = (sid: Sid) => (data.owned.get(sid) ?? []).filter((id) => !offParts.has(id));
 
   const total = useMemo(() => m.items.reduce((s, i) => s + (selected.has(i.id) ? fileSize(i) : 0), 0), [m, selected]);
+  const [target, setTarget] = useState<TargetInfo | null>(null);
+  const refreshTarget = () =>
+    call({ method: "target_info" }).then(
+      (r) => setTarget(expect(r, "target_info")),
+      () => setTarget(null), // advisory only: Kiểm tra trước gives the verdict
+    );
+  useEffect(() => {
+    refreshTarget();
+  }, []);
+  const drives = useMemo(() => (target ? needByDrive(m, selected, target) : []), [m, selected, target]);
   const counts = useMemo(() => {
     const n = (gs: Group[]) => gs.reduce((s, g) => s + g.items.filter((i) => selected.has(i.id)).length, 0);
     return {
@@ -362,6 +393,18 @@ function Chooser({ m }: { m: Manifest }) {
               <span>
                 {t("select.total")} <strong>{formatBytes(total)}</strong>
               </span>
+              {drives.map((d) => (
+                <span key={d.letter} className={d.free === null || d.bytes > d.free ? "select__error" : "faint"}>
+                  {d.free === null
+                    ? t("select.noDrive", { drive: d.letter })
+                    : t("select.free", { drive: d.letter, free: formatBytes(d.free) })}
+                </span>
+              ))}
+              {target && (
+                <button className="btn btn--plain" onClick={refreshTarget}>
+                  {t("select.refreshFree")}
+                </button>
+              )}
               {error && (
                 <span role="alert" className="select__error">
                   {error}

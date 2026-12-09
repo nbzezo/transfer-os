@@ -57,7 +57,8 @@
     "driveDirPlaceholder": "Ví dụ E:\\TransferOS",
     "checking": "Đang kiểm tra Transfer OS…",
     "protocolMismatch": "Phiên bản giao diện và dịch vụ Transfer OS không khớp nhau. Hãy cài lại Transfer OS rồi mở lại.",
-    "agentError": "Không liên lạc được với dịch vụ Transfer OS. Hãy mở lại ứng dụng."
+    "agentError": "Không liên lạc được với dịch vụ Transfer OS. Hãy mở lại ứng dụng.",
+    "drivePick": "Chọn thư mục…"
   },
   "connect": {
     "source": {
@@ -89,7 +90,13 @@
     "pairWaitPeer": "Đang chờ máy kia xác nhận…",
     "pairRejected": "Đã hủy ghép đôi vì mã không khớp.",
     "match": "Khớp",
-    "noMatch": "Không khớp"
+    "noMatch": "Không khớp",
+    "cancelPair": "Hủy ghép đôi",
+    "cancelled": "Đã hủy ghép đôi.",
+    "unpaired": {
+      "peer_cancelled": "Máy bên kia đã hủy ghép đôi.",
+      "connection_lost": "Mất kết nối với máy bên kia. Đang thử ghép đôi lại."
+    }
   },
   "scan": {
     "title": "Đang quét máy cũ",
@@ -156,7 +163,10 @@
       "copy_whole": "Chép nguyên khối chương trình, registry và đăng ký lại dịch vụ.",
       "manual_only": "Không chuyển được. Sẽ có hướng dẫn trong danh sách việc cần làm tay.",
       "skip": "Không chuyển ứng dụng này."
-    }
+    },
+    "free": "Ổ {drive}: trên máy mới còn trống {free}",
+    "noDrive": "Máy mới không có ổ {drive}:",
+    "refreshFree": "Cập nhật dung lượng trống"
   },
   "setting": {
     "wifi_profile": "Mạng Wi‑Fi đã lưu",
@@ -179,48 +189,19 @@
     "summary": "{errors} lỗi · {warnings} cảnh báo · {infos} thông tin",
     "start": "Bắt đầu chuyển",
     "blocked": "Còn lỗi cần xử lý",
-    "resolved": "Đã xử lý",
-    "passed": "Đã đạt",
     "packageWarning": {
       "title": "Gói chuyển chưa được mã hóa",
       "drive": "Gói lưu ra ổ rời có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói khỏi ổ sau khi chuyển xong.",
       "network": "Gói nhận qua mạng được lưu xuống ổ máy này và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói sau khi chuyển xong."
     },
-    "item": {
-      "low_space": {
-        "title": "Máy mới thiếu {need}",
-        "detail": "Đã chọn {selected}, ổ C: máy mới còn trống {free}.",
-        "action": "Bỏ “Video” khỏi danh sách"
-      },
-      "license": {
-        "title": "{app} cần hủy kích hoạt trên máy cũ",
-        "detail": "Bản quyền gắn với máy. Hủy kích hoạt trên máy cũ trước, nếu không sẽ mất một lượt kích hoạt.",
-        "action": "Xem hướng dẫn"
-      },
-      "wholesale": {
-        "title": "{app} sẽ được chép nguyên khối",
-        "detail": "Không có bản cài trên winget. Thường chạy được, nhưng nên mở thử sau khi chuyển."
-      },
-      "antivirus": {
-        "title": "{app} sẽ không được chuyển",
-        "detail": "Phần mềm diệt virus phải cài lại từ trang của hãng. Đã thêm vào danh sách việc cần làm tay."
-      },
-      "onedrive": {
-        "title": "OneDrive sẽ tự đồng bộ lại",
-        "detail": "Thư mục OneDrive không được chép. Đăng nhập OneDrive trên máy mới để tải về."
-      },
-      "locked_files": {
-        "title": "Có {n} tệp đang mở trên máy cũ",
-        "detail": "Ví dụ tệp Outlook (.pst). Các tệp này được chép qua bản chụp ổ đĩa, không cần đóng ứng dụng."
-      },
-      "windows_version": {
-        "title": "Phiên bản Windows phù hợp",
-        "detail": "{from} → {to}"
-      },
-      "admin": {
-        "title": "Đủ quyền quản trị trên máy mới",
-        "detail": "Đã cấp quyền một lần cho dịch vụ chuyển."
-      }
+    "checking": "Đang kiểm tra máy mới…",
+    "recheck": "Kiểm tra lại",
+    "estimate": "{size}, khoảng {time}",
+    "severity": {
+      "error": "Lỗi",
+      "warning": "Cảnh báo",
+      "info": "Thông tin",
+      "ok": "Đạt"
     }
   },
   "transfer": {
@@ -262,7 +243,8 @@
     "undoing": "Đang hoàn tác lần chuyển…",
     "undoCount": "{done}/{total} mục",
     "undone": "Đã hoàn tác xong",
-    "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng."
+    "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
+    "undoProfile": "Nếu Transfer OS đã tạo tài khoản mới trên máy này, hồ sơ của tài khoản đó sẽ bị xóa cùng mọi thứ trong đó."
   },
   "settings": {
     "title": "Cài đặt",

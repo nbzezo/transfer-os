@@ -1,0 +1,23 @@
+// Agent backend inside Tauri: `ipc_call` in src-tauri/src/agent.rs starts tos-agent through UAC on first use.
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { IpcFailure, type Backend } from "./core.ts";
+import type { Event, IpcError, Reply } from "./types";
+
+const isIpcError = (e: unknown): e is IpcError => typeof e === "object" && e !== null && "code" in e && "message" in e;
+
+export function tauriBackend(): Backend {
+  return {
+    async call(c) {
+      try {
+        return await invoke<Reply>("ipc_call", { call: c });
+      } catch (e) {
+        throw isIpcError(e) ? new IpcFailure(e) : new IpcFailure({ code: "failed", message: String(e) });
+      }
+    },
+    onEvent(listener) {
+      const off = listen<Event>("ipc-event", (e) => listener(e.payload));
+      return () => void off.then((f) => f());
+    },
+  };
+}

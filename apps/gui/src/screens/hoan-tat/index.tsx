@@ -188,6 +188,7 @@ export function Done() {
           <div className="row__main">
             <h2 className="card__title">{t("done.undoTitle")}</h2>
             <p className="muted done__undo-body">{t("done.undoBody")}</p>
+            <p className="muted done__undo-body">{t("done.undoProfile")}</p>
           </div>
         </div>
         <div className="sheet__footer">

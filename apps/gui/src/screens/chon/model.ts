@@ -1,5 +1,17 @@
 // Chọn screen data from a Manifest: groups, labels, defaults and the Plan. No React or JSON imports, so Node tests run it.
-import type { AppId, AppRecord, Item, ItemId, LogicalPath, Manifest, Plan, Sid, UserProfile } from "../../ipc/types";
+import type {
+  AppId,
+  AppRecord,
+  Item,
+  ItemId,
+  LogicalPath,
+  Manifest,
+  PathRoot,
+  Plan,
+  Sid,
+  TargetInfo,
+  UserProfile,
+} from "../../ipc/types";
 
 export type Group = { key: string; name: string; owner: Sid | null; items: Item[]; bytes: number; files: number };
 
@@ -97,4 +109,24 @@ export function buildPlan(m: Manifest, selected: Set<ItemId>, apps: Set<AppId>, 
     // Never overwrite what is already on the new machine.
     on_conflict: "keep_both",
   };
+}
+
+/**
+ * Bytes the selected files need on each drive of the new machine, with that drive's free space (`null`: no such
+ * drive there). An estimate for ticking items (ADR 0009 mục 3); the verdict is `low_space` on Kiểm tra trước.
+ */
+export function needByDrive(m: Manifest, selected: Set<ItemId>, info: TargetInfo) {
+  const drive = (r: PathRoot) =>
+    r.kind === "profile" ? info.profiles_drive : r.kind === "drive" ? r.value.toUpperCase() : info[`${r.kind}_drive`];
+  const need = new Map<string, number>();
+  for (const i of m.items) {
+    if (!selected.has(i.id) || i.kind.type !== "file") continue;
+    const d = drive(i.kind.path.root);
+    need.set(d, (need.get(d) ?? 0) + i.kind.size);
+  }
+  return [...need].map(([letter, bytes]) => ({
+    letter,
+    bytes,
+    free: info.drives.find((x) => x.letter === letter)?.free_bytes ?? null,
+  }));
 }
