@@ -61,6 +61,14 @@ use crate::{Ctx, LocalMem, Result, WinError};
 /// Khung dài nhất mặc định (ADR 0003: 64 KiB). Lớp trên chọn giới hạn khác nếu cần.
 pub const DEFAULT_MAX_FRAME: usize = 64 * 1024;
 
+/// Khung agent → GUI (ADR 0011 mục 4): 256 MiB, như `BIG` của giao thức mạng, đủ cho manifest
+/// và plan lớn. Agent là bên tin cậy; cầu Tauri đọc tới giới hạn này.
+pub const AGENT_TO_GUI_MAX_FRAME: usize = 256 * 1024 * 1024;
+
+/// Khung GUI → agent (ADR 0011 mục 4): 16 MiB, đủ `set_plan` với khoảng 2 triệu id. Mỗi kết nối
+/// giữ tối đa một khung đang đọc, nên bộ nhớ agent cho một kết nối bị chặn ở mức này.
+pub const GUI_TO_AGENT_MAX_FRAME: usize = 16 * 1024 * 1024;
+
 /// Quyền của user trên pipe: đọc và ghi dữ liệu, cố ý bỏ `FILE_APPEND_DATA`. Với pipe, quyền
 /// đó là `FILE_CREATE_PIPE_INSTANCE`: tạo thêm instance cùng tên để giả làm server.
 const USER_PIPE_RIGHTS: u32 = FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0;
@@ -659,9 +667,15 @@ impl Event {
 }
 
 /// Đọc từng khung tin (một dòng, không gồm `\n`) với giới hạn độ dài.
+///
+/// Khung không khai báo độ dài trước: bộ đệm lớn dần theo dữ liệu thật đã tới, và độ dài được
+/// kiểm **trước** khi nới bộ đệm, nên dung lượng bộ đệm không bao giờ vượt `max` (kể cả khi đầu
+/// kia gửi một dòng dài vô hạn). Sau một lỗi, reader khóa lại: mọi lần đọc sau đều lỗi, bên gọi
+/// phải đóng pipe (ADR 0011 mục 4).
 pub struct FrameReader<R> {
     inner: BufReader<R>,
     max: usize,
+    broken: bool,
 }
 
 impl<R: Read> FrameReader<R> {
@@ -669,28 +683,62 @@ impl<R: Read> FrameReader<R> {
         Self {
             inner: BufReader::new(inner),
             max,
+            broken: false,
         }
     }
 
     /// Khung tiếp theo; `None` khi đầu kia đóng đúng ranh giới khung. Khung dài quá `max`
     /// hoặc đứt giữa chừng → lỗi; sau lỗi, luồng byte không còn tin được, phải đóng pipe.
     pub fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut buf = Vec::new();
-        let n = (&mut self.inner)
-            .take(self.max as u64 + 1)
-            .read_until(b'\n', &mut buf)
-            .ctx("đọc pipe")?;
-        if n == 0 {
-            return Ok(None);
+        if self.broken {
+            return Err(WinError::Invalid(
+                "kết nối pipe đã hỏng ở khung trước, phải đóng".into(),
+            ));
         }
-        if buf.pop() != Some(b'\n') {
-            return Err(WinError::Invalid(if n > self.max {
-                format!("khung tin dài quá {} byte", self.max)
-            } else {
-                "đầu kia đóng pipe giữa một khung tin".into()
-            }));
+        let r = self.next_frame();
+        self.broken = r.is_err();
+        r
+    }
+
+    fn next_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let avail = self.inner.fill_buf().ctx("đọc pipe")?;
+            if avail.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(WinError::Invalid(
+                    "đầu kia đóng pipe giữa một khung tin".into(),
+                ));
+            }
+            let (chunk, done) = match avail.iter().position(|&b| b == b'\n') {
+                Some(i) => (i, true),
+                None => (avail.len(), false),
+            };
+            if buf.len() + chunk > self.max {
+                return Err(WinError::Invalid(format!(
+                    "khung tin dài quá {} byte",
+                    self.max
+                )));
+            }
+            grow_within(&mut buf, chunk, self.max);
+            buf.extend_from_slice(&avail[..chunk]);
+            self.inner.consume(chunk + usize::from(done));
+            if done {
+                return Ok(Some(buf));
+            }
         }
-        Ok(Some(buf))
+    }
+}
+
+/// Nới `buf` để thêm `extra` byte: gấp đôi như `Vec` nhưng không vượt `max` (bên gọi đã chắc
+/// `buf.len() + extra <= max`).
+fn grow_within(buf: &mut Vec<u8>, extra: usize, max: usize) {
+    let need = buf.len() + extra;
+    if need > buf.capacity() {
+        let target = need.max(buf.capacity().saturating_mul(2)).min(max);
+        buf.reserve_exact(target - buf.len());
     }
 }
 
@@ -995,6 +1043,172 @@ mod tests {
         assert_eq!(out, b"abc\n");
         assert!(write_frame(&mut out, b"a\nb", 3).is_err());
         assert!(write_frame(&mut out, b"abcd", 3).is_err());
+    }
+
+    /// Nguồn byte sinh dần (không giữ cả khung trong bộ nhớ): `len` byte 0, rồi `\n` nếu
+    /// `newline`, rồi `tail`. `len = usize::MAX` = dòng dài vô hạn.
+    struct Gen {
+        len: usize,
+        newline: bool,
+        tail: &'static [u8],
+        sent: usize,
+    }
+
+    impl Gen {
+        fn new(len: usize, newline: bool, tail: &'static [u8]) -> Self {
+            Self {
+                len,
+                newline,
+                tail,
+                sent: 0,
+            }
+        }
+    }
+
+    impl Read for Gen {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.sent < self.len {
+                let n = out.len().min(self.len - self.sent);
+                out[..n].fill(0);
+                self.sent += n;
+                return Ok(n);
+            }
+            let rest: Vec<u8> = self
+                .newline
+                .then_some(b'\n')
+                .into_iter()
+                .chain(self.tail.iter().copied())
+                .collect();
+            let off = self.sent - self.len;
+            let n = out.len().min(rest.len().saturating_sub(off));
+            out[..n].copy_from_slice(&rest[off..off + n]);
+            self.sent += n;
+            Ok(n)
+        }
+    }
+
+    /// `Write` chỉ đếm byte, không giữ.
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl Write for Count {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// ADR 0011 mục 4: khung đúng giới hạn qua, vượt 1 byte bị từ chối, cho cả hai chiều; reader
+    /// không cấp phát quá giới hạn, không chờ hết dòng mới từ chối, và khóa lại sau lỗi.
+    #[test]
+    fn frame_limits_for_both_directions() {
+        assert_eq!(AGENT_TO_GUI_MAX_FRAME, 256 * 1024 * 1024);
+        assert_eq!(GUI_TO_AGENT_MAX_FRAME, 16 * 1024 * 1024);
+        for max in [GUI_TO_AGENT_MAX_FRAME, AGENT_TO_GUI_MAX_FRAME] {
+            // Đúng giới hạn: qua, bộ đệm không vượt giới hạn; khung sau vẫn đọc được.
+            let mut r = FrameReader::new(Gen::new(max, true, b"ok\n"), max);
+            let f = r.read_frame().unwrap().unwrap();
+            assert_eq!(f.len(), max);
+            assert!(f.capacity() <= max, "cấp phát {} > {max}", f.capacity());
+            drop(f);
+            assert_eq!(r.read_frame().unwrap().unwrap(), b"ok");
+            assert!(r.read_frame().unwrap().is_none());
+
+            // Vượt 1 byte: lỗi; sau lỗi reader khóa, không đọc tiếp khung hợp lệ phía sau.
+            let mut r = FrameReader::new(Gen::new(max + 1, true, b"ok\n"), max);
+            let e = r.read_frame().unwrap_err().to_string();
+            assert!(e.contains("dài quá"), "{e}");
+            assert!(r.read_frame().is_err(), "phải đóng kết nối, không đọc tiếp");
+
+            // Dòng dài vô hạn: từ chối ngay khi vượt, không đọc thêm quá một bộ đệm.
+            let mut r = FrameReader::new(Gen::new(usize::MAX, false, b""), max);
+            assert!(r.read_frame().is_err());
+            let sent = r.inner.get_ref().sent;
+            assert!(sent <= max + 64 * 1024, "đọc {sent} byte trước khi từ chối");
+
+            // Ghi: đúng giới hạn qua, vượt 1 byte bị từ chối trước khi ghi gì.
+            let mut out = Count::default();
+            write_frame(&mut out, &vec![0u8; max], max).unwrap();
+            assert_eq!(out.0, max + 1);
+            let mut out = Count::default();
+            assert!(write_frame(&mut out, &vec![0u8; max + 1], max).is_err());
+            assert_eq!(out.0, 0);
+        }
+    }
+
+    /// Agent con đọc với giới hạn GUI → agent: trả `len=<n>` cho mỗi khung, gặp lỗi khung thì
+    /// đóng pipe và thoát.
+    #[test]
+    #[ignore = "tiến trình con của gui_to_agent_oversized_frame_closes_pipe, không chạy riêng"]
+    fn limit_agent_child() {
+        let Some(name) = child_arg("pipe=") else {
+            return;
+        };
+        let client = Peer::open(child_arg("client=").unwrap().parse().unwrap()).unwrap();
+        client.check_launcher(&exe_dir()).unwrap();
+        let pipe = PipeServer::create(&name, &client)
+            .unwrap()
+            .accept(&client)
+            .unwrap();
+        let mut frames = FrameReader::new(&pipe, GUI_TO_AGENT_MAX_FRAME);
+        while let Ok(Some(f)) = frames.read_frame() {
+            write_frame(&pipe, format!("len={}", f.len()).as_bytes(), MAX).unwrap();
+        }
+        // Lỗi khung hoặc EOF: drop `pipe` = đóng kết nối.
+    }
+
+    #[test]
+    fn gui_to_agent_oversized_frame_closes_pipe() {
+        let name = random_pipe_name().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let (p, c) = (
+            format!("pipe={name}"),
+            format!("client={}", std::process::id()),
+        );
+        let args = [
+            "--exact",
+            "pipe::tests::limit_agent_child",
+            "--ignored",
+            "--nocapture",
+            p.as_str(),
+            c.as_str(),
+        ];
+        let agent = launch_agent(&exe, &args, false).unwrap();
+        let pipe = Arc::new(connect(&name, &agent, Duration::from_secs(20)).unwrap());
+        let reader = {
+            let pipe = Arc::clone(&pipe);
+            std::thread::spawn(move || {
+                let mut frames = FrameReader::new(&*pipe, MAX);
+                let mut got = Vec::new();
+                // Đọc tới khi agent đóng pipe (EOF hoặc lỗi pipe đã đóng).
+                while let Ok(Some(f)) = frames.read_frame() {
+                    got.push(String::from_utf8(f).unwrap());
+                }
+                got
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let exact = vec![b'x'; GUI_TO_AGENT_MAX_FRAME];
+        write_frame(&*pipe, &exact, GUI_TO_AGENT_MAX_FRAME).unwrap();
+        drop(exact);
+        // Vượt 1 byte: ghi thô (write_frame của bên gửi đã chặn), agent phải ngắt.
+        let mut over = vec![b'x'; GUI_TO_AGENT_MAX_FRAME + 1];
+        over.push(b'\n');
+        let _ = (&*pipe).write_all(&over);
+        let got = reader.join().unwrap();
+        assert_eq!(got, [format!("len={GUI_TO_AGENT_MAX_FRAME}")]);
+        assert_eq!(
+            agent.wait(Duration::from_secs(10)),
+            Some(0),
+            "agent đóng kết nối và thoát sạch"
+        );
+        assert!(
+            write_frame(&*pipe, b"sau khi ngat", MAX).is_err(),
+            "pipe đã đóng phía agent"
+        );
     }
 
     #[test]
