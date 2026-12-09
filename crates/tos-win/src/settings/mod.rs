@@ -10,6 +10,11 @@
 //! - Mục của máy: `owner = None`, collector `RunContext::Admin`. Mục của user: `owner = SID nguồn`,
 //!   collector `RunContext::User`, applier chạy trong phiên user đích và ghi HKCU của phiên đó.
 //!   `JournalEntry::user` = SID đích (`ctx.sid_map[owner]`, không có thì chính owner).
+//!   Hoàn tác mục user có thể chạy ở nơi khác (agent): ghi vào hive của `JournalEntry::user`
+//!   (`HKEY_USERS\<SID>` nếu đã nạp, không thì nạp `NTUSER.DAT` rồi gỡ; `hive.rs`,
+//!   `common::UserRegistry`), không bao giờ vào HKCU của tiến trình hoàn tác; thiếu SID → lỗi.
+//! - Không có luồng dữ liệu cho mục `Setting` trong gói: file đi kèm (hình nền, font) nằm trong
+//!   payload dạng base64 (`common::Blob`) có trần kích thước; quá trần → `Manual`.
 //! - Collector/applier là hàm thư viện, không giả định chạy trong agent: mọi lần ghi journal đi
 //!   qua `&mut dyn Journal` được truyền vào (GUI cài Journal chuyển tiếp qua IPC).
 //! - Thứ tự: đọc trạng thái hiện tại → `JournalAction::Setting { kind, name, undo }` → mới sửa máy.
@@ -20,6 +25,14 @@
 //!   `HKCU\Software\TransferOS-test\<tên duy nhất>` (xóa khi xong); test không đụng cài đặt thật.
 
 pub mod cloud;
+pub(crate) mod common;
 pub mod devconfig;
 pub mod env;
+pub mod font;
+pub(crate) mod hive;
+pub mod hosts;
+pub mod personalization;
+pub mod power;
+pub mod proxy;
+pub mod regional;
 pub mod wifi;

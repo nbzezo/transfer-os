@@ -21,6 +21,7 @@ use winreg::enums::{
 };
 use winreg::{RegKey, RegValue};
 
+use super::hive::UserHives;
 use crate::Ctx;
 use crate::profile::UserHive;
 
@@ -69,7 +70,8 @@ fn serde_brief(e: &serde_json::Error) -> String {
 /// ```json
 /// { "system": false, "previous": { "value": "C:\\old", "expand": false } }
 /// ```
-/// - `system`: `true` = biến của máy (HKLM), `false` = biến user (HKCU của phiên hoàn tác).
+/// - `system`: `true` = biến của máy (HKLM), `false` = biến user (hive của `JournalEntry::user`,
+///   không phải HKCU của tiến trình hoàn tác).
 /// - `previous`: giá trị và kiểu trước khi ghi; `null` = biến chưa có (hoàn tác = xóa).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnvUndo {
@@ -374,9 +376,11 @@ impl Location {
 
 /// Áp biến môi trường: chưa có → tạo; giống → bỏ qua; khác → ghi đè; PATH → gộp.
 /// Biến máy ghi HKLM (agent, admin); biến user ghi HKCU của phiên đang chạy (phiên user đích).
+/// Hoàn tác biến user ghi vào hive của SID đích (`JournalEntry::user`) dù chạy ở đâu.
 pub struct EnvApplier {
     system: Location,
     user: Location,
+    hives: UserHives,
     notify: bool,
 }
 
@@ -397,6 +401,7 @@ impl EnvApplier {
                 root: RegKey::predef(HKEY_CURRENT_USER),
                 path: USER_ENV.into(),
             },
+            hives: UserHives::Machine,
             notify: true,
         }
     }
@@ -525,10 +530,24 @@ impl Applier for EnvApplier {
                 serde_brief(&e)
             ))
         })?;
-        let key = self
-            .location(undo.system)
-            .open()
-            .ctx(format!("mở khóa biến {name}"))?;
+        // Biến user: hive của SID đích (nạp nếu user chưa đăng nhập, gỡ khi `_hive` drop sau
+        // `key`), không phải HKCU của tiến trình đang hoàn tác (R-P2-2).
+        let user_loc;
+        let loc = if undo.system {
+            &self.system
+        } else {
+            let sid = entry.user.as_ref().ok_or_else(|| {
+                ModelError::Other(format!(
+                    "bản ghi hoàn tác biến {name} của user thiếu SID user đích"
+                ))
+            })?;
+            user_loc = Location {
+                root: self.hives.open(sid)?,
+                path: USER_ENV.into(),
+            };
+            &user_loc
+        };
+        let key = loc.open().ctx(format!("mở khóa biến {name}"))?;
         match &undo.previous {
             Some(v) => write_var(&key, name, v),
             None => delete_var(&key, name),
@@ -545,8 +564,14 @@ impl Applier for EnvApplier {
 mod tests {
     use super::*;
     use crate::TempDir;
+    use crate::settings::hive::FakeHive;
     use std::path::PathBuf;
     use tos_model::{ItemId, Sid};
+
+    const SOURCE: &str = "S-1-5-21-1-1001";
+    const TARGET: &str = "S-1-5-21-2-1002";
+    /// HKCU của "phiên user đích" trong test = `<khóa tạm>\user`, khóa biến ở `…\user\Environment`.
+    const USER_SUB: &str = r"user\Environment";
 
     fn v(value: &str, expand: bool) -> EnvValue {
         EnvValue {
@@ -634,10 +659,19 @@ mod tests {
             }
         }
 
+        /// Hive "đã nạp" của SID đích `TARGET` = `<khóa tạm>\user`, cùng chỗ với HKCU của phiên
+        /// (như `HKEY_USERS\<SID>` là HKCU của user đang đăng nhập).
         fn applier(&self) -> EnvApplier {
             EnvApplier {
                 system: self.at("system"),
-                user: self.at("user"),
+                user: self.at(USER_SUB),
+                hives: UserHives::Fake(
+                    [(
+                        Sid(TARGET.into()),
+                        FakeHive::Loaded(format!(r"{}\user", self.0)),
+                    )]
+                    .into(),
+                ),
                 notify: false,
             }
         }
@@ -691,7 +725,7 @@ mod tests {
 
     /// Áp rồi hoàn tác (2 lần) trả lại đúng trạng thái, kể cả ca "chưa có".
     fn roundtrip(owner: Option<&str>, sub: &str) {
-        let tk = TestKey::new(sub);
+        let tk = TestKey::new(if owner.is_some() { "user" } else { "system" });
         let applier = tk.applier();
         let loc = tk.at(sub);
         let key = loc.open().unwrap();
@@ -701,7 +735,7 @@ mod tests {
 
         let ctx = ApplyContext {
             path_rewrites: vec![(r"C:\Users\old".into(), r"C:\Users\new".into())],
-            sid_map: [(Sid("S-1-5-21-1-1001".into()), Sid("S-1-5-21-2-1002".into()))].into(),
+            sid_map: [(Sid(SOURCE.into()), Sid(TARGET.into()))].into(),
             ..Default::default()
         };
         let mut journal = FakeJournal {
@@ -748,7 +782,7 @@ mod tests {
             assert_eq!(entry.owner, NAME);
             assert_eq!(
                 entry.user,
-                owner.map(|_| Sid("S-1-5-21-2-1002".into())),
+                owner.map(|_| Sid(TARGET.into())),
                 "user đích phải là SID sau sid_map"
             );
         }
@@ -769,7 +803,80 @@ mod tests {
 
     #[test]
     fn apply_then_undo_user_vars() {
-        roundtrip(Some("S-1-5-21-1-1001"), "user");
+        roundtrip(Some(SOURCE), USER_SUB);
+    }
+
+    /// R-P2-2: hoàn tác biến user chạy ngoài phiên user đích (agent) khi user chưa đăng nhập:
+    /// ghi vào file hive của SID đích (nạp rồi gỡ), không đụng HKCU của tiến trình đang chạy.
+    #[test]
+    fn undo_user_vars_into_target_hive_not_current_hkcu() {
+        let dir = TempDir::new("tos-test-envundo").unwrap();
+        let path = dir.0.join("NTUSER.DAT");
+        let pid = std::process::id();
+        let (new_var, old_var) = (format!("TOS_TEST_NEW_{pid}"), format!("TOS_TEST_OLD_{pid}"));
+        // Trạng thái sau khi áp: biến mới đã tạo, biến cũ đã bị ghi đè.
+        {
+            let hive = RegKey::load_app_key(&path, false).unwrap();
+            let (env, _) = hive.create_subkey(USER_ENV).unwrap();
+            write_var(&env, &new_var, &v("new", false)).unwrap();
+            write_var(&env, &old_var, &v("new", false)).unwrap();
+        }
+        let sid = Sid(TARGET.into());
+        let tk = TestKey::new("undo-file");
+        let applier = EnvApplier {
+            hives: UserHives::Fake([(sid.clone(), FakeHive::File(path.clone()))].into()),
+            ..tk.applier()
+        };
+        let entry = |name: &str, previous| JournalEntry {
+            owner: NAME.into(),
+            user: Some(sid.clone()),
+            action: JournalAction::Setting {
+                kind: SettingKind::EnvVar,
+                name: name.into(),
+                undo: serde_json::to_value(EnvUndo {
+                    system: false,
+                    previous,
+                })
+                .unwrap(),
+            },
+        };
+        let entries = [entry(&new_var, None), entry(&old_var, Some(v("old", true)))];
+        for _ in 0..2 {
+            for e in entries.iter().rev() {
+                applier.undo(e).unwrap();
+            }
+        }
+        // Hive đã gỡ (đổi tên được), nội dung đã trả lại.
+        let moved = dir.0.join("moved.DAT");
+        std::fs::rename(&path, &moved).unwrap();
+        {
+            let hive = RegKey::load_app_key(&moved, false).unwrap();
+            let env = hive.open_subkey(USER_ENV).unwrap();
+            assert_eq!(read_var(&env, &new_var).unwrap(), None);
+            assert_eq!(read_var(&env, &old_var).unwrap(), Some(v("old", true)));
+        }
+        // Không ghi vào HKCU của tiến trình, cũng không vào "HKCU phiên" của applier.
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(USER_ENV)
+            .unwrap();
+        let session = tk.at(USER_SUB).open().unwrap();
+        for name in [&new_var, &old_var] {
+            assert_eq!(
+                read_var(&hkcu, name).unwrap(),
+                None,
+                "ghi nhầm HKCU: {name}"
+            );
+            assert_eq!(
+                read_var(&session, name).unwrap(),
+                None,
+                "ghi nhầm phiên: {name}"
+            );
+        }
+
+        // Bản ghi biến user thiếu SID đích: từ chối, không đoán là HKCU.
+        let mut orphan = entries[0].clone();
+        orphan.user = None;
+        assert!(applier.undo(&orphan).is_err());
     }
 
     #[test]
@@ -787,7 +894,7 @@ mod tests {
         // `expand` sai kiểu, `value` là bí mật giả: serde sẽ trích nó nếu nối `{e}`.
         s.payload = serde_json::json!({ "value": "test-secret", "expand": "test-secret" });
         let mut journal = FakeJournal {
-            loc: tk.at("user"),
+            loc: tk.at(USER_SUB),
             entries: Vec::new(),
         };
         let r = tk
