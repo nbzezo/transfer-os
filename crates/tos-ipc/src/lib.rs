@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tos_model::{
-    Collected, Item, ItemResult, JournalEntry, Manifest, Plan, Preflight, Report, Sid,
+    Collected, Item, ItemResult, JournalEntry, MachineInfo, Manifest, Plan, Preflight, Report, Sid,
 };
 
 /// Tăng khi đổi giao thức theo cách bản cũ không hiểu. Hai bên chào nhau bằng `Call::Hello`.
@@ -50,14 +50,24 @@ pub enum Call {
     /// Dừng ghép đôi đang chờ/đang dò, hoặc bỏ cặp đã ghép khi chưa có việc nào được nhận.
     /// Chưa ghép đôi thì vẫn `Ok`; đã có việc được nhận thì `InvalidState` (ADR 0009 mục 2).
     CancelPair,
-    /// Máy đích: chọn mục và ánh xạ user.
+    /// Chốt lựa chọn, quy tắc theo vai (ADR 0011 mục 1). Máy nguồn, sau `scan`, trước
+    /// `start`/`export_to`: `selected`, `apps` là nội dung gói gửi đi, `user_map` phải rỗng,
+    /// `on_conflict` bỏ qua. Máy đích, sau `PackageReady`, trước `start`: ánh xạ user, xử lý trùng
+    /// và chỉ bỏ bớt mục/ứng dụng của gói; gọi lại được nhiều lần.
     SetPlan {
         plan: Plan,
     },
     /// Máy đích, sau `set_plan`: kiểm tra trước, không sửa máy. Kết quả: `Reply::Preflight`.
     Preflight,
-    /// Máy đích: chỗ trống từng ổ và ổ của từng gốc logic. Kết quả: `Reply::TargetInfo`.
+    /// Chỗ trống từng ổ và ổ của từng gốc logic của máy đích. Kết quả: `Reply::TargetInfo`.
+    /// Trên máy đích: của chính nó. Trên máy nguồn đã ghép đôi: của máy đích, theo thông điệp `info`
+    /// mới nhất (ADR 0011 mục 3); chưa ghép đôi → `InvalidState`.
     TargetInfo,
+    /// Máy đích: manifest của gói đang mở, nếu đúng `package_id` (ADR 0011 mục 2). Không có gói hoặc
+    /// khác mã → `InvalidState`. Kết quả: `Reply::Manifest`. Không sửa máy.
+    GetManifest {
+        package_id: String,
+    },
     /// Máy nguồn: ghi gói ra thư mục (ổ rời) thay vì gửi qua mạng.
     ExportTo {
         dir: String,
@@ -251,7 +261,23 @@ pub enum Event {
     Warning {
         message: String,
     },
+    /// Máy đích: áp xong (kể cả dừng hay lỗi).
     Finished {
+        package_id: String,
+    },
+    /// Máy đích: gói đã mở và qua kiểm (manifest/index hợp lệ, đủ khối đúng băm), sau khi nhận qua
+    /// mạng hoặc `import_from`. Phát một lần cho mỗi gói được mở; manifest lấy bằng `get_manifest`
+    /// (ADR 0011 mục 2).
+    PackageReady {
+        package_id: String,
+        /// `Manifest::source` của gói.
+        source: MachineInfo,
+        total_items: u64,
+        /// Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.
+        total_bytes: u64,
+    },
+    /// Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).
+    PackageSent {
         package_id: String,
     },
 }

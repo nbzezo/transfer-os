@@ -3,6 +3,7 @@
 
 mod apply;
 mod manifest;
+mod narrow;
 mod path;
 mod plan;
 mod redacted;
