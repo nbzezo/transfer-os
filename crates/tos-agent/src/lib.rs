@@ -831,6 +831,10 @@ impl Agent {
                 }
                 let _ = self.pairing.cancel(generation);
                 self.pair = PairState::Idle;
+                if self.source_sending() {
+                    // Máy đích hủy giữa lúc gửi: lần quét này xong, quét lại để gửi lại.
+                    self.source_done();
+                }
                 Event::Unpaired { reason }
             }
             PairingEvent::Interrupted(why) => Event::Warning {
@@ -1232,7 +1236,16 @@ impl Agent {
             let _ = job.handle.join();
         }
         if self.pair != PairState::Idle {
+            // Máy nguồn đang gửi: dừng luồng mạng, bỏ việc gửi (và bản chụp đi kèm).
             let _ = self.unpair();
+        }
+        // Bản quét chờ chọn giữ bản chụp VSS: GUI đóng thì bỏ (ADR 0011, lệch đã chấp nhận).
+        #[cfg(windows)]
+        if let Some(src) = &self.source {
+            let mut st = lock(&src.state);
+            st.prep = None;
+            st.plan = None;
+            st.stage = source::Stage::Idle;
         }
     }
 

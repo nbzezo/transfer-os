@@ -1,6 +1,7 @@
 //! Bộ xử lý lệnh trên máy giả: thư mục tạm, `WinFs` thật (không cần admin), hồ sơ và ghép đôi giả.
 
 use std::io::Read;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
 use tos_core::TargetUser;
@@ -161,11 +162,16 @@ impl Machine for FakeMachine {
     }
 }
 
-/// Ghi lại các lần gọi ghép đôi.
+/// Ghi lại các lần gọi ghép đôi; giữ việc gửi của máy nguồn như luồng mạng (hủy thì bỏ).
 #[derive(Clone, Default)]
-struct FakePairing(Arc<Mutex<Vec<String>>>);
+struct FakePairing(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<SendOrder>>>);
 
 impl Pairing for FakePairing {
+    fn send(&mut self, g: u64, order: SendOrder) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("send {g}"));
+        *self.1.lock().unwrap() = Some(order);
+        Ok(())
+    }
     fn start(&mut self, g: u64, role: Role, _: Option<&str>) -> Result<(), String> {
         self.0.lock().unwrap().push(format!("start {g} {role:?}"));
         Ok(())
@@ -176,6 +182,7 @@ impl Pairing for FakePairing {
     }
     fn cancel(&mut self, g: u64) -> Result<(), String> {
         self.0.lock().unwrap().push(format!("cancel {g}"));
+        self.1.lock().unwrap().take();
         Ok(())
     }
 }
@@ -1733,8 +1740,19 @@ impl tos_model::Collector for FakeCollector {
 }
 
 /// Máy nguồn giả: một user (`OLD`) có hồ sơ là thư mục tạm, không VSS, không kiểm ổ ghi gói.
+/// `live`: số bản quét còn giữ (thay cho bản chụp VSS).
 struct FakeSource {
     user: UserProfile,
+    live: Arc<AtomicUsize>,
+}
+
+/// Một bản quét còn sống.
+struct Held(Arc<AtomicUsize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl source::SourceEnv for FakeSource {
@@ -1784,11 +1802,19 @@ impl source::SourceEnv for FakeSource {
     fn guard_export(&self) -> bool {
         false
     }
+    fn hold(&self) -> Option<Box<dyn Send + Sync>> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(Held(self.live.clone())))
+    }
 }
 
 /// Agent nguồn: hồ sơ `OLD` có `Documents\a.txt`, `Documents\b.txt`; user GUI = `OLD`; lời trả
 /// lời trễ vào kênh.
 fn source_lab(l: &mut Lab) -> mpsc::Receiver<Response> {
+    source_lab_counted(l, Arc::default())
+}
+
+fn source_lab_counted(l: &mut Lab, live: Arc<AtomicUsize>) -> mpsc::Receiver<Response> {
     let home = l.root.join("nguon");
     fs::create_dir_all(home.join("Documents")).unwrap();
     fs::write(home.join("Documents").join("a.txt"), CONTENT).unwrap();
@@ -1804,7 +1830,7 @@ fn source_lab(l: &mut Lab) -> mpsc::Receiver<Response> {
         let _ = tx.send(r);
     }));
     l.agent.set_session(Some(Sid(OLD.into())), None);
-    l.agent.set_source(Arc::new(FakeSource { user }));
+    l.agent.set_source(Arc::new(FakeSource { user, live }));
     rx
 }
 
@@ -1981,4 +2007,185 @@ fn until(l: &mut Lab, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
             return seen;
         }
     }
+}
+
+/// Quét xong (GUI báo không thu được loại theo phiên): manifest.
+fn scan_done(l: &mut Lab, replies: &mpsc::Receiver<Response>) -> Manifest {
+    scan_request(l);
+    let (task, _, _) = next_user_task(l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Failed {
+                message: "chưa hỗ trợ".into(),
+            },
+        },
+    );
+    match replies.recv_timeout(Duration::from_secs(30)).unwrap() {
+        Response::Ok {
+            result: Reply::Manifest(m),
+            ..
+        } => *m,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Đợi việc chạy nền (quét, xuất) xong.
+fn idle(l: &mut Lab) {
+    for _ in 0..600 {
+        if !l.agent.is_busy() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("việc chạy quá lâu");
+}
+
+/// Ghép đôi vai nguồn (giả), chọn hết, `start`: việc gửi nằm ở phía mạng.
+fn start_send(l: &mut Lab, m: &Manifest) {
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some("may-moi".into()),
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(
+        g,
+        PairingEvent::Paired {
+            peer: "may-moi".into()
+        }
+    ));
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: m.items.iter().map(|i| i.id).collect(),
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    ok(&mut l.agent, Call::Start);
+    assert!(l.agent.source_sending());
+}
+
+/// ADR 0011, lệch đã chấp nhận: bản chụp (đi cùng bản quét) giữ từ `scan` tới khi gửi/xuất xong
+/// và được bỏ trên mọi đường: quét lại, quét lỗi, dừng quét, máy đích hủy, gửi lỗi, dừng gửi,
+/// xuất xong, GUI đóng (`shutdown`).
+#[test]
+fn source_scan_released_on_every_path() {
+    let mut l = lab();
+    let live = Arc::new(AtomicUsize::new(0));
+    let replies = source_lab_counted(&mut l, live.clone());
+    let held = || live.load(Ordering::SeqCst);
+
+    // Quét lại: bản cũ bỏ, chỉ còn bản mới.
+    let first = scan_done(&mut l, &replies);
+    assert_eq!(held(), 1);
+    let m = scan_done(&mut l, &replies);
+    assert_ne!(m.package_id, first.package_id, "mỗi lần quét một mã gói");
+    idle(&mut l);
+    assert_eq!(held(), 1);
+
+    // Quét lỗi (user lạ): không giữ gì, bản trước cũng đã bỏ.
+    let r = l.agent.handle(Request {
+        id: 42,
+        call: Call::Scan {
+            users: Some(vec![Sid(NEW.into())]),
+        },
+    });
+    assert!(r.is_none());
+    assert!(matches!(
+        replies.recv_timeout(Duration::from_secs(30)).unwrap(),
+        Response::Err { error, .. } if error.code == ErrorCode::BadRequest
+    ));
+    idle(&mut l);
+    assert_eq!(held(), 0);
+
+    // Dừng giữa lúc quét (chờ GUI thu trong phiên): không giữ gì.
+    scan_request(&mut l);
+    let _ = next_user_task(&mut l);
+    ok(&mut l.agent, Call::Cancel);
+    assert!(matches!(
+        replies.recv_timeout(Duration::from_secs(30)).unwrap(),
+        Response::Err { error, .. } if error.code == ErrorCode::Cancelled
+    ));
+    idle(&mut l);
+    assert_eq!(held(), 0);
+
+    // GUI đóng khi đã quét, chưa gửi.
+    scan_done(&mut l, &replies);
+    idle(&mut l);
+    assert_eq!(held(), 1);
+    l.agent.shutdown();
+    assert_eq!(held(), 0);
+
+    // Máy đích hủy giữa lúc gửi: bỏ việc gửi; không còn kẹt "đang gửi".
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    assert_eq!(held(), 1, "bản quét đi theo việc gửi");
+    let g = l.agent.generation;
+    assert!(
+        l.agent
+            .pairing_event(g, PairingEvent::Lost(UnpairReason::PeerCancelled))
+    );
+    assert_eq!(held(), 0);
+    assert!(!l.agent.source_sending());
+
+    // Gửi lỗi hẳn.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    let g = l.agent.generation;
+    assert!(
+        l.agent
+            .pairing_event(g, PairingEvent::SendFailed("mất kết nối quá lâu".into()))
+    );
+    assert_eq!(held(), 0);
+
+    // Người dùng dừng gửi.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    ok(&mut l.agent, Call::Cancel);
+    assert_eq!(held(), 0);
+    assert!(!l.agent.source_sending());
+
+    // GUI đóng giữa lúc gửi.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    l.agent.shutdown();
+    assert_eq!(held(), 0);
+
+    // Xuất ra ổ rời xong.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: vec![],
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    ok(
+        &mut l.agent,
+        Call::ExportTo {
+            dir: l.root.join("usb-xuat").to_string_lossy().into_owned(),
+        },
+    );
+    until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
+    idle(&mut l);
+    assert_eq!(held(), 0);
 }

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
@@ -57,6 +58,38 @@ pub trait SourceEnv: Send + Sync {
     fn guard_export(&self) -> bool {
         true
     }
+    /// Vật đi kèm mỗi bản quét, drop cùng lúc với bản quét (và bản chụp VSS của nó). Máy thật:
+    /// không có. Test: đếm bản quét còn giữ, để kiểm bản chụp được bỏ trên mọi đường.
+    fn hold(&self) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
+}
+
+/// Một bản quét: dữ liệu đã chuẩn bị (kèm bản chụp) và vật giữ của [`SourceEnv::hold`].
+pub(crate) struct Scan {
+    prep: Prepared,
+    _hold: Option<Box<dyn Send + Sync>>,
+}
+
+impl Scan {
+    /// Báo VSS xong rồi bỏ bản chụp (cảnh báo writer qua `notes`).
+    fn finish(self, notes: &mut dyn Notes) {
+        let Scan { prep, _hold } = self;
+        prep.finish(notes);
+    }
+}
+
+impl Deref for Scan {
+    type Target = Prepared;
+    fn deref(&self) -> &Prepared {
+        &self.prep
+    }
+}
+
+impl DerefMut for Scan {
+    fn deref_mut(&mut self) -> &mut Prepared {
+        &mut self.prep
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +107,8 @@ pub(crate) enum Stage {
 
 pub(crate) struct State {
     pub stage: Stage,
-    pub prep: Option<Prepared>,
+    /// Bản quét chờ chọn; lấy ra khi gửi/xuất. Bỏ (drop) = bỏ bản chụp.
+    pub prep: Option<Scan>,
     pub plan: Option<Plan>,
 }
 
@@ -134,7 +168,7 @@ impl Source {
     }
 
     /// Lấy bản quét đã thu về lựa chọn để gửi/xuất; trạng thái sang `Sending`.
-    pub fn take_for_send(&self) -> Result<Prepared, IpcError> {
+    pub fn take_for_send(&self) -> Result<Scan, IpcError> {
         let mut st = lock(&self.state);
         if st.stage != Stage::Scanned {
             return Err(invalid(match st.stage {
@@ -265,7 +299,7 @@ pub(crate) fn scan(
     }
 }
 
-fn scan_inner(cx: &Ctx, users: Option<Vec<Sid>>, package_id: String) -> Result<Prepared, IpcError> {
+fn scan_inner(cx: &Ctx, users: Option<Vec<Sid>>, package_id: String) -> Result<Scan, IpcError> {
     let mut notes = AgentNotes(cx.emit.clone());
     (cx.emit)(Event::Progress(Progress {
         phase: Phase::Scanning,
@@ -321,8 +355,11 @@ fn scan_inner(cx: &Ctx, users: Option<Vec<Sid>>, package_id: String) -> Result<P
             }
         }
     }
-    let mut prep = core_src::prepare(src, gathered, cx.env.vss(), package_id, &mut notes)
-        .map_err(|e| failed(format!("Quét máy: {e}")))?;
+    let mut prep = Scan {
+        prep: core_src::prepare(src, gathered, cx.env.vss(), package_id, &mut notes)
+            .map_err(|e| failed(format!("Quét máy: {e}")))?,
+        _hold: cx.env.hold(),
+    };
     // ADR 0010 mục 4: luồng của mục phiên user chỉ giữ khi chính user đó đọc được nguồn.
     for u in list {
         let token = match &cx.gui_user {
@@ -418,7 +455,7 @@ fn pack_once(
 }
 
 /// Việc gửi qua mạng giao cho phía mạng (`Pairing::send`). Tiến độ do nơi ghi mạng báo (byte gốc).
-pub(crate) fn send_order(mut prep: Prepared, emit: Emit) -> SendOrder {
+pub(crate) fn send_order(mut prep: Scan, emit: Emit) -> SendOrder {
     SendOrder {
         package_id: prep.manifest.package_id.clone(),
         total_bytes: prep.total_bytes,
@@ -454,7 +491,7 @@ impl<S: PackageSink> PackageSink for Controlled<'_, S> {
 /// `export_to` (luồng riêng): ghi gói vào `root\<mã gói>`; mục đọc lỗi thì bỏ và ghi lại (khối đã
 /// ghi đúng băm không ghi lại). Xong → `PackageSent`. Mọi đường kết thúc: trạng thái `Done`, bỏ
 /// bản chụp.
-pub(crate) fn export(cx: &Ctx, mut prep: Prepared, root: &Path) {
+pub(crate) fn export(cx: &Ctx, mut prep: Scan, root: &Path) {
     let id = prep.manifest.package_id.clone();
     let total = prep.total_bytes;
     let emit = cx.emit.clone();
