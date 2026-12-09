@@ -272,6 +272,7 @@ fn to_collected(xml: String) -> Option<Collected> {
             kind: SettingKind::WifiProfile,
             name,
             payload,
+            streams: vec![],
         }),
     })
 }
@@ -757,6 +758,7 @@ mod tests {
             kind: SettingKind::WifiProfile,
             name: "x".into(),
             payload: serde_json::json!({ "xml": 1, "has_key": KEY, "enterprise": false }),
+            streams: vec![],
         };
         let err = WifiApplier.apply_inner(&setting, &mut journal).unwrap_err();
         assert!(!err.to_string().contains(KEY));

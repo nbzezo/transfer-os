@@ -330,6 +330,7 @@ impl Collector for EnvCollector {
                     name,
                     payload: serde_json::to_value(v)
                         .map_err(|e| ModelError::Other(e.to_string()))?,
+                    streams: vec![],
                 }),
             })
         };
@@ -719,6 +720,7 @@ mod tests {
                 kind: SettingKind::EnvVar,
                 name: name.into(),
                 payload: serde_json::to_value(value).unwrap(),
+                streams: vec![],
             }),
         }
     }

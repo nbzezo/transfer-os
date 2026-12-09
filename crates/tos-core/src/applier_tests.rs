@@ -96,6 +96,7 @@ fn ctx_p(root: &Path, on_conflict: ConflictPolicy) -> ApplyContext {
         )]),
         sid_map: BTreeMap::from([(Sid(SRC.into()), Sid(DST.into()))]),
         path_rewrites: vec![(r"C:\Users\cu".into(), r"C:\Users\moi".into())],
+        ..Default::default()
     }
 }
 

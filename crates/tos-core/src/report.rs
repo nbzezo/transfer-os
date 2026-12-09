@@ -145,6 +145,7 @@ mod tests {
                     kind: SettingKind::WifiProfile,
                     name: "Nhà & cơ quan".into(),
                     payload: serde_json::Value::Null,
+                    streams: vec![],
                 }),
             }],
             apps: vec![],

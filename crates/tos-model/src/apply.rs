@@ -30,7 +30,8 @@ pub trait Collector {
 
 /// Dữ liệu một mục đọc từ gói: luồng chính và từng luồng ADS riêng biệt.
 pub trait ItemData {
-    /// `None` = nội dung chính; `Some("Zone.Identifier")` = luồng ADS có trong `FileItem::alt_streams`.
+    /// `None` = nội dung chính; `Some("Zone.Identifier")` = luồng ADS có trong `FileItem::alt_streams`;
+    /// với mục cài đặt, `Some(tên)` = luồng trong `SettingItem::streams` (không có luồng chính).
     fn stream(&mut self, name: Option<&str>) -> Result<Box<dyn Read + '_>, ModelError>;
 }
 
@@ -76,6 +77,9 @@ pub struct ApplyContext {
     pub path_rewrites: Vec<(String, String)>,
     /// Trùng tên file trên máy đích; lấy từ `Plan::on_conflict`.
     pub on_conflict: ConflictPolicy,
+    /// `Manifest::schema_version` của gói đang áp. Applier chỉ đọc nội dung base64 cũ trong
+    /// payload khi bằng 1 (ADR 0010 mục 7). 0 = không rõ (mặc định).
+    pub manifest_version: u32,
 }
 
 impl ApplyContext {

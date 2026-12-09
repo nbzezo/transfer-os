@@ -1,6 +1,6 @@
 # ADR 0010 — Luồng dữ liệu trong gói cho mục cài đặt (`SettingItem.streams`)
 
-Trạng thái: đề xuất · 2026-12-09 · làn M (+ cài đặt ở làn C, W, U) · mã: `crates/tos-model/src/{manifest,apply}.rs`,
+Trạng thái: đã duyệt · 2026-12-09 (người duyệt: người dùng qua phiên điều phối) · làn M (+ cài đặt ở làn C, W, U) · mã: `crates/tos-model/src/{manifest,apply}.rs`,
 `crates/tos-package/src/{lib,write,read}.rs`, `crates/tos-ipc/src/lib.rs`
 
 ## Bối cảnh

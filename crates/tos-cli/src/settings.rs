@@ -254,6 +254,7 @@ mod tests {
             kind,
             name: name.into(),
             payload: serde_json::json!({ "value": "FAKE-SECRET-VALUE" }),
+            streams: vec![],
         })
     }
 
