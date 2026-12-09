@@ -58,8 +58,26 @@ const USER_VALUES: &[(&str, &str, u32)] = &[
     (CONNECTIONS, "DefaultConnectionSettings", REG_BINARY),
 ];
 
-/// Chuỗi proxy dài nhất chấp nhận từ gói.
+/// Chuỗi proxy dài nhất chấp nhận từ gói (ký tự).
 const MAX_PROXY_TEXT: usize = 4096;
+/// Trần byte của một value WinINET từ gói (≈ 8 KiB: chuỗi dài nhất kèm NUL, UTF-16);
+/// `DefaultConnectionSettings` thật chỉ vài trăm byte.
+const MAX_VALUE_BYTES: usize = 2 * (MAX_PROXY_TEXT + 1);
+const MAX_CONNECTION_SETTINGS_BYTES: usize = 4 * 1024;
+
+/// Value WinINET từ gói (đã qua danh sách cho phép) có dữ liệu đúng kiểu, trong trần; chuỗi
+/// (`ProxyServer`, `ProxyOverride`, `AutoConfigURL`) ≤ `MAX_PROXY_TEXT` ký tự, không có ký tự
+/// điều khiển (kể cả NUL ở giữa).
+fn well_formed(name: &str, v: &RawValue) -> bool {
+    let limit = if name == "DefaultConnectionSettings" {
+        MAX_CONNECTION_SETTINGS_BYTES
+    } else {
+        MAX_VALUE_BYTES
+    };
+    v.is_well_formed(limit)
+        && v.as_string()
+            .is_none_or(|s| s.chars().count() <= MAX_PROXY_TEXT && !s.chars().any(char::is_control))
+}
 
 // ---- WinHTTP (máy) ----
 
@@ -423,6 +441,12 @@ impl ProxyApplier {
                     "dữ liệu proxy của user trong gói có mục không được phép".into(),
                 ));
             };
+            // Cả mục hỏng thì từ chối cả mục (không áp một nửa cấu hình proxy).
+            if !e.value.as_ref().is_some_and(|v| well_formed(name, v)) {
+                return Err(ModelError::Other(format!(
+                    "giá trị {name} của proxy trong gói không hợp lệ"
+                )));
+            }
             wanted.push(RegEntry {
                 key: key.into(),
                 name: name.into(),
@@ -790,6 +814,90 @@ mod tests {
             tk.key("hkcu").open_subkey(INET).is_err(),
             "không được ghi gì"
         );
+    }
+
+    /// Value đúng tên/kiểu nhưng dữ liệu hỏng hoặc quá trần: Failed cả mục, không journal, không ghi.
+    #[test]
+    fn user_proxy_rejects_malformed_or_oversized_values() {
+        let tk = TestKey::new("proxy-user-size");
+        let fake = Rc::new(FakeWinHttp::default());
+        let a = applier(&tk, &fake);
+        let mut journal = RecJournal::new(String::new);
+        let raw = |vtype, data: Vec<u8>| RawValue {
+            vtype,
+            data: super::super::common::Blob(data),
+        };
+        let enable = RegEntry {
+            key: INET.into(),
+            name: "ProxyEnable".into(),
+            value: Some(RawValue::dword(1)),
+        };
+        let bad_values = [
+            // SZ không kết thúc NUL / số byte lẻ.
+            RegEntry {
+                key: INET.into(),
+                name: "ProxyServer".into(),
+                value: Some(raw(REG_SZ, b"ab".to_vec())),
+            },
+            RegEntry {
+                key: INET.into(),
+                name: "ProxyServer".into(),
+                value: Some(raw(REG_SZ, vec![0x61, 0, 0])),
+            },
+            // DWORD sai độ dài.
+            RegEntry {
+                key: INET.into(),
+                name: "ProxyEnable".into(),
+                value: Some(raw(REG_DWORD, vec![1, 0])),
+            },
+            // Chuỗi quá MAX_PROXY_TEXT ký tự (vẫn dưới trần byte).
+            sz_entry(INET, "AutoConfigURL", &"a".repeat(MAX_PROXY_TEXT + 1)),
+            // Ký tự điều khiển / NUL ở giữa.
+            sz_entry(INET, "ProxyOverride", "<local>\r\nx"),
+            sz_entry(INET, "ProxyServer", "a\0b"),
+            // Quá trần byte.
+            RegEntry {
+                key: CONNECTIONS.into(),
+                name: "DefaultConnectionSettings".into(),
+                value: Some(raw(REG_BINARY, vec![0; MAX_CONNECTION_SETTINGS_BYTES + 1])),
+            },
+        ];
+        for bad in bad_values {
+            let payload = UserProxyPayload {
+                values: vec![enable.clone(), bad],
+            };
+            let r = a.apply(
+                &item(encode(&payload).unwrap(), Some(SOURCE)),
+                None,
+                &ctx(),
+                &mut journal,
+            );
+            assert_eq!(r.status, ItemStatus::Failed);
+        }
+        assert!(journal.entries.is_empty());
+        assert!(
+            tk.key("hkcu").open_subkey(INET).is_err(),
+            "không được ghi gì"
+        );
+        // Đúng trần thì nhận.
+        let ok = UserProxyPayload {
+            values: vec![
+                enable,
+                sz_entry(INET, "AutoConfigURL", &"a".repeat(MAX_PROXY_TEXT)),
+                RegEntry {
+                    key: CONNECTIONS.into(),
+                    name: "DefaultConnectionSettings".into(),
+                    value: Some(raw(REG_BINARY, vec![0; MAX_CONNECTION_SETTINGS_BYTES])),
+                },
+            ],
+        };
+        let r = a.apply(
+            &item(encode(&ok).unwrap(), Some(SOURCE)),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
     }
 
     /// Thu WinINET từ bản chép NTUSER.DAT giả; user không dùng proxy → không mục.

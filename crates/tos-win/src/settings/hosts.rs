@@ -4,10 +4,14 @@
 //! - Thu: mục của máy (`owner = None`, `RunContext::Admin`), một mục cho cả file nếu có ít nhất
 //!   một dòng ánh xạ.
 //! - Áp: tên đã có trên máy đích (bất kỳ IP) thì không thêm; cùng tên khác IP chỉ liệt kê trong
-//!   thông báo. Trước khi sửa: chép nguyên bản file vào `Journal::reserve_backup()` (giữ bản gốc),
-//!   ghi journal, rồi mới nối dòng vào cuối.
-//! - Hoàn tác: xóa đúng từng dòng đã thêm, không thay cả file bằng bản sao lưu (giữ thay đổi của
-//!   người khác sau đó). Lặp lại được.
+//!   thông báo. Tên thuộc miền của Microsoft (Windows Update, Office...) không bao giờ thêm, chỉ
+//!   báo làm tay: Defender coi hosts trỏ các miền đó là `HostsFileHijack`. Trước khi sửa: chép
+//!   nguyên bản file vào `Journal::reserve_backup()` (giữ bản gốc), ghi journal, rồi mới ghi.
+//! - Ghi nguyên tử: nội dung mới vào file tạm cùng thư mục, flush, rồi `ReplaceFileW` (giữ ACL,
+//!   thuộc tính của hosts); mất điện giữa chừng thì hosts là bản cũ hoặc bản mới, không dở dang.
+//! - Hoàn tác: xóa đúng khối liền sau dòng đánh dấu riêng của lần áp đó (mã duy nhất mỗi lần), không
+//!   thay cả file bằng bản sao lưu (giữ thay đổi của người khác sau đó); chỉ khi hosts mất hoặc rỗng
+//!   mới khôi phục từ bản sao lưu. Lặp lại được.
 //!
 //! Đường dẫn: `<thư mục Windows>\System32\drivers\etc\hosts` (không đọc `DataBasePath` của
 //! Tcpip; máy đổi vị trí hosts rất hiếm).
@@ -17,16 +21,19 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
     Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, UserProfile,
 };
+use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows::core::{HSTRING, PCWSTR};
 
 use super::common::{collected, decode, encode, setting_of, to_result, undo_of};
-use crate::Ctx;
+use crate::{Ctx, verbatim};
 
 /// `Collector::name()`, `Applier::name()` và `JournalEntry::owner` (snake_case của `SettingKind::Hosts`).
 pub const NAME: &str = "hosts";
@@ -34,11 +41,47 @@ pub const NAME: &str = "hosts";
 /// `SettingItem::name` của mục duy nhất.
 pub const ITEM_NAME: &str = "File hosts";
 
-/// Dòng chú thích đứng trước khối dòng được thêm. Chỉ ASCII: hosts thường là ANSI, không đổi mã hóa.
-const MARKER: &str = "# Transfer OS: added from the old PC";
+/// Đầu dòng đánh dấu đứng trước khối dòng được thêm; sau nó là mã riêng của lần áp. Chỉ ASCII:
+/// hosts thường là ANSI, không đổi mã hóa.
+const MARKER_PREFIX: &str = "# Transfer OS";
 
 /// Tên máy dài nhất cho phép (DNS).
 const MAX_NAME: usize = 253;
+
+/// Miền không được trỏ qua hosts (khớp chính miền hoặc miền con): Defender gắn cờ
+/// `HostsFileHijack` và chặn/khôi phục hosts.
+const PROTECTED_DOMAINS: &[&str] = &[
+    "microsoft.com",
+    "windows.com",
+    "windowsupdate.com",
+    "msft.net",
+    "live.com",
+    "bing.com",
+    "office.com",
+    "microsoftonline.com",
+    "msedge.net",
+    "azureedge.net",
+];
+
+fn is_protected(name: &str) -> bool {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    PROTECTED_DOMAINS
+        .iter()
+        .any(|d| n == *d || n.ends_with(&format!(".{d}")))
+}
+
+/// Dòng đánh dấu duy nhất cho một lần áp: thời điểm unix, PID, số thứ tự trong tiến trình.
+fn new_marker() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!(
+        "{MARKER_PREFIX} {secs}-{}-{}: added from the old PC",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Một dòng ánh xạ: IP và các tên trỏ về nó.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -62,18 +105,21 @@ pub struct HostsPayload {
 ///
 /// ```json
 /// { "backup": "C:\\…\\journal\\backup\\00000003",
-///   "added": ["# Transfer OS: added from the old PC", "10.0.0.5 srv.local srv"],
-///   "newline_added": false }
+///   "added": ["# Transfer OS 1765260000-4242-0: added from the old PC", "10.0.0.5 srv.local srv"],
+///   "newline_added": false, "file_created": false }
 /// ```
-/// - `backup`: bản sao nguyên văn file hosts trước khi thêm (chỉ để khôi phục tay).
-/// - `added`: đúng các dòng đã nối vào cuối, không kèm ký tự xuống dòng.
+/// - `backup`: bản sao nguyên văn file hosts trước khi thêm; chỉ dùng khi hosts mất hoặc rỗng.
+/// - `added`: dòng đánh dấu (mã riêng lần áp này) rồi các dòng đã thêm, không kèm xuống dòng.
 /// - `newline_added`: file cũ không kết thúc bằng xuống dòng nên đã thêm một cái trước khối.
+/// - `file_created`: máy đích chưa có hosts, lần áp đã tạo file.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct HostsUndo {
     pub backup: String,
     pub added: Vec<String>,
     #[serde(default)]
     pub newline_added: bool,
+    #[serde(default)]
+    pub file_created: bool,
 }
 
 /// `<thư mục Windows>\System32\drivers\etc\hosts` của máy đang chạy.
@@ -120,6 +166,8 @@ struct Merge {
     lines: Vec<String>,
     /// Tên đã có trên máy đích với IP khác: không ghi đè, chỉ báo.
     conflicts: Vec<String>,
+    /// Tên thuộc miền Microsoft (`PROTECTED_DOMAINS`): không thêm, người dùng tự quyết.
+    protected: Vec<String>,
     /// Số dòng/tên trong gói không hợp lệ, bị bỏ.
     invalid: usize,
 }
@@ -155,6 +203,10 @@ fn merge(target: &str, wanted: &[HostsEntry]) -> Merge {
             if !seen.insert(low.clone()) {
                 continue;
             }
+            if is_protected(&low) {
+                out.protected.push(n.clone());
+                continue;
+            }
             match existing.get(&low) {
                 Some(ips) if ips.contains(&ip) => {}
                 Some(_) => out.conflicts.push(n.clone()),
@@ -177,24 +229,80 @@ fn newline_of(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Bỏ lần xuất hiện cuối của từng dòng trong `added` (so nguyên dòng, không tính `\r\n`).
-/// Trả nội dung mới và số dòng đã bỏ.
-fn remove_lines(bytes: &[u8], added: &[String]) -> (Vec<u8>, usize) {
+/// Bỏ khối của một lần áp: dòng đánh dấu `added[0]` (lần xuất hiện cuối, so nguyên dòng, không
+/// tính `\r\n`) và các dòng liền sau nó khớp lần lượt `added[1..]`; dừng ở dòng đầu tiên không
+/// khớp (dòng người khác chèn vào giữa được giữ). `None` = không còn dòng đánh dấu.
+/// Trả nội dung mới và khối có nằm ở cuối file không.
+fn remove_block(bytes: &[u8], added: &[String]) -> Option<(Vec<u8>, bool)> {
+    fn body(l: &[u8]) -> &[u8] {
+        let b = l.strip_suffix(b"\n").unwrap_or(l);
+        b.strip_suffix(b"\r").unwrap_or(b)
+    }
+    let marker = added.first()?;
     // Mỗi phần tử: một dòng kèm ký tự xuống dòng của nó.
-    let mut lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
-    let mut removed = 0;
-    for want in added.iter().rev() {
-        let pos = lines.iter().rposition(|l| {
-            let body = l.strip_suffix(b"\n").unwrap_or(l);
-            let body = body.strip_suffix(b"\r").unwrap_or(body);
-            body == want.as_bytes()
-        });
-        if let Some(i) = pos {
-            lines.remove(i);
-            removed += 1;
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+    let start = lines.iter().rposition(|l| body(l) == marker.as_bytes())?;
+    let mut end = start + 1;
+    for want in &added[1..] {
+        if lines.get(end).is_some_and(|l| body(l) == want.as_bytes()) {
+            end += 1;
+        } else {
+            break;
         }
     }
-    (lines.concat(), removed)
+    let at_end = end == lines.len();
+    Some(([&lines[..start], &lines[end..]].concat().concat(), at_end))
+}
+
+/// Thay nội dung `path` một cách nguyên tử: ghi file tạm cùng thư mục + flush, rồi
+/// `ReplaceFileW` (giữ ACL, thuộc tính, luồng của file cũ) hoặc, khi `path` chưa có, đổi tên
+/// ghi xuyên (`MOVEFILE_WRITE_THROUGH`). Lỗi thì xóa file tạm, `path` giữ nguyên.
+fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map_or("hosts".into(), |n| n.to_string_lossy());
+    let tmp = dir.join(format!(
+        "{name}.tos-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .ctx(format!("tạo {}", tmp.display()))?;
+            f.write_all(bytes)
+                .and_then(|_| f.sync_all())
+                .ctx(format!("ghi {}", tmp.display()))?;
+        }
+        if path.exists() {
+            let (target, source) = (verbatim(path)?, verbatim(&tmp)?);
+            // SAFETY: both HSTRINGs are NUL-terminated and alive for the call; no backup name,
+            // exclude/reserved pointers are null as documented.
+            unsafe {
+                ReplaceFileW(
+                    &HSTRING::from(target.as_os_str()),
+                    &HSTRING::from(source.as_os_str()),
+                    PCWSTR::null(),
+                    REPLACE_FILE_FLAGS(0),
+                    None,
+                    None,
+                )
+            }
+            .ctx(format!("thay {}", path.display()))?;
+        } else {
+            crate::backup::rename_no_replace(&tmp, path)?;
+        }
+        crate::backup::sync_dir(dir)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 // ---- collector ----
@@ -294,9 +402,9 @@ impl HostsApplier {
         }
         let payload: HostsPayload = decode(&s.payload, "file hosts trong gói")?;
         let path = self.path()?;
-        let current = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let (current, file_created) = match fs::read(&path) {
+            Ok(b) => (b, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
             Err(e) => Err(e).ctx(format!("đọc {}", path.display()))?,
         };
         let m = merge(&String::from_utf8_lossy(&current), &payload.entries);
@@ -305,6 +413,13 @@ impl HostsApplier {
             notes.push(format!(
                 "máy mới đã trỏ {} về địa chỉ khác, giữ nguyên (xem lại nếu cần)",
                 m.conflicts.join(", ")
+            ));
+        }
+        if !m.protected.is_empty() {
+            notes.push(format!(
+                "không thêm {} (miền của Microsoft, Windows Defender sẽ chặn file hosts); nếu \
+                 thật sự cần thì tự thêm bằng tay",
+                m.protected.join(", ")
             ));
         }
         if m.invalid > 0 {
@@ -316,13 +431,13 @@ impl HostsApplier {
             format!("; {}", notes.join("; "))
         };
         if m.lines.is_empty() {
-            if m.conflicts.is_empty() && m.invalid == 0 {
+            if m.conflicts.is_empty() && m.protected.is_empty() && m.invalid == 0 {
                 return Ok((
                     ItemStatus::Skipped,
                     "file hosts của máy mới đã có mọi dòng của máy cũ".into(),
                 ));
             }
-            if m.conflicts.is_empty() {
+            if m.conflicts.is_empty() && m.protected.is_empty() {
                 return Err(ModelError::Other(format!(
                     "không có dòng hợp lệ nào để thêm vào file hosts{tail}"
                 )));
@@ -347,12 +462,13 @@ impl HostsApplier {
         }
         let nl = newline_of(&current);
         let newline_added = !current.is_empty() && !current.ends_with(b"\n");
-        let mut added = vec![MARKER.to_string()];
+        let mut added = vec![new_marker()];
         added.extend(m.lines.iter().cloned());
         let undo = HostsUndo {
             backup: backup.display().to_string(),
             added: added.clone(),
             newline_added,
+            file_created,
         };
         journal.record(JournalEntry {
             owner: NAME.into(),
@@ -363,15 +479,15 @@ impl HostsApplier {
                 undo: encode(&undo)?,
             },
         })?;
-        let mut text = String::new();
+        let mut text = current;
         if newline_added {
-            text.push_str(nl);
+            text.extend_from_slice(nl.as_bytes());
         }
         for l in &added {
-            text.push_str(l);
-            text.push_str(nl);
+            text.extend_from_slice(l.as_bytes());
+            text.extend_from_slice(nl.as_bytes());
         }
-        append(&path, text.as_bytes()).ctx(format!("ghi {}", path.display()))?;
+        write_atomic(&path, &text)?;
         Ok((
             ItemStatus::Done,
             format!(
@@ -386,12 +502,6 @@ impl Default for HostsApplier {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = OpenOptions::new().append(true).create(true).open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
 }
 
 impl Applier for HostsApplier {
@@ -416,36 +526,58 @@ impl Applier for HostsApplier {
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let (_, undo) = undo_of(entry, SettingKind::Hosts)?;
         let undo: HostsUndo = decode(undo, "hoàn tác file hosts")?;
+        if !undo
+            .added
+            .first()
+            .is_some_and(|m| m.starts_with(MARKER_PREFIX))
+        {
+            return Err(ModelError::Other(
+                "bản ghi hoàn tác file hosts thiếu dòng đánh dấu".into(),
+            ));
+        }
         let path = self.path()?;
         let current = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Err(e).ctx(format!("đọc {}", path.display()))?,
         };
-        // Khối của mình còn ở cuối file (không ai thêm gì sau) thì bỏ luôn xuống dòng đã chèn
-        // trước khối, trả file về đúng như cũ.
-        let block_at_end = current
-            .trim_ascii_end()
-            .ends_with(undo.added.last().map(String::as_bytes).unwrap_or_default());
-        let (mut out, removed) = remove_lines(&current, &undo.added);
-        if removed == 0 {
+        let current = match current {
+            Some(b) if !b.trim_ascii().is_empty() => b,
+            // Hosts mất hoặc rỗng (mất điện lúc ghi, bị xóa): trả bản gốc nếu bản gốc có nội dung.
+            missing => {
+                if undo.file_created {
+                    if missing.is_some() {
+                        fs::remove_file(&path).ctx(format!("xóa {}", path.display()))?;
+                    }
+                    return Ok(());
+                }
+                let original = match fs::read(&undo.backup) {
+                    Ok(b) => b,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => Err(e).ctx(format!("đọc bản gốc hosts {}", undo.backup))?,
+                };
+                if !original.trim_ascii().is_empty() {
+                    write_atomic(&path, &original)?;
+                }
+                return Ok(());
+            }
+        };
+        let Some((mut out, at_end)) = remove_block(&current, &undo.added) else {
             return Ok(());
-        }
-        if undo.newline_added && removed == undo.added.len() && block_at_end {
+        };
+        // Khối của mình ở cuối file (không ai thêm gì sau): bỏ luôn xuống dòng đã chèn trước khối.
+        if undo.newline_added && at_end {
             if out.ends_with(b"\r\n") {
                 out.truncate(out.len() - 2);
             } else if out.ends_with(b"\n") {
                 out.truncate(out.len() - 1);
             }
         }
-        let mut f = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .ctx(format!("mở {}", path.display()))?;
-        f.write_all(&out)
-            .and_then(|_| f.sync_all())
-            .ctx(format!("hoàn tác {}", path.display()))?;
+        if undo.file_created && out.trim_ascii().is_empty() {
+            fs::remove_file(&path).ctx(format!("xóa {}", path.display()))?;
+            return Ok(());
+        }
+        write_atomic(&path, &out)?;
         Ok(())
     }
 }
@@ -580,21 +712,28 @@ mod tests {
         assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
         let msg = r.message.unwrap();
         assert!(msg.contains("3 dòng") && msg.contains("nas"), "{msg}");
-        let after = fs::read_to_string(&p).unwrap();
-        assert_eq!(
-            after,
-            format!(
-                "{TARGET}\r\n{MARKER}\r\n10.0.0.5 srv.local srv\r\n10.0.0.7 extra\r\n::1 v6.local\r\n"
-            )
-        );
         assert_eq!(journal.entries.len(), 1);
         let (entry, at_record) = &journal.entries[0].clone();
         assert_eq!(at_record, TARGET, "journal phải ghi trước khi sửa");
         assert_eq!((entry.owner.as_str(), entry.user.as_ref()), (NAME, None));
         let (_, undo) = undo_of(entry, SettingKind::Hosts).unwrap();
         let undo: HostsUndo = decode(undo, "x").unwrap();
-        assert!(undo.newline_added);
+        assert!(undo.newline_added && !undo.file_created);
         assert_eq!(fs::read_to_string(&undo.backup).unwrap(), TARGET);
+        let marker = &undo.added[0];
+        assert!(
+            marker.is_ascii() && marker.starts_with(MARKER_PREFIX),
+            "{marker}"
+        );
+        let after = fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            after,
+            format!(
+                "{TARGET}\r\n{marker}\r\n10.0.0.5 srv.local srv\r\n10.0.0.7 extra\r\n::1 v6.local\r\n"
+            )
+        );
+        // Ghi nguyên tử: không sót file tạm.
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 
         // Áp lần nữa: không thiếu gì nhưng có tên trùng khác IP → Manual, không ghi.
         let r = applier.apply(
@@ -641,12 +780,183 @@ mod tests {
         assert!(journal.entries.is_empty());
         let r = applier.apply(&item(one(&["new"]), None), None, &ctx, &mut journal);
         assert_eq!(r.status, ItemStatus::Done);
+        let marker = marker_of(&journal.entries[0].0);
         assert_eq!(
             fs::read_to_string(&p).unwrap(),
-            format!("10.0.0.5 srv\n{MARKER}\n10.0.0.5 new\n")
+            format!("10.0.0.5 srv\n{marker}\n10.0.0.5 new\n")
         );
         applier.undo(&journal.entries[0].0).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "10.0.0.5 srv\n");
+    }
+
+    fn marker_of(entry: &JournalEntry) -> String {
+        let (_, undo) = undo_of(entry, SettingKind::Hosts).unwrap();
+        decode::<HostsUndo>(undo, "x").unwrap().added[0].clone()
+    }
+
+    fn one_entry(ip: &str, names: &[&str]) -> serde_json::Value {
+        encode(&HostsPayload {
+            entries: vec![HostsEntry {
+                ip: ip.into(),
+                names: names.iter().map(|s| s.to_string()).collect(),
+            }],
+        })
+        .unwrap()
+    }
+
+    /// Hai lần chuyển cùng dòng: hoàn tác lần đầu (cả hai lần gọi) không đụng khối của lần sau.
+    #[test]
+    fn undo_removes_only_its_own_block() {
+        let dir = TempDir::new("tos-test-hosts-blk").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, "127.0.0.1 localhost\r\n").unwrap();
+        let applier = HostsApplier::at(&p);
+        let ctx = ApplyContext::default();
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &item(one_entry("10.0.0.1", &["a"]), None),
+            None,
+            &ctx,
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done);
+        // Lần chuyển sau (sau khi người dùng xóa dòng `a` bằng tay) thêm lại đúng dòng đó.
+        let first = marker_of(&journal.entries[0].0);
+        fs::write(&p, format!("127.0.0.1 localhost\r\n{first}\r\n")).unwrap();
+        let r = applier.apply(
+            &item(one_entry("10.0.0.1", &["a"]), None),
+            None,
+            &ctx,
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done);
+        let second = marker_of(&journal.entries[1].0);
+        assert_ne!(first, second, "mỗi lần áp một mã riêng");
+        let expected_after = format!("127.0.0.1 localhost\r\n{second}\r\n10.0.0.1 a\r\n");
+        for _ in 0..2 {
+            applier.undo(&journal.entries[0].0).unwrap();
+            assert_eq!(fs::read_to_string(&p).unwrap(), expected_after);
+        }
+        applier.undo(&journal.entries[1].0).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "127.0.0.1 localhost\r\n");
+    }
+
+    /// Dòng người khác chèn vào giữa khối được giữ; khối chỉ bỏ phần liền sau dòng đánh dấu.
+    #[test]
+    fn remove_block_stops_at_foreign_line() {
+        let added = vec![
+            "# Transfer OS 1-2-3: x".to_string(),
+            "1.1.1.1 a".into(),
+            "2.2.2.2 b".into(),
+        ];
+        let text = b"x\n# Transfer OS 1-2-3: x\n1.1.1.1 a\n9.9.9.9 mine\n2.2.2.2 b\n";
+        let (out, at_end) = remove_block(text, &added).unwrap();
+        assert_eq!(out, b"x\n9.9.9.9 mine\n2.2.2.2 b\n");
+        assert!(!at_end);
+        assert!(remove_block(b"x\n1.1.1.1 a\n", &added).is_none());
+    }
+
+    /// Hosts chưa có: áp tạo file, hoàn tác xóa file (lặp lại được).
+    #[test]
+    fn creates_missing_hosts_and_undo_deletes_it() {
+        let dir = TempDir::new("tos-test-hosts-new").unwrap();
+        let p = dir.0.join("hosts");
+        let applier = HostsApplier::at(&p);
+        let mut journal = RecJournal::new(|| p.exists().to_string());
+        let r = applier.apply(
+            &item(one_entry("10.0.0.1", &["a"]), None),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let (entry, at_record) = &journal.entries[0];
+        assert_eq!(at_record, "false");
+        let (_, undo) = undo_of(entry, SettingKind::Hosts).unwrap();
+        assert!(decode::<HostsUndo>(undo, "x").unwrap().file_created);
+        assert!(p.exists());
+        for _ in 0..2 {
+            applier.undo(entry).unwrap();
+            assert!(!p.exists());
+        }
+    }
+
+    /// Hosts bị mất/rỗng (mất điện, bị xóa): hoàn tác trả lại bản gốc từ bản sao lưu.
+    #[test]
+    fn undo_restores_backup_when_hosts_lost() {
+        let dir = TempDir::new("tos-test-hosts-lost").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, TARGET).unwrap();
+        let applier = HostsApplier::at(&p);
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &item(one_entry("10.0.0.1", &["a"]), None),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done);
+        let entry = journal.entries[0].0.clone();
+        fs::write(&p, "").unwrap();
+        applier.undo(&entry).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), TARGET);
+        fs::remove_file(&p).unwrap();
+        applier.undo(&entry).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), TARGET);
+        // Có nội dung (không mất): không thay bằng bản gốc.
+        fs::write(&p, "10.9.9.9 other\r\n").unwrap();
+        applier.undo(&entry).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "10.9.9.9 other\r\n");
+    }
+
+    /// Tên thuộc miền Microsoft không được thêm (Defender `HostsFileHijack`), chỉ báo làm tay.
+    #[test]
+    fn never_adds_microsoft_domains() {
+        for n in [
+            "microsoft.com",
+            "WWW.Microsoft.com",
+            "x.windowsupdate.com",
+            "login.live.com.",
+            "a.b.azureedge.net",
+        ] {
+            assert!(is_protected(n), "{n}");
+        }
+        for n in [
+            "notmicrosoft.com",
+            "microsoft.com.evil",
+            "live.co",
+            "srv.local",
+        ] {
+            assert!(!is_protected(n), "{n}");
+        }
+        let dir = TempDir::new("tos-test-hosts-ms").unwrap();
+        let p = dir.0.join("hosts");
+        fs::write(&p, "127.0.0.1 localhost\r\n").unwrap();
+        let applier = HostsApplier::at(&p);
+        let ctx = ApplyContext::default();
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &item(
+                one_entry("0.0.0.0", &["update.microsoft.com", "telemetry.bing.com"]),
+                None,
+            ),
+            None,
+            &ctx,
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Manual);
+        assert!(r.message.unwrap().contains("update.microsoft.com"));
+        assert!(journal.entries.is_empty());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "127.0.0.1 localhost\r\n");
+        let r = applier.apply(
+            &item(one_entry("10.0.0.2", &["intranet", "office.com"]), None),
+            None,
+            &ctx,
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done);
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("10.0.0.2 intranet\r\n") && !text.contains("office.com"));
     }
 
     #[test]
