@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::Error;
 
-/// Spike P0-6 là 1; bản blob khác thông điệp.
-pub(crate) const VERSION: u32 = 2;
+/// Spike P0-6 là 1; bản 2 thêm blob; bản 3 (ADR 0011) tách `agreed`/`info` khỏi `open`, `raw_len`.
+pub(crate) const VERSION: u32 = 3;
 /// Trước khi hai bên đồng ý chỉ nhận khung nhỏ (ai trong LAN cũng kết nối được).
 pub(crate) const SMALL: usize = 64 * 1024;
 /// Danh sách blob đã có: chỉ đọc **sau khi** máy gửi đã đồng ý mã.
@@ -41,19 +41,30 @@ pub(crate) enum Msg {
     Nonce { nonce: [u8; 32] },
     /// R→S: mở cam kết.
     Reveal { nonce: [u8; 32] },
-    /// S→R: người dùng máy gửi đã đồng ý (hoặc đang tiếp tục). `total_bytes`: cỡ gói ước tính để máy
-    /// nhận kiểm chỗ trống trước khi nhận; máy gửi bản cũ không gửi (`None`), máy nhận bản cũ bỏ qua.
+    /// S→R: người dùng máy gửi đồng ý mã; hoặc, sau `hello{commit: None}`, máy gửi cũng đã ghim
+    /// máy nhận và tiếp tục.
+    Agreed,
+    /// S→R, chỉ sau `hello{commit: None}`: máy gửi chưa ghim máy nhận (mất `info`), xin ghép lại.
+    Repair,
+    /// R→S, sau khi cả hai đã đồng ý (hoặc nối lại máy đã ghim): thông tin máy đích (JSON do agent
+    /// dựng, ví dụ chỗ trống), chuyển nguyên. Hai bên ghim nhau ở bước này.
+    Info { target: Opaque },
+    /// S→R: gói sẽ gửi. `total_bytes`: tổng byte dữ liệu gốc (tiến độ, kiểm chỗ trống).
     Open {
         package_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        total_bytes: Option<u64>,
+        #[serde(default)]
+        total_bytes: u64,
     },
-    /// R→S: người dùng máy nhận đã đồng ý; kèm blob đã có của gói này.
+    /// R→S: nhận gói này; kèm blob đã có của gói.
     Accept { have: Vec<Have> },
     /// R→S
     Reject { msg: String },
-    /// S→R, ngay sau là đúng `len` byte dữ liệu rồi `seal`.
-    Put { name: String, len: u64 },
+    /// S→R, ngay sau là đúng `len` byte dữ liệu rồi `seal`. `raw_len`: byte gốc trước nén (tiến độ).
+    Put {
+        name: String,
+        len: u64,
+        raw_len: u64,
+    },
     /// S→R: băm của dữ liệu vừa gửi (máy gửi băm trong lúc gửi, không chờ băm trước).
     Seal { blake3: String },
     /// R→S: đã kiểm băm, fsync, đổi tên, ghi `received.jsonl`.
@@ -62,17 +73,54 @@ pub(crate) enum Msg {
     Nack { name: String, msg: String },
     /// S→R
     Finish,
-    /// R→S
+    /// R→S: gói đủ và hợp lệ (đã kiểm manifest, index, mọi khối). Hỏng thì `reject` thay cho `done`.
     Done,
     /// Hai chiều: hủy ghép đôi (ADR 0009 mục 2), gửi được ở mọi bước chờ. Bên nhận dừng, báo
-    /// `PeerCancelled`. Máy bản cũ không biết thông điệp này: báo sai giao thức và đóng kết nối.
+    /// `PeerCancelled`.
     Cancel { reason: String },
+}
+
+impl Msg {
+    /// Tên loại thông điệp, để báo lỗi mà không trích nội dung (ADR 0008).
+    pub(crate) fn tag(&self) -> &'static str {
+        match self {
+            Msg::Hello { .. } => "hello",
+            Msg::Nonce { .. } => "nonce",
+            Msg::Reveal { .. } => "reveal",
+            Msg::Agreed => "agreed",
+            Msg::Repair => "repair",
+            Msg::Info { .. } => "info",
+            Msg::Open { .. } => "open",
+            Msg::Accept { .. } => "accept",
+            Msg::Reject { .. } => "reject",
+            Msg::Put { .. } => "put",
+            Msg::Seal { .. } => "seal",
+            Msg::Ack { .. } => "ack",
+            Msg::Nack { .. } => "nack",
+            Msg::Finish => "finish",
+            Msg::Done => "done",
+            Msg::Cancel { .. } => "cancel",
+        }
+    }
+}
+
+/// Chuỗi chuyển nguyên, không in ra `Debug` (có thể chứa thông tin máy đích).
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Opaque(pub String);
+
+impl std::fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} byte>", self.0.len())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct Have {
     pub name: String,
     pub blake3: String,
+    #[serde(default)]
+    pub raw_len: u64,
 }
 
 pub(crate) async fn timed<T>(
@@ -112,7 +160,16 @@ pub(crate) async fn recv<S: AsyncRead + Unpin>(
         match serde_json::from_slice(&b) {
             Ok(Msg::Cancel { reason }) => Err(Error::PeerCancelled(clip(&reason)).into()),
             Ok(m) => Ok(m),
-            Err(e) => Err(Error::Protocol(e.to_string()).into()),
+            // Không trích nội dung (thông báo của serde có thể chép lại giá trị lạ).
+            Err(e) => {
+                let why = match e.classify() {
+                    serde_json::error::Category::Syntax => "sai cú pháp",
+                    serde_json::error::Category::Data => "sai kiểu hoặc loại thông điệp lạ",
+                    serde_json::error::Category::Eof => "thiếu dữ liệu",
+                    serde_json::error::Category::Io => "lỗi đọc",
+                };
+                Err(Error::Protocol(format!("không giải được thông điệp ({why})")).into())
+            }
         }
     })
     .await
@@ -163,11 +220,7 @@ pub(crate) fn clip(s: &str) -> String {
 }
 
 pub(crate) fn unexpected(m: &Msg) -> io::Error {
-    Error::Protocol(format!(
-        "thông điệp không mong đợi: {}",
-        clip(&format!("{m:?}"))
-    ))
-    .into()
+    Error::Protocol(format!("thông điệp không mong đợi: {}", m.tag())).into()
 }
 
 /// `reject` do máy bên kia gửi (có thể là máy chưa ghép đôi): ghi rõ nguồn.

@@ -67,6 +67,19 @@ impl From<Error> for io::Error {
 /// Trait nằm ở `tos-package` để writer/reader dùng thẳng (ADR 0006); đường dẫn này vẫn dùng được.
 pub use tos_package::{PackageSink, PackageSource};
 
+/// Byte gốc (trước nén) của blob, để tính tiến độ (ADR 0011 mục 2): khối đọc từ đầu khung zstd
+/// (trait `PackageSink` không mang cỡ gốc), tối đa `CHUNK_SIZE`; `manifest.json`/`index.json`: 0.
+pub(crate) fn raw_len_of(name: &str, data: &[u8]) -> u64 {
+    if !name.starts_with("chunks/") {
+        return 0;
+    }
+    zstd::zstd_safe::get_frame_content_size(data)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .min(tos_package::CHUNK_SIZE)
+}
+
 /// Kiểm tên blob ở ranh giới tin cậy; mọi implementation gọi hàm này trước khi đụng đĩa.
 pub fn check_blob_name(name: &str) -> io::Result<()> {
     if tos_package::is_valid_blob_name(name) {

@@ -1,5 +1,6 @@
 use std::fs;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -31,6 +32,72 @@ fn hash(b: &[u8]) -> String {
 }
 
 type Codes = Arc<Mutex<Vec<String>>>;
+type Blobs = Vec<(String, Vec<u8>)>;
+
+/// `manifest.json` + `index.json` của một gói hợp lệ không có mục nào, liệt kê các khối
+/// `(số, băm, cỡ)`: máy nhận kiểm được gói trước `done`.
+fn meta_of(
+    id: &str,
+    chunks: impl IntoIterator<Item = (u32, String, u64)>,
+) -> Vec<(String, Vec<u8>)> {
+    let manifest = tos_model::Manifest {
+        schema_version: tos_model::SCHEMA_VERSION,
+        package_id: id.into(),
+        created_unix: 0,
+        source: tos_model::MachineInfo {
+            hostname: "may-cu".into(),
+            os_product: "Windows 11 Pro".into(),
+            os_build: 26100,
+            os_display_version: "24H2".into(),
+            arch: tos_model::Arch::X64,
+            locale: "vi-VN".into(),
+        },
+        users: vec![],
+        items: vec![],
+        apps: vec![],
+    };
+    let index = tos_package::PackageIndex {
+        package_id: id.into(),
+        chunks: chunks
+            .into_iter()
+            .map(|(n, blake3, len)| tos_package::ChunkInfo {
+                n,
+                blake3,
+                raw_size: len,
+                stored_size: len,
+            })
+            .collect(),
+        segments: vec![],
+    };
+    vec![
+        (
+            tos_package::MANIFEST.into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        ),
+        (
+            tos_package::INDEX.into(),
+            serde_json::to_vec(&index).unwrap(),
+        ),
+    ]
+}
+
+fn meta(id: &str, chunks: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    let n = |name: &str| name["chunks/".len()..][..6].parse().unwrap();
+    meta_of(
+        id,
+        chunks
+            .iter()
+            .map(|(name, d)| (n(name), hash(d), d.len() as u64)),
+    )
+}
+
+/// Gửi manifest + index của gói `id` (liệt kê `chunks` đã gửi) rồi `finish`.
+fn seal(sink: &mut NetSink, id: &str, chunks: &[(String, Vec<u8>)]) {
+    for (n, d) in meta(id, chunks) {
+        sink.put(&n, &d).unwrap();
+    }
+    sink.finish().unwrap();
+}
 
 /// Máy nhận chạy ở luồng riêng; ghi lại mọi mã nó được hỏi.
 fn receiver(
@@ -73,6 +140,7 @@ fn raw_put(sink: &mut NetSink, name: &str, blake3: &str, data: &[u8], send_bytes
     let put = Msg::Put {
         name: name.into(),
         len: data.len() as u64,
+        raw_len: 0,
     };
     sink.rt.block_on(async {
         send(s, &put, t.io).await.unwrap();
@@ -93,10 +161,10 @@ fn roundtrip_and_resume_without_resending() {
     let (addr, rcodes, h) = receiver(&root, true, quick());
     let mut snd = sender();
     let mut scodes = vec![];
-    let blobs: Vec<(String, Vec<u8>)> = (0..4u8)
+    let mut blobs: Vec<(String, Vec<u8>)> = (0..4u8)
         .map(|i| (tos_package::chunk_name(i.into()), vec![i; 3 << 20]))
-        .chain([("manifest.json".into(), b"{}".to_vec())])
         .collect();
+    blobs.extend(meta("goi-net", &blobs));
 
     let mut sink = snd
         .connect(addr, "goi-net", &mut |c| {
@@ -235,7 +303,7 @@ fn bad_blob_name_and_bad_hash_are_refused() {
 #[test]
 fn hung_peers_time_out() {
     let t = Timeouts {
-        handshake: Duration::from_millis(300),
+        handshake: Duration::from_secs(3),
         ..quick()
     };
     // Kết nối TCP rồi im lặng không được chặn máy nhận mãi.
@@ -245,9 +313,9 @@ fn hung_peers_time_out() {
     let mut snd = sender();
     let started = Instant::now();
     let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
-    sink.finish().unwrap();
+    seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(10));
 
     // Máy nhận treo (nhận TCP, không bắt tay TLS) → máy gửi báo hết giờ.
     let silent = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -289,6 +357,11 @@ fn loopback_throughput() {
     for i in 0..N {
         sink.put(&tos_package::chunk_name(i), &data).unwrap();
     }
+    let h0 = hash(&data);
+    let chunks = (0..N).map(|i| (i, h0.clone(), data.len() as u64));
+    for (n, d) in meta_of("bench", chunks) {
+        sink.put(&n, &d).unwrap();
+    }
     sink.finish().unwrap();
     let secs = t0.elapsed().as_secs_f64();
     h.join().unwrap().unwrap();
@@ -299,8 +372,12 @@ fn loopback_throughput() {
 
 /// Máy lạ (chưa ghép đôi) nối tới máy nhận bằng TLS thật, gửi gì tùy ý.
 fn raw_client(addr: SocketAddr) -> (Runtime, client::TlsStream<TcpStream>) {
+    raw_client_as(addr, &Identity::new().unwrap())
+}
+
+fn raw_client_as(addr: SocketAddr, id: &Identity) -> (Runtime, client::TlsStream<TcpStream>) {
     let rt = runtime().unwrap();
-    let tls = TlsConnector::from(Identity::new().unwrap().client_config().unwrap());
+    let tls = TlsConnector::from(id.client_config().unwrap());
     let s = rt
         .block_on(async {
             let tcp = TcpStream::connect(addr).await?;
@@ -377,7 +454,7 @@ fn junk_before_pairing_does_not_crash_receiver() {
     // Máy nhận vẫn sống, chưa hỏi mã lần nào, ghép đôi thật vẫn được.
     assert!(codes.lock().unwrap().is_empty());
     let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
-    sink.finish().unwrap();
+    seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
 }
 
@@ -452,7 +529,7 @@ fn resume_resends_blobs_missing_or_truncated_on_receiver() {
     for (n, d) in &blobs[..2] {
         sink.put(n, d).unwrap();
     }
-    sink.finish().unwrap();
+    seal(&mut sink, "p", &blobs);
     h.join().unwrap().unwrap();
     let mut src = FileSource::open(&root, "p").unwrap();
     for (n, d) in &blobs {
@@ -476,19 +553,21 @@ fn disk_full_mid_blob_is_nacked_and_cleaned_up() {
 }
 
 #[test]
-fn lost_accept_does_not_leave_pairing_stuck() {
+fn drop_before_first_blob_resumes_without_code() {
     let root = tmpdir("net-repair");
     let (addr, codes, h) = receiver(&root, true, quick());
     let mut snd = sender();
-    // Ghép xong rồi đứt trước blob đầu tiên: máy nhận chưa ghim → lần sau ghép lại (hỏi mã lại).
+    // Ghép xong (đã có `info`: hai bên đã ghim) rồi đứt trước blob đầu tiên: nối lại không hỏi mã.
     drop(snd.connect(addr, "p", &mut |_| true).unwrap());
-    let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
-    assert_eq!(codes.lock().unwrap().len(), 2);
-    sink.put("manifest.json", b"{}").unwrap();
+    let mut sink = snd.connect(addr, "p", &mut no_prompt).unwrap();
+    assert_eq!(codes.lock().unwrap().len(), 1);
+    let m = meta("p", &[]);
+    sink.put(&m[0].0, &m[0].1).unwrap();
     drop(sink);
-    // Sau blob đầu tiên cả hai đã ghim: không hỏi lại; id khác hoa thường vẫn là gói đó.
+    // Id khác hoa thường vẫn là gói đó.
     let mut sink = snd.connect(addr, "P", &mut no_prompt).unwrap();
-    assert!(sink.has("manifest.json", &hash(b"{}")).unwrap());
+    assert!(sink.has(&m[0].0, &hash(&m[0].1)).unwrap());
+    sink.put(&m[1].0, &m[1].1).unwrap();
     sink.finish().unwrap();
     h.join().unwrap().unwrap();
 }
@@ -571,7 +650,7 @@ fn finishes_within<T: Send + 'static>(
 #[test]
 fn session_errors_are_reported_not_swallowed() {
     let t = Timeouts {
-        handshake: Duration::from_secs(1),
+        handshake: Duration::from_secs(3),
         ..quick()
     };
     let root = tmpdir("net-events");
@@ -646,7 +725,7 @@ fn session_errors_are_reported_not_swallowed() {
 
     // Máy nhận vẫn chờ: ghép đôi thật vẫn được.
     let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
-    sink.finish().unwrap();
+    seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
 }
 
@@ -834,8 +913,7 @@ fn declines_send_cancel_and_pairing_again_works() {
     // Sau khi hủy: máy nhận mới, máy gửi mới ghép lại bình thường.
     let (addr, _, h) = receiver(&root, true, quick());
     let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
-    sink.put("manifest.json", b"{}").unwrap();
-    sink.finish().unwrap();
+    seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
 }
 
@@ -843,43 +921,12 @@ const MB: u64 = 1 << 20;
 
 #[test]
 fn space_is_checked_before_receiving() {
-    // Thiếu chỗ: từ chối ngay sau khi so mã, không ghi gì, máy gửi không thử lại.
-    let root = tmpdir("net-space");
-    let asked = Arc::new(Mutex::new(vec![]));
-    let a = asked.clone();
-    let (addr, _, seen, h) = watched_receiver(
-        &root,
-        quick(),
-        move |r| {
-            r.set_space_check(move |total| {
-                a.lock().unwrap().push(total);
-                space_check(total, 1000 * MB)
-            })
-        },
-        answers([true]),
-    );
-    let mut snd = sender();
-    snd.total_bytes = Some(800 * MB);
-    let e = snd.connect(addr, "p", &mut |_| true).err().unwrap();
-    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
-    assert!(
-        e.to_string()
-            .contains("Máy mới không đủ chỗ trống: cần khoảng 1,6 GB, còn 1000 MB"),
-        "{e}"
-    );
-    assert!(!snd.is_paired());
-    let e = h.join().unwrap().unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
-    assert_eq!(*asked.lock().unwrap(), [800 * MB]);
-    assert!(seen.lock().unwrap().is_empty());
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-
-    // Đủ chỗ: nhận bình thường. Máy gửi không báo cỡ (bản cũ): không kiểm.
-    for total in [Some(10 * MB), None] {
-        let root = tmpdir("net-space-ok");
+    // Thiếu chỗ: sau `info`, từ chối gói ở `open`, không ghi gì, dừng hẳn.
+    for (total, ok) in [(800 * MB, false), (10 * MB, true), (0, true)] {
+        let root = tmpdir("net-space");
         let asked = Arc::new(Mutex::new(vec![]));
         let a = asked.clone();
-        let (addr, _, _, h) = watched_receiver(
+        let (addr, _, seen, h) = watched_receiver(
             &root,
             quick(),
             move |r| {
@@ -891,14 +938,22 @@ fn space_is_checked_before_receiving() {
             answers([true]),
         );
         let mut snd = sender();
-        snd.total_bytes = total;
-        let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
-        sink.finish().unwrap();
-        h.join().unwrap().unwrap();
-        assert_eq!(
-            *asked.lock().unwrap(),
-            total.into_iter().collect::<Vec<_>>()
-        );
+        let link = snd.pair(addr, &mut |_| true).unwrap();
+        if ok {
+            let mut sink = link.open("p", total).unwrap();
+            seal(&mut sink, "p", &[]);
+            h.join().unwrap().unwrap();
+        } else {
+            let e = link.open("p", total).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+            let want = "Máy mới không đủ chỗ trống: cần khoảng 1,6 GB, còn 1000 MB";
+            assert!(e.to_string().contains(want), "{e}");
+            let e = h.join().unwrap().unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
+            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+        assert_eq!(*asked.lock().unwrap(), [total]);
     }
 }
 
@@ -912,37 +967,464 @@ fn space_rule_is_twice_the_package() {
     assert!(space_check(u64::MAX, u64::MAX).is_ok());
 }
 
+// ---- ADR 0011: giao thức 3 ----
+
 #[test]
-fn old_and_new_messages_interoperate() {
-    // Máy gửi cũ: `open` không có cỡ gói.
-    let m: Msg = serde_json::from_str(r#"{"t":"open","package_id":"p"}"#).unwrap();
-    assert!(matches!(
-        m,
-        Msg::Open {
-            total_bytes: None,
-            ..
-        }
-    ));
-    let open = |total_bytes| Msg::Open {
-        package_id: "p".into(),
-        total_bytes,
-    };
-    assert_eq!(
-        serde_json::to_string(&open(None)).unwrap(),
-        r#"{"t":"open","package_id":"p"}"#
+fn info_comes_only_after_both_users_agree() {
+    let d = quick().io;
+    // Người dùng máy nhận bấm Khớp chậm: `info` chỉ tới sau khi người đó trả lời.
+    let answered = Arc::new(AtomicBool::new(false));
+    let a = answered.clone();
+    let (addr, _, _, _h) = watched_receiver(
+        &tmpdir("net-order-r"),
+        quick(),
+        |_| {},
+        move |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            a.store(true, Ordering::SeqCst);
+            true
+        },
     );
-    // Máy nhận cũ (không biết `total_bytes`, `cancel`): bỏ qua trường lạ; gặp `cancel` thì báo lỗi.
-    #[allow(dead_code)]
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "t", rename_all = "snake_case")]
-    enum Old {
-        Open { package_id: String },
+    let (rt, mut s) = raw_client(addr);
+    let m = rt.block_on(async {
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // hello
+        send(&mut s, &Msg::Nonce { nonce: [5; 32] }, d)
+            .await
+            .unwrap();
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // reveal
+        send(&mut s, &Msg::Agreed, d).await.unwrap();
+        recv(&mut s, SMALL, d, "test").await.unwrap()
+    });
+    assert!(matches!(m, Msg::Info { .. }), "{m:?}");
+    assert!(
+        answered.load(Ordering::SeqCst),
+        "info tới trước khi máy nhận đồng ý"
+    );
+
+    // Người dùng máy nhận đồng ý ngay, máy gửi chậm: không có `info` trước `agreed`.
+    let (addr, _, _, _h) =
+        watched_receiver(&tmpdir("net-order-s"), quick(), |_| {}, answers([true]));
+    let (rt, mut s) = raw_client(addr);
+    let (early, m) = rt.block_on(async {
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // hello
+        send(&mut s, &Msg::Nonce { nonce: [5; 32] }, d)
+            .await
+            .unwrap();
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // reveal
+        let early = recv(&mut s, SMALL, Duration::from_millis(500), "test").await;
+        send(&mut s, &Msg::Agreed, d).await.unwrap();
+        (early, recv(&mut s, SMALL, d, "test").await.unwrap())
+    });
+    assert_eq!(early.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(matches!(m, Msg::Info { .. }), "{m:?}");
+
+    // Máy nhận giả gửi `info` khi người dùng máy gửi chưa đồng ý: máy gửi không nhận.
+    let (sent, info_sent) = std::sync::mpsc::channel();
+    let addr = fake_receiver(move |rt, s| {
+        let d = quick().io;
+        let nr = [6u8; 32];
+        rt.block_on(async {
+            let hello = Msg::Hello {
+                version: proto::VERSION,
+                commit: Some(*blake3::hash(&nr).as_bytes()),
+            };
+            send(s, &hello, d).await.unwrap();
+            recv(s, SMALL, d, "test").await.unwrap(); // nonce
+            send(s, &Msg::Reveal { nonce: nr }, d).await.unwrap();
+            let info = Msg::Info {
+                target: proto::Opaque(r#"{"wifi":"MAT-KHAU-BI-MAT"}"#.into()),
+            };
+            send(s, &info, d).await.unwrap();
+            sent.send(()).unwrap();
+            // Giữ kết nối tới khi máy gửi đóng.
+            let _ = recv(s, SMALL, d, "test").await;
+        });
+    });
+    let mut snd = sender();
+    let e = snd
+        .pair(addr, &mut |_| {
+            // Người dùng máy gửi còn đang so mã khi `info` tới.
+            info_sent.recv_timeout(d).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            true
+        })
+        .err()
+        .unwrap();
+    let text = e.to_string();
+    assert!(text.contains("không mong đợi: info"), "{text}");
+    assert!(!text.contains("MAT-KHAU"), "{text}");
+    assert!(!snd.is_paired());
+}
+
+/// Máy gửi giả: nonce → reveal → `agreed` → thông điệp kế tiếp.
+async fn agree(s: &mut client::TlsStream<TcpStream>, d: Duration) -> Msg {
+    send(s, &Msg::Nonce { nonce: [7; 32] }, d).await.unwrap();
+    recv(s, SMALL, d, "test").await.unwrap(); // reveal
+    send(s, &Msg::Agreed, d).await.unwrap();
+    recv(s, SMALL, d, "test").await.unwrap()
+}
+
+#[test]
+fn lost_info_repairs_only_from_pinned_fingerprint() {
+    let root = tmpdir("net-lostinfo");
+    let (addr, codes, _h) = receiver(&root, true, quick());
+    let d = quick().io;
+    let me = Identity::new().unwrap();
+    // Ghép xong (máy nhận đã gửi `info`, đã ghim), nhưng máy gửi coi như mất `info`.
+    let (rt, mut s) = raw_client_as(addr, &me);
+    let m = rt.block_on(async {
+        let hello = recv(&mut s, SMALL, d, "test").await.unwrap();
+        assert!(matches!(
+            hello,
+            Msg::Hello {
+                commit: Some(_),
+                ..
+            }
+        ));
+        agree(&mut s, d).await
+    });
+    assert!(matches!(m, Msg::Info { .. }), "{m:?}");
+    drop((s, rt));
+
+    // Vân tay khác: bị từ chối, không hỏi mã.
+    let (rt, mut s) = raw_client(addr);
+    let m = rt.block_on(recv(&mut s, SMALL, d, "test")).unwrap();
+    assert!(matches!(m, Msg::Reject { .. }), "{m:?}");
+    drop((s, rt));
+
+    // Đúng vân tay: `hello{None}` → `repair` → ghép lại (hỏi mã lần nữa) → `info`.
+    let (rt, mut s) = raw_client_as(addr, &me);
+    let m = rt.block_on(async {
+        let hello = recv(&mut s, SMALL, d, "test").await.unwrap();
+        assert!(
+            matches!(hello, Msg::Hello { commit: None, .. }),
+            "{hello:?}"
+        );
+        send(&mut s, &Msg::Repair, d).await.unwrap();
+        let hello = recv(&mut s, SMALL, d, "test").await.unwrap();
+        assert!(
+            matches!(
+                hello,
+                Msg::Hello {
+                    commit: Some(_),
+                    ..
+                }
+            ),
+            "{hello:?}"
+        );
+        agree(&mut s, d).await
+    });
+    assert!(matches!(m, Msg::Info { .. }), "{m:?}");
+    assert_eq!(codes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn open_may_come_late_but_not_after_idle() {
+    let t = Timeouts {
+        confirm: Duration::from_millis(300),
+        idle: Duration::from_secs(3),
+        ..quick()
+    };
+    let root = tmpdir("net-idle");
+    let (addr, _, seen, h) = watched_receiver(&root, t, |_| {}, answers([true]));
+    let mut snd = sender();
+    // Người dùng máy gửi quét, chọn lâu hơn 2 × `confirm`: vẫn được.
+    let link = snd.pair(addr, &mut |_| true).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let mut sink = link.open("p", 0).unwrap();
+    sink.put(&meta("p", &[])[0].0, &meta("p", &[])[0].1)
+        .unwrap();
+    drop(sink);
+
+    // Quá `idle` mà không `open`: máy nhận đóng kết nối, báo sự kiện, vẫn giữ ghim.
+    let link = snd.pair(addr, &mut no_prompt).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(link.open("p", 0).is_err());
+    let ev = wait_events(&seen, 2);
+    assert!(
+        ev.iter()
+            .any(|e| e.peer && e.kind == EventKind::TimedOut("máy gửi mở gói")),
+        "{ev:?}"
+    );
+    let mut sink = snd
+        .pair(addr, &mut no_prompt)
+        .unwrap()
+        .open("p", 0)
+        .unwrap();
+    seal(&mut sink, "p", &[]);
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn silent_stranger_is_cut_at_handshake() {
+    let t = Timeouts {
+        handshake: Duration::from_secs(3),
+        idle: Duration::from_secs(60),
+        ..quick()
+    };
+    let root = tmpdir("net-stranger");
+    let (addr, _, h) = receiver(&root, true, t);
+    // Máy lạ bắt tay TLS, nhận lời chào rồi im lặng: bị cắt sau `handshake`, không phải `idle`.
+    let (rt, mut s) = raw_client(addr);
+    let hello = rt.block_on(recv(&mut s, SMALL, quick().io, "test"));
+    assert!(matches!(hello, Ok(Msg::Hello { .. })), "{hello:?}");
+    let started = Instant::now();
+    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    seal(&mut sink, "p", &[]);
+    h.join().unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    drop((s, rt));
+}
+
+#[test]
+fn info_is_sent_on_pairing_and_again_on_resume() {
+    let n = Arc::new(AtomicU32::new(0));
+    let root = tmpdir("net-info");
+    let (addr, _, _, h) = watched_receiver(
+        &root,
+        quick(),
+        move |r| {
+            r.set_info(move || {
+                format!(r#"{{"lan":{}}}"#, n.fetch_add(1, Ordering::SeqCst) + 1).into_bytes()
+            })
+        },
+        answers([true]),
+    );
+    let mut snd = sender();
+    let link = snd.pair(addr, &mut |_| true).unwrap();
+    assert_eq!(link.target_info(), br#"{"lan":1}"#);
+    drop(link);
+    let link = snd.pair(addr, &mut no_prompt).unwrap();
+    assert_eq!(link.target_info(), br#"{"lan":2}"#);
+    let mut sink = link.open("p", 0).unwrap();
+    seal(&mut sink, "p", &[]);
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn new_package_replaces_unfinished_one() {
+    let root = tmpdir("net-replace");
+    let (addr, _, h) = receiver(&root, true, quick());
+    let mut snd = sender();
+    let chunk = (tos_package::chunk_name(0), vec![1; 1000]);
+    let mut sink = snd
+        .pair(addr, &mut |_| true)
+        .unwrap()
+        .open("cu", 0)
+        .unwrap();
+    sink.put(&chunk.0, &chunk.1).unwrap();
+    drop(sink);
+    assert!(root.join("cu").is_dir());
+    // Người dùng quét, chọn lại: gói mới thay gói cũ chưa xong.
+    let mut sink = snd
+        .pair(addr, &mut no_prompt)
+        .unwrap()
+        .open("moi", 0)
+        .unwrap();
+    assert!(!root.join("cu").exists(), "gói cũ chưa xong phải bị xóa");
+    seal(&mut sink, "moi", &[]);
+    assert_eq!(h.join().unwrap().unwrap(), root.join("moi"));
+}
+
+#[test]
+fn oversized_info_is_refused() {
+    // Agent máy đích dựng `info` vượt khung nhỏ: không gửi, dừng hẳn.
+    let (addr, _, _, h) = watched_receiver(
+        &tmpdir("net-bigi"),
+        quick(),
+        |r| r.set_info(|| vec![b'x'; 70 * 1024]),
+        answers([true]),
+    );
+    assert!(sender().pair(addr, &mut |_| true).is_err());
+    let e = h.join().unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    assert!(e.to_string().contains("quá lớn"), "{e}");
+
+    // Máy nhận giả gửi `info` > 64 KB: máy gửi từ chối, không trích nội dung.
+    let addr = fake_receiver(|rt, s| {
+        let d = quick().io;
+        let nr = [8u8; 32];
+        rt.block_on(async {
+            let hello = Msg::Hello {
+                version: proto::VERSION,
+                commit: Some(*blake3::hash(&nr).as_bytes()),
+            };
+            send(s, &hello, d).await.unwrap();
+            recv(s, SMALL, d, "test").await.unwrap(); // nonce
+            send(s, &Msg::Reveal { nonce: nr }, d).await.unwrap();
+            recv(s, SMALL, d, "test").await.unwrap(); // agreed
+            let info = Msg::Info {
+                target: proto::Opaque("MAT-KHAU-".repeat(8000)),
+            };
+            send(s, &info, d).await.unwrap();
+        });
+    });
+    let mut snd = sender();
+    let e = snd.pair(addr, &mut |_| true).err().unwrap();
+    let text = e.to_string();
+    assert!(text.contains("khung quá lớn"), "{text}");
+    assert!(!text.contains("MAT-KHAU"), "{text}");
+    assert!(!snd.is_paired());
+}
+
+#[test]
+fn other_protocol_version_stops_at_hello() {
+    let got_more = Arc::new(AtomicBool::new(false));
+    let g = got_more.clone();
+    let addr = fake_receiver(move |rt, s| {
+        let d = quick().io;
+        rt.block_on(async {
+            let hello = Msg::Hello {
+                version: 2,
+                commit: Some([1; 32]),
+            };
+            send(s, &hello, d).await.unwrap();
+            // Máy gửi không được gửi tiếp (nonce) sau lời chào khác phiên bản.
+            g.store(recv(s, SMALL, d, "test").await.is_ok(), Ordering::SeqCst);
+        });
+    });
+    let e = sender().pair(addr, &mut no_prompt).err().unwrap();
+    assert!(e.to_string().contains("phiên bản 2, máy này 3"), "{e}");
+    assert!(matches!(EventKind::of(&e), EventKind::Protocol(_)), "{e}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!got_more.load(Ordering::SeqCst));
+}
+
+#[test]
+fn broken_package_is_rejected_instead_of_done() {
+    let chunk = (tos_package::chunk_name(0), vec![9; 1000]);
+    let cases: [(&str, Blobs, &str); 3] = [
+        // index nhắc tới khối chưa gửi
+        (
+            "p",
+            meta("p", std::slice::from_ref(&chunk)),
+            "thiếu khối chunks/000000.zst",
+        ),
+        // manifest hỏng
+        (
+            "p",
+            vec![
+                ("manifest.json".into(), b"{}".to_vec()),
+                meta("p", &[]).remove(1),
+            ],
+            "gói không hợp lệ",
+        ),
+        // manifest của gói khác
+        ("p", meta("khac", &[]), "manifest thuộc gói khác"),
+    ];
+    for (id, blobs, want) in cases {
+        let root = tmpdir("net-verify");
+        let (addr, _, h) = receiver(&root, true, quick());
+        let mut sink = sender().connect(addr, id, &mut |_| true).unwrap();
+        for (n, d) in &blobs {
+            sink.put(n, d).unwrap();
+        }
+        let e = sink.finish().unwrap_err();
+        assert!(e.to_string().contains(want), "{e}");
+        let e = h.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
-    let j = serde_json::to_string(&open(Some(5))).unwrap();
-    assert!(matches!(
-        serde_json::from_str::<Old>(&j),
-        Ok(Old::Open { .. })
-    ));
-    let j = serde_json::to_string(&cancel_msg("x")).unwrap();
-    assert!(serde_json::from_str::<Old>(&j).is_err());
+}
+
+type Ticks = Arc<Mutex<Vec<(u64, u64)>>>;
+
+#[test]
+fn progress_counts_raw_bytes_once() {
+    let raw = 4u64 << 20;
+    let chunks: Vec<(String, Vec<u8>)> = (0..2u32)
+        .map(|i| {
+            let data = vec![i as u8; raw as usize];
+            (
+                tos_package::chunk_name(i),
+                zstd::bulk::compress(&data, 3).unwrap(),
+            )
+        })
+        .collect();
+    assert!(chunks[0].1.len() < 1 << 16, "dữ liệu nén mạnh");
+    let total = 2 * raw;
+    let rticks = Ticks::default();
+    let r = rticks.clone();
+    let root = tmpdir("net-progress");
+    let (addr, _, _, h) = watched_receiver(
+        &root,
+        quick(),
+        move |rx| rx.on_progress(move |d, t| r.lock().unwrap().push((d, t))),
+        answers([true]),
+    );
+    let mut snd = sender();
+    let mut sink = snd
+        .pair(addr, &mut |_| true)
+        .unwrap()
+        .open("p", total)
+        .unwrap();
+    sink.put(&chunks[0].0, &chunks[0].1).unwrap();
+    drop(sink);
+
+    let sticks = Ticks::default();
+    let st = sticks.clone();
+    let mut sink = snd
+        .pair(addr, &mut no_prompt)
+        .unwrap()
+        .open("p", total)
+        .unwrap();
+    sink.on_progress(move |d, t| st.lock().unwrap().push((d, t)));
+    // Khối đã có khi tiếp tục: cộng ngay.
+    assert!(sink.has(&chunks[0].0, &hash(&chunks[0].1)).unwrap());
+    sink.put(&chunks[1].0, &chunks[1].1).unwrap();
+    // Gửi lại: không cộng hai lần.
+    sink.put(&chunks[1].0, &chunks[1].1).unwrap();
+    seal(&mut sink, "p", &chunks);
+    h.join().unwrap().unwrap();
+
+    let s = sticks.lock().unwrap().clone();
+    assert_eq!(s[0], (raw, total), "{s:?}");
+    assert_eq!(s[1], (total, total), "{s:?}");
+    assert_eq!(*s.last().unwrap(), (total, total));
+    let r = rticks.lock().unwrap().clone();
+    assert_eq!(r[0], (0, total), "{r:?}");
+    assert!(r.contains(&(raw, total)), "{r:?}");
+    assert_eq!(*r.last().unwrap(), (total, total), "{r:?}");
+    assert!(r.iter().all(|(d, t)| d <= t));
+    assert!(r.windows(2).all(|w| w[0].0 <= w[1].0), "{r:?}");
+    let log = fs::read_to_string(root.join("p").join(crate::file::RECEIVED_LOG)).unwrap();
+    assert!(log.contains(&format!(r#""raw_len":{raw}"#)), "{log}");
+
+    // Gói rỗng.
+    let rticks = Ticks::default();
+    let r = rticks.clone();
+    let (addr, _, _, h) = watched_receiver(
+        &tmpdir("net-progress-0"),
+        quick(),
+        move |rx| rx.on_progress(move |d, t| r.lock().unwrap().push((d, t))),
+        answers([true]),
+    );
+    let mut sink = sender()
+        .pair(addr, &mut |_| true)
+        .unwrap()
+        .open("e", 0)
+        .unwrap();
+    seal(&mut sink, "e", &[]);
+    h.join().unwrap().unwrap();
+    assert!(rticks.lock().unwrap().iter().all(|x| *x == (0, 0)));
+}
+
+#[test]
+fn decode_errors_do_not_quote_content() {
+    let addr = fake_receiver(|rt, s| {
+        rt.block_on(async {
+            let b = br#"{"t":"MAT-KHAU-BI-MAT"}"#;
+            s.write_all(&(b.len() as u32).to_le_bytes()).await.unwrap();
+            s.write_all(b).await.unwrap();
+            s.flush().await.unwrap();
+        });
+    });
+    let e = sender().pair(addr, &mut no_prompt).err().unwrap();
+    let text = e.to_string();
+    assert!(text.contains("không giải được thông điệp"), "{text}");
+    assert!(!text.contains("MAT-KHAU"), "{text}");
+    // `info` không lộ qua `Debug`.
+    let m = Msg::Info {
+        target: proto::Opaque("MAT-KHAU".into()),
+    };
+    assert!(!format!("{m:?}").contains("MAT-KHAU"));
 }

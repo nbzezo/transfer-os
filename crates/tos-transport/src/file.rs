@@ -1,6 +1,6 @@
 //! FileTransport (P1-5): gói nằm trong `<gốc>/<package_id>/` trên ổ rời.
 //!
-//! `received.jsonl` trong thư mục gói ghi mỗi blob đã ghi xong (tên, băm, cỡ); `has` dùng nó
+//! `received.jsonl` trong thư mục gói ghi mỗi blob đã ghi xong (tên, băm, cỡ, cỡ gốc); `has` dùng nó
 //! nên tiếp tục không phải đọc lại từng khối. NetTransport phía nhận cũng ghi qua `FileSink`.
 
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, MAX_BLOB, PackageSink, PackageSource, check_blob_name};
+use crate::{Error, MAX_BLOB, PackageSink, PackageSource, check_blob_name, raw_len_of};
 
 pub const RECEIVED_LOG: &str = "received.jsonl";
 /// Chừa lại trên ổ đích ngoài cỡ blob (file tạm, log, hệ thống tệp).
@@ -60,14 +60,17 @@ struct LogLine {
     name: String,
     blake3: String,
     size: u64,
+    /// Byte gốc trước nén (tiến độ). Dòng của bản cũ không có: 0.
+    #[serde(default)]
+    raw_len: u64,
 }
 
 /// Ghi blob vào thư mục gói. Ổ USB nhận diện ở làn W (BusType); ở đây nhận đường dẫn người dùng chọn.
 pub struct FileSink {
     dir: PathBuf,
     log: File,
-    /// tên → (băm, cỡ) của blob đã ghi xong.
-    have: HashMap<String, (String, u64)>,
+    /// tên → (băm, cỡ, cỡ gốc) của blob đã ghi xong.
+    have: HashMap<String, (String, u64, u64)>,
 }
 
 /// Blob đang ghi dở vào file tạm (dùng cho cả `put` lẫn nhận từ mạng theo từng mẩu).
@@ -131,7 +134,7 @@ impl FileSink {
             if let Ok(l) = serde_json::from_slice::<LogLine>(line)
                 && check_blob_name(&l.name).is_ok()
             {
-                have.insert(l.name, (l.blake3, l.size));
+                have.insert(l.name, (l.blake3, l.size, l.raw_len));
             }
         }
         Ok(Self { dir, log, have })
@@ -141,12 +144,45 @@ impl FileSink {
         &self.dir
     }
 
-    /// Các blob đã ghi xong và **còn trên đĩa đúng cỡ**: (tên, băm). Cùng điều kiện với `has`.
-    pub(crate) fn have(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// Các blob đã ghi xong và **còn trên đĩa đúng cỡ**: (tên, băm, cỡ gốc). Cùng điều kiện với `has`.
+    pub(crate) fn have(&self) -> impl Iterator<Item = (&str, &str, u64)> {
         self.have
             .iter()
-            .filter(|(n, (_, size))| self.on_disk(n, *size))
-            .map(|(n, (h, _))| (n.as_str(), h.as_str()))
+            .filter(|(n, (_, size, _))| self.on_disk(n, *size))
+            .map(|(n, (h, _, raw))| (n.as_str(), h.as_str(), *raw))
+    }
+
+    /// Gói đã đủ và hợp lệ (ADR 0011 mục 2): `manifest.json`, `index.json` qua
+    /// `PackageReader::open`, manifest đúng mã gói (tên thư mục), mọi khối index nhắc tới đã ghi
+    /// xong với đúng băm và còn trên đĩa đúng cỡ. Nội dung khối được kiểm lại khi đọc lúc áp.
+    pub fn verify(&mut self) -> Result<(), String> {
+        let id = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut src = FileSource {
+            dir: self.dir.clone(),
+        };
+        let index = src
+            .get(tos_package::INDEX)
+            .map_err(|e| format!("không đọc được index của gói: {e}"))?;
+        let (manifest, _) =
+            tos_package::PackageReader::open(src).map_err(|e| format!("gói không hợp lệ: {e}"))?;
+        if !manifest.package_id.eq_ignore_ascii_case(&id) {
+            return Err("manifest thuộc gói khác".into());
+        }
+        // Đã kiểm hợp lệ ở trên; chỉ lấy danh sách khối.
+        let index: tos_package::PackageIndex =
+            serde_json::from_slice(&index).map_err(|_| "index không đọc được".to_string())?;
+        for c in &index.chunks {
+            let name = tos_package::chunk_name(c.n);
+            if !self.has(&name, &c.blake3).unwrap_or(false) {
+                return Err(format!("thiếu khối {name} hoặc khối sai băm"));
+            }
+        }
+        Ok(())
     }
 
     /// Log có dòng mà file mất/cụt (đổi tên chưa xuống đĩa khi mất điện) = chưa có.
@@ -173,7 +209,12 @@ impl FileSink {
 
     /// Băm khớp `blake3` → fsync → đổi tên → ghi log (fsync). Hỏng trước khi đổi tên thì
     /// `w` drop và xóa file tạm.
-    pub(crate) fn commit(&mut self, mut w: BlobWriter, blake3: &str) -> io::Result<()> {
+    pub(crate) fn commit(
+        &mut self,
+        mut w: BlobWriter,
+        blake3: &str,
+        raw_len: u64,
+    ) -> io::Result<()> {
         let got = w.hasher.finalize().to_hex();
         if !got.as_str().eq_ignore_ascii_case(blake3) {
             return Err(Error::HashMismatch(w.name.clone()).into());
@@ -190,11 +231,12 @@ impl FileSink {
             name: name.clone(),
             blake3: got.to_string(),
             size,
+            raw_len,
         })?;
         line.push(b'\n');
         self.log.write_all(&line)?; // một lần ghi mỗi dòng
         self.log.sync_all()?;
-        self.have.insert(name, (got.to_string(), size));
+        self.have.insert(name, (got.to_string(), size, raw_len));
         Ok(())
     }
 }
@@ -204,12 +246,12 @@ impl PackageSink for FileSink {
         let mut w = self.begin(name, data.len() as u64)?;
         w.write(data)?;
         let hash = blake3::hash(data).to_hex();
-        self.commit(w, &hash)
+        self.commit(w, &hash, raw_len_of(name, data))
     }
 
     fn has(&mut self, name: &str, blake3: &str) -> io::Result<bool> {
         check_blob_name(name)?;
-        let Some((h, size)) = self.have.get(name) else {
+        let Some((h, size, _)) = self.have.get(name) else {
             return Ok(false);
         };
         Ok(h.eq_ignore_ascii_case(blake3) && self.on_disk(name, *size))
@@ -332,7 +374,7 @@ mod tests {
         // Nhận từ mạng: băm khai báo không khớp dữ liệu → lỗi, không có file, không ghi log.
         let mut w = s.begin("chunks/000003.zst", 3).unwrap();
         w.write(b"abc").unwrap();
-        let e = s.commit(w, &hash(b"abd")).unwrap_err();
+        let e = s.commit(w, &hash(b"abd"), 0).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(!root.join("p/chunks/000003.zst").exists());
         assert!(!root.join("p/chunks/000003.zst.tmp").exists());
@@ -423,7 +465,7 @@ mod tests {
         fs::remove_file(root.join("p/chunks/000000.zst")).unwrap();
         fs::write(root.join("p/chunks/000001.zst"), b"abc").unwrap();
         let s = FileSink::create(&root, "p").unwrap();
-        let have: Vec<&str> = s.have().map(|(n, _)| n).collect();
+        let have: Vec<&str> = s.have().map(|(n, _, _)| n).collect();
         assert_eq!(have, ["chunks/000002.zst"]);
     }
 

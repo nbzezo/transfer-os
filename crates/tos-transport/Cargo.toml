@@ -22,3 +22,7 @@ tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "time", "macro
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tos-package = { version = "0.1.0", path = "../tos-package" }
 tracing = "0.1.44"
+zstd = "0.13"
+
+[dev-dependencies]
+tos-model = { version = "0.1.0", path = "../tos-model" }

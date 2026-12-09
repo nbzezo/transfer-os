@@ -1409,8 +1409,10 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tos-model",
  "tos-package",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
