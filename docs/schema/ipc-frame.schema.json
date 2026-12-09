@@ -234,6 +234,110 @@
         "x86"
       ]
     },
+    "Check": {
+      "description": "Một kiểm tra trước. Chuỗi do agent dựng, không chứa bí mật (ADR 0008 mục 4).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/CheckCode"
+        },
+        "detail": {
+          "description": "Tiếng Việt, có thể nhiều câu; rỗng nếu không có gì thêm.",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/CheckSeverity"
+        },
+        "title": {
+          "description": "Tiếng Việt, một dòng, GUI hiện nguyên văn.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "title",
+        "detail"
+      ]
+    },
+    "CheckCode": {
+      "description": "Mã kiểm tra (bảng ở ADR 0009 mục 1). Thêm mã là đổi hợp đồng.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "low_space",
+            "admin",
+            "windows_version",
+            "arch",
+            "license",
+            "onedrive",
+            "locked_files"
+          ]
+        },
+        {
+          "description": "Plan không thuộc gói, mục không có trong gói, tổng dung lượng tràn số.",
+          "type": "string",
+          "const": "plan_invalid"
+        },
+        {
+          "description": "Chưa chọn, không có, hoặc tên khớp nhiều tài khoản đích.",
+          "type": "string",
+          "const": "target_account"
+        },
+        {
+          "description": "Ghi vào ổ được bảo vệ, thư mục đích không trên ổ cục bộ, ổ đích không có.",
+          "type": "string",
+          "const": "target_path"
+        },
+        {
+          "description": "App chép nguyên khối.",
+          "type": "string",
+          "const": "wholesale"
+        },
+        {
+          "description": "App phải cài tay (antivirus, driver, bản quyền gắn máy).",
+          "type": "string",
+          "const": "antivirus"
+        },
+        {
+          "description": "SDDL mang bí danh tài khoản riêng của máy/miền cũ.",
+          "type": "string",
+          "const": "machine_acl"
+        },
+        {
+          "description": "Sẽ tạo hồ sơ cho tài khoản đích chưa đăng nhập lần nào.",
+          "type": "string",
+          "const": "profile_create"
+        }
+      ]
+    },
+    "CheckSeverity": {
+      "description": "Thứ tự khai báo là thứ tự sắp xếp: nặng trước.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "info"
+          ]
+        },
+        {
+          "description": "Không được bắt đầu: `start` trả `invalid_state`.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Báo người dùng, vẫn chạy được.",
+          "type": "string",
+          "const": "warning"
+        },
+        {
+          "description": "Đạt (GUI hiện dấu tích).",
+          "type": "string",
+          "const": "ok"
+        }
+      ]
+    },
     "Collected": {
       "description": "Một mục do collector tìm thấy; `tos-core` gán `ItemId`, nhóm và `context` của collector.",
       "type": "object",
@@ -298,6 +402,38 @@
       "required": [
         "path",
         "attributes"
+      ]
+    },
+    "DriveSpace": {
+      "type": "object",
+      "properties": {
+        "free_bytes": {
+          "description": "Số byte trống agent dùng được (đã trừ hạn mức).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "letter": {
+          "description": "Chữ hoa, ví dụ \"C\".",
+          "type": "string",
+          "maxLength": 1,
+          "minLength": 1
+        },
+        "removable": {
+          "description": "Ổ tháo rời hoặc bus USB.",
+          "type": "boolean"
+        },
+        "total_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "letter",
+        "free_bytes",
+        "total_bytes",
+        "removable"
       ]
     },
     "ErrorCode": {
@@ -429,6 +565,31 @@
             "event": {
               "type": "string",
               "const": "paired"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "description": "Ghép đôi kết thúc không do `cancel_pair` (hay `confirm_code` không khớp) của chính GUI này.\nMuốn ghép lại thì gọi `pair` lần nữa.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/UnpairReason"
+                }
+              },
+              "required": [
+                "reason"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "unpaired"
             }
           },
           "required": [
@@ -867,6 +1028,33 @@
             "type",
             "winget_id"
           ]
+        },
+        {
+          "description": "Hồ sơ do Transfer OS tạo (`CreateProfile`) cho tài khoản đích chưa đăng nhập lần nào:\nhoàn tác = `DeleteProfileW`, chỉ khi thư mục vẫn đúng là thư mục đã tạo (ADR 0009 mục 4).",
+          "type": "object",
+          "properties": {
+            "dir_id": {
+              "description": "Số serial volume (16 chữ số hex) + \"-\" + file ID 128 bit (32 chữ số hex) của thư mục\nlúc tạo (`FileIdInfo`). Tạo lại thư mục cùng tên ra ID khác.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Thư mục hồ sơ `CreateProfile` trả về.",
+              "type": "string"
+            },
+            "sid": {
+              "$ref": "#/$defs/Sid"
+            },
+            "type": {
+              "type": "string",
+              "const": "profile_created"
+            }
+          },
+          "required": [
+            "type",
+            "sid",
+            "path",
+            "dir_id"
+          ]
         }
       ]
     },
@@ -1165,6 +1353,36 @@
         "user_map",
         "apps",
         "on_conflict"
+      ]
+    },
+    "Preflight": {
+      "description": "Kết quả kiểm tra trước trên máy đích cho `Plan` hiện tại (ADR 0009 mục 1).",
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "Sắp theo mức (error → warning → info → ok), rồi theo thứ tự khai báo của `CheckCode`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Check"
+          }
+        },
+        "estimate_secs": {
+          "description": "Ước tính thời gian chép và ghi file, giây. Chưa tính cài app và áp cài đặt.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_bytes": {
+          "description": "Tổng byte file sẽ ghi.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "checks",
+        "total_bytes",
+        "estimate_secs"
       ]
     },
     "Progress": {
@@ -1574,6 +1792,38 @@
             "type",
             "value"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "preflight"
+            },
+            "value": {
+              "$ref": "#/$defs/Preflight"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "target_info"
+            },
+            "value": {
+              "$ref": "#/$defs/TargetInfo"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
         }
       ]
     },
@@ -1745,6 +1995,19 @@
           ]
         },
         {
+          "description": "Dừng ghép đôi đang chờ/đang dò, hoặc bỏ cặp đã ghép khi chưa có việc nào được nhận.\nChưa ghép đôi thì vẫn `Ok`; đã có việc được nhận thì `InvalidState` (ADR 0009 mục 2).",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "cancel_pair"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
           "description": "Máy đích: chọn mục và ánh xạ user.",
           "type": "object",
           "properties": {
@@ -1767,6 +2030,32 @@
           "required": [
             "method",
             "params"
+          ]
+        },
+        {
+          "description": "Máy đích, sau `set_plan`: kiểm tra trước, không sửa máy. Kết quả: `Reply::Preflight`.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "preflight"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "description": "Máy đích: chỗ trống từng ổ và ổ của từng gốc logic. Kết quả: `Reply::TargetInfo`.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "target_info"
+            }
+          },
+          "required": [
+            "method"
           ]
         },
         {
@@ -2065,6 +2354,55 @@
       "description": "SID dạng chữ, ví dụ \"S-1-5-21-…-1001\".",
       "type": "string"
     },
+    "TargetInfo": {
+      "description": "Chỗ trống máy đích cho màn Chọn (ADR 0009 mục 3). Kết luận đủ/thiếu chỗ là `low_space` của\n`Preflight`; đây chỉ để ước lượng khi người dùng tích chọn.",
+      "type": "object",
+      "properties": {
+        "drives": {
+          "description": "Ổ cố định cục bộ có chữ ổ (không gồm ổ mạng, ổ CD).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DriveSpace"
+          }
+        },
+        "journal_drive": {
+          "description": "Ổ journal: bản gốc của file bị ghi đè được sao lưu vào đây.",
+          "type": "string",
+          "maxLength": 1,
+          "minLength": 1
+        },
+        "profiles_drive": {
+          "description": "Ổ của `ProfilesDirectory`: mục gốc `profile` của tài khoản chưa có hồ sơ rơi vào đây.",
+          "type": "string",
+          "maxLength": 1,
+          "minLength": 1
+        },
+        "program_data_drive": {
+          "type": "string",
+          "maxLength": 1,
+          "minLength": 1
+        },
+        "program_files_drive": {
+          "description": "Ổ của từng gốc logic trên máy đích, cùng nguồn với planner.",
+          "type": "string",
+          "maxLength": 1,
+          "minLength": 1
+        },
+        "program_files_x86_drive": {
+          "type": "string",
+          "maxLength": 1,
+          "minLength": 1
+        }
+      },
+      "required": [
+        "drives",
+        "program_files_drive",
+        "program_files_x86_drive",
+        "program_data_drive",
+        "profiles_drive",
+        "journal_drive"
+      ]
+    },
     "Tier": {
       "oneOf": [
         {
@@ -2081,6 +2419,20 @@
           "description": "Driver, antivirus, bản quyền gắn máy: chỉ hướng dẫn.",
           "type": "string",
           "const": "red"
+        }
+      ]
+    },
+    "UnpairReason": {
+      "oneOf": [
+        {
+          "description": "Máy bên kia hủy hoặc báo mã không khớp, và đã gửi thông điệp hủy.",
+          "type": "string",
+          "const": "peer_cancelled"
+        },
+        {
+          "description": "Mất kết nối tới máy bên kia mà không nhận được thông điệp hủy.",
+          "type": "string",
+          "const": "connection_lost"
         }
       ]
     },

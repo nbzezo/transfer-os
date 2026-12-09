@@ -8,6 +8,7 @@
 //!
 //! `main.rs` chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
 
+pub mod settings;
 pub mod source;
 pub mod target;
 
@@ -97,6 +98,10 @@ pub struct TestMachine {
     pub vss: bool,
     /// Giả lập mất điện/Ctrl+C khi áp: dừng (lỗi) ngay trước mục thứ `n` (đếm từ 0).
     pub stop_after: Option<usize>,
+    /// Collector cài đặt chạy trên máy cũ (máy thật: Wi-Fi, biến môi trường, cấu hình lập trình).
+    pub collectors: Vec<settings::SharedCollector>,
+    /// Applier cài đặt trên máy mới (ngoài `FileApplier`).
+    pub appliers: Vec<settings::SharedApplier>,
 }
 
 impl Env {

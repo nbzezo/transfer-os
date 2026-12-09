@@ -135,6 +135,16 @@ pub enum JournalAction {
     AppInstalled {
         winget_id: String,
     },
+    /// Hồ sơ do Transfer OS tạo (`CreateProfile`) cho tài khoản đích chưa đăng nhập lần nào:
+    /// hoàn tác = `DeleteProfileW`, chỉ khi thư mục vẫn đúng là thư mục đã tạo (ADR 0009 mục 4).
+    ProfileCreated {
+        sid: Sid,
+        /// Thư mục hồ sơ `CreateProfile` trả về.
+        path: String,
+        /// Số serial volume (16 chữ số hex) + "-" + file ID 128 bit (32 chữ số hex) của thư mục
+        /// lúc tạo (`FileIdInfo`). Tạo lại thư mục cùng tên ra ID khác.
+        dir_id: String,
+    },
 }
 
 impl fmt::Debug for JournalAction {
@@ -186,6 +196,12 @@ impl fmt::Debug for JournalAction {
             JournalAction::AppInstalled { winget_id } => f
                 .debug_struct("AppInstalled")
                 .field("winget_id", winget_id)
+                .finish(),
+            JournalAction::ProfileCreated { sid, path, dir_id } => f
+                .debug_struct("ProfileCreated")
+                .field("sid", sid)
+                .field("path", path)
+                .field("dir_id", dir_id)
                 .finish(),
         }
     }

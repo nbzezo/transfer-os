@@ -129,7 +129,6 @@
     "mapHint": "Tên tài khoản trên máy này; chưa có thì sẽ được tạo.",
     "targetRequired": "Nhập tên người dùng trên máy này cho {name}.",
     "machine": "Cả máy",
-    "details": "Xem chi tiết {name}",
     "total": "Đã chọn",
     "from": "Từ",
     "to": "Sang",
