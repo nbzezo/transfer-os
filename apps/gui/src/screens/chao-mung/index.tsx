@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { HardDrive, Laptop, LoaderCircle, MonitorSmartphone, ShieldCheck } from "lucide-react";
+import { FolderOpen, HardDrive, Laptop, LoaderCircle, MonitorSmartphone, ShieldCheck } from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../../i18n";
 import { call, expect, IpcFailure, PROTOCOL } from "../../ipc";
 import { go, step } from "../../nav";
@@ -123,13 +125,28 @@ export function Welcome() {
           <label htmlFor="drive-dir" className="welcome__drive-label">
             {t("welcome.driveDir")}
           </label>
-          <input
-            id="drive-dir"
-            className="input mono"
-            value={dir}
-            onChange={(e) => setDir(e.target.value)}
-            placeholder={t("welcome.driveDirPlaceholder")}
-          />
+          <div className="welcome__drive-row">
+            <input
+              id="drive-dir"
+              className="input mono"
+              value={dir}
+              onChange={(e) => setDir(e.target.value)}
+              placeholder={t("welcome.driveDirPlaceholder")}
+            />
+            {isTauri() && (
+              <button
+                className="btn"
+                type="button"
+                onClick={async () => {
+                  const picked = await open({ directory: true, title: t("welcome.driveDir") });
+                  if (typeof picked === "string") setDir(picked);
+                }}
+              >
+                <FolderOpen size={16} aria-hidden="true" />
+                {t("welcome.drivePick")}
+              </button>
+            )}
+          </div>
         </fieldset>
       )}
 

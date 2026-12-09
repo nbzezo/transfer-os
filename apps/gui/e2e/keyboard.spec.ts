@@ -39,7 +39,6 @@ test("Hoàn tác: Esc cancels, Enter confirms", async ({ page }) => {
   await page.goto("/#/chon");
   await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
   await button(page, vi.common.continue).click();
-  await button(page, vi.preflight.item.low_space.action).click();
   await button(page, vi.preflight.start).click();
   await expect(page).toHaveURL(/#\/hoan-tat$/, { timeout: 30_000 });
 

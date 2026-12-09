@@ -1,10 +1,30 @@
 // Release builds run as a GUI app without a console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
+
 use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
+
+/// One call to the agent (`src/ipc` in the webview). Runs off the UI thread: the first call waits for UAC,
+/// and calls such as `scan` take minutes.
+#[tauri::command]
+async fn ipc_call(app: tauri::AppHandle, call: tos_ipc::Call) -> agent::Answer {
+    tauri::async_runtime::spawn_blocking(move || {
+        let events = app.clone();
+        app.state::<agent::AgentLink>().call(call, move |e| {
+            let _ = events.emit("ipc-event", e);
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(agent::failed(format!(
+            "Lệnh gửi agent bị dừng giữa chừng: {e}"
+        )))
+    })
+}
 
 /// Windows appearance the webview cannot read from CSS on its own.
 /// Light/dark, High Contrast (`forced-colors`) and reduced motion come from CSS media queries.
@@ -123,16 +143,18 @@ fn watch_settings(window: tauri::WebviewWindow, mut last: Settings) {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let window = app
                 .get_webview_window("main")
                 .expect("tauri.conf.json defines the main window");
             let settings = read_settings();
             app.manage(Mutex::new(apply(&window, &settings)));
+            app.manage(agent::AgentLink::default());
             watch_settings(window, settings);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![appearance])
+        .invoke_handler(tauri::generate_handler![appearance, ipc_call])
         .run(tauri::generate_context!())
         .expect("failed to start Transfer OS");
 }
