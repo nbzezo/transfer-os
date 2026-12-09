@@ -86,6 +86,18 @@ pub fn random_pipe_name() -> Result<String> {
     ))
 }
 
+/// `bytes` byte ngẫu nhiên từ cùng nguồn với [`random_pipe_name`], dạng hex thường. Dùng cho tên
+/// thư mục không đoán trước được (`staging\<run_id>`, ADR 0010 mục 6).
+pub(crate) fn random_hex(bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; bytes];
+    // SAFETY: buf is a valid writable slice; a null algorithm with SYSTEM_PREFERRED_RNG is the
+    // documented way to use the system RNG.
+    unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .ctx("BCryptGenRandom")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Tên pipe đến từ dòng lệnh: chỉ nhận đúng dạng `tos-<hex>`.
 pub fn is_valid_pipe_name(name: &str) -> bool {
     name.strip_prefix("tos-")
@@ -552,6 +564,12 @@ pub struct Pipe(OwnedHandle);
 impl Pipe {
     fn raw(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
+    }
+
+    /// Handle của pipe cho hàm khác trong crate (`access::pipe_client_token`). Handle vẫn do
+    /// `Pipe` sở hữu: chỉ dùng trong lúc `&self` còn sống.
+    pub(crate) fn raw_handle(&self) -> HANDLE {
+        self.raw()
     }
 
     /// Một lần ReadFile/WriteFile overlapped, chờ xong. Đầu kia đóng → đọc được 0 byte.
