@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,44 @@ pub enum PairingEvent {
     },
     /// Máy kia hủy hoặc mất kết nối (làn T phân biệt hai trường hợp).
     Lost(UnpairReason),
+    /// Đã ghép đôi, một phiên đứt mà máy này vẫn chờ máy kia nối lại (R-P1-17): chỉ báo.
+    Interrupted(String),
+    /// Ghép đôi dừng hẳn vì lỗi không phải hủy (thiếu chỗ, quá số lần ghép hỏng...): báo lời rồi
+    /// phát `Unpaired { connection_lost }`.
+    Failed(String),
+    /// Đã nhận đủ gói vào `dir` (`<incoming>\<mã gói>`): agent mở gói như `import_from`.
+    Received {
+        dir: PathBuf,
+    },
+}
+
+/// Đưa kết quả ghép đôi từ luồng mạng về [`Agent::pairing_event`] (qua [`pairing_channel`]),
+/// không chờ khóa của agent.
+pub type Deliver = Arc<dyn Fn(u64, PairingEvent) + Send + Sync>;
+
+/// Kênh kết quả ghép đôi: đầu gửi cho [`Pairing`], đầu nhận cho [`deliver_to`]. Luồng mạng chỉ
+/// gửi vào kênh nên `Pairing::cancel` (gọi khi đang giữ khóa agent) chờ được luồng đó kết thúc.
+pub fn pairing_channel() -> (Deliver, mpsc::Receiver<(u64, PairingEvent)>) {
+    let (tx, rx) = mpsc::channel();
+    let deliver: Deliver = Arc::new(move |g, ev| {
+        let _ = tx.send((g, ev));
+    });
+    (deliver, rx)
+}
+
+/// Chuyển từng kết quả vào agent trên một luồng riêng; dừng khi mọi đầu gửi đã đóng.
+pub fn deliver_to(
+    agent: Arc<Mutex<Agent>>,
+    rx: mpsc::Receiver<(u64, PairingEvent)>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        for (g, ev) in rx {
+            agent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pairing_event(g, ev);
+        }
+    })
 }
 
 /// Ghép đôi qua mạng (làn T). Mỗi lệnh `pair` có một thế hệ mới; kết quả gửi về
@@ -75,8 +113,7 @@ pub trait Pairing: Send {
     fn cancel(&mut self, generation: u64) -> Result<(), String>;
 }
 
-/// Bản chưa có mạng: `pair` báo lỗi rõ. TODO(C-2b, T-2): ghép đôi thật, thông điệp hủy trên kết
-/// nối ghép đôi, báo mất kết nối phân biệt với hủy.
+/// Không có mạng (test, hoặc khi không mở được mạng): `pair` báo lỗi rõ. Bản thật: `real::NetPairing`.
 pub struct NoPairing;
 
 impl Pairing for NoPairing {
@@ -104,6 +141,11 @@ impl Config {
     pub fn journal_dir(&self) -> PathBuf {
         self.data_dir.join("journal")
     }
+    /// Gói nhận qua mạng: `<data>\incoming\<mã gói>` (chung với `tos-cli receive`).
+    pub fn incoming_dir(&self) -> PathBuf {
+        self.data_dir.join("incoming")
+    }
+
     pub fn reports_dir(&self) -> PathBuf {
         self.data_dir.join("reports")
     }
@@ -333,7 +375,7 @@ impl Agent {
                 self.task_results.insert(task_id, outcome);
                 Ok(Reply::Ok)
             }
-            // TODO(C-2b): quét và xuất gói trên máy nguồn bằng agent (hiện chỉ `tos-cli`).
+            // TODO(C-3): quét và xuất gói trên máy nguồn bằng agent (hiện chỉ `tos-cli`).
             Call::Scan { .. } | Call::ExportTo { .. } => Err(failed(
                 "Bản agent này chưa quét/xuất gói được; dùng tos-cli trên máy cũ.",
             )),
@@ -401,13 +443,39 @@ impl Agent {
             }
             PairingEvent::Lost(reason) => {
                 if self.accepted {
-                    // TODO(C-2b, T-2): mất kết nối giữa lúc chuyển đi qua lỗi của việc đang chạy.
+                    // Gói đã nhận xong (việc đã được nhận): kết nối cũ không còn liên quan.
                     return false;
                 }
                 let _ = self.pairing.cancel(generation);
                 self.pair = PairState::Idle;
                 Event::Unpaired { reason }
             }
+            PairingEvent::Interrupted(why) => Event::Warning {
+                message: format!("Kết nối với máy cũ bị gián đoạn ({why}); đang chờ nối lại."),
+            },
+            PairingEvent::Failed(why) => {
+                (self.emit)(Event::Warning { message: why });
+                let _ = self.pairing.cancel(generation);
+                self.pair = PairState::Idle;
+                Event::Unpaired {
+                    reason: UnpairReason::ConnectionLost,
+                }
+            }
+            PairingEvent::Received { dir } => match self.import_from(&dir) {
+                // Gói đã nằm trên máy này; GUI đi tiếp bằng `set_plan`/`preflight`/`start`.
+                Ok(_) => Event::Progress(Progress {
+                    phase: Phase::Transferring,
+                    done_bytes: 0,
+                    total_bytes: 0,
+                    done_items: self.manifest.as_ref().map_or(0, |m| m.items.len() as u64),
+                    total_items: self.manifest.as_ref().map_or(0, |m| m.items.len() as u64),
+                    current: None,
+                    bytes_per_sec: 0,
+                }),
+                Err(e) => Event::Warning {
+                    message: format!("Đã nhận gói nhưng không mở được: {}", e.message),
+                },
+            },
         };
         (self.emit)(event);
         true

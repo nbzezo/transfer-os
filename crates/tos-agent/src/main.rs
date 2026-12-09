@@ -31,8 +31,8 @@ mod win {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use tos_agent::real::WinMachine;
-    use tos_agent::{Agent, Config, NoPairing};
+    use tos_agent::real::{NetPairing, WinMachine};
+    use tos_agent::{Agent, Config, deliver_to, pairing_channel};
     use tos_ipc::Frame;
     use tos_win::pipe::{DEFAULT_MAX_FRAME, FrameReader, Peer, PipeServer, write_frame};
 
@@ -108,17 +108,21 @@ mod win {
             let send = send.clone();
             Arc::new(move |ev| send(&Frame::Event(ev)))
         };
-        let mut agent = Agent::new(
-            Config { data_dir, elevated },
-            Arc::new(WinMachine::new()),
-            // TODO(C-2b, T-2): ghép đôi qua mạng.
-            Box::new(NoPairing),
-            emit,
-        );
+        let cfg = Config { data_dir, elevated };
+        // Kết quả ghép đôi đi từ luồng mạng qua kênh vào agent (luồng mạng không chờ khóa agent).
+        let (deliver, inbox) = pairing_channel();
+        let pairing = NetPairing::new(deliver, cfg.incoming_dir());
+        let agent = Agent::new(cfg, Arc::new(WinMachine::new()), Box::new(pairing), emit);
+        let agent = Arc::new(Mutex::new(agent));
+        deliver_to(agent.clone(), inbox);
+        let lock = || agent.lock().unwrap_or_else(|p| p.into_inner());
         let mut reader = FrameReader::new(&*pipe, DEFAULT_MAX_FRAME);
         loop {
             match reader.read_frame() {
-                Ok(Some(bytes)) => send(&agent.handle_frame(&bytes)),
+                Ok(Some(bytes)) => {
+                    let reply = lock().handle_frame(&bytes);
+                    send(&reply);
+                }
                 Ok(None) => break,
                 Err(e) => {
                     // Khung quá dài hoặc đứt giữa chừng: luồng byte không còn tin được.
@@ -127,7 +131,7 @@ mod win {
                 }
             }
         }
-        agent.shutdown();
+        lock().shutdown();
         Ok(())
     }
 }

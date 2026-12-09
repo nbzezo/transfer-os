@@ -121,6 +121,18 @@ pub fn receive(
     env.warn_unencrypted_package();
     fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
     let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
+    // R-P1-9: thiếu chỗ (dưới 2 × cỡ gói máy cũ báo) thì từ chối trước khi nhận khối nào.
+    let space_dir = incoming.clone();
+    receiver.set_space_check(move |total| {
+        let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
+        tos_transport::net::space_check(total, free)
+    });
+    // R-P1-17: một phiên đứt mà máy này vẫn chờ kết nối khác.
+    receiver.on_event(|ev| {
+        if ev.peer {
+            eprintln!("Kết nối với máy cũ kết thúc: {ev}. Đang chờ máy cũ kết nối lại...");
+        }
+    });
     let local = receiver.local_addr()?;
     // Gỡ luật khi rời hàm, kể cả khi lỗi hoặc Ctrl+C (`drop_on_cancel`).
     let _rule = if env.test.is_none() {

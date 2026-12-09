@@ -544,6 +544,10 @@ pub fn send(
     let mut prep = prepare(env, find_sources(env, users)?, true, id.clone())?;
     let _awake = AwakeGuard::new(&WinSleep)?;
     let mut sender = NetSender::new()?;
+    // Máy nhận kiểm chỗ trống theo cỡ gói trước khi đồng ý (R-P1-9).
+    sender.total_bytes = Some(prep.total_bytes);
+    // R-P1-17: máy nhận hủy trong lúc người dùng còn đang so mã.
+    sender.on_event(|ev| eprintln!("Máy mới: {ev}."));
     let mut declined = false;
     let mut deadline: Option<Instant> = None;
     println!(
