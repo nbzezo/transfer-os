@@ -105,3 +105,7 @@
   color: var(--red);
   font-size: var(--text-sm);
 }
+.connect__cancel {
+  align-self: flex-end;
+  margin-top: var(--space-2);
+}

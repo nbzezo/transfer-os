@@ -24,6 +24,9 @@ export const STOPS = [
 ] as const;
 export type Stop = (typeof STOPS)[number];
 
+/** The dev-only handle on the mock agent (src/ipc/index.ts). */
+export const mock = (page: Page, run: string) => page.evaluate(`globalThis.__tosMock.${run}`);
+
 export const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 /** An app row on Chọn: a button named by its visible text, which starts with the app name. */
 export const appButton = (page: Page, app: string) => page.getByRole("button", { name: new RegExp(`^${app}\\s`) });
@@ -71,7 +74,7 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
   await button(page, vi.common.continue).click();
 
   await expect(page).toHaveURL(/#\/kiem-tra$/);
-  await button(page, vi.preflight.item.low_space.action).click(); // the sample list has one blocking error
+  await expect(page.locator(".preflight__item").first()).toBeVisible(); // agent's preflight answered
   await visit("kiem-tra");
   await button(page, vi.preflight.start).click();
 
@@ -136,7 +139,7 @@ export async function checkTabOrder(page: Page) {
       return { id: el.dataset.tabCheck ?? "", ring, name: el.getAttribute("aria-label") ?? el.textContent?.trim() };
     });
     if (!f) continue;
-    reached.add(f.id);
+    if (f.id) reached.add(f.id); // untagged: e.g. a scroll area Chrome makes focusable when it holds no control
     if (!f.ring) unringed.push(f.name ?? f.id);
   }
   expect(

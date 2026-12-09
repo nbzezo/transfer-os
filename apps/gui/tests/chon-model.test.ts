@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mockBackend } from "../src/ipc/mock.ts";
 import { MANIFEST } from "../src/ipc/mock-data.ts";
-import { buildPlan, groups, initial, itemLabel, withIds } from "../src/screens/chon/model.ts";
+import { buildPlan, groups, initial, itemLabel, needByDrive, withIds } from "../src/screens/chon/model.ts";
 
 const [LAN, MINH] = MANIFEST.users.map((u) => u.sid);
 const zalo = MANIFEST.apps.find((a) => a.name === "Zalo")!;
@@ -69,4 +69,30 @@ test("unticked user and app drop out of the plan", () => {
   assert.deepEqual(plan.user_map, [{ source: LAN, target_account: "lan.nguyen" }]);
   assert.equal(plan.apps.find((a) => a.app === zalo.id)!.strategy, "skip");
   assert.ok(!plan.selected.some((id) => minhItems.includes(id) || zalo.components.includes(id)));
+});
+
+test("need per target drive: profile files go to the profiles drive", () => {
+  const files = MANIFEST.items.filter((i) => i.kind.type === "file");
+  const bytes = files.reduce((n, i) => n + (i.kind.type === "file" ? i.kind.size : 0), 0);
+  const drive = (letter: string, free_bytes: number) => ({
+    letter,
+    free_bytes,
+    total_bytes: free_bytes,
+    removable: false,
+  });
+  const info = {
+    drives: [drive("D", 5)],
+    profiles_drive: "D",
+    program_files_drive: "C",
+    program_files_x86_drive: "C",
+    program_data_drive: "C",
+    journal_drive: "C",
+  };
+  assert.deepEqual(needByDrive(MANIFEST, new Set(files.map((i) => i.id)), info), [{ letter: "D", bytes, free: 5 }]);
+  assert.deepEqual(needByDrive(MANIFEST, new Set(), info), [], "nothing selected, nothing needed");
+  assert.deepEqual(
+    needByDrive(MANIFEST, new Set([files[0].id]), { ...info, drives: [] })[0].free,
+    null,
+    "no such drive",
+  );
 });

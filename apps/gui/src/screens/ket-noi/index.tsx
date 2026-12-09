@@ -30,11 +30,32 @@ export function Connect() {
 
   useEffect(() => pair(), []); // once on open: source starts searching, target starts waiting
 
+  /** Back to the start of pairing: the source searches again, the target waits again. */
+  function restart(why: string | null) {
+    setCode(null);
+    setPicked(null);
+    setConfirmed(false);
+    setNotice(why);
+    pair();
+  }
+
   useIpcEvent((e) => {
     if (e.event === "peer_found") setPeers((ps) => (ps.some((p) => p.addr === e.data.addr) ? ps : [...ps, e.data]));
     else if (e.event === "pairing_code") setCode(e.data.code);
     else if (e.event === "paired") step("ket-noi", 1);
+    else if (e.event === "unpaired") restart(t(`connect.unpaired.${e.data.reason}`));
   });
+
+  /** ADR 0009 mục 2: stop pairing so the agent closes its port and firewall rule. */
+  async function cancelPair() {
+    try {
+      expect(await call({ method: "cancel_pair" }), "ok");
+      return true;
+    } catch (e) {
+      setNotice(failureText(e));
+      return false;
+    }
+  }
 
   function pick(addr: string) {
     setPicked(addr);
@@ -69,7 +90,7 @@ export function Connect() {
       footer={
         <>
           <span className="panel__footer-info" />
-          <button className="btn" onClick={() => step("ket-noi", -1)}>
+          <button className="btn" onClick={() => void cancelPair().finally(() => step("ket-noi", -1))}>
             {t("common.back")}
           </button>
         </>
@@ -164,6 +185,12 @@ export function Connect() {
                   {t("connect.match")}
                 </button>
               </div>
+              <button
+                className="btn btn--plain connect__cancel"
+                onClick={async () => (await cancelPair()) && restart(t("connect.cancelled"))}
+              >
+                {t("connect.cancelPair")}
+              </button>
             </>
           ) : (
             <p className="faint connect__empty">

@@ -51,10 +51,19 @@ export type Request = {
       };
     }
   | {
+      method: "cancel_pair";
+    }
+  | {
       method: "set_plan";
       params: {
         plan: Plan;
       };
+    }
+  | {
+      method: "preflight";
+    }
+  | {
+      method: "target_info";
     }
   | {
       method: "export_to";
@@ -161,6 +170,19 @@ export type JournalAction =
   | {
       type: "app_installed";
       winget_id: string;
+    }
+  | {
+      /**
+       * Số serial volume (16 chữ số hex) + "-" + file ID 128 bit (32 chữ số hex) của thư mục
+       * lúc tạo (`FileIdInfo`). Tạo lại thư mục cùng tên ra ID khác.
+       */
+      dir_id: string;
+      /**
+       * Thư mục hồ sơ `CreateProfile` trả về.
+       */
+      path: string;
+      sid: Sid;
+      type: "profile_created";
     };
 export type RegHive =
   | {
@@ -301,10 +323,34 @@ export type Reply =
       value: {
         path: string;
       };
+    }
+  | {
+      type: "preflight";
+      value: Preflight;
+    }
+  | {
+      type: "target_info";
+      value: TargetInfo;
     };
 export type AppSource = "uninstall_key" | "msi" | "appx" | "winget" | "program_files";
 export type Tier = "green" | "yellow" | "red";
 export type Arch = "x64" | "arm64" | "x86";
+/**
+ * Mã kiểm tra (bảng ở ADR 0009 mục 1). Thêm mã là đổi hợp đồng.
+ */
+export type CheckCode =
+  | ("low_space" | "admin" | "windows_version" | "arch" | "license" | "onedrive" | "locked_files")
+  | "plan_invalid"
+  | "target_account"
+  | "target_path"
+  | "wholesale"
+  | "antivirus"
+  | "machine_acl"
+  | "profile_create";
+/**
+ * Thứ tự khai báo là thứ tự sắp xếp: nặng trước.
+ */
+export type CheckSeverity = "info" | "error" | "warning" | "ok";
 export type ErrorCode = ("bad_request" | "protocol_mismatch" | "cancelled" | "failed") | "invalid_state";
 export type Event =
   | {
@@ -336,6 +382,12 @@ export type Event =
       event: "paired";
     }
   | {
+      data: {
+        reason: UnpairReason;
+      };
+      event: "unpaired";
+    }
+  | {
       data: Progress;
       event: "progress";
     }
@@ -364,11 +416,17 @@ export type UserOp =
       data_file?: string | null;
       item: Item;
       op: "apply";
+      /**
+       * Mỗi luồng tên có dữ liệu trong gói (`SettingItem::streams`): agent giải ra file tạm,
+       * user của task chỉ đọc được (ADR 0010 mục 6). Thiếu trong JSON = rỗng.
+       */
+      stream_files?: StreamFile[];
     }
   | {
       entry: JournalEntry;
       op: "undo";
     };
+export type UnpairReason = "peer_cancelled" | "connection_lost";
 export type Phase = "scanning" | "snapshot" | "transferring" | "installing" | "applying" | "verifying" | "rolling_back";
 
 /**
@@ -485,11 +543,43 @@ export interface SettingItem {
    */
   name: string;
   /**
-   * Dữ liệu riêng của từng loại; làn W định nghĩa khi làm Phase 2.
+   * Dữ liệu riêng của từng loại; làn W định nghĩa khi làm Phase 2. Chỉ metadata
+   * (≤ `MAX_SETTING_PAYLOAD` byte khi manifest bản ≥ 2), không chứa nội dung file: nội dung
+   * đi bằng `streams`, payload nhắc tên luồng. Tên luồng không có trong `streams` = dữ liệu
+   * không đi kèm (applier trả `Manual`).
    */
   payload: {
     [k: string]: unknown;
   };
+  /**
+   * Luồng dữ liệu của mục trong gói (nội dung file đi kèm cài đặt). Thiếu trong JSON = rỗng.
+   */
+  streams?: SettingStream[];
+}
+/**
+ * Một luồng dữ liệu của mục cài đặt (ADR 0010). Không chứa nội dung.
+ */
+export interface SettingStream {
+  /**
+   * Tên logic trong mục, ví dụ "file", "wallpaper": 1–32 ký tự `a-z`, `0-9`, `_`, `-`.
+   * Không bao giờ dùng làm tên file.
+   */
+  name: string;
+  /**
+   * Số byte.
+   */
+  size: number;
+  source: LogicalPath1;
+}
+/**
+ * Đường dẫn không phụ thuộc máy: gốc + đường dẫn tương đối, phân cách bằng `\`.
+ */
+export interface LogicalPath1 {
+  /**
+   * Tương đối với gốc, không có `\` ở đầu; rỗng = chính thư mục gốc.
+   */
+  rel: string;
+  root: PathRoot;
 }
 export interface ItemResult {
   id: ItemId;
@@ -597,12 +687,96 @@ export interface ManualTask {
   detail: string;
   title: string;
 }
+/**
+ * Kết quả kiểm tra trước trên máy đích cho `Plan` hiện tại (ADR 0009 mục 1).
+ */
+export interface Preflight {
+  /**
+   * Sắp theo mức (error → warning → info → ok), rồi theo thứ tự khai báo của `CheckCode`.
+   */
+  checks: Check[];
+  /**
+   * Ước tính thời gian chép và ghi file, giây. Chưa tính cài app và áp cài đặt.
+   */
+  estimate_secs: number;
+  /**
+   * Tổng byte file sẽ ghi.
+   */
+  total_bytes: number;
+}
+/**
+ * Một kiểm tra trước. Chuỗi do agent dựng, không chứa bí mật (ADR 0008 mục 4).
+ */
+export interface Check {
+  code: CheckCode;
+  /**
+   * Tiếng Việt, có thể nhiều câu; rỗng nếu không có gì thêm.
+   */
+  detail: string;
+  severity: CheckSeverity;
+  /**
+   * Tiếng Việt, một dòng, GUI hiện nguyên văn.
+   */
+  title: string;
+}
+/**
+ * Chỗ trống máy đích cho màn Chọn (ADR 0009 mục 3). Kết luận đủ/thiếu chỗ là `low_space` của
+ * `Preflight`; đây chỉ để ước lượng khi người dùng tích chọn.
+ */
+export interface TargetInfo {
+  /**
+   * Ổ cố định cục bộ có chữ ổ (không gồm ổ mạng, ổ CD).
+   */
+  drives: DriveSpace[];
+  /**
+   * Ổ journal: bản gốc của file bị ghi đè được sao lưu vào đây.
+   */
+  journal_drive: string;
+  /**
+   * Ổ của `ProfilesDirectory`: mục gốc `profile` của tài khoản chưa có hồ sơ rơi vào đây.
+   */
+  profiles_drive: string;
+  program_data_drive: string;
+  /**
+   * Ổ của từng gốc logic trên máy đích, cùng nguồn với planner.
+   */
+  program_files_drive: string;
+  program_files_x86_drive: string;
+}
+export interface DriveSpace {
+  /**
+   * Số byte trống agent dùng được (đã trừ hạn mức).
+   */
+  free_bytes: number;
+  /**
+   * Chữ hoa, ví dụ "C".
+   */
+  letter: string;
+  /**
+   * Ổ tháo rời hoặc bus USB.
+   */
+  removable: boolean;
+  total_bytes: number;
+}
 export interface IpcError {
   code: ErrorCode;
   /**
    * Tiếng Việt, hiển thị được cho người dùng.
    */
   message: string;
+}
+/**
+ * File tạm chứa một luồng của mục cài đặt cho applier phiên user (ADR 0010 mục 6).
+ */
+export interface StreamFile {
+  /**
+   * Đường dẫn tuyệt đối do agent đặt; GUI dùng nguyên văn, chỉ đọc.
+   */
+  path: string;
+  /**
+   * Tên logic, trùng `SettingStream::name`. Không phải tên file.
+   */
+  stream: string;
 }
 export interface Progress {
   bytes_per_sec: number;

@@ -2,23 +2,27 @@
 //!
 //! - Thu: mỗi user một `SettingItem { kind: Personalization, name: "Hình nền, màu và chế độ tối" }`
 //!   (`owner = SID nguồn`, `RunContext::User`), đọc hive của user (chỉ đọc) theo danh sách value
-//!   cho phép [`ALLOWED`]; file hình nền đi kèm payload (base64, tối đa [`MAX_WALLPAPER`]).
+//!   cho phép [`ALLOWED`]; file hình nền đi bằng luồng [`WALLPAPER_STREAM`] trong gói (ADR 0010,
+//!   tối đa [`MAX_WALLPAPER`]), payload chỉ giữ tên file và tên luồng.
 //! - Không chuyển: value `WallPaper` (đường dẫn máy cũ, applier tự đặt lại theo file đã chép) và
 //!   `Themes\CurrentTheme` (đường dẫn file `.theme` của máy cũ; các value cấu thành theme đã đi riêng).
 //! - Áp: trong phiên user đích, ghi HKCU + chép file hình nền vào
-//!   `%APPDATA%\Microsoft\Windows\Themes\TransferOS`, rồi báo Explorer đọc lại.
+//!   `%APPDATA%\Microsoft\Windows\Themes\TransferOS` (ADR 0010 mục 5: đọc luồng một lượt để
+//!   băm trước khi ghi journal, chép sau, kiểm lại băm), rồi báo Explorer đọc lại. Gói bản 1 còn
+//!   nội dung base64 trong payload: chỉ đọc khi `manifest_version == 1`.
 //! - Hoàn tác: ghi lại value cũ vào hive của SID đích (`JournalEntry::user`, nạp nếu user chưa
 //!   đăng nhập) và xóa file hình nền đã tạo. Không gọi `SystemParametersInfo` khi hoàn tác (có thể
 //!   đang chạy ở phiên khác): hình nền cũ hiện lại sau khi user đăng nhập lại.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
-    Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, UserProfile,
+    Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, SettingStream, Sid,
+    UserProfile,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
@@ -29,7 +33,9 @@ use super::common::{
     Blob, RawValue, RegEntry, UserRegistry, broadcast_setting_change, changed, collected, decode,
     encode, setting_of, snapshot, target_user, to_result, undo_of, write_entries,
 };
-use crate::profile::{UserHive, known_folders};
+use super::space::{merge, user_folder, user_folder_drive};
+use super::stream::{self, Digest, StageOutcome, Staged, reborrow};
+use crate::profile::{UserHive, known_folders, to_logical};
 use crate::{Ctx, WinError};
 
 /// `Collector::name()`, `Applier::name()`, `JournalEntry::owner`: snake_case của `SettingKind::Personalization`.
@@ -38,8 +44,12 @@ pub const NAME: &str = "personalization";
 /// `SettingItem::name` của mục (một mục mỗi user).
 pub const ITEM_NAME: &str = "Hình nền, màu và chế độ tối";
 
-/// Trần kích thước file hình nền đi kèm gói; lớn hơn thì `data = null`, applier báo làm tay.
+/// Trần kích thước file hình nền đi kèm gói; lớn hơn thì không khai luồng (lúc thu) hoặc dừng
+/// đọc (lúc áp, đếm byte thực), applier báo làm tay.
 pub const MAX_WALLPAPER: u64 = 32 * 1024 * 1024;
+
+/// Tên luồng chứa file hình nền (`SettingStream::name`, `WallpaperFile::stream`).
+pub const WALLPAPER_STREAM: &str = "wallpaper";
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const DWM: &str = r"Software\Microsoft\Windows\DWM";
@@ -85,12 +95,14 @@ fn is_allowed(key: &str, name: &str, vtype: u32) -> bool {
 ///     { "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
 ///       "name": "AppsUseLightTheme", "value": { "type": 4, "data": "AAAAAA==" } }
 ///   ],
-///   "wallpaper": { "file_name": "beach.jpg", "data": "<base64>" }
+///   "wallpaper": { "file_name": "beach.jpg", "stream": "wallpaper" }
 /// }
 /// ```
 /// - `values`: value trong [`ALLOWED`], dữ liệu thô (`value` luôn có).
-/// - `wallpaper`: `null` = không có hình nền (nền màu trơn). `data = null` = file lớn hơn
-///   [`MAX_WALLPAPER`], không đi kèm gói (applier báo làm tay).
+/// - `wallpaper`: `null` = không có hình nền (nền màu trơn). Nội dung file đi bằng luồng `stream`
+///   khai trong `SettingItem::streams`; luồng không có trong `streams` = dữ liệu không đi kèm (lớn
+///   hơn [`MAX_WALLPAPER`], đường dẫn không ánh xạ được, không đọc được): applier báo làm tay.
+/// - Gói bản 1 (#38): `{ "file_name": "beach.jpg", "data": "<base64>" }`, `data = null` = quá trần.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PersonalizationPayload {
     pub values: Vec<RegEntry>,
@@ -102,6 +114,11 @@ pub struct PersonalizationPayload {
 pub struct WallpaperFile {
     /// Tên file không kèm thư mục (`beach.jpg`).
     pub file_name: String,
+    /// Tên luồng chứa nội dung (manifest ≥ 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    /// Nội dung base64 của gói bản 1; collector không bao giờ ghi trường này.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Blob>,
 }
 
@@ -141,6 +158,8 @@ pub struct TranscodedBackup {
 }
 
 const TRANSCODED: &str = "TranscodedWallpaper";
+/// Thư mục chứa `TranscodedWallpaper`, dưới `%APPDATA%`.
+const THEMES: &str = r"Microsoft\Windows\Themes";
 const TRANSCODED_CACHE: &str = "TranscodedImageCache";
 /// Trần độ dài dữ liệu một value trong payload; `AccentPalette` (8 màu × 4 byte) riêng.
 const MAX_VALUE: usize = 4 * 1024;
@@ -246,19 +265,21 @@ fn expand_vars(s: &str, profile_dir: &str) -> String {
     out
 }
 
-/// File hình nền của user: `WallPaper` nếu đọc được, không thì bản Windows lưu sẵn
+/// File hình nền của user: `WallPaper` nếu có, không thì bản Windows lưu sẵn
 /// (`<AppData>\Microsoft\Windows\Themes\TranscodedWallpaper`). `WallPaper` rỗng = nền màu trơn.
+/// Không đọc nội dung: trả file trong payload và luồng khai báo; luồng `None` (lớn hơn
+/// [`MAX_WALLPAPER`], đường dẫn không ánh xạ được về `LogicalPath`) → đích báo làm tay.
 fn wallpaper_of(
     wallpaper_value: Option<&str>,
-    profile_dir: &str,
+    user: &UserProfile,
     appdata: &Path,
-) -> Option<WallpaperFile> {
+) -> Option<(WallpaperFile, Option<SettingStream>)> {
     let raw = wallpaper_value?.trim();
     if raw.is_empty() {
         return None;
     }
-    let original = PathBuf::from(expand_vars(raw, profile_dir));
-    let transcoded = appdata.join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+    let original = PathBuf::from(expand_vars(raw, &user.profile_dir));
+    let transcoded = appdata.join(THEMES).join(TRANSCODED);
     let (path, file_name) = match original.file_name().and_then(|n| n.to_str()) {
         Some(name) if original.is_file() && is_simple_file_name(name) => {
             (original.clone(), name.to_string())
@@ -267,19 +288,27 @@ fn wallpaper_of(
         _ => return None,
     };
     let size = fs::metadata(&path).ok()?.len();
-    let data = if size > MAX_WALLPAPER {
-        None
-    } else {
-        Some(Blob(fs::read(&path).ok()?))
+    let stream = (size <= MAX_WALLPAPER)
+        .then(|| path.to_str().and_then(|p| to_logical(p, user)))
+        .flatten()
+        .map(|source| SettingStream {
+            name: WALLPAPER_STREAM.into(),
+            size,
+            source,
+        });
+    let file = WallpaperFile {
+        file_name,
+        stream: Some(WALLPAPER_STREAM.into()),
+        data: None,
     };
-    Some(WallpaperFile { file_name, data })
+    Some((file, stream))
 }
 
-/// Payload của một user; `None` = không có gì để chuyển.
+/// Payload và luồng của một user; `None` = không có gì để chuyển.
 fn collect_user(
     hive: &UserHive,
     user: &UserProfile,
-) -> crate::Result<Option<PersonalizationPayload>> {
+) -> crate::Result<Option<(PersonalizationPayload, Vec<SettingStream>)>> {
     let values = gather(&|key| {
         Ok(hive
             .values(key)?
@@ -293,15 +322,19 @@ fn collect_user(
         .find(|f| f.name == "AppData")
         .map(|f| PathBuf::from(f.path))
         .unwrap_or_else(|| Path::new(&user.profile_dir).join(r"AppData\Roaming"));
-    let wallpaper = wallpaper_of(
+    let (wallpaper, stream) = match wallpaper_of(
         hive.get_string(DESKTOP, WALLPAPER_VALUE).as_deref(),
-        &user.profile_dir,
+        user,
         &appdata,
-    );
+    ) {
+        Some((file, stream)) => (Some(file), stream),
+        None => (None, None),
+    };
     if values.is_empty() && wallpaper.is_none() {
         return Ok(None);
     }
-    Ok(Some(PersonalizationPayload { values, wallpaper }))
+    let payload = PersonalizationPayload { values, wallpaper };
+    Ok(Some((payload, stream.into_iter().collect())))
 }
 
 /// Thu cài đặt cá nhân hóa của từng user (chỉ đọc). Đọc hive user khác cần admin.
@@ -320,13 +353,17 @@ impl Collector for PersonalizationCollector {
         let mut out = Vec::new();
         for user in users {
             let hive = UserHive::open(user)?;
-            if let Some(payload) = collect_user(&hive, user)? {
-                out.push(collected(
+            if let Some((payload, streams)) = collect_user(&hive, user)? {
+                let mut c = collected(
                     Some(user.sid.clone()),
                     SettingKind::Personalization,
                     ITEM_NAME,
                     &payload,
-                )?);
+                )?;
+                if let ItemKind::Setting(s) = &mut c.kind {
+                    s.streams = streams;
+                }
+                out.push(c);
             }
         }
         Ok(out)
@@ -336,8 +373,9 @@ impl Collector for PersonalizationCollector {
 // ---- applier ----
 
 /// Chỗ đặt file hình nền: tên gốc, trùng tên khác nội dung → `tên (2).đuôi`...; trùng nội dung →
-/// dùng lại. Trả `(đường dẫn, cần tạo)`.
-fn wallpaper_target(dir: &Path, file_name: &str, data: &[u8]) -> io::Result<(PathBuf, bool)> {
+/// dùng lại. Trả `(đường dẫn, cần tạo)`. So bằng [`stream::file_matches`]: file ứng viên khác độ
+/// dài không bị đọc, cùng độ dài thì băm bằng bộ đệm cố định.
+fn wallpaper_target(dir: &Path, file_name: &str, want: &Digest) -> io::Result<(PathBuf, bool)> {
     let (stem, ext) = match file_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
         _ => (file_name, String::new()),
@@ -349,11 +387,10 @@ fn wallpaper_target(dir: &Path, file_name: &str, data: &[u8]) -> io::Result<(Pat
             format!("{stem} ({n}){ext}")
         };
         let path = dir.join(name);
-        match fs::read(&path) {
-            Ok(existing) if existing == data => return Ok((path, false)),
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((path, true)),
-            Err(e) => return Err(e),
+        match stream::file_matches(&path, want)? {
+            Some(true) => return Ok((path, false)),
+            Some(false) => continue,
+            None => return Ok((path, true)),
         }
     }
     Err(io::Error::new(
@@ -362,29 +399,40 @@ fn wallpaper_target(dir: &Path, file_name: &str, data: &[u8]) -> io::Result<(Pat
     ))
 }
 
-fn create_file(path: &Path, data: &[u8]) -> io::Result<()> {
+/// Bước 4 của ADR 0010 mục 5: tạo mới `path` (không ghi đè), chép dữ liệu đã stage vào, kiểm lại
+/// băm, flush. Lỗi sau khi đã tạo → xóa file vừa tạo (file có sẵn cùng tên thì `create_new` lỗi,
+/// không đụng tới).
+fn write_new_file(
+    path: &Path,
+    staged: &Staged<'_>,
+    data: Option<&mut dyn ItemData>,
+) -> Result<(), ModelError> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).ctx("tạo thư mục hình nền")?;
     }
-    let mut f = fs::File::create_new(path)?;
-    f.write_all(data)?;
-    f.sync_all()
+    let mut file = fs::File::create_new(path).ctx("tạo file hình nền")?;
+    let written = staged.write_to(data, &mut file).and_then(|()| {
+        file.sync_all()
+            .ctx("ghi file hình nền")
+            .map_err(ModelError::from)
+    });
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
-fn blake3_hex(data: &[u8]) -> String {
-    blake3::hash(data).to_hex().to_string()
-}
-
-/// Xóa file applier đã tạo, chỉ khi nội dung còn đúng như lúc tạo (độ dài + băm). Không còn →
-/// thôi; khác → giữ (có thể là file người khác tạo cùng tên giữa lúc chọn tên và lúc ghi).
+/// Xóa file applier đã tạo, chỉ khi nội dung còn đúng như lúc tạo (độ dài + băm, không đọc cả
+/// file vào RAM). Không còn → thôi; khác → giữ (có thể là file người khác tạo cùng tên giữa lúc
+/// chọn tên và lúc ghi).
 fn remove_created(f: &CreatedFile) -> io::Result<()> {
     let path = Path::new(&f.path);
-    let data = match fs::read(path) {
-        Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    let want = Digest {
+        len: f.len,
+        blake3: f.blake3.to_ascii_lowercase(),
     };
-    if data.len() as u64 != f.len || !blake3_hex(&data).eq_ignore_ascii_case(&f.blake3) {
+    if stream::file_matches(path, &want)? != Some(true) {
         return Ok(());
     }
     match fs::remove_file(path) {
@@ -471,6 +519,7 @@ impl PersonalizationApplier {
     fn apply_inner(
         &self,
         item: &Item,
+        mut data: Option<&mut dyn ItemData>,
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> Result<(ItemStatus, String), ModelError> {
@@ -494,18 +543,35 @@ impl PersonalizationApplier {
         let current = snapshot(root, &wanted).ctx("đọc cài đặt cá nhân hóa hiện tại")?;
         let mut writes = changed(&wanted, &current);
 
-        // Hình nền: (đường dẫn, cần tạo, dữ liệu) nếu phải đổi.
+        // Hình nền: (đường dẫn, cần tạo, dữ liệu đã stage) nếu phải đổi.
         let mut manual = None;
-        let mut new_wallpaper: Option<(PathBuf, bool, &[u8])> = None;
+        let mut new_wallpaper: Option<(PathBuf, bool, Staged<'_>)> = None;
         if let Some(w) = &payload.wallpaper {
             if !is_simple_file_name(&w.file_name) {
                 return Err(ModelError::Other(
                     "tên file hình nền trong gói không hợp lệ".into(),
                 ));
             }
-            let fits = |d: &&Blob| d.0.len() as u64 <= MAX_WALLPAPER;
-            match w.data.as_ref().filter(fits) {
-                None => {
+            let src = stream::data_source(
+                s,
+                w.stream.as_deref(),
+                w.data.as_ref().map(|b| b.0.as_slice()),
+                ctx,
+            )?;
+            // Bước 1 (ADR 0010 mục 5): đưa dữ liệu ra chỗ an toàn và băm, trước journal.
+            let in_agent = item.context == RunContext::Admin;
+            let outcome =
+                stream::stage(src, reborrow(&mut data), journal, in_agent, MAX_WALLPAPER)?;
+            match outcome {
+                StageOutcome::Missing => {
+                    manual = Some(format!(
+                        "Hình nền trên máy cũ ({}) không đi kèm gói (lớn hơn {} MiB hoặc không \
+                         đọc được): hãy chép file đó sang và đặt làm hình nền bằng tay.",
+                        w.file_name,
+                        MAX_WALLPAPER / (1024 * 1024)
+                    ));
+                }
+                StageOutcome::TooLarge => {
                     manual = Some(format!(
                         "Hình nền trên máy cũ ({}) lớn hơn {} MiB nên không đi kèm gói: hãy chép \
                          file đó sang và đặt làm hình nền bằng tay.",
@@ -513,7 +579,7 @@ impl PersonalizationApplier {
                         MAX_WALLPAPER / (1024 * 1024)
                     ));
                 }
-                Some(data) => {
+                StageOutcome::Ready(staged) => {
                     let current_path = snapshot(
                         root,
                         &[RegEntry {
@@ -528,21 +594,22 @@ impl PersonalizationApplier {
                     .and_then(|v| v.as_string());
                     let same = current_path
                         .filter(|p| !p.is_empty())
-                        .and_then(|p| fs::read(p).ok())
-                        .is_some_and(|b| b == data.0);
+                        .and_then(|p| stream::file_matches(Path::new(&p), staged.digest()).ok())
+                        .flatten()
+                        .unwrap_or(false);
                     if !same {
                         let themes = self.themes_dir.as_deref().ok_or_else(|| {
                             WinError::Invalid("phiên này không có thư mục APPDATA".into())
                         })?;
                         let dir = themes.join("TransferOS");
-                        let (path, create) = wallpaper_target(&dir, &w.file_name, &data.0)
+                        let (path, create) = wallpaper_target(&dir, &w.file_name, staged.digest())
                             .ctx("chọn chỗ lưu hình nền")?;
                         writes.push(RegEntry {
                             key: DESKTOP.into(),
                             name: WALLPAPER_VALUE.into(),
                             value: Some(RawValue::sz(&path.to_string_lossy())),
                         });
-                        new_wallpaper = Some((path, create, &data.0));
+                        new_wallpaper = Some((path, create, staged));
                     }
                 }
             }
@@ -578,10 +645,10 @@ impl PersonalizationApplier {
         let undo = PersonalizationUndo {
             values: previous,
             created_file: new_wallpaper.as_ref().filter(|(_, create, _)| *create).map(
-                |(p, _, data)| CreatedFile {
+                |(p, _, staged)| CreatedFile {
                     path: p.to_string_lossy().into_owned(),
-                    len: data.len() as u64,
-                    blake3: blake3_hex(data),
+                    len: staged.digest().len,
+                    blake3: staged.digest().blake3.clone(),
                 },
             ),
             transcoded,
@@ -595,8 +662,8 @@ impl PersonalizationApplier {
                 undo: encode(&undo)?,
             },
         })?;
-        if let Some((path, true, data)) = &new_wallpaper {
-            create_file(path, data).ctx("chép file hình nền")?;
+        if let Some((path, true, staged)) = &new_wallpaper {
+            write_new_file(path, staged, reborrow(&mut data))?;
         }
         write_entries(root, &writes).ctx("ghi cài đặt cá nhân hóa")?;
         if self.notify {
@@ -630,11 +697,11 @@ impl Applier for PersonalizationApplier {
     fn apply(
         &self,
         item: &Item,
-        _data: Option<&mut dyn ItemData>,
+        data: Option<&mut dyn ItemData>,
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
-        to_result(item, self.apply_inner(item, ctx, journal))
+        to_result(item, self.apply_inner(item, data, ctx, journal))
     }
 
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
@@ -672,6 +739,37 @@ impl Applier for PersonalizationApplier {
     }
 }
 
+/// Chỗ trên máy đích cho mục có luồng (ADR 0010 mục 5), gọi từ `space::setting_space`: trên ổ
+/// của thư mục `Themes` (trong `%APPDATA%` của user đích) cần: `size` luồng (file chép sang),
+/// cộng kích thước thật của `TranscodedWallpaper` hiện có (bản sao lưu; chưa có → 0), cộng `size`
+/// (dự phòng cho ảnh Windows chuyển mã lại). User đích chưa có hồ sơ → ổ chứa hồ sơ mới.
+pub(crate) fn space(
+    item: &Item,
+    target_user: Option<&Sid>,
+) -> Result<Vec<(char, u64)>, ModelError> {
+    let s = setting_of(item, SettingKind::Personalization)?;
+    let sid = target_user
+        .ok_or_else(|| ModelError::Other("cài đặt cá nhân hóa phải thuộc một user".into()))?;
+    let size = s
+        .streams
+        .iter()
+        .fold(0u64, |n, st| n.saturating_add(st.size));
+    let drive = user_folder_drive(sid, "AppData")?;
+    let transcoded = match user_folder(sid, "AppData")? {
+        Some(appdata) => {
+            let path = Path::new(&appdata).join(THEMES).join(TRANSCODED);
+            match fs::metadata(&path) {
+                Ok(md) if md.is_file() => md.len(),
+                Ok(_) => 0,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e).ctx("đo TranscodedWallpaper của user đích")?,
+            }
+        }
+        None => 0,
+    };
+    Ok(merge([(drive, size), (drive, transcoded), (drive, size)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,7 +777,9 @@ mod tests {
     use crate::settings::common::testing::{RecJournal, TestKey};
     use crate::settings::common::{read_raw, write_raw};
     use crate::settings::hive::{FakeHive, UserHives};
-    use tos_model::{ItemId, SettingItem, Sid};
+    use crate::settings::stream::testing::MemData;
+    use std::io::Read;
+    use tos_model::{ItemId, LogicalPath, MAX_SETTING_PAYLOAD, PathRoot, SettingItem};
     use winreg::RegKey;
 
     const SOURCE: &str = "S-1-5-21-1-1001";
@@ -733,7 +833,7 @@ mod tests {
             .unwrap();
         }
         let hive = UserHive::load_copy(&hive_path).unwrap();
-        let payload = collect_user(&hive, &user(&dir.0)).unwrap().unwrap();
+        let (payload, streams) = collect_user(&hive, &user(&dir.0)).unwrap().unwrap();
         assert_eq!(
             payload,
             PersonalizationPayload {
@@ -751,13 +851,57 @@ mod tests {
                 ],
                 wallpaper: Some(WallpaperFile {
                     file_name: "beach.jpg".into(),
-                    data: Some(Blob(b"fake-jpeg".to_vec())),
+                    stream: Some(WALLPAPER_STREAM.into()),
+                    data: None,
                 }),
             }
         );
+        // Nội dung đi bằng luồng, đọc từ bản chụp lúc đóng gói; payload không có `data`.
+        assert_eq!(
+            streams,
+            vec![SettingStream {
+                name: WALLPAPER_STREAM.into(),
+                size: 9,
+                source: LogicalPath::new(
+                    PathRoot::Profile(Sid(SOURCE.into())),
+                    r"Pictures\beach.jpg"
+                )
+                .unwrap(),
+            }]
+        );
         let json = encode(&payload).unwrap();
-        assert_eq!(json["wallpaper"]["data"], "ZmFrZS1qcGVn");
+        assert_eq!(
+            json["wallpaper"],
+            serde_json::json!({ "file_name": "beach.jpg", "stream": "wallpaper" })
+        );
         assert_eq!(json["values"][0]["value"]["type"], 4);
+        assert!(serde_json::to_vec(&json).unwrap().len() < MAX_SETTING_PAYLOAD);
+    }
+
+    /// Lớn hơn trần hoặc đường dẫn không ánh xạ được về `LogicalPath`: không khai luồng, payload
+    /// vẫn nhắc tên luồng (đích báo làm tay); không bao giờ có `data`.
+    #[test]
+    fn wallpaper_without_stream_when_too_large_or_unmappable() {
+        let dir = TempDir::new("tos-test-pers-nostream").unwrap();
+        let appdata = dir.0.join(r"AppData\Roaming");
+        let u = user(&dir.0);
+        let big = dir.0.join("big.png");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_WALLPAPER + 1)
+            .unwrap();
+        let (w, stream) = wallpaper_of(big.to_str(), &u, &appdata).unwrap();
+        assert_eq!(stream, None);
+        assert_eq!(w.stream.as_deref(), Some(WALLPAPER_STREAM));
+        assert_eq!(w.data, None);
+        // `\\?\` không ánh xạ được (không phải ổ có chữ, không nằm trong hồ sơ theo chuỗi).
+        fs::write(dir.0.join("a.jpg"), b"x").unwrap();
+        let verbatim = format!(r"\\?\{}\a.jpg", dir.0.display());
+        let (w, stream) = wallpaper_of(Some(&verbatim), &u, &appdata).unwrap();
+        assert_eq!(stream, None);
+        assert_eq!(w.file_name, "a.jpg");
+        assert_eq!(w.stream.as_deref(), Some(WALLPAPER_STREAM));
+        assert!(encode(&w).unwrap().get("data").is_none());
     }
 
     #[test]
@@ -767,13 +911,23 @@ mod tests {
         let themes = appdata.join(r"Microsoft\Windows\Themes");
         fs::create_dir_all(&themes).unwrap();
         fs::write(themes.join("TranscodedWallpaper"), b"cached").unwrap();
-        let profile = dir.0.display().to_string();
-        let w = wallpaper_of(Some(r"\\srv\gone\x.jpg"), &profile, &appdata).unwrap();
+        let u = user(&dir.0);
+        let (w, stream) = wallpaper_of(Some(r"\\srv\gone\x.jpg"), &u, &appdata).unwrap();
         assert_eq!(w.file_name, "TranscodedWallpaper.jpg");
-        assert_eq!(w.data, Some(Blob(b"cached".to_vec())));
+        assert_eq!(w.data, None);
+        let stream = stream.unwrap();
+        assert_eq!((stream.name.as_str(), stream.size), (WALLPAPER_STREAM, 6));
+        assert_eq!(
+            stream.source,
+            LogicalPath::new(
+                PathRoot::Profile(Sid(SOURCE.into())),
+                r"AppData\Roaming\Microsoft\Windows\Themes\TranscodedWallpaper"
+            )
+            .unwrap()
+        );
         // Nền màu trơn: không có file.
-        assert_eq!(wallpaper_of(Some(""), &profile, &appdata), None);
-        assert_eq!(wallpaper_of(None, &profile, &appdata), None);
+        assert_eq!(wallpaper_of(Some(""), &u, &appdata), None);
+        assert_eq!(wallpaper_of(None, &u, &appdata), None);
         assert!(is_simple_file_name("a b.jpg"));
         for bad in ["", "..", r"a\b.jpg", "a/b", "c:x", "x.", "a\u{1}"] {
             assert!(!is_simple_file_name(bad), "{bad:?}");
@@ -817,6 +971,10 @@ mod tests {
     }
 
     fn item(payload: serde_json::Value) -> Item {
+        item_with(payload, vec![])
+    }
+
+    fn item_with(payload: serde_json::Value, streams: Vec<SettingStream>) -> Item {
         Item {
             id: ItemId(3),
             group: "Cài đặt".into(),
@@ -826,14 +984,20 @@ mod tests {
                 kind: SettingKind::Personalization,
                 name: ITEM_NAME.into(),
                 payload,
-                streams: vec![],
+                streams,
             }),
         }
     }
 
+    /// Gói bản 1 (payload base64 #38): các test cũ.
     fn ctx() -> ApplyContext {
+        ctx_v(1)
+    }
+
+    fn ctx_v(manifest_version: u32) -> ApplyContext {
         ApplyContext {
             sid_map: [(Sid(SOURCE.into()), Sid(TARGET.into()))].into(),
+            manifest_version,
             ..Default::default()
         }
     }
@@ -890,6 +1054,7 @@ mod tests {
             ],
             wallpaper: Some(WallpaperFile {
                 file_name: "beach.jpg".into(),
+                stream: None,
                 data: Some(Blob(b"fake-jpeg".to_vec())),
             }),
         })
@@ -947,6 +1112,7 @@ mod tests {
             values: vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
             wallpaper: Some(WallpaperFile {
                 file_name: "huge.png".into(),
+                stream: None,
                 data: None,
             }),
         })
@@ -978,6 +1144,7 @@ mod tests {
             values: vec![],
             wallpaper: Some(WallpaperFile {
                 file_name: r"..\..\x.jpg".into(),
+                stream: None,
                 data: Some(Blob(b"x".to_vec())),
             }),
         })
@@ -1005,6 +1172,7 @@ mod tests {
             values: vec![entry(COLORS, "Background", RawValue::sz("test-secret"))],
             wallpaper: Some(WallpaperFile {
                 file_name: "a.jpg".into(),
+                stream: None,
                 data: Some(Blob(b"test-secret".to_vec())),
             }),
         };
@@ -1049,6 +1217,7 @@ mod tests {
             values,
             wallpaper: Some(WallpaperFile {
                 file_name: "beach.jpg".into(),
+                stream: None,
                 data: Some(Blob(data.to_vec())),
             }),
         })
@@ -1220,6 +1389,293 @@ mod tests {
                 .and_then(|k| read_raw(&k, n).unwrap());
             assert_eq!(v, None, "{k}\\{n}");
         }
+    }
+
+    // ---- luồng (ADR 0010) ----
+
+    /// Payload bản 2: `{ file_name, stream }`, kèm `streams` khai `size` (có thể sai so với thật).
+    fn stream_item(values: Vec<RegEntry>, declared: u64) -> Item {
+        let payload = encode(&PersonalizationPayload {
+            values,
+            wallpaper: Some(WallpaperFile {
+                file_name: "beach.jpg".into(),
+                stream: Some(WALLPAPER_STREAM.into()),
+                data: None,
+            }),
+        })
+        .unwrap();
+        item_with(
+            payload,
+            vec![SettingStream {
+                name: WALLPAPER_STREAM.into(),
+                size: declared,
+                source: LogicalPath::new(PathRoot::Drive('D'), r"Pictures\beach.jpg").unwrap(),
+            }],
+        )
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .map(|r| {
+                r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn applies_wallpaper_from_stream_then_undo_removes_it() {
+        let fx = Fixture::new("pers-stream");
+        let applier = fx.applier();
+        let root = fx.session();
+        let before = dump(&root);
+        let mut data = MemData::with(WALLPAPER_STREAM, b"stream-jpeg");
+        let it = stream_item(
+            vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
+            11,
+        );
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(&it, Some(&mut data), &ctx_v(2), &mut journal);
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let file = fx.dir.0.join(r"TransferOS\beach.jpg");
+        assert_eq!(fs::read(&file).unwrap(), b"stream-jpeg");
+        // Phiên user: đọc một lượt để băm, một lượt để chép.
+        assert_eq!(data.opened[WALLPAPER_STREAM], 2);
+        let (e, _) = journal.entries[0].clone();
+        let undo: PersonalizationUndo = decode(e.action_undo(), "x").unwrap();
+        let created = undo.created_file.unwrap();
+        assert_eq!(created.path, file.to_string_lossy());
+        assert_eq!(created.len, 11);
+        assert_eq!(
+            created.blake3,
+            blake3::hash(b"stream-jpeg").to_hex().to_string()
+        );
+        assert!(!format!("{e:?}").contains("stream-jpeg"));
+
+        // Áp lần nữa: hình nền hiện tại đã cùng nội dung → Skipped.
+        let mut j2 = RecJournal::new(String::new);
+        let r = applier.apply(&it, Some(&mut data), &ctx_v(2), &mut j2);
+        assert_eq!(r.status, ItemStatus::Skipped, "{:?}", r.message);
+        assert!(j2.entries.is_empty());
+
+        applier.undo(&e).unwrap();
+        assert!(!file.exists());
+        assert_eq!(dump(&root), before);
+    }
+
+    /// Base64 cũ chỉ đọc khi gói bản 1; bản 2 hoặc không rõ (0) → `Failed`, không ghi gì.
+    #[test]
+    fn inline_base64_only_for_manifest_v1() {
+        let fx = Fixture::new("pers-inline-v");
+        let payload = wallpaper_payload(
+            vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
+            b"old-jpeg",
+        );
+        for v in [0, 2] {
+            let mut journal = RecJournal::new(String::new);
+            let r = fx
+                .applier()
+                .apply(&item(payload.clone()), None, &ctx_v(v), &mut journal);
+            assert_eq!(r.status, ItemStatus::Failed, "{v}");
+            assert!(r.message.unwrap().contains("không đúng định dạng"));
+            assert!(journal.entries.is_empty());
+            assert!(fx.session().open_subkey(PERSONALIZE).is_err());
+            assert!(!fx.dir.0.join("TransferOS").exists());
+        }
+        let mut journal = RecJournal::new(String::new);
+        let r = fx
+            .applier()
+            .apply(&item(payload), None, &ctx_v(1), &mut journal);
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        assert_eq!(
+            fs::read(fx.dir.0.join(r"TransferOS\beach.jpg")).unwrap(),
+            b"old-jpeg"
+        );
+    }
+
+    /// Payload nhắc luồng không có trong `streams` (lõi bỏ luồng): phần hình nền làm tay, value
+    /// vẫn áp; không đọc dữ liệu gói.
+    #[test]
+    fn missing_stream_is_manual_but_values_apply() {
+        let fx = Fixture::new("pers-nostream");
+        let mut it = stream_item(
+            vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
+            3,
+        );
+        if let ItemKind::Setting(s) = &mut it.kind {
+            s.streams.clear();
+        }
+        let mut data = MemData::default();
+        let mut journal = RecJournal::new(String::new);
+        let r = fx
+            .applier()
+            .apply(&it, Some(&mut data), &ctx_v(2), &mut journal);
+        assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+        assert!(r.message.unwrap().contains("beach.jpg"));
+        assert_eq!(journal.entries.len(), 1, "value vẫn được áp");
+        assert!(data.opened.is_empty());
+        assert!(!fx.dir.0.join("TransferOS").exists());
+        assert_eq!(
+            read_raw(
+                &fx.session().open_subkey(PERSONALIZE).unwrap(),
+                "AppsUseLightTheme"
+            )
+            .unwrap(),
+            Some(RawValue::dword(0))
+        );
+    }
+
+    /// Luồng vượt trần, `size` khai nhỏ hơn thật: đếm byte thực → làm tay, không tạo file đích.
+    #[test]
+    fn oversized_stream_counts_real_bytes() {
+        let fx = Fixture::new("pers-bigstream");
+        let mut data = MemData::with(WALLPAPER_STREAM, &vec![0u8; MAX_WALLPAPER as usize + 1]);
+        let it = stream_item(
+            vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
+            10,
+        );
+        let mut journal = RecJournal::new(String::new);
+        let r = fx
+            .applier()
+            .apply(&it, Some(&mut data), &ctx_v(2), &mut journal);
+        assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+        assert!(!fx.dir.0.join("TransferOS").exists());
+        assert_eq!(journal.entries.len(), 1, "value vẫn được áp");
+        assert_eq!(data.opened[WALLPAPER_STREAM], 1);
+    }
+
+    /// File ứng viên khác độ dài không bị đọc: giữ nó mở độc quyền (đọc là lỗi chia sẻ), applier
+    /// vẫn chọn được tên mới.
+    #[test]
+    fn candidate_with_other_length_is_not_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fx = Fixture::new("pers-noread");
+        let dir = fx.dir.0.join("TransferOS");
+        fs::create_dir_all(&dir).unwrap();
+        let candidate = dir.join("beach.jpg");
+        fs::write(&candidate, vec![7u8; 1024 * 1024]).unwrap();
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&candidate)
+            .unwrap();
+        assert!(
+            fs::read(&candidate).is_err(),
+            "khóa độc quyền phải chặn đọc"
+        );
+        // Hình nền hiện tại cũng trỏ vào file đó.
+        let (d, _) = fx.session().create_subkey(DESKTOP).unwrap();
+        write_raw(
+            &d,
+            WALLPAPER_VALUE,
+            &RawValue::sz(&candidate.to_string_lossy()),
+        )
+        .unwrap();
+        let mut data = MemData::with(WALLPAPER_STREAM, b"small");
+        let mut journal = RecJournal::new(String::new);
+        let r = fx.applier().apply(
+            &stream_item(vec![], 5),
+            Some(&mut data),
+            &ctx_v(2),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        assert_eq!(fs::read(dir.join("beach (2).jpg")).unwrap(), b"small");
+    }
+
+    /// Journal lỗi sau khi đã stage: máy không đổi (không file, không value).
+    #[test]
+    fn journal_failure_after_stage_changes_nothing() {
+        let fx = Fixture::new("pers-stream-jfail");
+        let before = dump(&fx.session());
+        let mut data = MemData::with(WALLPAPER_STREAM, b"stream-jpeg");
+        let mut journal = RecJournal::new(String::new);
+        journal.fail = true;
+        let it = stream_item(
+            vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
+            11,
+        );
+        let r = fx
+            .applier()
+            .apply(&it, Some(&mut data), &ctx_v(2), &mut journal);
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert_eq!(data.opened[WALLPAPER_STREAM], 1, "đã stage trước journal");
+        assert!(!fx.dir.0.join("TransferOS").exists());
+        assert!(fx.session().open_subkey(PERSONALIZE).is_err());
+        assert_eq!(dump(&fx.session()), before);
+    }
+
+    /// Luồng trả nội dung khác ở lượt đọc thứ hai (cùng độ dài).
+    struct Changing {
+        inner: MemData,
+        second: Vec<u8>,
+    }
+
+    impl ItemData for Changing {
+        fn stream(&mut self, name: Option<&str>) -> Result<Box<dyn Read + '_>, ModelError> {
+            if self.inner.opened.values().sum::<u32>() == 1 {
+                let second = std::mem::take(&mut self.second);
+                self.inner.streams.insert(WALLPAPER_STREAM.into(), second);
+            }
+            self.inner.stream(name)
+        }
+    }
+
+    /// Dữ liệu đổi giữa lúc băm và lúc chép: `Failed`, file đích vừa tạo bị xóa, file có sẵn
+    /// cùng tên còn nguyên; hoàn tác không xóa gì sai.
+    #[test]
+    fn write_failure_removes_new_file_and_undo_is_safe() {
+        let fx = Fixture::new("pers-stream-wfail");
+        let applier = fx.applier();
+        let dir = fx.dir.0.join("TransferOS");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("beach.jpg"), b"other").unwrap();
+        let before = dump(&fx.session());
+        let mut data = Changing {
+            inner: MemData::with(WALLPAPER_STREAM, b"first-jpeg"),
+            second: b"other-jpeg".to_vec(),
+        };
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &stream_item(vec![], 10),
+            Some(&mut data),
+            &ctx_v(2),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        assert!(!r.message.unwrap().contains("jpeg"));
+        assert_eq!(files_in(&dir), ["beach.jpg"]);
+        assert_eq!(fs::read(dir.join("beach.jpg")).unwrap(), b"other");
+        assert_eq!(dump(&fx.session()), before, "registry chưa ghi");
+        // Journal đã ghi (trước khi chép); hoàn tác không thấy file → không xóa gì.
+        let (e, _) = journal.entries[0].clone();
+        let undo: PersonalizationUndo = decode(e.action_undo(), "x").unwrap();
+        assert!(undo.created_file.unwrap().path.ends_with("beach (2).jpg"));
+        // Người khác tạo `beach (2).jpg` sau đó: hoàn tác giữ nguyên.
+        fs::write(dir.join("beach (2).jpg"), b"someone-x").unwrap();
+        applier.undo(&e).unwrap();
+        assert_eq!(files_in(&dir), ["beach (2).jpg", "beach.jpg"]);
+        assert_eq!(dump(&fx.session()), before);
+    }
+
+    #[test]
+    fn space_counts_stream_transcoded_backup_and_reserve() {
+        let it = stream_item(vec![], 1000);
+        assert!(space(&it, None).is_err());
+        // SID không có hồ sơ: ổ chứa hồ sơ mới, chưa có TranscodedWallpaper.
+        let none = Sid("S-1-5-21-1-2-3-999999".into());
+        let new_drive = super::super::space::new_profile_drive().unwrap();
+        assert_eq!(space(&it, Some(&none)).unwrap(), [(new_drive, 2000)]);
+        // Chỉ đọc: user chạy test.
+        let me = Sid(crate::profile::current_user_sid().unwrap());
+        let appdata = std::env::var("APPDATA").unwrap();
+        let drive = super::super::space::drive_of(Path::new(&appdata)).unwrap();
+        let transcoded = fs::metadata(Path::new(&appdata).join(THEMES).join(TRANSCODED))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(space(&it, Some(&me)).unwrap(), [(drive, 2000 + transcoded)]);
     }
 
     trait UndoOf {

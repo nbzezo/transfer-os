@@ -96,3 +96,59 @@ test("pairing shows peers, code, then paired", async () => {
     ["peer_found", "peer_found", "pairing_code", "paired"],
   );
 });
+
+test("cancel_pair stops pairing: no code or paired event after it", async () => {
+  const { b, events } = setup();
+  await b.call({ method: "pair", params: { role: "target" } });
+  assert.deepEqual(await b.call({ method: "cancel_pair" }), { type: "ok" });
+  assert.deepEqual(await b.call({ method: "cancel_pair" }), { type: "ok" }, "repeatable");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events, []);
+});
+
+test("preflight has codes and severities like the agent; an error blocks start", async () => {
+  const { b } = setup();
+  await assert.rejects(b.call({ method: "preflight" }), failsWith("invalid_state"));
+  const files = MANIFEST.items.filter((i) => i.kind.type === "file").map((i) => i.id);
+  await b.call({
+    method: "set_plan",
+    params: { plan: { ...plan(files), apps: MANIFEST.apps.map((a) => ({ app: a.id, strategy: a.strategy })) } },
+  });
+  const r = await b.call({ method: "preflight" });
+  assert.equal(r.type, "preflight");
+  const checks = r.type === "preflight" ? r.value.checks : [];
+  const sev = ["error", "warning", "info", "ok"];
+  assert.deepEqual(
+    checks.map((c) => sev.indexOf(c.severity)),
+    checks.map((c) => sev.indexOf(c.severity)).sort(),
+    "sorted error → ok",
+  );
+  assert.deepEqual(
+    checks.map((c) => [c.code, c.severity]),
+    [
+      ["wholesale", "warning"],
+      ["antivirus", "warning"],
+      ["license", "info"],
+      ["low_space", "ok"],
+      ["admin", "ok"],
+      ["windows_version", "ok"],
+    ],
+  );
+
+  b.setFree(1024 ** 3);
+  const low = await b.call({ method: "preflight" });
+  assert.ok(
+    low.type === "preflight" && low.value.checks[0].code === "low_space" && low.value.checks[0].severity === "error",
+  );
+  await assert.rejects(b.call({ method: "start" }), failsWith("invalid_state"));
+});
+
+test("target_info maps every root to a drive that exists", async () => {
+  const { b } = setup();
+  const r = await b.call({ method: "target_info" });
+  assert.equal(r.type, "target_info");
+  if (r.type !== "target_info") return;
+  const letters = r.value.drives.map((d) => d.letter);
+  for (const d of [r.value.profiles_drive, r.value.program_files_drive, r.value.journal_drive])
+    assert.ok(letters.includes(d));
+});
