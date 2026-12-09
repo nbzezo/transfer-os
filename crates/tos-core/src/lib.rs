@@ -15,8 +15,8 @@ pub mod win;
 pub use applier::{FILE_APPLIER, FileApplier, FsOps, Meta, SETTABLE_ATTRIBUTES};
 pub use journal::FileJournal;
 pub use planner::{
-    DestSize, Job, LOW_SPACE_MARGIN, MIN_BUILD, NEW_PROFILE_BYTES, TargetMachine, TargetUser,
-    dest_file_size, fmt_bytes, plan, plan_with, protected_drives,
+    DestProbe, Job, LOW_SPACE_MARGIN, MIN_BUILD, NEW_PROFILE_BYTES, TargetMachine, TargetUser,
+    fmt_bytes, plan, plan_with, protected_drives,
 };
 pub use profile::{
     PROFILE_APPLIER, ProfileApplier, ProfileCreated, ProfileOps, create_profile_journaled,

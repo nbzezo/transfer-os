@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tos_core::win::{WinFs, WinSleep, create_profile, detect_target};
-use tos_core::{AwakeGuard, FileApplier, FileJournal, Job, TargetMachine, fmt_bytes};
+use tos_core::win::{WinFs, WinProbe, WinProfiles, WinSleep, detect_target};
+use tos_core::{
+    AwakeGuard, FileApplier, FileJournal, Job, ProfileApplier, TargetMachine, fmt_bytes,
+};
 use tos_model::{
-    Applier, ApplyContext, ConflictPolicy, Item, ItemData, ItemKind, ItemResult, ItemStatus,
-    Journal, JournalAction, JournalEntry, ManualTask, ModelError, Plan, Report, UserMapping,
+    Applier, ConflictPolicy, Item, ItemKind, ItemResult, ItemStatus, JournalAction, JournalEntry,
+    ManualTask, Plan, Report, UserMapping,
 };
 use tos_package::{PackageReader, PackageSource};
 use tos_transport::{FileSource, NetReceiver};
@@ -273,7 +275,7 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         &plan,
         &target,
         APPLY_BYTES_PER_SEC,
-        Some(&tos_core::dest_file_size),
+        Some(&WinProbe),
     );
     print_checks(&job);
     if !job.can_start() {
@@ -298,7 +300,7 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         );
     }
     if !job.create_profiles.is_empty() {
-        println!("Hoàn tác không xóa hồ sơ do tos-cli tạo.");
+        println!("Hoàn tác sẽ xóa các hồ sơ tos-cli tạo cùng mọi thứ trong đó.");
     }
     if !opts.yes && !env.ask("Bắt đầu chép vào máy này?") {
         return Err(fail(EXIT_DECLINED, "đã hủy; chưa thay đổi gì trên máy này"));
@@ -306,8 +308,14 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
         if !job.create_profiles.is_empty() {
+            // Tạo trước, ghi `ProfileCreated` sau và chỉ khi vừa tạo thật (ADR 0009 mục 4).
             for user in &job.create_profiles {
-                let dir = create_profile(user)?;
+                let dir = tos_core::create_profile_journaled(
+                    &WinProfiles,
+                    &mut journal,
+                    &user.sid,
+                    &user.account,
+                )?;
                 println!("Đã tạo hồ sơ {dir}.");
                 if let Some(u) = target.users.iter_mut().find(|u| u.sid == user.sid) {
                     u.profile_dir = Some(dir);
@@ -318,7 +326,7 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
                 &plan,
                 &target,
                 APPLY_BYTES_PER_SEC,
-                Some(&tos_core::dest_file_size),
+                Some(&WinProbe),
             );
         }
     }
@@ -498,9 +506,7 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
         "Sẽ hoàn tác {} bước của gói {id}: xóa file và thư mục đã chép, trả lại file bị ghi đè.",
         journal.entries().len()
     );
-    // TODO(C-2b, W2-2): đổi `ProfileLeftInPlace` sang `tos_core::ProfileApplier` (xóa thật) và
-    // truyền `true` khi có `delete_profile` của làn W.
-    for line in profile_rollback_notice(journal.entries(), false) {
+    for line in profile_rollback_notice(journal.entries()) {
         println!("{line}");
     }
     if !yes && !env.ask("Hoàn tác?") {
@@ -511,9 +517,10 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
     }
     let fs_ops = WinFs;
     let applier = FileApplier::new(&fs_ops);
+    let profiles = ProfileApplier::new(&WinProfiles);
     let setting_appliers = settings::appliers(env);
     // Mục làm tay không có bước nào trong journal nên không có gì để hoàn tác.
-    let all: Vec<&dyn Applier> = [&applier as &dyn Applier, &ProfileLeftInPlace]
+    let all: Vec<&dyn Applier> = [&applier as &dyn Applier, &profiles]
         .into_iter()
         .chain(setting_appliers.iter().map(|a| a.as_ref()))
         .collect();
@@ -536,9 +543,8 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
 }
 
 /// Câu báo trước khi hỏi xác nhận hoàn tác, mỗi hồ sơ do Transfer OS tạo một câu (ADR 0009 mục 4).
-/// `deletes`: bộ hoàn tác đang dùng có xóa hồ sơ thật không. Tên tài khoản lấy theo tên thư mục
-/// hồ sơ (Windows đặt theo tên tài khoản lúc tạo).
-fn profile_rollback_notice(entries: &[JournalEntry], deletes: bool) -> Vec<String> {
+/// Tên tài khoản lấy theo tên thư mục hồ sơ (Windows đặt theo tên tài khoản lúc tạo).
+fn profile_rollback_notice(entries: &[JournalEntry]) -> Vec<String> {
     entries
         .iter()
         .filter_map(|e| match &e.action {
@@ -547,60 +553,11 @@ fn profile_rollback_notice(entries: &[JournalEntry], deletes: bool) -> Vec<Strin
         })
         .map(|path| {
             let name = path.rsplit('\\').next().unwrap_or(path);
-            if deletes {
-                format!("Hồ sơ của tài khoản {name} do Transfer OS tạo sẽ bị xóa cùng mọi thứ trong đó.")
-            } else {
-                format!(
-                    "Hồ sơ của tài khoản {name} ({path}) do Transfer OS tạo sẽ được giữ lại: bản tos-cli \
-                     này chưa xóa hồ sơ. Xóa tay nếu không cần."
-                )
-            }
+            format!(
+                "Hồ sơ của tài khoản {name} do Transfer OS tạo sẽ bị xóa cùng mọi thứ trong đó."
+            )
         })
         .collect()
-}
-
-/// Hoàn tác bước `ProfileCreated` (`owner = "profile"`, ADR 0009 mục 4) ở `tos-cli`: **không xóa**
-/// hồ sơ, chỉ báo việc làm tay. Xóa thật bằng `DeleteProfileW` (kiểm `dir_id`, chạy sau cùng khi
-/// không có lỗi) thuộc C-2. Không có bước này thì `rollback` không bao giờ xong được.
-struct ProfileLeftInPlace;
-
-impl Applier for ProfileLeftInPlace {
-    fn name(&self) -> &'static str {
-        "profile"
-    }
-
-    fn can_apply(&self, _kind: &ItemKind) -> bool {
-        false // chỉ dùng để hoàn tác
-    }
-
-    fn apply(
-        &self,
-        item: &Item,
-        _data: Option<&mut dyn ItemData>,
-        _ctx: &ApplyContext,
-        _journal: &mut dyn Journal,
-    ) -> ItemResult {
-        ItemResult {
-            id: item.id,
-            status: ItemStatus::Failed,
-            message: Some("không áp được mục này".into()),
-        }
-    }
-
-    fn undo(&self, entry: &JournalEntry) -> std::result::Result<(), ModelError> {
-        let JournalAction::ProfileCreated { sid, path, .. } = &entry.action else {
-            return Err(ModelError::Other(
-                "bước của \"profile\" không phải tạo hồ sơ; không hoàn tác được".into(),
-            ));
-        };
-        tracing::warn!(sid = %sid.0, path = %path, "profile left in place on rollback");
-        println!(
-            "Việc cần làm tay: hồ sơ {path} (tài khoản {}) do lần chuyển này tạo ra chưa được xóa tự \
-             động. Nếu không cần, xóa trong System Properties → Advanced → User Profiles → Settings.",
-            sid.0
-        );
-        Ok(())
-    }
 }
 
 /// `accept`: giữ kết quả; lần chuyển này không hoàn tác được nữa.
@@ -716,15 +673,9 @@ mod tests {
             },
         ];
         assert_eq!(
-            profile_rollback_notice(&entries, true),
+            profile_rollback_notice(&entries),
             ["Hồ sơ của tài khoản lan do Transfer OS tạo sẽ bị xóa cùng mọi thứ trong đó."]
         );
-        let kept = profile_rollback_notice(&entries, false);
-        assert_eq!(kept.len(), 1);
-        assert!(
-            kept[0].contains("lan") && kept[0].contains("giữ lại"),
-            "{kept:?}"
-        );
-        assert!(profile_rollback_notice(&entries[..1], true).is_empty());
+        assert!(profile_rollback_notice(&entries[..1]).is_empty());
     }
 }

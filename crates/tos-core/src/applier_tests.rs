@@ -819,3 +819,40 @@ proptest! {
         prop_assert_eq!(remap_sddl(&remap_sddl(&sddl, &fwd), &back), sddl);
     }
 }
+
+/// R-P1-14: gốc đích (thư mục hồ sơ) nằm dưới một junction: mọi cấp từ gốc ổ được mở theo
+/// handle, nên cả việc ghi lẫn việc đọc/kiểm đều bị từ chối, không có gì ra ngoài.
+#[cfg(windows)]
+#[test]
+fn refuses_root_below_junction() {
+    let e = env();
+    let outside = e.root.parent().unwrap().join("ngoai");
+    fs::create_dir_all(outside.join("moi")).unwrap();
+    let link = e.root.join("lienket");
+    let ok = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "mklink /J");
+    let mut j = FileJournal::resume(&e.jdir).unwrap();
+    let a = FileApplier::new(&e.ops);
+    for item in [
+        file_item(1, r"Docs\x.txt", "x"),
+        dir_item(2, "Docs", "O:BA"),
+    ] {
+        let r = a.apply(
+            &item,
+            Some(&mut data("x") as &mut dyn ItemData),
+            &ctx(&link.join("moi")),
+            &mut j,
+        );
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", item.kind);
+        assert!(r.message.unwrap().contains("liên kết"));
+    }
+    assert_eq!(fs::read_dir(outside.join("moi")).unwrap().count(), 0);
+    assert!(j.entries().is_empty(), "không ghi bước nào");
+}

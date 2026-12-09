@@ -10,14 +10,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tos_core::{FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine};
+use tos_core::{
+    DestProbe, FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine,
+};
 use tos_ipc::{
     Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind, PROTOCOL_VERSION, Phase,
     Progress, Reply, Request, Response, Role, TargetInfo, UnpairReason, UserOp, UserTaskOutcome,
@@ -44,10 +45,8 @@ pub trait Machine: Send + Sync + 'static {
     fn drives(&self) -> Result<Vec<DriveSpace>, ModelError>;
     fn profiles(&self) -> &dyn ProfileOps;
     fn fs(&self) -> &dyn FsOps;
-    /// Kích thước file đích đang có (bản sao lưu khi ghi đè).
-    fn dest_size(&self, path: &Path) -> io::Result<Option<u64>> {
-        tos_core::dest_file_size(path)
-    }
+    /// Đọc file đích cho planner: kích thước (bản sao lưu khi ghi đè), tiến trình giữ file.
+    fn probe(&self) -> &dyn DestProbe;
 }
 
 /// Kết quả ghép đôi đến từ phía mạng, mang thế hệ của lần `pair` đã sinh ra nó.
@@ -456,14 +455,12 @@ impl Agent {
         let (Some(manifest), Some(plan)) = (&self.manifest, &self.plan) else {
             return Err(invalid("Chưa có gói và lựa chọn (set_plan)."));
         };
-        let machine = self.machine.clone();
-        let probe = move |p: &Path| machine.dest_size(p);
         Ok(tos_core::plan_with(
             manifest,
             plan,
             target,
             APPLY_BYTES_PER_SEC,
-            Some(&probe),
+            Some(self.machine.probe()),
         ))
     }
 
@@ -709,7 +706,7 @@ impl Agent {
                 "Việc này đã giữ chỗ đủ {MAX_BACKUPS_PER_TASK} file sao lưu."
             )));
         }
-        // TODO(C-2b, W2-2): tạo file bằng `Journal::reserve_backup`, thêm ACE đọc+ghi cho SID của
+        // TODO(làn W, ADR 0007 mục 5): tạo file bằng `Journal::reserve_backup`, thêm ACE đọc+ghi cho SID của
         // task (hàm DACL theo SID của làn W), niêm phong khi `journal_record` (ADR 0007 mục 5, 6).
         // Chưa có thì không tạo file nào: trả đường dẫn user không ghi được là vô ích.
         Err(failed(

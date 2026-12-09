@@ -2,7 +2,7 @@
 //! `ApplyContext`, các kiểm tra trước và ước tính thời gian.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tos_model::{
     AppChoice, AppRecord, AppStrategy, ApplyContext, Arch, Check, CheckCode, CheckSeverity,
@@ -73,18 +73,14 @@ pub const NEW_PROFILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Sau khi chép mà ổ còn dưới chừng này thì cảnh báo `low_space`.
 pub const LOW_SPACE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Kích thước file đích đang có tại đường dẫn đã giải (`Ok(None)` = chưa có file), để ước lượng
-/// bản sao lưu khi ghi đè. Không tính ADS.
-pub type DestSize<'a> = &'a dyn Fn(&Path) -> std::io::Result<Option<u64>>;
-
-/// `DestSize` thật: kích thước luồng chính của file đang có, không theo liên kết.
-/// TODO(C-2b, W2-2): mở theo handle nofollow của làn W; tạm dùng `symlink_metadata`.
-pub fn dest_file_size(path: &Path) -> std::io::Result<Option<u64>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) => Ok(Some(m.len())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+/// Đọc file đích sau khi đã dựng `ApplyContext` (ADR 0009 mục 1, "hàm planner thứ hai"): planner
+/// không tự đọc đĩa. Bản thật: `win::WinProbe`.
+pub trait DestProbe {
+    /// Kích thước luồng chính của file đích đang có (`Ok(None)` = chưa có), không theo liên kết,
+    /// để ước lượng bản sao lưu khi ghi đè. Không tính ADS.
+    fn size(&self, path: &Path) -> Result<Option<u64>, String>;
+    /// Tên các tiến trình đang giữ một trong `paths` (Restart Manager), gộp trùng.
+    fn locked_by(&self, paths: &[PathBuf]) -> Result<Vec<String>, String>;
 }
 
 #[derive(Clone, Debug)]
@@ -156,20 +152,21 @@ impl Checks {
     }
 }
 
-/// Như [`plan_with`] không có `dest_size`: bản sao lưu khi ghi đè tính bằng kích thước file mới.
+/// Như [`plan_with`] không đọc file đích: bản sao lưu khi ghi đè tính bằng kích thước file mới,
+/// không có `locked_files`.
 pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_sec: u64) -> Job {
     plan_with(manifest, plan, target, bytes_per_sec, None)
 }
 
 /// Lập kế hoạch và sinh mọi kiểm tra trước (ADR 0009 mục 1). Không sửa máy, không tự đọc đĩa:
-/// mọi thông tin máy đích đến từ `target` và `dest_size`.
+/// mọi thông tin máy đích đến từ `target` và `probe`.
 /// `bytes_per_sec`: tốc độ đường truyền ước lượng (ổ rời hoặc LAN).
 pub fn plan_with(
     manifest: &Manifest,
     plan: &Plan,
     target: &TargetMachine,
     bytes_per_sec: u64,
-    dest_size: Option<DestSize>,
+    probe: Option<&dyn DestProbe>,
 ) -> Job {
     use CheckCode as C;
     let mut checks = Checks::default();
@@ -321,6 +318,8 @@ pub fn plan_with(
     let mut overflow = false;
     let mut files = 0u64;
     let mut unsized_files = 0u64;
+    // File đích sẽ bị ghi đè (đang có): kiểm tiến trình giữ file (`locked_files`).
+    let mut overwritten: Vec<PathBuf> = Vec::new();
     let mut bad_drives: BTreeSet<char> = BTreeSet::new();
     let mut bad_dirs: BTreeSet<String> = BTreeSet::new();
     let mut add = |need: &mut BTreeMap<char, u64>, drive: char, n: u64| {
@@ -374,9 +373,13 @@ pub fn plan_with(
         if plan.on_conflict == ConflictPolicy::Overwrite && matches!(item.kind, ItemKind::File(_)) {
             // Bản sao lưu của file sẽ bị ghi đè: kích thước file đích đang có; không đọc được
             // thì lấy kích thước file mới và báo.
-            let backup = match (dest_size, ctx.resolve(path)) {
-                (Some(probe), Ok(dst)) => match probe(&dst) {
-                    Ok(n) => n.unwrap_or(0),
+            let backup = match (probe, ctx.resolve(path)) {
+                (Some(probe), Ok(dst)) => match probe.size(&dst) {
+                    Ok(Some(n)) => {
+                        overwritten.push(dst);
+                        n
+                    }
+                    Ok(None) => 0,
                     Err(_) => {
                         unsized_files += 1;
                         size
@@ -596,12 +599,29 @@ pub fn plan_with(
                 format!("Không kiểm tra được OneDrive của tài khoản {}", u.account),
                 String::new(),
             ),
-            // `None`: chưa dò (TODO(C-2b, W2-2): `known_folders_in_onedrive`).
+            // `None`: không dò (user không có hồ sơ: chưa có Known Folder nào).
             Some(Ok(false)) | None => {}
         }
     }
-    // TODO(C-2b, W2-2): `locked_files` cần `tos_win::...::locked_by` (Restart Manager) trên các
-    // file sẽ bị ghi đè.
+    if let (Some(probe), false) = (probe, overwritten.is_empty()) {
+        match probe.locked_by(&overwritten) {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => checks.warn(
+                C::LockedFiles,
+                "Có file sẽ bị ghi đè đang được chương trình khác mở".into(),
+                format!(
+                    "{}. Đóng các chương trình này trước khi bắt đầu, nếu không các file đó sẽ không \
+                     ghi được.",
+                    name_list(&names, "chương trình")
+                ),
+            ),
+            Err(_) => checks.warn(
+                C::LockedFiles,
+                "Không kiểm tra được file sẽ bị ghi đè có đang mở không".into(),
+                String::new(),
+            ),
+        }
+    }
 
     let machine_bound = items
         .iter()
@@ -1038,6 +1058,33 @@ mod tests {
         assert!(ok.2.contains("; Ổ D:"), "{ok:?}");
     }
 
+    /// `DestProbe` giả: kích thước cố định cho mọi file đích, và kết quả Restart Manager.
+    struct Probe {
+        size: Result<Option<u64>, String>,
+        locked: Result<Vec<String>, String>,
+        asked: std::cell::RefCell<Vec<PathBuf>>,
+    }
+
+    impl Probe {
+        fn new(size: Result<Option<u64>, String>) -> Self {
+            Self {
+                size,
+                locked: Ok(vec![]),
+                asked: Default::default(),
+            }
+        }
+    }
+
+    impl DestProbe for Probe {
+        fn size(&self, _: &Path) -> Result<Option<u64>, String> {
+            self.size.clone()
+        }
+        fn locked_by(&self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+            self.asked.borrow_mut().extend_from_slice(paths);
+            self.locked.clone()
+        }
+    }
+
     /// Bản sao lưu khi ghi đè tính theo kích thước file đích đang có (ADR 0009 mục 1).
     #[test]
     fn overwrite_backup_uses_existing_dest_size() {
@@ -1045,16 +1092,13 @@ mod tests {
         p.on_conflict = ConflictPolicy::Overwrite;
         // C cần 3 MB file mới + sao lưu; D 1 MB.
         t.free_bytes.insert('C', 3_000_100);
-        let small = |_: &Path| Ok(Some(10));
-        let job = plan_with(&m, &p, &t, 1, Some(&small));
+        let job = plan_with(&m, &p, &t, 1, Some(&Probe::new(Ok(Some(10)))));
         assert!(job.can_start(), "{:?}", job.checks);
-        let none = |_: &Path| Ok(None);
-        assert!(plan_with(&m, &p, &t, 1, Some(&none)).can_start());
+        assert!(plan_with(&m, &p, &t, 1, Some(&Probe::new(Ok(None)))).can_start());
         // Không có probe: cận trên cũ (kích thước file mới) → thiếu chỗ ở C.
         assert!(!plan(&m, &p, &t, 1).can_start());
         // Không đọc được: lấy kích thước file mới và báo.
-        let broken = |_: &Path| Err(std::io::Error::other("x"));
-        let job = plan_with(&m, &p, &t, 1, Some(&broken));
+        let job = plan_with(&m, &p, &t, 1, Some(&Probe::new(Err("x".into()))));
         assert!(!job.can_start());
         assert!(
             all(&job).iter().any(|c| c.0 == CheckCode::LowSpace
@@ -1062,6 +1106,49 @@ mod tests {
                 && c.2.contains("Không kiểm tra được kích thước 2 file")),
             "{:?}",
             job.checks
+        );
+    }
+
+    /// `locked_files` (ADR 0009 mục 1): chỉ khi ghi đè, chỉ hỏi file đích đang có, mức warning,
+    /// `detail` nêu tối đa 10 tên.
+    #[test]
+    fn locked_files_only_for_existing_files_on_overwrite() {
+        let (m, mut p, t) = fixture();
+        let locked = |p: &Plan, probe: &Probe| {
+            all(&plan_with(&m, p, &t, 1, Some(probe)))
+                .into_iter()
+                .filter(|c| c.0 == CheckCode::LockedFiles)
+                .collect::<Vec<_>>()
+        };
+        let names: Vec<String> = (1..=12).map(|i| format!("app{i}.exe")).collect();
+        let mut busy = Probe::new(Ok(Some(1)));
+        busy.locked = Ok(names);
+        assert!(locked(&p, &busy).is_empty(), "keep_both: không ghi đè");
+        assert!(busy.asked.borrow().is_empty());
+
+        p.on_conflict = ConflictPolicy::Overwrite;
+        let c = locked(&p, &busy);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1, CheckSeverity::Warning);
+        assert!(c[0].2.contains("app10.exe và 2 chương trình khác"), "{c:?}");
+        assert_eq!(busy.asked.borrow().len(), 2, "hai file trong fixture");
+
+        let mut fresh = Probe::new(Ok(None));
+        fresh.locked = Ok(vec!["x.exe".into()]);
+        assert!(locked(&p, &fresh).is_empty(), "file đích chưa có");
+        assert!(fresh.asked.borrow().is_empty());
+
+        assert!(
+            locked(&p, &Probe::new(Ok(Some(1)))).is_empty(),
+            "không ai giữ"
+        );
+        let mut broken = Probe::new(Ok(Some(1)));
+        broken.locked = Err("RmStartSession".into());
+        let c = locked(&p, &broken);
+        assert_eq!(c.len(), 1);
+        assert!(
+            c[0].2.starts_with("Không kiểm tra được file sẽ bị ghi đè"),
+            "{c:?}"
         );
     }
 
