@@ -339,7 +339,9 @@ Schema: `manifest.schema.json` (thêm `streams`, `SettingStream`) và `ipc-frame
 - Applier phiên user nhận dữ liệu qua file tạm: thêm chỗ trên ổ journal bằng tổng luồng của mục đó.
 - Giới hạn RAM tổng thể khi đọc gói không độc vẫn chưa có (mục 3, "Bộ nhớ").
 - Mở đường cho chứng chỉ (PFX), Credential, VPN (`rasphone.pbk`) dùng luồng thay vì base64 — nhưng nguồn không phải file
-  (dữ liệu xuất từ API) **chưa** được hỗ trợ: `source` là file trên đĩa. Cần ADR khác khi làm P2-11/P2-13.
+  (dữ liệu xuất từ API) **chưa** được hỗ trợ: `source` là file trên đĩa. Đã chốt ở ADR 0012: dữ liệu từ API, không có
+  file nguồn, ≤ 32 KiB (PFX P2-11, Credential P2-13) đi trong payload — ngoại lệ hẹp của "nội dung file luôn đi bằng
+  luồng".
 
 ## Phản biện
 
