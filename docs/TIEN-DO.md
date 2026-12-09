@@ -4,13 +4,13 @@ File này do agent **PM** (`.claude/agents/pm.md`) cập nhật. Người và ag
 muốn ghi tiến độ thì gọi PM (xem `AGENTS.md`, mục "Báo cáo tiến độ"). Trạng thái task lấy từ PR/CI,
 không lấy từ lời tự khai.
 
-Cập nhật lần cuối: 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
+Cập nhật lần cuối: 2026-12-10 00:48 (PM, tong-hop: #44..#65 đã gộp; #66, #67 mở; tính lại tổng quan); trước đó: 2026-12-10 (PM, tong-hop P2: #55, #62 đã gộp, P2-2/3/10/11 Xong, tổng quan dưới đây chưa tính lại); trước đó: 2026-12-10 00:31 (PM, U-3/#65 ADR 0011 phần U; CI `gui` đang chạy); trước đó 2026-12-10 00:21 (PM, W-4/#63 khung pipe ADR 0011 mục 4 phần W; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 22:56 (PM, M-7/#60 cài ADR 0011 phần M; #57, #58 đã gộp); trước đó 2026-12-09 22:20 (PM, M-6/#58 ADR 0012 chứng chỉ PFX, đã duyệt, chỉ tài liệu); trước đó 2026-12-09 22:16 (PM, M-5/#57 ADR 0011 đề xuất, chỉ tài liệu); trước đó 2026-12-09 22:00 (PM, Q-3/#54 CI job gui chạy cargo test src-tauri; #48 đã gộp 250e611); trước đó 2026-12-09 20:55 (PM, W-ADR10/#50 font/hình nền sang luồng; CI `rust`, `gui` đang chạy); trước đó 20:49 (PM, Q-2/#48 CI gọn + Playwright; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
 
 ## Tổng quan
 
-- **36/70 task Xong (51,4%)**; 0 Review; 0 Chặn; 34 Chờ (trong đó P6-8 Win10 ngoài phạm vi). (P2-5..P2-9 chuyển Xong vì #38 đã gộp 04:34 UTC.)
-- Phase hiện tại: **Phase 1 xong phần mã, còn P1-12 (E2E trên testlab, hoãn tới lượt VM)**; song song Phase 2 (P2-1, P2-4..P2-9, P2-12, P2-14 đã gộp; còn P2-2, P2-3, P2-10, P2-11, P2-13) và Phase 3 (P3-1..P3-5, P3-7 đã gộp; còn P3-6).
-- PR mở (kiểm 12:10, cả ba MERGEABLE; `gui`, `testlab`, ba `spikes` xanh, `rust` đang chạy): #44 (làn C, C-2a 2/3: R-P3-7, planner sinh `Check` có mã, Preflight), #45 (làn C, C-2a 3/3: R-P3-4, R-P3-7, R-P1-15 phần C; `tos-agent` thật, xếp chồng sau #44), #46 (làn M, M-4: cài ADR 0010, `SettingItem.streams`, SCHEMA_VERSION 2). Đã gộp 2026-12-09: #28..#43 trừ các PR mở trên (gần nhất #38 W1, #39 TON-DONG, #40 ADR 0010, #41 W2-2, #42 C-2a 1/3, #43 T-2). `main` ở 77aed46.
+- **42/70 task Xong (60,0%)**; 0 Review; 0 Chặn; 28 Chờ (P1-12, P4 x12, P5 x7, P6 x8; P6-8 Win10 ngoài phạm vi). P2 14/14 và P3 7/7 Xong (theo PR đã gộp: P2-2/3/10 #55, P2-11 #62, P2-13 #59, P3-6 #52).
+- Phase hiện tại: **P1 xong phần mã, còn P1-12 (E2E testlab, hoãn tới lượt VM)**; P2 và P3 xong phần task, còn tồn đọng nối (R-P2-9/10/11 phần C: Review #66, #67; C-4 đang làm) và việc máy thật/VM. Chưa bắt đầu P4.
+- PR mở (kiểm 00:48, cả hai MERGEABLE; `changes` xanh, `spikes`/`testlab` bỏ qua, `rust`/`gui` chưa có kết quả): #66 (làn C, C-3 phần 1: luồng cài đặt trong gói, 7 loại mới, setting_space; R-P2-9, R-P2-11), #67 (làn C, C-3 phần 2: chuẩn hóa luồng bằng token user, staging mục phiên user; R-P2-9; test staging admin `win_fs_` chỉ bước CI admin chạy). Đang làm: C-4 (ADR 0011 phần C, worktree `modest-proskuriakova-71cf82`, `lane/c-4-adr-0011`, chưa có PR). `origin/main` ở 407701a (#65). Repo public từ 2026-12-09 (hết giới hạn phút Actions).
 
 ## Theo phase
 
@@ -18,12 +18,12 @@ Cập nhật lần cuối: 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #
 |---|---|---|---|---|---|---|
 | P0 | 10 | 10 | 0 | 0 | 0 | 100% |
 | P1 | 12 | 11 | 0 | 0 | 1 | 92% |
-| P2 | 14 | 9 | 0 | 0 | 5 | 64% |
-| P3 | 7 | 6 | 0 | 0 | 1 | 86% |
+| P2 | 14 | 14 | 0 | 0 | 0 | 100% |
+| P3 | 7 | 7 | 0 | 0 | 0 | 100% |
 | P4 | 12 | 0 | 0 | 0 | 12 | 0% |
 | P5 | 7 | 0 | 0 | 0 | 7 | 0% |
 | P6 | 8 | 0 | 0 | 0 | 8 | 0% |
-| **Tổng** | **70** | **36** | **0** | **0** | **34** | **51,4%** |
+| **Tổng** | **70** | **42** | **0** | **0** | **28** | **60,0%** |
 
 ## Bảng task
 
@@ -52,25 +52,25 @@ Cập nhật lần cuối: 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #
 | P1-11 | tos-cli + nối API Windows thật | C | Xong | #15, #16 | Gộp 2026-12-09; review #16 sửa 4 lỗi chặn trước khi gộp. Việc còn để sau: `docs/TON-DONG.md` |
 | P1-12 | E2E testlab Win11→Win11 | Q | Chờ (hoãn tới lượt VM) | — | Hết phụ thuộc mã; hoãn tới lượt VM (xem "Lượt chạy VM/máy thật"); cần testlab (T0-7), hướng dẫn ở `testlab/README.md` |
 | P2-1 | Wi-Fi | W | Xong | #18 | Mẫu cho các loại sau. Chưa nối vào `tos-cli`; chưa thử máy thật |
-| P2-2 | Máy in mạng | W | Chờ | — | Nên giao Codex theo mẫu sau khi P2-1 gộp |
-| P2-3 | Ổ mạng map | W | Chờ | — | Như P2-2 |
+| P2-2 | Máy in mạng | W | Xong | #55 (gộp 2026-12-09 15:07 UTC) | Kết nối `\server\printer` (phiên user) + máy in cục bộ chỉ Manual. Chờ thử máy thật: `printer::tests::connects_and_undoes_real_printer`. Làn C chưa nối |
+| P2-3 | Ổ mạng map | W | Xong | #55 (gộp 2026-12-09 15:07 UTC) | WNet API, không thu mật khẩu. Chờ thử máy thật: `drive::tests::real_map_and_undo`. Làn C chưa nối |
 | P2-4 | Biến môi trường | W | Xong | #18 | Lead sửa che giá trị theo ADR 0008. Chưa nối vào `tos-cli` |
 | P2-5 | Hình nền, theme | W | Xong | #38 | personalization.rs: chế độ tối, màu nhấn, hình nền (≤ 32 MiB trong payload). Chưa chuyển CurrentTheme. Chờ thử máy thật: SPI_SETDESKWALLPAPER |
 | P2-6 | Vùng, ngôn ngữ, bộ gõ | W | Xong | #38 | regional.rs. Chưa chuyển system locale. Chờ thử máy thật: SetDynamicTimeZoneInformation, hiệu lực ngôn ngữ/bộ gõ sau đăng nhập lại |
 | P2-7 | Gói điện năng | W | Xong | #38 | power.rs qua API Power*. Chờ thử máy thật: PowerDuplicateScheme/PowerWrite*/PowerSetActiveScheme/PowerDeleteScheme |
 | P2-8 | Font | W | Xong | #38 | font.rs: hoàn tác xóa đúng file đã thêm (BLAKE3). Chờ thử máy thật: AddFontResourceW/RemoveFontResourceW, ghi C:\Windows\Fonts + HKLM, MoveFileExW hẹn xóa |
 | P2-9 | hosts, proxy | W | Xong | #38 | hosts.rs ghi nguyên tử, proxy.rs WinHTTP/WinINET. Chờ thử máy thật: ReplaceFileW khi có Defender, WinHttpSetDefaultProxyConfiguration, InternetSetOptionW. Chưa nối vào `tos-cli` |
-| P2-10 | VPN | W | Chờ | — | Như P2-2 |
-| P2-11 | Chứng chỉ PFX | W | Chờ | — | Claude tự viết (khóa riêng). Chặn gộp tới khi có DACL journal (ADR 0008 mục 6) |
+| P2-10 | VPN | W | Xong | #55 (gộp 2026-12-09 15:07 UTC) | rasphone.pbk đi bằng luồng (ADR 0010), chỉ thêm mục VPN an toàn. Chờ thử máy thật: `vpn::tests::real_session_apply_and_undo`. Cần C: item_data, stream_files, setting_space cho Vpn |
+| P2-11 | Chứng chỉ PFX | W | Xong | #62 (gộp 2026-12-09 16:27 UTC) | Theo ADR 0012 phương án A: PFX lá + khóa trong payload, mật khẩu tạm BCryptGenRandom, Debug che, hoàn tác xóa theo thumbprint. Tự khai 4 lệnh xanh 453/0/22. Chờ thử máy thật: `settings::certificate::tests::real_export_import_undo` (cần `TOS_VM_CERT_THUMBPRINT`). Chưa nối vào bảng phiên user (làn C) |
 | P2-12 | .ssh, .gitconfig, dev config | W | Xong | #18 | Chưa nối vào `tos-cli` |
-| P2-13 | Credential Manager | W | Chờ | — | Phiên user, đụng DPAPI: Claude tự viết. Chặn gộp tới khi có DACL journal (ADR 0008 mục 6) |
+| P2-13 | Credential Manager | W | Xong | #59 (gộp 2026-12-09 15:52 UTC) | Mục Generic đọc/ghi trong phiên user, bí mật che Debug, hoàn tác trả bản cũ; feature `Win32_Security_Credentials`. Chờ thử máy thật: `settings::credential::tests::real_apply_and_undo_in_session`. Chưa nối vào bảng phiên user (làn C) |
 | P2-14 | Loại trừ + phát hiện OneDrive/GDrive | W | Xong | #18 | Chưa nối vào `source::prepare` của `tos-cli` |
 | P3-1 | Khung app GUI | U | Xong | #17 | |
 | P3-2 | Lớp IPC + mock | U | Xong | #17 | |
 | P3-3 | Màn Chào mừng + Kết nối | U | Xong | #20 | Đã gộp 2026-12-08 19:02 (phiên báo còn mở: lệch). Worktree `trusting-lumiere-4882f4` dọn được |
 | P3-4 | Màn Quét + Chọn | U | Xong | #22 | Đã gộp 2026-12-08 19:02 (phiên báo còn mở: lệch). Worktree `magical-saha-b06cc6` dọn được |
 | P3-5 | Kiểm tra trước, Đang chuyển, Hoàn tất, Hoàn tác | U | Xong | #19 | Gộp 2026-12-09 02:05 |
-| P3-6 | Nối GUI với agent thật | U | Chờ | — | P1-11 đã gộp: làm được |
+| P3-6 | Nối GUI với agent thật | U | Xong | #52 (gộp 2026-12-09 14:41 UTC) | `ipc_call` + `IpcJournal` + hộp chọn thư mục. Sau đó #65 (U-3, ADR 0011) đã gộp. `user_task` áp thật: chờ C-3 (#66, #67). Chờ thử máy thật (R-P3-9: UAC Có/Không, agent tắt giữa chừng, hộp chọn thư mục) |
 | P3-7 | Test Playwright chế độ mock | U | Xong | #37 | Gộp 2026-12-09 04:02 UTC. CI chưa chạy Playwright (chờ làn Q thêm bước vào job `gui`). Narrator/NVDA thật và cửa sổ Tauri thật: chờ thử máy thật (R-P3-9) |
 | P4-1 | Quét ứng dụng | A | Chờ | — | Phụ thuộc đủ (P0-3 xong); có thể bắt đầu |
 | P4-2 | Tìm mã winget | A | Chờ | — | Sau P4-1 |
@@ -106,15 +106,31 @@ Cập nhật lần cuối: 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #
 
 | Phiên | Làn | Task | Nhánh / worktree | PR | Trạng thái |
 |---|---|---|---|---|---|
+| C-3 (worktree `modest-proskuriakova-71cf82`, phiên C-2b) | C | R-P2-9, R-P2-10, R-P2-11 (phần C ADR 0010) | `lane/c-3-adr-0010`, `lane/c-3b-staging` | #66 (mở, MERGEABLE), #67 (mở, MERGEABLE; `win_fs_` staging admin chỉ bước CI admin chạy) | Chờ CI `rust`/`gui` và lead gộp #66 rồi #67 |
+| C-4 (worktree `modest-proskuriakova-71cf82`, `lane/c-4-adr-0011`) | C | ADR 0011 phần C: luồng nguồn/đích trong agent, UserTask Collect/Apply, PackageReady/get_manifest | `lane/c-4-adr-0011` | chưa có PR | Đang làm (nhánh tồn tại, 1b09785 = main cũ) |
 | Plan Phase 3 và Phase 2 (lead P2–P3) | lead | điều phối P2, P3 | checkout chính | — | Đang chạy |
 | Ứng dụng sao chép dữ liệu giữa hai máy (lead P0–P1) | lead | điều phối P0, P1 | checkout chính | — | Idle |
 | Thứ tự ưu tiên Phase 2 | M | ADR 0008 | `lane/m-adr-0008-bi-mat` / `m-adr-0008` | #21 (đã gộp) | Idle, có thể đóng |
-| lane-m-adr8-che-debug | M | M-4: cài ADR 0010 phần M (tos-model/tos-package/tos-ipc/schema; M-3/#40 đã gộp 42fef64) | `lane/m-adr-0010-cai` / `lane-m-adr8-che-debug-51ef6e` | #46 (mở, MERGEABLE, CI đang chạy) | Chờ CI và lead gộp |
+| T-3 (phiên Claude làn T, worktree `lane-t-p1-9bbc5c`) | T | ADR 0011 (giao thức mạng 3) | `lane/t-3-proto-v3` | #64 (đã gộp 2026-12-09 17:42 UTC) | Xong; worktree `lane-t-p1-9bbc5c` dọn được |
+| U-3 (worktree `sad-cartwright-ba20e2`) | U | ADR 0011 phần U (khối U-3; không thuộc task Pn-m) | `lane/u-3-adr-0011` | #65 (đã gộp 2026-12-09 17:42 UTC) | Xong |
+| W-4 (phiên Claude, worktree `hopeful-mendeleev-742e6d`) | W | W-4: khung pipe AGENT_TO_GUI 256 MiB, GUI_TO_AGENT 16 MiB (ADR 0011 mục 4) | `lane/w-4-pipe-frame` | #63 (đã gộp 17:34 UTC) | Xong |
+| lane-m-adr8-che-debug | M | M-4: cài ADR 0010 phần M (tos-model/tos-package/tos-ipc/schema; M-3/#40 đã gộp 42fef64) | `lane/m-adr-0010-cai` / `lane-m-adr8-che-debug-51ef6e` | #46 (đã gộp 06:44 UTC) | Xong |
+| lane-m-adr8-che-debug | M | M-6: ADR 0012 chứng chỉ cá nhân PFX trong payload (chỉ tài liệu; đã duyệt) | `lane/m-adr-0012` / `lane-m-adr8-che-debug-51ef6e` | #58 (đã gộp d1d3b4e) | Xong; giao P2-11 cho làn W theo ADR 0012 |
+| lane-m-adr8-che-debug | M | M-5: ADR 0011 gói tới máy đích và lựa chọn (chỉ tài liệu; xuất phát từ đề xuất làn C ở #53) | `lane/m-adr-0011` / `lane-m-adr8-che-debug-51ef6e` | #57 (đã gộp 082f8b6) | Xong; ADR 0011 đã duyệt (xem M-7) |
+| lane-m-adr8-che-debug | M | M-7: cài phần làn M của ADR 0011 (PackageReady, PackageSent, GetManifest, Manifest::narrowed; ADR 0011 -> đã duyệt) | `lane/m-adr-0011-cai` / `lane-m-adr8-che-debug-51ef6e` | #60 (đã gộp 16:09 UTC) | Xong |
 | adr8 cảnh báo gói (GUI) | U | ADR 0008 mục 5 | `lane/u-adr8-canh-bao-goi` / `lane-u-adr8-canh-bao-goi-7f795d` | #25 (đã gộp) | Idle, có thể đóng |
 | adr8 DACL journal (W+C) | W+C | ADR 0008/0007 mục 5 (không thuộc task Pn-m) | `lane/w-adr8-dacl-journal` / `lane-w-adr8-dacl-journal-9355ad` | #29 (đã gộp) | Idle, có thể đóng |
+| W-ADR10 (worktree `hopeful-mendeleev-742e6d`, cùng phiên W1-1) | W | ADR 0010 phần W (font P2-8, hình nền P2-5 sang luồng; stream.rs, space.rs, access.rs, staging.rs) | `lane/w-adr-0010-luong` | #50 (đã gộp 14:06 UTC, main 59cdfb6) | Idle; làn C/U cần nối sau |
+| U-fix (worktree `sad-cartwright-ba20e2`) | U | sửa CI đỏ trên main: test a11y High Contrast (e2e/walk.ts) | `lane/u-fix-hc-tab` | #61 (đã gộp 16:11 UTC) | Xong |
+| W1-3 (phiên Claude làn W; worktree `hopeful-mendeleev-742e6d`) | W | P2-13 (#59), P2-11 (#62), R-P2-7 | `lane/w1-3-cert-cred`, `lane/w1-3-pfx` | #59, #62 (đã gộp) | Xong |
+| W1-2 (phiên làn W; worktree `hopeful-mendeleev-742e6d`) | W | P2-2, P2-3, P2-10 (R-P2-6) | `lane/w1-2-user-settings` | #55 (đã gộp 15:07 UTC) | Xong |
 | W1-1 (phiên con của lead P2–P3; worktree `hopeful-mendeleev-742e6d`) | W | P2-5..P2-9, R-P2-2, R-P2-3, R-P2-4 | `lane/w-p2-round2` (đã gộp các nhánh con `lane/w-p2-5-6`, `w-p2-7-8`, `w-p2-9`) | #38 (mở, MERGEABLE, CI `rust` đang chạy) | Chờ CI và lead gộp |
 | Q-1 (worktree `musing-benz-77cd02`) | Q | R-P1-3, R-P1-4, R-P1-5 | `lane/q-ci-testlab` / `musing-benz-77cd02` | #32 (mở, MERGEABLE, 71a12e0; CI đang chạy 2/6 xanh) | Đã rebase và áp 3 quyết định lead; chờ CI xanh rồi lead gộp |
+| Q-2 (cùng phiên Q-1, worktree `musing-benz-77cd02`) | Q | CI gọn + Playwright (khối Q-2; thuộc R-P3-1/R-P3-2 phần CI) | `lane/q-2-ci` | #48 (đã gộp 250e611) | Idle; đã dọn node_modules/dist/playwright-report/test-results |
+| C-2b (worktree `modest-proskuriakova-71cf82`, phiên con của `local_466b8707-5df8-4b56-ab54-e61e02fb5bf7`) | C | R-P1-14, R-P1-15, R-P3-7 (#51 đã gộp); R-P1-9, R-P1-17 (#53); R-P2-2, R-P2-3, R-P2-9, R-P2-11 (#56) | `lane/c-2b-t2`, `lane/c-2b-p2` | #51, #53, #56 (đã gộp; #56 = dde67f8) | Xong; chuyển sang C-3 |
+| Q-3 (cùng phiên Q-1/Q-2, worktree `musing-benz-77cd02`) | Q | `cargo test` cho `apps/gui/src-tauri` trong CI (đề nghị từ U-2/#52) | `lane/q-3-tauri-test` | #54 (đã gộp 15:07 UTC) | Xong |
 | Thư mục share trên 10.10.10.41 | — | chưa rõ (không thuộc task nào) | checkout chính | — | Chờ người dùng trả lời |
+| U-2 (worktree `sad-cartwright-ba20e2`, tiếp từ U-1) | U | P3-6, R-P3-5, R-P3-7 (phần U) | `lane/u-2-agent-that` | #52 (đã gộp 14:41 UTC) | Xong |
 | P3-5 rồi P3-7 / U-1 (phiên `local_1ee1c949-3c98-4ba5-913a-9953a7114bba`) | U | P3-7, R-P3-1, R-P3-2 (trước đó P3-5, #19 đã gộp) | `lane/u-p3-7-playwright` / `sad-cartwright-ba20e2` | #37 (mở, MERGEABLE, CI `rust` đang chạy) | Chờ CI và lead gộp |
 | P3-4: màn Quét + Chọn | U | P3-4 | `lane/u-p3-4-quet-chon` / `magical-saha-b06cc6` | #22 (đã gộp) | Idle, có thể đóng |
 | P3-3: màn Chào mừng + Kết nối | U | P3-3 | `lane/u-p3-3-chao-mung-ket-noi` / `trusting-lumiere-4882f4` | #20 (đã gộp) | Idle, có thể đóng |
@@ -130,7 +146,35 @@ Cập nhật lần cuối: 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #
 
 ## Cần lead chú ý
 
+**tong-hop 00:48:** #44..#65 đã gộp (kể cả #63, #64, #65), main = 407701a. Mọi dòng "Cần lead chú ý" ghi #44..#65 là "mở/chờ CI" bên dưới đều là lịch sử. Còn mở: #66, #67 (làn C, C-3). #67: test staging admin `win_fs_` (`staging::tests::admin_staging_flow`) chỉ chạy ở bước CI admin, CI thường không xác nhận; xem kết quả bước đó trước khi gộp. Gộp #66 rồi #67. Rủi ro đã ghi ở T-3/W-4 còn chờ làn C xử lý (xem C-4): `flow.rs:587` `unreadable_source_file_is_skipped_not_retried` (ADR 0011: 1 lần) và test chập chờn `tos-transport` (`session_errors_are_reported_not_swallowed`, `hung_peers_time_out`). Chưa kiểm được CI #64 đã xanh hay không từ dữ liệu hiện có ngoài việc gh báo đã gộp. Worktree của nhánh đã gộp, dọn được: `agent-a1817e8df08d322fa`, `agent-a37107e0f506538f4` (khóa), `agent-a612cfd7266468245` (khóa), `agent-aa8c0af57f67337c1`, `agent-ace5056b80822ea0f`, `agent-af7a0bfb258f929ef` (khóa), `hopeful-mendeleev-742e6d`, `lane-c-adr8-canh-bao-goi-8678b3`, `lane-m-adr8-che-debug-51ef6e`, `lane-t-p1-9bbc5c`, `lane-u-adr8-canh-bao-goi-7f795d`, `lane-w-adr8-dacl-journal-9355ad`, `lane-w-p1-dd7c38`, `magical-saha-b06cc6`, `musing-benz-77cd02`, `sad-cartwright-ba20e2`, `trusting-lumiere-4882f4`. `modest-proskuriakova-71cf82` đang dùng cho C-3/C-4.
+
+**U-3 (#65, 00:31):** ADR 0011 phần U (chỉ `apps/gui`). Cần lead: gộp #65 khi CI `gui` xanh; Auto-fix cho #65 chưa bật (quyền bị từ chối, người dùng tự bật). Việc cho làn C (C-4): agent thật phát `PackageReady`/`PackageSent`; `GetManifest` (manifest > 64 KiB qua cầu Tauri); luật `set_plan`/`start`/`cancel_pair` theo vai; `TargetInfo` ở nguồn từ info máy đích; đổi hằng khung trong `agent.rs` sang `tos-win` khi làn W (#63) gộp. Gom lượt VM: chạy hai máy thật. Lệch lời tự khai: không (CI chưa xong).
+
+**T-3 (#64, 00:23):** CI `rust` đang chạy; tự khai có 1 test đỏ ngoài làn: `crates/tos-cli/tests/flow.rs:587` `unreadable_source_file_is_skipped_not_retried` (hành vi bản 2: so mã 2 lần; ADR 0011: 1 lần). Lead quyết: sửa trong #64 hay giao làn C; không gộp khi `rust` đỏ. Việc cho làn C: agent nối `set_info`, `on_progress`, `pair`/`PairedLink::open`; CLI dừng khi `Declined`/`PeerCancelled` kể cả đã ghép; xem lại giả định "đứt trước blob đầu thì hỏi mã lại"; thiếu chỗ ở `open` chờ máy gửi chọn bớt (hiện dừng `StorageFull`); xóa gói dở cũ khi máy nhận khởi động lại. Gom lượt VM: ghép đôi/repair/tiến độ/kiểm gói giữa 2 máy thật; đo thông lượng giao thức 3. Ngoài làn: `Cargo.lock` (zstd đã có trong workspace; `tos-model` làm dev-dependency).
+
+**W-4 (#63, 00:21):** gộp #63 khi `rust`, `gui` xanh (lúc kiểm `changes` xanh, `rust`/`gui` đang chạy). Việc làn khác cần nối: làn C (agent) đọc bằng `GUI_TO_AGENT_MAX_FRAME`, ghi bằng `AGENT_TO_GUI_MAX_FRAME`; làn U (cầu Tauri) dùng chiều ngược lại. **Test chập chờn làn C (`tos-transport`):** `net::tests::session_errors_are_reported_not_swallowed` (tests.rs:608) và `hung_peers_time_out` (tests.rs:247) chạy riêng thì qua, chạy cả bộ `tos-transport` hoặc toàn workspace thì hỏng khoảng 2/3 lần (timeout handshake 1 giây khi tải nặng, tự khai); không liên quan W-4; cần làn C nới timeout hoặc cô lập test, nếu không CI `rust` có thể đỏ ngẫu nhiên. Lệch lời tự khai: không (CI chưa xong). Bảng task/Tổng quan chưa tính lại, nên chạy `tong-hop`.
+
+**W1-3 (#62, 23:03):** gộp #62 khi `rust`, `gui` xanh (có thể xung đột một dòng `pub mod` trong `settings/mod.rs`, #59 đã gộp nên rebase nếu cần). Lệch lời tự khai: báo cáo ghi #59 còn mở, thực tế đã gộp 15:52 UTC. Việc làn C cần nối: đăng ký `Credential*`/`Certificate*` collector/applier vào bảng phiên user; tuỳ chọn `for_target_hives()` ở tiến trình admin; `Exclusions::default().with(cloud.patterns_for(root))` trong `find_sources`. Bảng task/Tổng quan còn số cũ cho #52, #55 (đã gộp theo gh): nên chạy `tong-hop`. Nhánh/worktree `lane/w1-3-cert-cred` có thể dọn.
+
+**U-fix (#61, 23:00), gấp:** gộp #61 khi `gui` xanh để main hết đỏ. Lỗi `controls Tab never reaches ["4","5"]` của High Contrast là lỗi thời điểm trong e2e/walk.ts (walk chỉ chờ URL đổi, React render màn mới sau hashchange nên checkTabOrder lấy control màn Hoàn tác), không phải lỗi trợ năng. Sửa: mỗi bước walk chờ tiêu đề panel của màn mới; tiêu chí kiểm tra không đổi. Tự khai: tái hiện bằng trễ hashchange 300 ms (walk cũ hỏng đúng chữ ký, walk mới qua), e2e 20/20, High Contrast 5/5. Lệch lời tự khai: không (CI chưa xong). Sau khi gộp, worktree `sad-cartwright-ba20e2` (cũng dùng cho U-1/U-2) dọn được nếu #37 và #52 đã gộp.
+
+**M-7 (#60, 22:56):** cài phần làn M của ADR 0011 (đã duyệt). Cần lead: gộp #60 khi CI `rust`, `gui` xanh. Sửa cơ học ngoài làn: `tos-agent` trả lỗi cho `Call::GetManifest` (làn C cài thật sau). Việc làn khác theo ADR 0011 "Việc cài đặt": T giao thức VERSION 3; W hai hằng khung pipe 256 MiB/16 MiB; C trạng thái theo vai, PackageReady/get_manifest, vai nguồn, planner PlanInvalid/Warning; U màn Chọn hai chế độ, Đang nhận/Đang gửi, cầu Tauri khung lớn, types.ts; Q luồng hai máy trên VM. Lệch lời tự khai: không (CI chưa xong).
+
+**M-6 (#58, 22:20):** ADR 0012 (đã duyệt, người dùng quyết 2026-12-09, phương án A) cho P2-11 và P2-13: PFX chỉ chứng chỉ lá + khóa riêng, base64 trong payload, trần 32 KiB (vượt hoặc không xuất được thì Manual), mật khẩu tạm 32 byte cùng payload, Debug/log che theo ADR 0008, journal chỉ giữ thumbprint; ngoại lệ hẹp của ADR 0010 (dữ liệu từ API ≤ 32 KiB, không cần việc làn C). Sửa chéo ADR 0010 mục Hệ quả. Cần lead: gộp #58 (CI `changes` đang chạy, chưa có kết quả cuối), rồi giao P2-11 cho làn W theo ADR 0012. Không đổi mã, không chạy cargo (tự khai). Lệch lời tự khai: không (CI chưa xong).
+
+**M-5 (#57, 22:16):** ADR 0011 (đề xuất) trả lời mục (1) của C-2b ở dưới. Cần người dùng duyệt: (a) chọn nội dung ở máy cũ (A) thay vì máy mới (B); (b) ghép đôi trước rồi mới quét (giao thức mạng VERSION 3); (c) khung pipe lớn (256 MiB agent→GUI, 16 MiB GUI→agent) thay vì file tạm; (d) không hứa phục hồi khi mất pipe. Phát hiện: pipe hiện giới hạn 64 KiB (`tos-win/src/pipe.rs`, cầu Tauri) nên `scan` trên máy thật không trả được manifest lớn; ADR giao làn W/C/U sửa. Sau khi duyệt, giao việc cài chia M, C, T, W, U, Q (mục "Việc cài đặt" của ADR). Phản biện Codex read-only: 15 điểm, đã đưa hết vào ADR. Không đổi mã, chưa chạy cargo (tự khai); CI `ci-ok` xanh. Lệch lời tự khai: không.
+
+**C-2b (#53, #56, 22:02):** gộp #53 rồi #56 (xếp chồng); CI `rust` của cả hai đang chạy lúc ghi, cả hai MERGEABLE. #51 (PR 1) đã gộp bade955. (1) Cần ADR/quyết định: GUI máy đích biết gói đã tới qua mạng bằng sự kiện nào, và Plan đến máy đích ra sao (hiện agent phát `Progress{transferring}` rồi chờ `set_plan`/`preflight`/`start`). (2) Chờ làn W gộp `lane/w-adr-0010-luong` để nối Font và Personalization; `Event::UserTask` và phần C ADR 0010 là C-3. (3) Đề xuất cho làn W: applier áp mục user theo SID đích từ tiến trình admin; `Exclusions::with(extra)`; nofollow cho ADS/meta/copy_full theo handle. (4) Máy thật/VM gom lượt: tường lửa + mDNS thật, tạo/xóa hồ sơ thật, collector/applier mới.
+
+**W1-2 (#55, 22:05):** chờ CI rồi gộp (kiểm: job `changes` đang chạy, chưa có kết quả `rust`). (1) ADR 0007 còn ghi "đề xuất" dù `require_session_user` đã cài: lead chốt trạng thái. (2) Làn C (R-P2-10/C-3) cần nối: đăng ký collector/applier (User: printer connections, drive, vpn; Admin: printer local), Undo qua `UserOp::Undo`, `item_data` + `stream_files` + `setting_space` cho Vpn; GUI truyền `UserProfile` của phiên vào users. (3) Gom lượt VM: `printer::tests::connects_and_undoes_real_printer`, `drive::tests::real_map_and_undo`, `vpn::tests::real_session_apply_and_undo`. Lệch lời tự khai: không (CI chưa xong nên chưa xác nhận kiểm tra).
+
+**U-2 (#52, 21:31):** chờ `gui` xanh rồi gộp. (1) Đề nghị làn Q: CI chưa chạy `cargo test` cho `apps/gui/src-tauri` (4 test Rust của `agent.rs` hiện chỉ chạy trên máy dev). (2) `user_task` chưa áp được vì thiếu bộ áp phiên người dùng (P2-2/3/10/11/13); GUI hiện trả failed kèm lý do. (3) Lượt VM thêm: UAC Có/Không, agent tắt giữa chừng thì lần sau mở UAC lại, hộp chọn thư mục, Preflight/TargetInfo/CancelPair với agent thật, `user_task` bị từ chối kèm lý do. (4) Worktree `sad-cartwright-ba20e2` dọn được sau khi #52 gộp. Lệch lời tự khai: không (CI chưa xong nên chưa xác nhận kiểm tra).
+
+**Q-2 (#48, 20:49):** chờ `rust` và `gui` xanh rồi gộp. Main chưa bật bảo vệ nhánh (API 404): khi bật chỉ đặt `ci-ok` làm required, không đặt từng job lẻ. Worktree `musing-benz-77cd02` (có target/node_modules) dọn được sau khi #32 và #48 gộp.
+
 **Cập nhật 12:10:** #38, #41, #42, #43 đã gộp (mục "PR chờ gộp" và các mục W1-1/W2-2/T-2 phía dưới là lịch sử, còn các câu hỏi vẫn chờ quyết). Chờ CI `rust` của #44, #45, #46; thứ tự gộp: #44, rồi #45 (xếp chồng), #46 độc lập (rebase thêm `streams: vec![]` nếu cần). Rủi ro #46: payload font/hình nền #38 > 64 KiB sẽ bị manifest bản 2 từ chối, nên làn C chưa nối FontCollector/PersonalizationCollector tới khi W chuyển sang luồng. Worktree đã gộp có thể dọn: `lane-w-p1-dd7c38` (#41), `lane-t-p1-9bbc5c` (#43).
+
+**#50 (làn W, ADR 0010 phần W)**: đã gộp 14:06 UTC (59cdfb6). Việc nối: làn C cần: `open(item)` đọc `SettingStream.source` trong bản chụp VSS; lấy token GUI bằng `pipe_client_token` + `can_read` để bỏ luồng user không đọc được trước writer; điền `ApplyContext.manifest_version` và truyền `item_data` cho applier cài đặt; `setting_space` vào `TargetMachine.setting_space` + cộng staging vào ổ journal; tạo/dọn staging và điền `stream_files`. Làn U: GUI dựng `ItemData` từ `stream_files`. Máy thật/admin: `staging::tests::admin_staging_flow` (#[ignore], cần PowerShell admin) gom vào lượt VM. Giao C-2b/R-P2-9 chỉ sau khi #50 gộp.
 
 **#46 (làn M, M-4: cài ADR 0010 phần M, ADR chuyển "đã duyệt")**: chờ CI xanh rồi gộp (CI lúc 11:50: `rust`, `gui`, spikes đang chạy). Rủi ro: payload base64 font/hình nền của #38 thường > 64 KiB nên manifest bản 2 sẽ bị validate từ chối; `tos-cli` chưa nối FontCollector/PersonalizationCollector nên chưa vỡ, làn C KHÔNG được nối hai collector này trước khi W chuyển sang luồng. #41/#42/#43 có thể cần thêm `streams: vec![]` khi rebase. Việc còn lại sau #46: W (font/hình nền sang luồng, setting_space, token+AccessCheck, staging bằng handle), C (open(item) cho cài đặt, manifest_version, staging + stream_files, planner setting_space), U (sinh lại `apps/gui/src/ipc/types.ts` đang lệch schema, mock-data schema_version); T không có việc. #40 (ADR 0010) và #38 đã gộp.
 
@@ -198,37 +242,37 @@ Khối = một phiên. Vòng 1 giao ngay; vòng sau giao khi vòng trước đã
 | R-P1-6 | P1 | C | `scan`/`export`/`send` ghi log `C:\ProgramData\TransferOS\logs\tos.log` lên máy cũ (trái luật "máy nguồn chỉ đọc"): ghi log vào gói trên ổ rời hoặc chỉ ra màn hình | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-7 | P1 | C | `export` chỉ chặn ổ hệ thống; chặn cả ổ đang chụp VSS (Documents chuyển sang D:) | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-8 | P1 | C | Ctrl+C khi `receive` bỏ qua Drop luật tường lửa: bắt Ctrl+C (crate `ctrlc`, không `unsafe`), dọn luật | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
-| R-P1-9 | P1 | C | `receive`: kiểm chỗ trống trước khi nhận (cần gấp đôi vì gói cùng ổ), dọn `incoming\<id>` sau khi xong | TON-DONG (review P1-11) | agent | C-1 | Review #33; xong một phần: dọn incoming có, kiểm chỗ trống trước khi nhận chưa. Phần transport: Review #43 (T-2: `Msg::Open.total_bytes: Option<u64>`, `NetSender::total_bytes`, `NetReceiver::set_space_check`/`space_check` cần 2 × cỡ gói; tương thích ngược, không tăng VERSION; CI đang chạy); phần `tos-cli` (đặt `total_bytes` ở `send`, gọi `set_space_check` với `tos_win::disk::free_bytes_of`) nối sau ở C-2b |
+| R-P1-9 | P1 | C | `receive`: kiểm chỗ trống trước khi nhận (cần gấp đôi vì gói cùng ổ), dọn `incoming\<id>` sau khi xong | TON-DONG (review P1-11) | agent | C-1 | Review #33; xong một phần: dọn incoming có, kiểm chỗ trống trước khi nhận chưa. Phần transport: Review #43 (T-2: `Msg::Open.total_bytes: Option<u64>`, `NetSender::total_bytes`, `NetReceiver::set_space_check`/`space_check` cần 2 × cỡ gói; tương thích ngược, không tăng VERSION; CI đang chạy); phần `tos-cli` (đặt `total_bytes` ở `send`, gọi `set_space_check` với `tos_win::disk::free_bytes_of`) nối sau ở C-2b · C-2b: Review #53 (agent: `space_check` 2×, `tos-cli receive` + agent kiểm chỗ trống bằng `free_bytes_of`; `tos-cli send` báo `total_bytes`; test loopback) |
 | R-P1-10 | P1 | C | Lỗi đọc file trên máy cũ sau ghép đôi bị coi là mất kết nối (thử lại 10 phút): phân biệt lỗi đọc cục bộ với lỗi mạng | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-11 | P1 | C | `report --package` kiểm mã gói (`check_package_id`) | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-12 | P1 | C | `--to` nhận IPv6 trần (`fe80::1`, `[fe80::1]:47820`) | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
 | R-P1-13 | P1 | C | Test thiếu: ngắt giữa lúc áp rồi chạy lại; nguồn/đích khác SID (đổi SID trong ACL); từ chối mã ghép | TON-DONG (review P1-11) | agent | C-1 | Đã gộp #33 (2026-12-09 10:40) |
-| R-P1-14 | P1 | W2 rồi C | Applier mở từng cấp theo handle (hết TOCTOU, bỏ `shortcut:` ở `applier.rs`): W2 thêm hàm mở từng cấp với `FILE_FLAG_OPEN_REPARSE_POINT` trả handle; C dùng ở vòng 2 | TON-DONG; `applier.rs:8` | agent | W2-1, C-2 | Review #34 (phần W2: `nofollow.rs`, CI xanh); W2-2 Review #41 (CI đang chạy): `remove_beneath`, `rename_no_replace_beneath`, `stat_beneath`, `split_volume` trong `nofollow.rs`; phần C = C-2b (chờ W2-2 gộp) |
-| R-P1-15 | P1 | M, W2, C | Hồ sơ do `CreateProfile` tạo không vào journal nên `rollback` không xóa: cần `JournalAction::ProfileCreated` + `DeleteProfileW` | TON-DONG (review P1-11); #15 | quyết định (ADR 0009) rồi agent | M-1 (ADR), M-2, W2-2, C-2 | ADR #31 đã gộp (duyệt); M-2 Review #36 (CI chưa có kết quả); W2-2 Review #41 (CI đang chạy: `create_profile_ex` trả `Created{path,dir_id}`/`Existed`, `delete_profile` 6 bước, `profiles_directory`, `locked_by`, `known_folders_in_onedrive`; test admin `create_and_delete_profile_as_admin` chưa chạy); C-2a Đã giao (khung: `start` bốn bước với `ProfileOps` giả, rollback ProfileCreated sau cùng, đọc journal mới); C-2b (xóa hồ sơ thật, bỏ `ProfileLeftInPlace`) chờ W2-2 gộp |
+| R-P1-14 | P1 | W2 rồi C | Applier mở từng cấp theo handle (hết TOCTOU, bỏ `shortcut:` ở `applier.rs`): W2 thêm hàm mở từng cấp với `FILE_FLAG_OPEN_REPARSE_POINT` trả handle; C dùng ở vòng 2 | TON-DONG; `applier.rs:8` | agent | W2-1, C-2 | Review #34 (phần W2: `nofollow.rs`, CI xanh); W2-2 Review #41 (CI đang chạy): `remove_beneath`, `rename_no_replace_beneath`, `stat_beneath`, `split_volume` trong `nofollow.rs`; phần C = C-2b (chờ W2-2 gộp) · C-2b: Xong (#51 đã gộp bade955; `FileApplier` mở theo handle nofollow, test thư mục trung gian là liên kết bị từ chối). Còn đề xuất cho W: nofollow cho ADS/meta/copy_full |
+| R-P1-15 | P1 | M, W2, C | Hồ sơ do `CreateProfile` tạo không vào journal nên `rollback` không xóa: cần `JournalAction::ProfileCreated` + `DeleteProfileW` | TON-DONG (review P1-11); #15 | quyết định (ADR 0009) rồi agent | M-1 (ADR), M-2, W2-2, C-2 | ADR #31 đã gộp (duyệt); M-2 Review #36 (CI chưa có kết quả); W2-2 Review #41 (CI đang chạy: `create_profile_ex` trả `Created{path,dir_id}`/`Existed`, `delete_profile` 6 bước, `profiles_directory`, `locked_by`, `known_folders_in_onedrive`; test admin `create_and_delete_profile_as_admin` chưa chạy); C-2a Đã giao (khung: `start` bốn bước với `ProfileOps` giả, rollback ProfileCreated sau cùng, đọc journal mới); C-2b (xóa hồ sơ thật, bỏ `ProfileLeftInPlace`) chờ W2-2 gộp · C-2b: Xong phần C (#51 đã gộp bade955; applier profile xóa hồ sơ thật theo ADR 0009 mục 4, bỏ `ProfileLeftInPlace`, tạo bằng `create_profile` mới). Còn VM: tạo/xóa hồ sơ thật |
 | R-P1-16 | P1 | M | ADR 0002 ghi thêm: tiến trình bị giết thì snapshot VSS (COM) còn khoảng 361 giây rồi tự mất (ngoài làn, ghi rõ trong PR) | TON-DONG | agent | M-1 | Xong (#31 đã gộp 2026-12-09) |
-| R-P1-17 | P1 | T | `net/mod.rs:324` lỗi phiên bị bỏ qua im lặng: báo qua callback/kênh sự kiện để C chuyển lên GUI | `shortcut:` ở `net/mod.rs`; ADR 0004 | agent | T-2 | Review #43 (`NetReceiver::on_event(SessionEvent)`: TlsFailed, TimedOut, ConnectionLost, PeerCancelled, Declined, Refused, Protocol, Other; không đặt handler thì `tracing::warn!`; `NetSender` không nuốt lỗi; CI đang chạy); phần C (nhận SessionEvent) = C-2b |
+| R-P1-17 | P1 | T | `net/mod.rs:324` lỗi phiên bị bỏ qua im lặng: báo qua callback/kênh sự kiện để C chuyển lên GUI | `shortcut:` ở `net/mod.rs`; ADR 0004 | agent | T-2 | Review #43 (`NetReceiver::on_event(SessionEvent)`: TlsFailed, TimedOut, ConnectionLost, PeerCancelled, Declined, Refused, Protocol, Other; không đặt handler thì `tracing::warn!`; `NetSender` không nuốt lỗi; CI đang chạy); phần C (nhận SessionEvent) = C-2b · C-2b: Review #53 (agent ghép đôi mạng thật; `Unpaired{peer_cancelled|connection_lost}`; `SessionEvent` sau ghép đôi thành Warning; `cancel_pair` gỡ tường lửa). Còn mở: ADR cho việc GUI máy đích biết gói đã tới và Plan đến máy đích ra sao |
 | R-P1-18 | P1 | W | ADR 0002 "Việc sau": đường dự phòng WMI, chép `NTUSER.DAT` user khác từ snapshot, cảnh báo file OneDrive chờ tải, tiến độ VSS lên GUI. Không tiêu chí P1 nào cần | ADR 0002 | Hoãn sang P4-12 (người dùng quyết 2026-12-09) | Lead | Xong |
 | R-P1-19 | P1 | — | Xác nhận T0-2, T0-5 hoãn tới P6-8 (Win10) không tính vào P1 | TON-DONG | Bỏ Win10, chỉ làm khi người dùng cần (quyết định 2026-12-09) | Lead | Xong |
 | R-P2-1 | P2 | W1 | P2-5 hình nền/theme, P2-6 vùng/ngôn ngữ/bộ gõ, P2-7 gói điện năng, P2-8 font, P2-9 hosts/proxy (mỗi loại một file, theo mẫu `env.rs`/`wifi.rs`, quy ước `settings/mod.rs`) | KE-HOACH P2 | agent (Codex hợp, Claude duyệt) | W1-1 | Review (#38) |
-| R-P2-2 | P2 | W1 | Hoàn tác biến môi trường của user hiện ghi vào HKCU của tiến trình đang chạy: phải theo `JournalEntry::user` (hive của SID đích) | #18 review; TIEN-DO | agent | W1-1 | Review (#38) |
-| R-P2-3 | P2 | W1 | `exclusion_patterns` của P2-14 trộn đường dẫn gốc hồ sơ với gốc ổ: tách hai loại | #18 review | agent | W1-1 | Review (#38) |
+| R-P2-2 | P2 | W1 | Hoàn tác biến môi trường của user hiện ghi vào HKCU của tiến trình đang chạy: phải theo `JournalEntry::user` (hive của SID đích) | #18 review; TIEN-DO | agent | W1-1 | Review (#38) · C-2b: Review #56 (hoàn tác mục user theo hive SID đích qua bảng applier chung) |
+| R-P2-3 | P2 | W1 | `exclusion_patterns` của P2-14 trộn đường dẫn gốc hồ sơ với gốc ổ: tách hai loại | #18 review | agent | W1-1 | Review (#38) · C-2b: Review #56 (bỏ thư mục đồng bộ đám mây bằng `covers` + `CloudExclusions::patterns_for` theo gốc của chỗ thật). Đề xuất W: `Exclusions::with(extra)` |
 | R-P2-4 | P2 | W1 | `wifi.rs:163` thay bộ đọc XML tự viết (`shortcut:`) bằng parser XML thật | `wifi.rs` | agent | W1-1 | Review (#38) |
 | R-P2-5 | P2 | W2 | `wlanapi.dll` liên kết trực tiếp: dùng delay-load để exe vẫn chạy trên Windows Server không có WLAN | #18 | agent | W2-1 | Review #34 (nạp động `wlanapi.dll`, CI xanh) |
-| R-P2-6 | P2 | W1 | P2-2 máy in mạng, P2-3 ổ mạng map, P2-10 VPN (rasphone.pbk): chạy phiên user | KE-HOACH P2 | agent (Codex hợp) | W1-2 | Chưa giao |
-| R-P2-7 | P2 | W1 | P2-11 chứng chỉ PFX và P2-13 Credential Manager (DPAPI, khóa riêng): Claude tự viết; hết chặn vì DACL journal đã gộp (#29) | KE-HOACH P2; ADR 0008 mục 6 | agent (Claude, không giao Codex) | W1-3 | Chưa giao |
+| R-P2-6 | P2 | W1 | P2-2 máy in mạng, P2-3 ổ mạng map, P2-10 VPN (rasphone.pbk): chạy phiên user | KE-HOACH P2 | agent (Codex hợp) | W1-2 | Review (#55) |
+| R-P2-7 | P2 | W1 | P2-11 chứng chỉ PFX và P2-13 Credential Manager (DPAPI, khóa riêng): Claude tự viết; hết chặn vì DACL journal đã gộp (#29) | KE-HOACH P2; ADR 0008 mục 6 | agent (Claude, không giao Codex) | W1-3 | Xong phần 1 (#59: P2-13, `for_target_hives()`, `Exclusions::with`) · Review (#62: P2-11) |
 | R-P2-8 | P2 | C | Nối P2-1 (Wi-Fi), P2-4 (env hệ thống), P2-12 (devconfig) vào `tos-cli`: collector trong `source::prepare`, bảng applier cho import và `rollback` (hiện chỉ `FileApplier`), báo cáo | TIEN-DO "chưa nối vào tos-cli"; `target.rs:317,442` | agent | C-1 (PR thứ hai) | Review #35 (CI chưa có kết quả, CONFLICTING, đang rebase) |
-| R-P2-9 | P2 | C | Nối P2-14 (cloud) vào `source::prepare`, env của user (sau R-P2-2), P2-5..P2-9 (sau R-P2-1) | #18; TIEN-DO | agent | C-2b | Chờ #38 gộp (C-2b); chưa giao |
-| R-P2-10 | P2 | C | Nối P2-2, P2-3, P2-10, P2-11, P2-13 (mục phiên user) | KE-HOACH P2 | agent; R-P2-11 đã quyết (a), mục User làm tay, ngoại lệ applier trong danh sách cho phép (ứng viên devconfig) | C-3 | Chưa giao |
-| R-P2-11 | P2 | — | Quyết định: `tos-cli` chạy admin thì áp mục `RunContext::User` thế nào (ADR 0007 giao `UserTask` cho GUI/phiên user; CLI không có phiên user). Chọn: (a) CLI chỉ áp mục máy, mục user thành việc làm tay; (b) lệnh con chạy lại bằng chính user; (c) chờ GUI | ADR 0007; `tos-ipc` `UserOp` | quyết định | Lead | Đã quyết (a); cài ở #35 (Review, đang rebase) |
+| R-P2-9 | P2 | C | Nối P2-14 (cloud) vào `source::prepare`, env của user (sau R-P2-2), P2-5..P2-9 (sau R-P2-1) | #18; TIEN-DO | agent | C-2b | Chờ #38 gộp (C-2b); chưa giao · C-2b: Review #56 (xếp chồng #53; `tos_core::win::setting_appliers` dùng chung tos-cli + agent: regional/power/hosts/proxy). Chưa nối: Font, Personalization (chờ lane/w-adr-0010-luong, C-3) · C-3: Review #66 (luồng cài đặt, 7 loại mới, setting_space), #67 (token user, staging); Font/Personalization nối ở đó |
+| R-P2-10 | P2 | C | Nối P2-2, P2-3, P2-10, P2-11, P2-13 (mục phiên user) | KE-HOACH P2 | agent; R-P2-11 đã quyết (a), mục User làm tay, ngoại lệ applier trong danh sách cho phép (ứng viên devconfig) | C-3 | Review #66, #67 (CI `rust`/`gui` chưa có kết quả lúc 00:48); C-4 (ADR 0011 phần C) đang làm, chưa có PR |
+| R-P2-11 | P2 | — | Quyết định: `tos-cli` chạy admin thì áp mục `RunContext::User` thế nào (ADR 0007 giao `UserTask` cho GUI/phiên user; CLI không có phiên user). Chọn: (a) CLI chỉ áp mục máy, mục user thành việc làm tay; (b) lệnh con chạy lại bằng chính user; (c) chờ GUI | ADR 0007; `tos-ipc` `UserOp` | quyết định | Lead | Đã quyết (a); cài ở #35 (Review, đang rebase) · C-2b: Review #56 (cách (a) mục User thành việc làm tay ở cả tos-cli và agent). `Event::UserTask` và phần C ADR 0010: C-3 · C-3 phần `Event::UserTask`: Review #66, #67 |
 | R-P2-12 | P2 | — | Thử máy thật các loại P2: ghi HKLM env, ghi/hoàn tác hồ sơ Wi-Fi, hive user chưa đăng nhập, ACL `.ssh` sau đổi SID, dò OneDrive/DriveFS/Dropbox, rồi từng loại mới. TON-DONG chưa có dòng `T2-x` | #18 "Chưa thử trên máy thật" | máy thật | Người dùng (lead thêm `T2-x`) | Hoãn — lượt VM |
 | R-P2-13 | P2 | — | ADR 0008 còn ghi "đề xuất": đổi thành "đã duyệt" (hàm mô tả lỗi serde dùng chung: lead đã quyết không thêm) | ADR 0008; TIEN-DO "Cần lead quyết" | Đã duyệt 2026-12-09 | Lead | Xong |
 | R-P3-1 | P3 | U | P3-7: Playwright trên chế độ mock; kiểm bàn phím, ARIA/axe, High Contrast (`forcedColors: active`), chụp ảnh High Contrast (thiếu ở #25) | KE-HOACH P3-7; #25 | agent | U-1 | Review #37 (CI `rust` đang chạy; Playwright chưa vào CI) |
 | R-P3-2 | P3 | U | `PROTOCOL = 1` khai trong màn Chào mừng: chuyển vào `src/ipc`; thu hẹp `core:default`; ghi bên thứ ba (lucide ISC) và `tauri build` (`custom-protocol`) vào README | #20; ADR 0005 review | agent | U-1 | Review #37 (CI `rust` đang chạy) |
 | R-P3-3 | P3 | W2 | Mô-đun pipe thật trong `tos-win` từ spike P0-5: pipe server với SDDL, kiểm client, khởi động agent bằng UAC (`ShellExecuteEx runas`), `--no-elevate` cho test | ADR 0003 "Hệ quả"; KE-HOACH P3-6 | agent | W2-1 | Review #34 (CI xanh); UAC chưa thử tay (T0-3/T0-4) |
 | R-P3-4 | P3 | C | `tos-agent` thật (hiện chỉ `println!`): vòng lặp pipe nhận `Request` của `tos-ipc`, chạy `tos-core`, phát `Event`; `ReserveBackup`/`JournalRecord`/`UserTask` theo ADR 0007 | ADR 0007 "Chưa làm"; `tos-agent/src/main.rs` | agent | C-2a (vòng lặp, lệnh); C-2b (nối T-2, W2-2) | C-2a Đã giao (2026-12-09 11:20, phiên `local_f8c3b63d-84ea-41ab-b096-7240f246cc24`); C-2b chờ W2-2, T-2, #38 gộp |
-| R-P3-5 | P3 | U | P3-6: nối GUI với agent thật (backend Tauri khởi động agent qua UAC một lần, `src/ipc` chọn backend trong Tauri, hộp chọn thư mục ổ rời, `IpcJournal`) | KE-HOACH P3-6; ADR 0007; #20 | agent | U-2 (sau R-P3-3, R-P3-4) | Chưa giao |
+| R-P3-5 | P3 | U | P3-6: nối GUI với agent thật (backend Tauri khởi động agent qua UAC một lần, `src/ipc` chọn backend trong Tauri, hộp chọn thư mục ổ rời, `IpcJournal`) | KE-HOACH P3-6; ADR 0007; #20 | agent | U-2 (sau R-P3-3, R-P3-4) | Review #52 (CI `gui` đang chạy); UAC/hộp thư mục chưa thử máy thật |
 | R-P3-6 | P3 | M | ADR 0009 (chỉ viết ADR, lead duyệt rồi mới đổi mã): `Request::Preflight` + `Check` (đề xuất của #19), lệnh hủy ghép đôi (#20), dung lượng trống máy đích cho màn Chọn (#22), `JournalAction::ProfileCreated` (R-P1-15) | #19, #20, #22 mục "đề xuất"; TON-DONG | quyết định (lead duyệt) | M-1 | Xong (#31 đã gộp, người dùng duyệt 2026-12-09) |
-| R-P3-7 | P3 | M, C, U | Cài ADR 0009 sau khi duyệt: M đổi `tos-model`/`tos-ipc`/schema; C trả `Check` thật từ planner; U bỏ `kiem-tra/mock.json`, thêm nút hủy ghép và dung lượng trống | #19, #20, #22 | agent | M-2, C-2, U-2 | M-2 Review #36, CI chưa có kết quả (kiểu `tos-model`/`tos-ipc`/schema); W2-2 Review #41 (hàm Win32: `locked_by`, `known_folders_in_onedrive`, `volume_of`, `free_bytes_of`), T-2 Review #43 (`Msg::Cancel`, `CancelHandle`, `NetSink::cancel`; CI đang chạy); C-2a Đã giao (Preflight/TargetInfo/CancelPair mức agent, `start` chặn theo `Check`); C-2b chờ W2-2, T-2, #38 gộp; U-2 chưa giao |
+| R-P3-7 | P3 | M, C, U | Cài ADR 0009 sau khi duyệt: M đổi `tos-model`/`tos-ipc`/schema; C trả `Check` thật từ planner; U bỏ `kiem-tra/mock.json`, thêm nút hủy ghép và dung lượng trống | #19, #20, #22 | agent | M-2, C-2, U-2 | M-2 Review #36, CI chưa có kết quả (kiểu `tos-model`/`tos-ipc`/schema); W2-2 Review #41 (hàm Win32: `locked_by`, `known_folders_in_onedrive`, `volume_of`, `free_bytes_of`), T-2 Review #43 (`Msg::Cancel`, `CancelHandle`, `NetSink::cancel`; CI đang chạy); C-2a Đã giao (Preflight/TargetInfo/CancelPair mức agent, `start` chặn theo `Check`); C-2b chờ W2-2, T-2, #38 gộp; U-2 phần U Review #52 (bỏ `kiem-tra/mock.json`, nút hủy ghép + `Event::Unpaired`, dung lượng trống, hộp hoàn tác; types.ts SCHEMA_VERSION 2) · C-2b: phần C `Check` `locked_files`, `onedrive` (b), `profiles_dir`, kích thước file đích, `low_space`: Xong (#51 đã gộp) |
 | R-P3-8 | P3 | — | Quyết định: có hiện cảnh báo gói chưa mã hóa khi máy mới nhập gói từ ổ rời? Hiện không, đúng chữ ADR 0008 mục 5 | #25; TIEN-DO | Không hiện, giữ ADR 0008 mục 5 (quyết định 2026-12-09) | Lead | Xong |
 | R-P3-9 | P3 | — | Thử `npm run tauri dev` trên Win11: màu nhấn/trong suốt/High Contrast đổi khi app đang mở (P3-1), UAC một lần (P3-6), 6 màn trong cửa sổ Tauri thật; Narrator/NVDA thật (tiêu chí P3-7) | #17, #20, #25 "chưa thử trong cửa sổ Tauri thật"; KE-HOACH P3-7 | máy thật | Người dùng (lead thêm `T3-x`) | Hoãn — lượt VM |
 
@@ -255,6 +299,107 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 | vòng 3 | W1-3 (R-P2-7, Claude); C-3 (R-P2-10; không còn bị chặn bởi R-P2-11 đã quyết (a); phần còn lại gộp vào C-1 PR 2 hoặc chờ các loại cài đặt user của W1-2/W1-3) | | | |
 
 ## Nhật ký phiên
+
+### 2026-12-10 00:48 · PM · tong-hop
+- Đối chiếu gh/git: #44..#65 đã gộp, #66, #67 mở (MERGEABLE, `rust`/`gui` chưa có kết quả). Tổng 42/70 (60,0%); P2 14/14, P3 7/7.
+- R-P2-9/10/11 phần C: Review (#66, #67). C-2b gộp (#56 dde67f8). Đang làm: C-4 (chưa PR).
+
+### 2026-12-10 00:31 · U-3 (worktree `sad-cartwright-ba20e2`) · làn U · ADR 0011 phần U
+- Nhánh/PR: `lane/u-3-adr-0011` (commit 3162b19) · #65 (mở, theo CI: `changes` xanh, `gui` đang chạy, `rust`/`spikes`/`testlab` bỏ qua)
+- Đã làm (tự khai, chỉ `apps/gui`): luồng màn theo vai (máy cũ: Chào mừng, Kết nối, Quét, Chọn, Đang gửi; máy mới: Chào mừng, Kết nối, Đang nhận, Chọn, Kiểm tra trước, Đang chuyển, Hoàn tất); ổ rời: export_to sau Chọn, import_from rồi chờ package_ready. Máy đích: PackageReady -> GetManifest (manifest chỉ trong bộ nhớ), Chọn ánh xạ user/xử lý trùng/bỏ bớt/cách chuyển; tải lại dựng lại bằng get_manifest. Máy nguồn: set_plan không user_map, chỗ trống từ target_info, PackageSent -> "tiếp tục trên máy mới". Tiến độ theo byte gốc; cầu Tauri khung 256 MiB/16 MiB; types.ts sinh lại; backend giả và test. Chuỗi tiếng Việt QC bằng jev.
+- Kiểm tra: theo CI: `gui` đang chạy (tự khai: 4 lệnh gốc + cargo build xanh; apps/gui build, node test 25/25, Playwright 29/29; src-tauri fmt/clippy/test xanh).
+- Còn lại / chặn: việc làn C (C-4) nêu ở "Cần lead chú ý"; chạy hai máy thật gom lượt VM.
+- Cần lead: gộp #65 khi CI xanh; bật Auto-fix cho #65.
+
+### 2026-12-10 00:23 · T-3 (phiên Claude, worktree `lane-t-p1-9bbc5c`) · làn T · ADR 0011 (phần T: giao thức mạng 3)
+- Nhánh/PR: `lane/t-3-proto-v3` · #64 (mở, theo CI lúc 00:23: `changes` xanh, `rust`/`gui` đang chạy, `spikes`/`testlab` bỏ qua)
+- Đã làm (tự khai, chỉ `crates/tos-transport` + `Cargo.lock`): VERSION = 3 (khác phiên bản dừng ở `hello`); `agreed` tách khỏi `open`; `repair` khi mất `info` (chỉ từ đúng vân tay đã ghim); `info` (JSON máy đích ≤ 64 KB, `NetReceiver::set_info`, `PairedLink::target_info`); ghim ở bước `info`, không gắn mã gói; `idle` chỉ sau `info`; API mới `NetSender::pair` -> `PairedLink::open` (`connect` giữ nguyên); gói mới thay gói dở cũ thì xóa gói cũ; `raw_len` trong put/have/received.jsonl; `on_progress` hai phía; `FileSink::verify` trước `done`, hỏng -> `reject`; lỗi giải thông điệp không trích nội dung (ADR 0008); 11 test mới theo ADR.
+- Kiểm tra: theo CI: chưa xong (tự khai: fmt, clippy, build sạch; tos-transport 40 đạt/1 bỏ qua; `cargo test` toàn workspace có 1 test đỏ ngoài làn: `crates/tos-cli/tests/flow.rs:587` `unreadable_source_file_is_skipped_not_retried` vẫn khẳng định so mã 2 lần, theo ADR 0011 nay là 1). Nếu đúng, CI `rust` sẽ đỏ.
+- Còn lại / chặn: thiếu chỗ ở `open` vẫn dừng hẳn `StorageFull` như bản 2 (ADR cho phép chờ để máy gửi chọn bớt); máy nhận khởi động lại không tự xóa gói dở cũ (việc agent).
+- Cần lead: (1) quyết test tos-cli: sửa ngay trong #64 (ngoài làn T) hay giao làn C; (2) gộp #64 khi CI xanh.
+
+### 2026-12-10 00:21 · W-4 (phiên Claude, worktree `hopeful-mendeleev-742e6d`) · làn W · ADR 0011 mục 4 (phần W)
+- Nhánh/PR: `lane/w-4-pipe-frame` · #63 (mở, theo CI: `changes` xanh, `rust`/`gui` đang chạy, `spikes`/`testlab` bỏ qua)
+- Đã làm (tự khai): `tos-win/src/pipe.rs` thêm `AGENT_TO_GUI_MAX_FRAME` 256 MiB, `GUI_TO_AGENT_MAX_FRAME` 16 MiB; `FrameReader` đọc dần, chặn độ dài trước khi nới bộ đệm, khóa sau lỗi khung; test hai chiều (đúng giới hạn qua, vượt 1 byte bị từ chối) và test pipe thật (agent đóng kết nối khi nhận khung 16 MiB + 1).
+- Kiểm tra: theo CI: chưa xong (tự khai: fmt, clippy sạch; test tos-win 262 đạt/17 bỏ qua, tos-agent xanh)
+- Còn lại / chặn: làn C nối hằng vào agent, làn U nối cầu Tauri (chiều ngược lại).
+- Cần lead: gộp #63; chú ý test chập chờn `tos-transport` (làn C), xem "Cần lead chú ý".
+
+### 2026-12-09 23:05 · W1-3 (phiên Claude, worktree `hopeful-mendeleev-742e6d`) · làn W · P2-11, P2-13 (R-P2-7)
+- Nhánh/PR: `lane/w1-3-cert-cred` · #59 (đã gộp 15:52 UTC, CI xanh); `lane/w1-3-pfx` · #62 (mở, MERGEABLE, theo CI: `changes` xanh, `rust`/`gui` đang chạy)
+- Đã làm (tự khai): #59 P2-13 Credential Manager (Generic, phiên user, che Debug, hoàn tác trả bản cũ), `EnvApplier`/`RegionalApplier`/`ProxyApplier::for_target_hives()`, `Exclusions::with`, feature `Win32_Security_Credentials`; 4 lệnh xanh 450/0/22. #62 P2-11 theo ADR 0012 (A); 4 lệnh xanh 453/0/22.
+- Còn lại / chặn: test cần VM (gom một lượt): `settings::credential::tests::real_apply_and_undo_in_session`, `settings::certificate::tests::real_export_import_undo` (`TOS_VM_CERT_THUMBPRINT`).
+- Cần lead: gộp #62; giao làn C nối Credential*/Certificate* vào bảng phiên user, `for_target_hives()` tuỳ chọn, `Exclusions::with` trong `find_sources`. Lệch: báo cáo ghi #59 mở, thực tế đã gộp.
+
+### 2026-12-09 23:00 · U-fix (worktree `sad-cartwright-ba20e2`) · làn U · sửa CI đỏ main (a11y High Contrast)
+- Nhánh/PR: `lane/u-fix-hc-tab` · #61 (mở, chưa gộp; CI `changes` xanh, `rust`/`spikes`/`testlab` bỏ qua, `gui` đang chạy)
+- Đã làm: sửa e2e/walk.ts, mỗi bước chờ tiêu đề panel màn mới trước khi checkTabOrder. Nguyên nhân: lỗi thời điểm, không phải lỗi trợ năng (trace CI: id 4 và 5 thuộc màn Hoàn tác).
+- Kiểm tra: theo CI: `gui` chưa có kết quả cuối (tự khai: tái hiện bằng trễ hashchange 300 ms, walk cũ hỏng đúng chữ ký, walk mới qua; e2e 20/20; High Contrast 5/5)
+- Còn lại / chặn: không
+- Cần lead: gộp #61 khi `gui` xanh.
+
+### 2026-12-09 22:56 · lane-m-adr8-che-debug (phiên nhận việc từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn M · M-7 (ADR 0011)
+- Nhánh/PR: `lane/m-adr-0011-cai` (rebase lên main 2c9245e) · #60 (mở, chưa gộp; CI `changes` xanh, `testlab` bỏ qua, `rust` và `gui` đang chạy). #57 và #58 đã gộp.
+- Đã làm: ADR 0011 -> đã duyệt; ADR 0003 trỏ sang ADR 0011 mục 4. tos-ipc: `Event::PackageReady`, `Event::PackageSent`, `Call::GetManifest{package_id}`, doc SetPlan/TargetInfo theo vai. tos-model: `Manifest::narrowed`, `Manifest::data_bytes`. Schema ipc-frame, plan tạo lại. Test mới: tos-model/tests/adr0011.rs, tos-ipc/tests/adr0011.rs, tos-package/src/narrow_tests.rs. Ngoài làn: tos-agent trả lỗi cho GetManifest.
+- Kiểm tra: theo CI: chưa có kết quả cuối (tự khai: fmt, clippy, test, build xanh trước và sau rebase).
+- Còn lại / chặn: không chặn. Việc làn T, W, C, U, Q ghi ở "Cần lead chú ý".
+- Cần lead: gộp #60 khi CI xanh.
+
+### 2026-12-09 22:20 · lane-m-adr8-che-debug (phiên nhận việc từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn M · M-6 (ADR 0012, P2-11)
+- Nhánh/PR: `lane/m-adr-0012` (từ d2373cb) · #58 (mở, MERGEABLE; CI `changes` đang chạy). #57 (ADR 0011) vẫn mở, chờ người dùng duyệt.
+- Đã làm: `docs/adr/0012-chung-chi-ca-nhan-pfx-trong-payload.md` (đã duyệt, phương án A): PFX lá + khóa riêng, base64 trong payload, trần 32 KiB, vượt/không xuất được thì Manual; mật khẩu tạm 32 byte BCryptGenRandom; Debug/log che theo ADR 0008, journal chỉ giữ thumbprint; ngoại lệ hẹp của ADR 0010; P2-13 cùng nguyên tắc; loại B (file tạm) và C (người dùng nhập mật khẩu, để P6-2). Việc cài chỉ làn W (P2-11), có danh sách test. Sửa chéo ADR 0010 mục Hệ quả.
+- Kiểm tra: không đổi mã; theo CI: chưa có kết quả cuối (tự khai: không chạy cargo).
+- Còn lại / chặn: gộp #58; giao P2-11 cho làn W. Không bị chặn.
+- Cần lead: gộp #58.
+
+### 2026-12-09 22:16 · lane-m-adr8-che-debug (phiên nhận việc từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn M · M-5 (ADR 0011)
+- Nhánh/PR: `lane/m-adr-0011` (từ 344e0ca) · #57 (mở; CI `changes`, `ci-ok` xanh, các job còn lại bỏ qua vì chỉ đổi tài liệu). #46 (M-4) đã gộp 869ca65.
+- Đã làm: `docs/adr/0011-goi-toi-may-dich-va-lua-chon.md` (đề xuất). Quyết định: (1) máy nguồn chọn nội dung (`Manifest::narrowed`), máy đích ánh xạ user và chỉ bỏ bớt; `set_plan` và bảng trạng thái theo vai; (2) `Event::PackageReady`, `Event::PackageSent`, `Call::GetManifest{package_id}`, kiểm gói trước `done`, tiến độ bằng byte gốc; (3) ghép đôi trước, open sau: giao thức mạng VERSION 3 (agreed, info chỗ trống máy đích, ghim tách khỏi gói, `raw_len`); (4) khung pipe 256 MiB agent→GUI, 16 MiB GUI→agent; (5) bảo mật theo ADR 0008. Việc cài chia M, C, T, W, U, Q.
+- Kiểm tra: không đổi mã; theo CI: `ci-ok` xanh (tự khai: không chạy cargo vì máy chật đĩa; 3 khối JSON mẫu hợp lệ).
+- Còn lại / chặn: chờ duyệt ADR rồi giao việc cài. Không bị chặn.
+- Cần lead: duyệt ADR 0011 (4 điểm ở "Cần lead chú ý"); pipe 64 KiB là lỗi hiện hữu trên máy thật.
+
+### 2026-12-09 22:10 · C-2b (worktree `modest-proskuriakova-71cf82`, phiên con của `local_466b8707-5df8-4b56-ab54-e61e02fb5bf7`) · làn C · R-P1-14, R-P1-15, R-P1-9, R-P1-17, R-P2-2, R-P2-3, R-P2-9, R-P2-11, R-P3-7
+- Nhánh/PR: `lane/c-2b-t2` · #53 (mở, MERGEABLE, CI `rust` đang chạy); `lane/c-2b-p2` · #56 (mở, xếp chồng #53, CI `rust` đang chạy); PR 1 #51 đã gộp (bade955)
+- Đã làm (tự khai): #51: R-P1-15 applier profile xóa hồ sơ thật, bỏ `ProfileLeftInPlace`; R-P1-14 `FileApplier` theo handle nofollow; R-P3-7 `Check` `locked_files`, `onedrive` (b), `profiles_dir`, `low_space`. #53: R-P1-17/R-P1-9 agent ghép đôi mạng (`NetPairing`), hủy ghép đôi, `Unpaired`, kiểm chỗ trống 2×, 5 test loopback. #56: R-P2-9 bảng `setting_appliers` dùng chung, R-P2-11 (a), R-P2-2 hoàn tác user theo SID đích, R-P2-3 loại thư mục đồng bộ đám mây.
+- Kiểm tra: theo CI: #51 đã gộp; #53, #56 `rust` đang chạy (`changes` xanh, `spikes`/`gui`/`testlab` bỏ qua) (tự khai: fmt/clippy/test/build xanh trên máy dev không admin)
+- Còn lại / chặn: Font, Personalization chờ `lane/w-adr-0010-luong` (C-3); `Event::UserTask` C-3; thử máy thật gom lượt VM.
+- Cần lead: gộp #53 rồi #56 khi CI xanh; quyết cách GUI máy đích biết gói đã tới và nhận Plan.
+
+### 2026-12-09 22:05 · W1-2 (worktree `hopeful-mendeleev-742e6d`) · làn W · P2-2, P2-3, P2-10 (R-P2-6)
+- Nhánh/PR: `lane/w1-2-user-settings` · #55 (mở, CI đang chạy: `changes` IN_PROGRESS) · #50 đã gộp trước đó (14:06 UTC)
+- Đã làm (tự khai): P2-2 printer.rs (kết nối \server\printer phiên user; máy in cục bộ chỉ Manual); P2-3 drive.rs (WNet, không thu mật khẩu); P2-10 vpn.rs (rasphone.pbk bằng luồng, chỉ thêm mục an toàn, undo gỡ đúng khối); common.rs `require_session_user` (ADR 0007), `write_atomic`. Đặc tả được Codex phản biện chỉ đọc (15 điểm, đã đưa vào).
+- Kiểm tra: theo CI: chưa có kết quả (tự khai: fmt, clippy -D warnings sạch; cargo test workspace 435 đạt, 0 lỗi, 20 ignore)
+- Còn lại / chặn: làn C nối collector/applier, Undo, item_data/stream_files/setting_space; GUI truyền UserProfile. Máy thật gom VM: 3 test `real_*` nêu ở bảng.
+- Cần lead: gộp #55 khi CI xanh; ADR 0007 còn "đề xuất"; giao C-3 (R-P2-10) sau khi gộp.
+
+### 2026-12-09 22:00 · Q-3 (musing-benz-77cd02, giao từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn Q · Q-3 (CI cho src-tauri)
+- Nhánh/PR: `lane/q-3-tauri-test` (từ main 344e0ca) · #54 (mở; CI lúc kiểm: changes IN_PROGRESS, chưa có kết quả)
+- Đã làm (tự khai, chỉ sửa `.github/workflows/ci.yml`): job `gui` thêm bước `cargo test` cho `apps/gui/src-tauri` sau clippy (4 test trong `src/agent.rs` dùng bộ đệm giả, không cần UAC/agent thật, không `#[ignore]`); bộ lọc đường dẫn job `gui` bắt thêm `crates/**` và `Cargo.toml` gốc (src-tauri phụ thuộc tos-ipc/tos-model/tos-win theo đường dẫn). Đáp ứng đề nghị của U-2 (#52).
+- Kiểm tra: theo CI: chưa xác nhận. Tự khai: cục bộ 4 passed, 0 ignored.
+- Còn lại / chặn: chờ CI #54 xanh. Q-2 (#48) đã gộp 250e611.
+- Cần lead: gộp #54 khi CI xanh; sau đó worktree `musing-benz-77cd02` dọn được (target) khi #54 gộp.
+
+### 2026-12-09 21:31 · U-2 (worktree `sad-cartwright-ba20e2`) · làn U · P3-6, R-P3-5, R-P3-7 (phần U)
+- Nhánh/PR: `lane/u-2-agent-that` · #52 (mở; CI lúc kiểm: changes xanh, rust/spikes/testlab SKIPPED, gui IN_PROGRESS)
+- Đã làm (tự khai): `src-tauri/src/agent.rs` lệnh `ipc_call` (khởi động tos-agent qua UAC lần đầu, ống có tên, trả phản hồi theo id, đẩy sự kiện lên webview, agent tắt thì lần sau mở UAC lại), `IpcJournal` (ADR 0007 mục 9), 4 test Rust; `src/ipc` dùng backend thật trong Tauri, mock chỉ cho trình duyệt/Playwright/`VITE_TOS_BACKEND=mock`; hộp chọn thư mục (tauri-plugin-dialog). ADR 0009 phần U: bỏ `kiem-tra/mock.json`, màn Kiểm tra trước dùng Preflight/Check, nút hủy ghép (CancelPair) + `Event::Unpaired`, dung lượng trống (TargetInfo) ở màn Chọn, hộp hoàn tác nhắc hồ sơ do Transfer OS tạo sẽ bị xóa; types.ts sinh lại (SCHEMA_VERSION 2).
+- Kiểm tra: theo CI: chưa xác nhận (`gui` đang chạy). Tự khai: gui build xanh, node test 17/17, Playwright 20/20 (thêm `e2e/agent.spec.ts`), src-tauri fmt/clippy/test xanh, gốc repo fmt/clippy xanh; cargo test và build gốc đang chạy lúc báo.
+- Còn lại / chặn: `user_task` chưa thực thi (chờ P2-2/3/10/11/13), GUI trả failed kèm lý do. Gom lượt VM: UAC Có/Không, agent tắt giữa chừng, hộp chọn thư mục, Preflight/TargetInfo/CancelPair thật, `user_task` bị từ chối.
+- Cần lead: gộp #52 khi CI xanh; làn Q thêm `cargo test` cho `apps/gui/src-tauri` vào CI.
+
+### 2026-12-09 20:55 · W-ADR10 (worktree `hopeful-mendeleev-742e6d`) · làn W · ADR 0010 phần W (P2-5, P2-8)
+- Nhánh/PR: `lane/w-adr-0010-luong` · #50 (mở, MERGEABLE; CI lúc kiểm: testlab, spikes p0-4 xanh; rust, gui, 2 spikes IN_PROGRESS)
+- Đã làm (tự khai): font và hình nền bỏ base64 trong payload, khai `SettingStream`; applier 4 bước theo ADR mục 5 (stage qua reserve_backup, băm BLAKE3 + đếm byte thực, chọn đích không đọc cả file, journal.record, create_new + kiểm băm); base64 chỉ khi `manifest_version == 1`, bản khác Failed; luồng thiếu/vượt trần Manual. Thêm `settings/stream.rs`, `settings/space.rs` (`setting_space`), `access.rs` (UserToken, pipe_client_token, can_read), `staging.rs` (StagingRoot/RunDir/TaskDir/Leftover), hàm mới trong `nofollow.rs`/`pipe.rs`.
+- Kiểm tra: theo CI: chưa xác nhận (đang chạy). Tự khai sau rebase lên main 1f580b5: fmt, clippy -D warnings sạch; cargo test workspace 384 đạt, 0 lỗi, 17 ignore.
+- Còn lại / chặn: làn C và U nối (xem "Cần lead chú ý"); máy thật: `staging::tests::admin_staging_flow` (cần admin).
+- Cần lead: gộp #50 khi CI xanh; giao C-2b sau đó.
+
+### 2026-12-09 20:49 · Q-2 (musing-benz-77cd02, giao từ `local_df616f8c-48d4-4574-b18f-d5af1e00e301`) · làn Q · khối Q-2 (CI gọn, Playwright)
+- Nhánh/PR: `lane/q-2-ci` (từ 1f580b5) · #48 (mở, chưa gộp; CI: changes, testlab, spikes x3 xanh; rust, gui IN_PROGRESS lúc kiểm)
+- Đã làm (tự khai, chỉ sửa `.github/workflows/ci.yml`): job `gui` thêm `playwright install --with-deps chromium` + `npm run test:e2e`, cache trình duyệt, tải báo cáo khi hỏng; job `changes` (paths-filter) chọn job theo file đổi, đổi workflow/rust-toolchain hoặc push main chạy hết; job tổng `ci-ok` (if: always); concurrency hủy lượt cũ của PR. Không nới test, giữ job admin.
+- Kiểm tra: theo CI #48: 5/7 check xanh, `rust` và `gui` chưa xác nhận. Tự khai: PR nháp tạm #49 (đã đóng) cho thấy lọc đúng (đổi docs chỉ chạy changes + ci-ok; đổi testlab chỉ chạy testlab).
+- Còn lại / chặn: chờ `rust`, `gui` của #48 xanh. Không bị chặn.
+- Cần lead: main chưa bật bảo vệ nhánh (API 404); khi bật chỉ đặt `ci-ok` làm required. Worktree dọn được sau khi #32 và #48 gộp.
 
 ### 2026-12-09 · lead · quyết định của người dùng
 - R-P1-18: việc sau của ADR 0002 hoãn sang P4 (task mới P4-12). R-P1-19: chỉ Windows 11, Win10 (P6-8, T0-2, T0-5) ngoài phạm vi, làm khi người dùng cần. R-P2-13: ADR 0008 đã duyệt. R-P3-8: không cảnh báo khi nhập gói từ ổ rời.

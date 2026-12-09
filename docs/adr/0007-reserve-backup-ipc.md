@@ -1,6 +1,6 @@
 # ADR 0007 — Applier phiên user giữ chỗ file sao lưu qua IPC (`ReserveBackup`)
 
-Trạng thái: đề xuất · 2026-12-09 · làn M · mã: `crates/tos-ipc/src/lib.rs`
+Trạng thái: đã duyệt · 2026-12-10 (người dùng duyệt qua phiên điều phối; đề xuất 2026-12-09) · làn M · mã: `crates/tos-ipc/src/lib.rs`
 
 ## Bối cảnh
 
