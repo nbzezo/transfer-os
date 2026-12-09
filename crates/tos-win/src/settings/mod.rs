@@ -43,6 +43,7 @@ pub mod power;
 pub mod printer;
 pub mod proxy;
 pub mod regional;
+pub mod service;
 pub mod space;
 pub(crate) mod stream;
 pub mod task;
