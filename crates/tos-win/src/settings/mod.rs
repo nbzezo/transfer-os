@@ -23,5 +23,7 @@ pub mod cloud;
 pub(crate) mod common;
 pub mod devconfig;
 pub mod env;
+pub mod font;
 pub(crate) mod hive;
+pub mod power;
 pub mod wifi;
