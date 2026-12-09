@@ -148,6 +148,19 @@ gọi `IShellLink::Resolve`; registry `KEY_READ`. Không gọi và không đọc
 **2.8 Collector theo ngữ cảnh.** `Collector::context()` cố định, nên loại có cả mục máy và mục user (shortcut, classes)
 có hai collector (`…MachineCollector` `Admin`, `…UserCollector` `User`), như font.
 
+**2.9 Nguồn gốc gói.** Kiểm ACL (2.2a) chỉ chống người dùng thường sửa file **sau khi chép**, không chống chính gói bị
+làm giả: gói **không mã hóa** trên ổ rời hoặc thư mục đồng bộ thì ai cầm ổ cũng dựng được, và phần chạy quyền cao là đường
+chạy mã bằng `SYSTEM`. Vì vậy phần chạy quyền cao (định nghĩa ở 2.2a) chỉ được tự tạo khi gói đến:
+- qua đường mạng đã ghép đôi (TLS + mã 6 số, ADR 0004, 0011), **hoặc**
+- là gói mã hóa đã `unlock` thành công (ADR 0015; mở bằng `open_encrypted`, `PackageReady.encrypted = true`).
+
+Gói không mã hóa nhập từ ổ rời hay thư mục đồng bộ (`ImportFrom` không mật khẩu) → các mục đó thành `Manual` ("gói không mã
+hóa: không tự tạo dịch vụ/tác vụ chạy quyền cao"), không gọi applier; phần không chạy quyền cao vẫn áp; `AppOutcome` theo
+mục 8 (`CopiedPartly`). Đây là kiểm ở lõi (làn C): lõi biết nguồn gói. Để lõi không phải hiểu payload, làn W cung cấp
+`tos_win::settings::runs_elevated(&SettingItem) -> bool` (service: luôn đúng; task: principal tài khoản máy hoặc
+`run_level = highest`; class: `scope = machine`; shortcut: sai; payload hỏng → đúng). ADR 0015 mặc định mã hóa khi xuất ra ổ
+rời nên luồng thường không bị ảnh hưởng; `--no-encrypt` (ADR 0015) thì app có phần chạy quyền cao phải làm tay một phần.
+
 ### 3. `service`
 
 `SettingItem.name` = tên service (tên khóa dưới `Services`). `owner = None`, `context = Admin`.
@@ -534,9 +547,9 @@ mục `RegistryKey`.
 |---|---|---|---|
 | M | M | 4 `SettingKind`; `ApplyContext.{package_id, run_id, app_files}`; `AppRecord.{main_exe, runtimes}`; `AppRecord.install_file_count`; `AppChoice.launch_check`; biến thể enum ADR 0013 (mục 10); `UserOp::Apply.app` + `AppApplyContext`; `LaunchOutcome`, `LAUNCH_TIMEOUT_SECS`, `AppResult.launch`; `UserOp::LaunchCheck`, `UserTaskOutcome::Launched`; kiểm gói; schema. Ngoài làn, tối thiểu để workspace biên dịch (ghi rõ trong PR): nhánh `SettingKind` ở `tos-cli/src/settings.rs::what`, nhánh `UserOp::LaunchCheck` trả `Failed { "chưa hỗ trợ" }` ở `apps/gui/src-tauri/src/agent.rs::user_task`, `SettingKind` trong `apps/gui/src/ipc/types.ts` | PR cài ADR 0013 gộp; C-4 gộp |
 | W1 | W | `settings/service.rs` (P5-2), `settings/task.rs` (P5-3): lớp API kiểu nội bộ trước, nối `SettingKind` + `Applier` sau PR M | — / PR M |
-| W2 | W | `settings/shortcut.rs`, `settings/classes.rs`, `launch.rs`, hàm kiểm ACL mục 2.2a (P5-1, P5-6) | như trên; rebase tuần tự trên W1 (`settings/mod.rs`, `Cargo.toml`) |
+| W2 | W | `settings/shortcut.rs`, `settings/classes.rs`, `launch.rs`, hàm kiểm ACL mục 2.2a, `runs_elevated` mục 2.9 (P5-1, P5-6) | như trên; rebase tuần tự trên W1 (`settings/mod.rs`, `Cargo.toml`) |
 | A | A | P5-1 gắn thành phần; P5-4 `runtime.rs` + `rules/runtimes.json` | ADR 0013 P4-1, P4-3; #70 (tách module) gộp |
-| C | C | planner: chặn (mục 7), cổng và thứ tự (mục 8), `app_files`, `run_id`, `LaunchCheck` qua `UserTask`, `ManualTask` đuôi file; `setting_appliers()` thêm 4 applier | PR M, W1, W2, C-4; P4-5, P4-6 |
+| C | C | planner: nguồn gốc gói (mục 2.9), chặn (mục 7), cổng và thứ tự (mục 8), `app_files`, `run_id`, `LaunchCheck` qua `UserTask`, `ManualTask` đuôi file; `setting_appliers()` thêm 4 applier | PR M, W1, W2, C-4; P4-5, P4-6 |
 | U | U | tên nhóm 4 loại, hiện lý do chặn, `AppResult.launch` ở màn Hoàn tất, công tắc `launch_check`, `UserOp::LaunchCheck` gọi `launch_check` | PR M, W2 |
 
 Test tự động bắt buộc (không chờ VM): bản giả SCM/Task Scheduler/registry trong bộ nhớ cho từng applier: journal lỗi →
@@ -547,7 +560,8 @@ của app bị chặn → `Skipped`; `Debug` không lộ bí mật giả; khóa 
 `RegCreateKeyExW` trả `REG_OPENED_EXISTING_KEY` → không ghi gì; mất điện trước/sau khi xóa marker; thêm
 `OpenWithProgids` vào đuôi có sẵn rồi hoàn tác; exe chạy quyền cao trong thư mục cho `Users` sửa → `Manual`; task đăng
 ký tắt rồi bật, hoàn tác khi còn instance → `Err`; bỏ chọn một DLL ở máy nguồn → xuất bị từ chối, và gói thu hẹp thiếu
-file → cổng đóng; DLL x86 dưới `wow64_32` trên máy x64 được nhận; app có dữ liệu được chọn nhưng bị chặn → dữ liệu vẫn áp.
+file → cổng đóng; DLL x86 dưới `wow64_32` trên máy x64 được nhận; gói không mã hóa từ ổ rời → service, task
+`system`/`highest`, COM `machine` thành `Manual`, shortcut và dữ liệu vẫn áp, còn gói mạng/gói mã hóa đã `unlock` thì tạo; app có dữ liệu được chọn nhưng bị chặn → dữ liệu vẫn áp.
 
 ## Thử trên máy thật (gom lượt VM)
 
@@ -591,3 +605,6 @@ Codex xác nhận các cách sửa còn lại của lượt 2 không còn điể
 Lượt 4 (chỉ mục 2.2a) nêu 2 điểm, đã sửa: duyệt thật cả cây dưới thư mục cài thay vì chỉ `app_files` (1); tổ tiên chỉ xét
 quyền thay/đổi tên thành phần đường dẫn, không xét trên gốc ổ (2).
 Lượt 5 (chỉ mục 2.2a): không còn điểm chặn.
+
+Lead chính (2026-12-10) duyệt thiết kế kèm 2 điều kiện: (1) có hiệu lực sau khi ADR 0013 duyệt với hai điều kiện ở mục 7, 11
+và tên enum khớp; (2) thêm mục 2.9 nguồn gốc gói (đã thêm).
