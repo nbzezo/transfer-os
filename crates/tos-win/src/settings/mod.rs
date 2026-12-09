@@ -38,6 +38,7 @@ pub(crate) mod hive;
 pub mod hosts;
 pub mod personalization;
 pub mod power;
+pub mod printer;
 pub mod proxy;
 pub mod regional;
 pub mod space;
