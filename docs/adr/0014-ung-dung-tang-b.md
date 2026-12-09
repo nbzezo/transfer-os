@@ -79,8 +79,11 @@ vào `tos-model`; mục 3–6 là hợp đồng struct đó phải theo. Applier
 Collector tách dòng lệnh nguồn theo quy tắc `CommandLineToArgvW`; token là đường dẫn tuyệt đối đổi được sang
 `LogicalPath` → token `path`; token **trông như đường dẫn** (chứa `:\`, `:/`, bắt đầu `\\` hoặc `//`, hoặc chứa `%`) mà
 không đổi được (ổ khác, mạng, `%SystemRoot%`) → không thu mục đó. Applier giải `path` bằng `ApplyContext::resolve` rồi
-**tự dựng** chuỗi lệnh: mỗi token đặt ngoặc kép khi có dấu cách/tab/`"`, thoát `\` trước `"` theo quy tắc của
-`CommandLineToArgvW`. Không thay chuỗi thô trong dòng lệnh, không dùng `path_rewrites` cho exe.
+**tự dựng** chuỗi lệnh. Exe luôn đặt trong ngoặc kép (đường dẫn Windows không chứa `"`). Mỗi token: rỗng → `""`;
+không có dấu cách, tab, `"` → giữ nguyên (`\` là ký tự thường); còn lại → bọc `"…"`, trong đó một dãy n dấu `\` đứng
+trước `"` thành 2n+1 dấu `\` rồi `"`, dãy n dấu `\` ở cuối token thành 2n dấu `\` trước ngoặc đóng, `\` khác giữ nguyên
+(quy tắc ngược của `CommandLineToArgvW`). Test: token rỗng, đường dẫn có dấu cách kết thúc bằng `\`, `"` sau nhiều `\`;
+tách lại phải ra đúng token. Không thay chuỗi thô trong dòng lệnh, không dùng `path_rewrites` cho exe.
 
 **2.2 Chỉ trỏ vào file của chính app, vừa chép xong.** `ApplyContext` thêm (làn M):
 
@@ -171,21 +174,24 @@ quyết định ngay từ đầu mọi phần chạy quyền cao của app là `
 thừa từ máy đích).
 
 **2.3 Chỉ tạo mới; phân biệt "đã giống" với "xung đột".** Thứ cùng tên đã có trên máy đích thì không sửa, không ghi
-journal, và applier so với payload:
+journal, không đi qua pha `Activate`, và applier xếp loại:
 - **Đã giống** (`AlreadyEquivalent`) → `Skipped` ("máy mới đã có, giống"), tính như đạt khi tổng hợp `AppOutcome` (mục 8).
-  Tiêu chí theo loại: service — dòng lệnh đã dựng, `service_type`, tài khoản trùng; task — action (exe, đối số, thư mục
-  làm việc) và principal trùng; gốc Classes — mọi khóa/giá trị của payload có mặt với dữ liệu đã dựng trùng; shortcut —
-  file đã có (không chạy quyền cao, luôn coi là giống).
-- **Xung đột** (`Conflict`) → `Manual` ("máy mới đã có … cùng tên, khác cấu hình"); app thành `CopiedPartly`; mọi thứ phụ
-  thuộc nó (service phụ thuộc, pha bật mục 2.10) bị chặn như thiếu phụ thuộc.
+  Chỉ cho thứ có sẵn **không tham chiếu thư mục cài** (hoàn tác không phải giữ gì cho nó): gốc Classes không có giá trị
+  `path` mà mọi khóa/giá trị của payload có mặt với dữ liệu trùng; shortcut (file đã có, không chạy quyền cao, luôn coi là
+  giống — xóa file của app chỉ làm nó hỏng như trước khi chuyển).
+- **Xung đột** (`Conflict`) → `Manual` ("máy mới đã có … cùng tên"); app thành `CopiedPartly`; mọi thứ phụ thuộc nó
+  (service phụ thuộc, pha bật mục 2.10) bị chặn như thiếu phụ thuộc. **Service và task cùng tên luôn là xung đột**, gốc
+  Classes có giá trị `path` cũng vậy: chúng trỏ vào thư mục cài, mà thư mục cài đích chưa tồn tại trước lần chuyển (mục 7),
+  nên thứ có sẵn đó là đồ sót lại hoặc của bên khác, không phải bản tương đương.
 
 Riêng đuôi file: mục 6.
 
 **2.4 Dấu sở hữu và hoàn tác.** Mỗi thứ applier tạo mang dấu `TransferOS:<run_id>` ở chỗ Windows cho phép (mục 3–6), ghi
 vào `undo` trước khi tạo. `undo` chỉ gỡ khi dấu còn khớp. Dấu không khớp hoặc mất: thứ đó **không trỏ vào thư mục cài**
 của app → không đụng, `Ok`, `tracing::warn!` theo tên; **có trỏ vào** (không chứng minh được của ai mà đang dùng file sắp bị
-gỡ) → `UndoBlocked` (dưới), trừ ca riêng ghi ở mục 3. Vì vậy bản ghi `undo` của service/task mang thêm
-`install_dir`. Thứ được tạo bằng nhiều bước (thư mục task, thư mục Start Menu, khóa con) ghi **một
+gỡ) → `UndoBlocked` (dưới). Vì vậy bản ghi `undo` của service/task mang thêm `install_dir`. Nguyên tắc chung: nhánh
+nào **không chứng minh được** đối tượng đã biến mất hoặc không còn trỏ vào thư mục cài (kể cả lỗi khi mở, truy vấn, dừng,
+xóa) → `UndoBlocked` giữ thư mục cài, không bao giờ là `Err` thường. Thứ được tạo bằng nhiều bước (thư mục task, thư mục Start Menu, khóa con) ghi **một
 bản ghi journal riêng cho mỗi bước tạo, trước bước đó** (journal không có thao tác sửa bản ghi). `undo()` lặp lại được:
 thứ đã không còn → `Ok`.
 
@@ -198,15 +204,20 @@ thứ đã không còn → `Ok`.
 UndoBlocked { reason: String, keep: Vec<PathBuf> },
 ```
 
-Applier tầng B trả `UndoBlocked` với `keep = [install_dir]` (ghi sẵn trong `undo` của bản ghi) khi service/task không
-dừng được hoặc không chứng minh được là của lần chạy này mà trỏ vào thư mục cài (mục 3, 4); lỗi khác vẫn là `Err` thường.
-Lõi gom mọi `keep` theo thứ tự ngược journal; với mỗi bản ghi **cũ hơn** bản ghi đã chặn, đích nằm dưới (hoặc bằng) một
-đường dẫn `keep` → không gọi `undo`, ghi vào danh sách lỗi "giữ <đường dẫn> vì <tên> còn dùng". Đích xét theo
-`JournalAction`: `File`/`Directory` → đường dẫn của nó; `Setting` tầng B có `undo` mang `install_dir` → đường dẫn đó;
-loại khác (registry, cài đặt, Wi-Fi…) không có đích file, luôn hoàn tác. Bản ghi mới hơn đã chạy trước nên không bị
-ảnh hưởng. Cuối cùng báo "hoàn tác chưa xong" kèm tên mục chặn và việc cần làm ("dừng dịch vụ/tác vụ X rồi chạy lại hoàn
-tác"), journal giữ nguyên để chạy lại (như hiện tại khi có lỗi; `ProfileCreated` giữ như ADR 0009). Lý do không dừng
-toàn bộ: dữ liệu, cài đặt, app khác không phụ thuộc thứ đang chạy vẫn phải gỡ được.
+Applier tầng B trả `UndoBlocked` với `keep = [install_dir]` (ghi sẵn trong `undo` của bản ghi) theo nguyên tắc trên
+(mục 3, 4). `reason` nói **nguyên nhân và cách gỡ kẹt**, hai loại:
+- **còn chạy** ("dịch vụ/tác vụ X còn chạy: dừng nó rồi chạy lại hoàn tác");
+- **không chứng minh được sở hữu** ("dịch vụ/tác vụ X trỏ vào thư mục của <app> nhưng không mang dấu của Transfer OS: tự
+  kiểm tra và xóa nó nếu không cần, rồi chạy lại hoàn tác") — người dùng xóa xong thì lần chạy lại thấy "không còn" → `Ok`.
+
+Lõi (`FileJournal::rollback`, `undo_step`) khớp `ModelError::UndoBlocked` **trước khi** đổi lỗi thành chuỗi, gom `keep`
+theo thứ tự ngược journal. `keep` chỉ chặn bốn hành động file: với mỗi bản ghi **cũ hơn** bản ghi đã chặn có
+`JournalAction::{FileCreated, FileReplaced, DirCreated, DirMetadataChanged}` mà đường dẫn nằm dưới (hoặc bằng) một `keep`
+→ không gọi `undo`, ghi lỗi "giữ <đường dẫn> vì <tên> còn dùng". Mọi bản ghi khác vẫn gọi `undo` bình thường, kể cả
+`Setting` tầng B khác cùng thư mục cài (chúng tự kiểm dấu và trạng thái, có thể trả thêm `keep`): ví dụ service A phụ
+thuộc B, A không dừng được thì B vẫn được thử dừng/gỡ. Cuối cùng báo "hoàn tác chưa xong" kèm từng `reason`, journal giữ
+nguyên để chạy lại (như hiện tại khi có lỗi; `ProfileCreated` giữ như ADR 0009). Lý do không dừng toàn bộ: dữ liệu, cài
+đặt, app khác không phụ thuộc thứ đang chạy vẫn phải gỡ được.
 
 **2.5 Máy nguồn chỉ đọc.** SCM mở với `SC_MANAGER_ENUMERATE_SERVICE`, service với `SERVICE_QUERY_CONFIG`; Task Scheduler
 chỉ `GetFolder`/`GetFolders`/`GetTasks`/`get_Xml`; `.lnk` đọc từ bản chụp bằng `IPersistFile::Load(STGM_READ)` và **không**
@@ -279,8 +290,8 @@ sau mọi service của app.
 
 Applier (`Admin`), pha `Create`:
 1. Kiểm payload; giải `exe`, `args` (mục 2.1, 2.2, 2.2a); dựng dòng lệnh.
-2. `OpenServiceW(name)` có → so theo mục 2.3: giống → `Skipped`; khác → `Manual` (xung đột).
-3. Journal `undo = {"name", "marker": "TransferOS:<run_id>", "image_path": <dòng lệnh đã dựng>}`.
+2. `OpenServiceW(name)` có → `Manual` (xung đột, mục 2.3).
+3. Journal `undo = {"name", "marker": "TransferOS:<run_id>", "install_dir"}`.
 4. `CreateServiceW` với **`SERVICE_DISABLED`** (bất kể `start` của payload), lệnh đã dựng, mật khẩu null. Lỗi
    `ERROR_SERVICE_EXISTS` (bên khác tạo giữa bước 2 và 4) → `Manual` (xung đột).
 5. Ghi dấu: giá trị `TransferOSMarker` (REG_SZ = marker) vào khóa `HKLM\SYSTEM\CurrentControlSet\Services\<tên>` (SCM bỏ
@@ -290,15 +301,16 @@ Pha `Activate`: service còn mang đúng marker → `ChangeServiceConfigW(dwStar
 `start = disabled`); marker không khớp → `Failed`. **Không khởi động** service ở pha nào (chạy khi khởi động lại hoặc người
 dùng bật).
 
-`undo`:
-- không còn hoặc `ERROR_SERVICE_MARKED_FOR_DELETE` → `Ok`;
+`undo` (mọi lỗi API ở bất kỳ bước nào → `UndoBlocked { keep: [install_dir] }`, mục 2.4):
+- `OpenServiceW` trả `ERROR_SERVICE_DOES_NOT_EXIST` → `Ok`;
+- dấu mất/không khớp, `ImagePath` không trỏ vào thư mục cài → của bên khác, `Ok`, `tracing::warn!`;
+- dấu mất/không khớp, `ImagePath` trỏ vào thư mục cài → `UndoBlocked` loại "không chứng minh được sở hữu". Gồm cả ca mất
+  điện giữa bước 4 và 5 (service vừa tạo chưa kịp mang dấu): không suy sở hữu từ dòng lệnh hay `disabled`, vì bên khác có
+  thể tạo đúng như thế giữa bước 3 và 4; người dùng xóa bằng tay rồi chạy lại;
 - dấu khớp → nếu đang chạy/`STOP_PENDING`: `ControlService(STOP)`, chờ `STOPPED` tối đa 30 giây; còn chạy (ví dụ service
-  phụ thuộc đang chạy) → `UndoBlocked { keep: [install_dir] }` (mục 2.4). Đã dừng → `DeleteService`, đóng mọi handle;
-- dấu mất, `ImagePath` **đúng bằng** `image_path` đã ghi và start type `disabled` → ca mất điện giữa bước 4 và 5: service
-  của lần chạy này, `DeleteService`;
-- dấu mất/không khớp, `ImagePath` khác `image_path` và không trỏ vào thư mục cài → của bên khác, `Ok`, `tracing::warn!`;
-- còn lại (dấu không chứng minh, mà dòng lệnh trỏ vào thư mục cài) → `UndoBlocked { keep: [install_dir] }`: giữ
-  service và file nó dùng, báo hoàn tác chưa xong.
+  phụ thuộc đang chạy) → `UndoBlocked` loại "còn chạy". Đã dừng → `DeleteService`, đóng handle, rồi mở lại: còn (kể cả
+  `ERROR_SERVICE_MARKED_FOR_DELETE`, service chưa gỡ hẳn) mà trạng thái không phải `STOPPED` → `UndoBlocked` loại "còn
+  chạy"; đã dừng hoặc không còn → `Ok`.
 
 ### 4. `scheduled_task`
 
@@ -326,7 +338,7 @@ user trong `Manifest.users`, ngược lại `None`.
 
 Applier (`Admin`, COM `ITaskService`):
 1. Kiểm payload: `path` bắt đầu `\`, không `..`, không thuộc `\Microsoft\`.
-2. Task cùng `path` có → so theo mục 2.3: giống → `Skipped`; khác → `Manual` (xung đột).
+2. Task cùng `path` có → `Manual` (xung đột, mục 2.3).
 3. `NewTask` + `ITaskDefinition::put_XmlText(xml)`. Đọc lại từ definition: mọi action phải là `IExecAction`, principal/
    logon type/run level/số action phải **khớp** payload; lệch → `Failed` (không tin metadata riêng).
 4. Ghi lại qua COM (không sửa chuỗi XML): mỗi `IExecAction` đặt `Path`/`Arguments`/`WorkingDirectory` từ `actions` đã giải
@@ -334,7 +346,7 @@ Applier (`Admin`, COM `ITaskService`):
    (`LogonTrigger`, `SessionStateChangeTrigger`) cũng ánh xạ (thiếu → `Failed`); `IRegistrationInfo::put_Source(
    "TransferOS:<run_id>")`.
 5. Thư mục task chưa có: mỗi cấp một bản ghi journal `{"folder": "\\Acme", "marker"}` rồi `CreateFolder` (mục 2.4).
-6. Journal `undo = {"path", "marker"}`.
+6. Journal `undo = {"path", "marker", "install_dir"}`.
 7. Đặt `ITaskSettings::put_Enabled(FALSE)` rồi `RegisterTaskDefinition(path, def, TASK_CREATE |
    TASK_IGNORE_REGISTRATION_TRIGGERS, user, password = null, logon)`, với `user` = SID đích (`user`) hoặc tên tài khoản máy
    tường minh (`SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`). Task đăng ký ở trạng thái **tắt** nên không trigger nào
@@ -344,9 +356,10 @@ Applier (`Admin`, COM `ITaskService`):
 Pha `Activate` (mục 2.10): `enabled = true` ở máy nguồn và task còn `Source` = marker → `IRegisteredTask::put_Enabled(TRUE)`;
 `Source` khác → `Failed`. Không cần bản ghi riêng: hoàn tác xóa cả task.
 
-`undo`: task không còn → `Ok`. `Source` khác marker: không action nào trỏ vào thư mục cài → `Ok`, không đụng; có →
-`UndoBlocked { keep: [install_dir] }` (mục 2.4). `Source` khớp: `put_Enabled(FALSE)` (chặn lần chạy mới), `IRegisteredTask::Stop`, chờ `GetInstances` rỗng tối
-đa 30 giây; còn instance → `UndoBlocked { keep: [install_dir] }` (mục 2.4); rỗng → `DeleteTask`. Bản ghi thư mục: thư mục còn,
+`undo` (mọi lỗi COM ở bất kỳ bước nào → `UndoBlocked { keep: [install_dir] }`, mục 2.4): task không còn → `Ok`.
+`Source` khác marker: không action nào trỏ vào thư mục cài → `Ok`, không đụng; có → `UndoBlocked` loại "không chứng minh
+được sở hữu". `Source` khớp: `put_Enabled(FALSE)` (chặn lần chạy mới), `IRegisteredTask::Stop`, chờ `GetInstances` rỗng tối
+đa 30 giây; còn instance → `UndoBlocked` loại "còn chạy"; rỗng → `DeleteTask`. Bản ghi thư mục: thư mục còn,
 rỗng và do lần chạy này tạo (có bản ghi) → `DeleteFolder`; còn task → giữ.
 
 ### 5. `shortcut`
@@ -663,7 +676,7 @@ mục `RegistryKey`.
 |---|---|---|---|
 | M | M | 4 `SettingKind`; `ApplyContext.{package_id, run_id, app_files, install_dir, phase}` + `ApplyPhase`; `AppRecord.{main_exe, runtimes, install_tree}` + `InstallTree`; `AppChoice.launch_check`; biến thể enum ADR 0013 (mục 10); `UserOp::Apply.app` + `AppApplyContext` (thêm `install_dir`); `LaunchOutcome`, `LAUNCH_TIMEOUT_SECS`, `AppResult.launch`; `UserOp::LaunchCheck`, `UserTaskOutcome::Launched`; kiểm gói theo `SCHEMA_VERSION = 3` (số do PR M của 0013 đặt); `ModelError::UndoBlocked` (mục 2.4); schema. Ngoài làn, tối thiểu để workspace biên dịch (ghi rõ trong PR): nhánh `SettingKind` ở `tos-cli/src/settings.rs::what`, nhánh `UserOp::LaunchCheck` trả `Failed { "chưa hỗ trợ" }` ở `apps/gui/src-tauri/src/agent.rs::user_task`, `SettingKind` trong `apps/gui/src/ipc/types.ts` | PR cài ADR 0013 gộp; C-4 gộp |
 | W0 | W | `settings/guard.rs`: kiểm ACL mục 2.2a (cây + tổ tiên), kiểm SDDL trước khi ghi, `runs_elevated` (mục 2.9), kiểm đường dẫn theo vai trò + PE + danh sách trình thông dịch + token đối số (mục 2.1, 2.2) | PR M |
-| W1 | W | `settings/service.rs` (P5-2), `settings/task.rs` (P5-3): lớp API kiểu nội bộ trước; nối `SettingKind` + `Applier` (hai pha, so giống/xung đột) chỉ sau W0 | — / PR M, W0 |
+| W1 | W | `settings/service.rs` (P5-2), `settings/task.rs` (P5-3): lớp API kiểu nội bộ trước; nối `SettingKind` + `Applier` (hai pha, xung đột, `UndoBlocked`) chỉ sau W0 | — / PR M, W0 |
 | W2 | W | `settings/shortcut.rs`, `settings/classes.rs`, `launch.rs` (P5-1, P5-6) | PR M, W0; rebase tuần tự trên W1 (`settings/mod.rs`, `Cargo.toml`) |
 | A | A | P5-1 gắn thành phần, `install_tree`; P5-4 `runtime.rs` + `rules/runtimes.json` nhúng, `is_trusted` | ADR 0013 P4-1, P4-3; #70 (tách module) gộp |
 | C | C | planner: nguồn gốc gói (mục 2.9), kiểm SDDL trước khi ghi và không đặt ACL lên gốc dùng chung (2.2a), chặn (mục 7), cổng `install_tree`, hai pha và đồ thị phụ thuộc (2.10, 8), hoàn tác giữ đường dẫn `UndoBlocked.keep` (2.4), `app_files`, `run_id`, runtime chỉ theo bảng tin cậy (9), `LaunchCheck` qua `UserTask`, `ManualTask` đuôi file; `setting_appliers()` thêm 4 applier | PR M, W0, W1, W2, C-4; P4-5, P4-6 |
@@ -683,13 +696,16 @@ của app bị chặn → `Skipped`; `Debug` không lộ bí mật giả; khóa 
 `RegCreateKeyExW` trả `REG_OPENED_EXISTING_KEY` → không ghi gì; mất điện trước/sau khi xóa marker; thêm
 `OpenWithProgids` vào đuôi có sẵn rồi hoàn tác; exe chạy quyền cao trong thư mục cho `Users` sửa → `Manual`; task đăng
 ký tắt rồi bật, hoàn tác khi còn instance → `UndoBlocked`; service tạo ở `disabled`, chỉ đổi start type ở pha `Activate`; mất điện
-giữa `CreateServiceW` và ghi dấu → hoàn tác nhận ra qua `image_path` + `disabled` và xóa; service/task không mang dấu mà
-trỏ vào thư mục cài → `UndoBlocked`, lõi bỏ qua bản ghi `File`/`Directory` cũ hơn dưới `install_dir` nhưng vẫn hoàn tác
-dữ liệu, registry, cài đặt khác, báo chưa xong, chạy lại sau khi dừng service thì xong; một thành phần `Failed` → không bật
-service/task nào của app; chu trình phụ thuộc → `Failed`, phụ thuộc bị bỏ chọn → `Manual`; cùng tên đã giống → `Skipped`
-tính đạt, khác cấu hình → `Manual` và chặn thứ phụ thuộc; exe quyền cao là `cmd.exe`/`python.exe` đi kèm → `Manual`; token
+giữa `CreateServiceW` và ghi dấu → `UndoBlocked` loại "không chứng minh được sở hữu", người dùng xóa service rồi chạy lại
+thì xong; lỗi API bất kỳ trong `undo` (mở, truy vấn, dừng, xóa) → `UndoBlocked`, không phải `Err` thường; service còn
+chạy sau `DeleteService` (đánh dấu xóa) → `UndoBlocked`; service/task không mang dấu mà trỏ vào thư mục cài →
+`UndoBlocked`, lõi bỏ qua đúng bốn hành động file cũ hơn dưới `install_dir` nhưng vẫn gọi `undo` của mọi bản ghi khác
+(dữ liệu, registry, cài đặt, service B mà service A kẹt phụ thuộc vào), báo chưa xong kèm cách gỡ kẹt; `undo_step` giữ
+được biến thể `UndoBlocked` trước khi đổi thành chuỗi; một thành phần `Failed` → không bật
+service/task nào của app; chu trình phụ thuộc → `Failed`, phụ thuộc bị bỏ chọn → `Manual`; service/task cùng tên có sẵn
+→ luôn `Manual` (xung đột) và chặn thứ phụ thuộc, gốc Classes không có `path` trùng hết → `Skipped` tính đạt; exe quyền cao là `cmd.exe`/`python.exe` đi kèm → `Manual`; token
 `path` ngoài `install_dir`, token `text` trông như đường dẫn, `working_dir` ngoài `install_dir` ở phần quyền cao → `Manual`;
-dựng dòng lệnh có dấu cách, `"`, `\` cuối token đúng theo `CommandLineToArgvW` (tách lại ra đúng token); DLL không phải PE
+dựng dòng lệnh: token rỗng, có dấu cách kết thúc bằng `\`, `"` sau nhiều `\` (tách lại ra đúng token); DLL không phải PE
 ở vị trí mã chạy → `Failed`, `.tlb` không PE được nhận; SDDL trong manifest cho `Users` sửa → phần quyền cao `Manual`
 trước khi chép; mục `Directory` là tổ tiên của `install_dir` → kiểm gói từ chối; mã runtime ngoài bảng nhúng → không
 cài; manifest `schema_version = 2` có loại mới → từ chối, gói 2 có app `CopyWhole` → bị chặn; thiếu một `Directory` dưới
@@ -755,3 +771,11 @@ an toàn trước, mỗi điểm gộp mặc định từ chối (11).
 
 Lead chính (2026-12-10) duyệt lại bản sửa kèm điều kiện: hoàn tác không dừng toàn bộ mà chỉ giữ đường dẫn đang dùng
 (`UndoBlocked.keep`, mục 2.4); ghi danh sách trình thông dịch là danh sách chặn tối thiểu (2.2a).
+
+Codex lượt 6 (sau bản sửa 11 điểm và điều kiện của lead chính) nêu 8 điểm, 5 chặn, đã sửa: mọi nhánh `undo` không chứng
+minh được đối tượng đã đi, kể cả lỗi API và service đánh dấu xóa còn chạy, trả `UndoBlocked` (1, mục 2.4, 3, 4); bỏ suy sở
+hữu từ dòng lệnh + `disabled` cho ca mất điện, thành "không chứng minh được sở hữu" (2, mục 3); `reason` nói nguyên nhân và
+cách gỡ kẹt, xóa bằng tay rồi chạy lại thì xong (3, mục 2.4); service/task/gốc Classes có `path` cùng tên có sẵn luôn là
+xung đột, "đã giống" chỉ cho thứ không tham chiếu thư mục cài, không qua `Activate` (4, 6, mục 2.3); `keep` chỉ chặn
+`FileCreated`/`FileReplaced`/`DirCreated`/`DirMetadataChanged`, mọi `undo` khác vẫn chạy (5, mục 2.4); thuật toán dựng
+dòng lệnh đầy đủ (7, mục 2.1); lõi khớp `UndoBlocked` trước khi đổi lỗi thành chuỗi, không cần đọc `undo` của `Setting` (8).
