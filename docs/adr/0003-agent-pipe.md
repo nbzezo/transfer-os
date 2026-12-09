@@ -80,7 +80,8 @@ JSON mỗi dòng một tin (`\n`), mỗi yêu cầu một trả lời, mã lỗi
 `{"id":1,"method":"ping"}` → `{"id":1,"result":{"pong":true,"elevated":true}}`;
 JSON hỏng → `-32700` (id `null`), thiếu `method` → `-32600`, lệnh lạ → `-32601`. Dòng dài
 quá 64 KiB → trả lỗi rồi đóng kết nối. Spike chỉ chứng minh đường truyền và bảo mật; danh
-sách lệnh và kiểu tin nhắn thật thuộc `tos-ipc` (P0-3).
+sách lệnh và kiểu tin nhắn thật thuộc `tos-ipc` (P0-3). Giới hạn khung giữa agent và GUI đổi
+theo chiều ở ADR 0011 mục 4 (agent → GUI 256 MiB, GUI → agent 16 MiB).
 
 ## Vì sao không dùng TCP localhost
 

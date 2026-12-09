@@ -951,6 +951,7 @@ mod tests {
         fn applier(&self) -> PersonalizationApplier {
             PersonalizationApplier {
                 reg: UserRegistry {
+                    to_target_hive: false,
                     session: self.tk.key("session"),
                     hives: UserHives::Fake(
                         [(

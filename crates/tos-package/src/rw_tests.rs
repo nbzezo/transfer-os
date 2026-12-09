@@ -9,6 +9,8 @@ use tos_model::*;
 use crate::write::{compressor, write_with};
 use crate::*;
 
+#[path = "narrow_tests.rs"]
+mod narrow_tests;
 #[path = "setting_tests.rs"]
 mod setting_tests;
 

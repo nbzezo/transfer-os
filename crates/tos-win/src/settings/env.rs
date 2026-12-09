@@ -21,6 +21,7 @@ use winreg::enums::{
 };
 use winreg::{RegKey, RegValue};
 
+use super::common::target_user;
 use super::hive::UserHives;
 use crate::Ctx;
 use crate::profile::UserHive;
@@ -382,6 +383,9 @@ pub struct EnvApplier {
     system: Location,
     user: Location,
     hives: UserHives,
+    /// `true`: biến của user ghi vào hive của SID đích (`hives`), không vào HKCU của tiến trình
+    /// (áp từ tiến trình admin: agent, `tos-cli`; R-P2-2).
+    to_target_hive: bool,
     notify: bool,
 }
 
@@ -403,7 +407,17 @@ impl EnvApplier {
                 path: USER_ENV.into(),
             },
             hives: UserHives::Machine,
+            to_target_hive: false,
             notify: true,
+        }
+    }
+
+    /// Như `new()` nhưng biến của user ghi vào hive của SID đích (tiến trình admin). User đang
+    /// đăng nhập thấy biến mới sau khi đăng nhập lại.
+    pub fn for_target_hives() -> Self {
+        Self {
+            to_target_hive: true,
+            ..Self::new()
         }
     }
 
@@ -446,10 +460,20 @@ impl EnvApplier {
         }
         source.value = rewrite_paths(&source.value, &ctx.path_rewrites);
 
-        let key = self
-            .location(system)
-            .open()
-            .ctx(format!("mở khóa biến {name}"))?;
+        let target_loc;
+        let loc = if !system && self.to_target_hive {
+            let sid = target_user(item, ctx).ok_or_else(|| {
+                ModelError::Other(format!("biến {name} của user thiếu SID user đích"))
+            })?;
+            target_loc = Location {
+                root: self.hives.open(&sid)?,
+                path: USER_ENV.into(),
+            };
+            &target_loc
+        } else {
+            self.location(system)
+        };
+        let key = loc.open().ctx(format!("mở khóa biến {name}"))?;
         let current = read_var(&key, name).ctx(format!("đọc biến {name}"))?;
         let Some(new) = decide(name, &source, current.as_ref()) else {
             return Ok((
@@ -470,10 +494,7 @@ impl EnvApplier {
         };
         journal.record(JournalEntry {
             owner: NAME.into(),
-            user: item
-                .owner
-                .as_ref()
-                .map(|o| ctx.sid_map.get(o).unwrap_or(o).clone()),
+            user: target_user(item, ctx),
             action: JournalAction::Setting {
                 kind: SettingKind::EnvVar,
                 name: name.clone(),
@@ -481,7 +502,7 @@ impl EnvApplier {
             },
         })?;
         write_var(&key, name, &new).ctx(format!("ghi biến {name}"))?;
-        if self.notify {
+        if self.notify && !(self.to_target_hive && !system) {
             broadcast_environment_change();
         }
         Ok((ItemStatus::Done, message))
@@ -673,6 +694,7 @@ mod tests {
                     )]
                     .into(),
                 ),
+                to_target_hive: false,
                 notify: false,
             }
         }
@@ -810,6 +832,61 @@ mod tests {
 
     /// R-P2-2: hoàn tác biến user chạy ngoài phiên user đích (agent) khi user chưa đăng nhập:
     /// ghi vào file hive của SID đích (nạp rồi gỡ), không đụng HKCU của tiến trình đang chạy.
+    /// Tiến trình admin áp biến user vào NTUSER.DAT của user đích chưa đăng nhập
+    /// (`for_target_hives`), không vào HKCU của tiến trình; hoàn tác trả lại.
+    #[test]
+    fn for_target_hives_applies_into_target_hive_file() {
+        let dir = TempDir::new("tos-test-envapply").unwrap();
+        let path = dir.0.join("NTUSER.DAT");
+        drop(RegKey::load_app_key(&path, false).unwrap());
+        let var = format!("TOS_TEST_APPLY_{}", std::process::id());
+        let sid = Sid(TARGET.into());
+        let tk = TestKey::new("apply-file");
+        let applier = EnvApplier {
+            hives: UserHives::Fake([(sid.clone(), FakeHive::File(path.clone()))].into()),
+            to_target_hive: true,
+            ..tk.applier()
+        };
+        let ctx = ApplyContext {
+            sid_map: [(Sid(SOURCE.into()), sid.clone())].into(),
+            ..Default::default()
+        };
+        let mut journal = FakeJournal {
+            loc: tk.at(USER_SUB),
+            entries: vec![],
+        };
+        let r = applier.apply(
+            &item(&var, &v("from-old", false), Some(SOURCE)),
+            None,
+            &ctx,
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        assert_eq!(journal.entries[0].0.user, Some(sid.clone()));
+        let read_hive = || {
+            let hive = RegKey::load_app_key(&path, false).unwrap();
+            let env = hive.open_subkey(USER_ENV).unwrap();
+            read_var(&env, &var).unwrap()
+        };
+        assert_eq!(read_hive(), Some(v("from-old", false)));
+        let session = tk.at(USER_SUB).open().unwrap();
+        assert_eq!(
+            read_var(&session, &var).unwrap(),
+            None,
+            "ghi nhầm HKCU phiên"
+        );
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(USER_ENV)
+            .unwrap();
+        assert_eq!(
+            read_var(&hkcu, &var).unwrap(),
+            None,
+            "ghi nhầm HKCU tiến trình"
+        );
+        applier.undo(&journal.entries[0].0).unwrap();
+        assert_eq!(read_hive(), None);
+    }
+
     #[test]
     fn undo_user_vars_into_target_hive_not_current_hkcu() {
         let dir = TempDir::new("tos-test-envundo").unwrap();

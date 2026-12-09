@@ -639,6 +639,7 @@
           ]
         },
         {
+          "description": "Máy đích: áp xong (kể cả dừng hay lỗi).",
           "type": "object",
           "properties": {
             "data": {
@@ -655,6 +656,74 @@
             "event": {
               "type": "string",
               "const": "finished"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "description": "Máy đích: gói đã mở và qua kiểm (manifest/index hợp lệ, đủ khối đúng băm), sau khi nhận qua\nmạng hoặc `import_from`. Phát một lần cho mỗi gói được mở; manifest lấy bằng `get_manifest`\n(ADR 0011 mục 2).",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                },
+                "source": {
+                  "description": "`Manifest::source` của gói.",
+                  "$ref": "#/$defs/MachineInfo"
+                },
+                "total_bytes": {
+                  "description": "Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.",
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "total_items": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "package_id",
+                "source",
+                "total_items",
+                "total_bytes"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "package_ready"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "description": "Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "package_id"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "package_sent"
             }
           },
           "required": [
@@ -1319,7 +1388,7 @@
       ]
     },
     "Plan": {
-      "description": "Lựa chọn của người dùng trên máy đích.",
+      "description": "Lựa chọn của người dùng. Máy nguồn: nội dung gói (`selected`, `apps`); máy đích: ánh xạ user,\nxử lý trùng và phần giữ lại của gói (ADR 0011 mục 1).",
       "type": "object",
       "properties": {
         "apps": {
@@ -2008,7 +2077,7 @@
           ]
         },
         {
-          "description": "Máy đích: chọn mục và ánh xạ user.",
+          "description": "Chốt lựa chọn, quy tắc theo vai (ADR 0011 mục 1). Máy nguồn, sau `scan`, trước\n`start`/`export_to`: `selected`, `apps` là nội dung gói gửi đi, `user_map` phải rỗng,\n`on_conflict` bỏ qua. Máy đích, sau `PackageReady`, trước `start`: ánh xạ user, xử lý trùng\nvà chỉ bỏ bớt mục/ứng dụng của gói; gọi lại được nhiều lần.",
           "type": "object",
           "properties": {
             "method": {
@@ -2046,7 +2115,7 @@
           ]
         },
         {
-          "description": "Máy đích: chỗ trống từng ổ và ổ của từng gốc logic. Kết quả: `Reply::TargetInfo`.",
+          "description": "Chỗ trống từng ổ và ổ của từng gốc logic của máy đích. Kết quả: `Reply::TargetInfo`.\nTrên máy đích: của chính nó. Trên máy nguồn đã ghép đôi: của máy đích, theo thông điệp `info`\nmới nhất (ADR 0011 mục 3); chưa ghép đôi → `InvalidState`.",
           "type": "object",
           "properties": {
             "method": {
@@ -2056,6 +2125,31 @@
           },
           "required": [
             "method"
+          ]
+        },
+        {
+          "description": "Máy đích: manifest của gói đang mở, nếu đúng `package_id` (ADR 0011 mục 2). Không có gói hoặc\nkhác mã → `InvalidState`. Kết quả: `Reply::Manifest`. Không sửa máy.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "get_manifest"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "package_id"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
           ]
         },
         {

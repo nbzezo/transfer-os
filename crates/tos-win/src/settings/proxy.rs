@@ -380,6 +380,14 @@ impl ProxyApplier {
         }
     }
 
+    /// Áp mục của user vào hive của SID đích thay cho HKCU của tiến trình (tiến trình admin).
+    pub fn for_target_hives() -> Self {
+        Self {
+            reg: UserRegistry::target_hives(),
+            ..Self::new()
+        }
+    }
+
     fn record(
         journal: &mut dyn Journal,
         item: &Item,
@@ -453,7 +461,8 @@ impl ProxyApplier {
                 value: e.value,
             });
         }
-        let current = snapshot(&self.reg.session, &wanted).ctx("đọc cài đặt proxy hiện tại")?;
+        let root = self.reg.for_apply(target_user(item, ctx).as_ref())?;
+        let current = snapshot(&root, &wanted).ctx("đọc cài đặt proxy hiện tại")?;
         let diff = changed(&wanted, &current);
         if diff.is_empty() {
             return Ok((
@@ -474,8 +483,8 @@ impl ProxyApplier {
             &s.name,
             &ProxyUndo::User { values: previous },
         )?;
-        write_entries(&self.reg.session, &diff).ctx("ghi cài đặt proxy")?;
-        if self.notify {
+        write_entries(&root, &diff).ctx("ghi cài đặt proxy")?;
+        if self.notify && !self.reg.to_target_hive {
             notify_wininet();
         }
         Ok((
@@ -621,6 +630,7 @@ mod tests {
         ProxyApplier {
             winhttp: Box::new(fake.clone()),
             reg: UserRegistry {
+                to_target_hive: false,
                 session: tk.key("hkcu"),
                 hives: UserHives::Fake(
                     [(
@@ -774,6 +784,42 @@ mod tests {
         let mut orphan = entry.clone();
         orphan.user = None;
         assert!(a.undo(&orphan).is_err(), "thiếu SID đích: không đoán HKCU");
+    }
+
+    #[test]
+    fn for_target_hives_writes_target_hive_not_process_hkcu() {
+        let tk = TestKey::new("proxy-target-hive");
+        let fake = Rc::new(FakeWinHttp::default());
+        let mut a = applier(&tk, &fake);
+        // Tiến trình admin: HKCU của nó là `<tạm>\hkcu`; hive của SID đích ở `<tạm>\target`.
+        a.reg.to_target_hive = true;
+        a.reg.hives = UserHives::Fake(
+            [(
+                Sid(TARGET.into()),
+                FakeHive::Loaded(format!(r"{}\target", tk.0)),
+            )]
+            .into(),
+        );
+        let payload = UserProxyPayload {
+            values: vec![sz_entry(INET, "ProxyServer", "proxy.test.invalid:3128")],
+        };
+        let mut journal = RecJournal::new(String::new);
+        let it = item(encode(&payload).unwrap(), Some(SOURCE));
+        let r = a.apply(&it, None, &ctx(), &mut journal);
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let target = tk.key("target");
+        let inet = target.open_subkey(INET).unwrap();
+        let v: String = inet.get_value("ProxyServer").unwrap();
+        assert_eq!(v, "proxy.test.invalid:3128");
+        assert!(
+            tk.key("hkcu").open_subkey(INET).is_err(),
+            "không ghi vào HKCU của tiến trình admin"
+        );
+        let entry = journal.entries[0].0.clone();
+        a.undo(&entry).unwrap();
+        let after: std::io::Result<String> =
+            target.open_subkey(INET).unwrap().get_value("ProxyServer");
+        assert!(after.is_err(), "hoàn tác xóa value đã tạo trong hive đích");
     }
 
     #[test]
