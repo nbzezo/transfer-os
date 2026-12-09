@@ -1,7 +1,8 @@
 //! Cài đặt Phase 2 trong `tos-cli` (R-P2-8, R-P2-11).
 //!
-//! - Máy cũ thu mọi loại đã có (Wi-Fi, biến môi trường máy và user, cấu hình lập trình) vào
-//!   manifest, kể cả mục của user: GUI (P3-6) sẽ áp chúng trong phiên user.
+//! - Máy cũ thu mọi loại đã có (Wi-Fi, biến môi trường, cấu hình lập trình, vùng/múi giờ, gói
+//!   điện năng, hosts, proxy) vào manifest, kể cả mục của user: GUI (P3-6) sẽ áp chúng trong phiên
+//!   user. Font và cá nhân hóa chưa nối: làn W đang chuyển hai loại này sang luồng (ADR 0010).
 //! - Máy mới: `tos-cli` chỉ là **một tiến trình admin**, không có phiên của user đích. Mục
 //!   `RunContext::Admin` đi qua applier theo `Applier::name()`, ghi journal trước khi sửa máy. Mục
 //!   `RunContext::User` không gọi applier, không ghi journal: thành `ItemStatus::Manual` và một
@@ -16,8 +17,12 @@ use tos_model::{
     JournalEntry, ManualTask, ModelError, PathRoot, RunContext, SettingKind, Sid,
 };
 use tos_win::settings::devconfig::DevConfigCollector;
-use tos_win::settings::env::{EnvApplier, EnvCollector};
-use tos_win::settings::wifi::{WifiApplier, WifiCollector};
+use tos_win::settings::env::EnvCollector;
+use tos_win::settings::hosts::HostsCollector;
+use tos_win::settings::power::PowerCollector;
+use tos_win::settings::proxy::ProxyCollector;
+use tos_win::settings::regional::RegionalCollector;
+use tos_win::settings::wifi::WifiCollector;
 
 use crate::Env;
 
@@ -28,12 +33,19 @@ pub type SharedApplier = Arc<dyn Applier + Send + Sync>;
 pub(crate) fn collectors(env: &Env) -> Vec<SharedCollector> {
     match &env.test {
         Some(t) => t.collectors.clone(),
+        // Mục của user vẫn thu vào gói (GUI áp sau); tos-cli biến chúng thành việc làm tay.
+        // TODO(C-3, ADR 0010): FontCollector, PersonalizationCollector khi luồng cài đặt có.
         None => vec![
             Arc::new(WifiCollector),
             Arc::new(EnvCollector::system()),
-            // Biến môi trường user vẫn thu vào gói (GUI áp sau); tos-cli biến chúng thành việc làm tay.
             Arc::new(EnvCollector::users()),
             Arc::new(DevConfigCollector),
+            Arc::new(RegionalCollector::system()),
+            Arc::new(RegionalCollector::users()),
+            Arc::new(PowerCollector),
+            Arc::new(HostsCollector::new()),
+            Arc::new(ProxyCollector::system()),
+            Arc::new(ProxyCollector::users()),
         ],
     }
 }
@@ -46,8 +58,13 @@ pub(crate) fn appliers(env: &Env) -> Vec<Box<dyn Applier>> {
             .iter()
             .map(|a| Box::new(Shared(a.clone())) as Box<dyn Applier>)
             .collect(),
-        None => vec![Box::new(WifiApplier), Box::new(EnvApplier::new())],
+        None => real_appliers(),
     }
+}
+
+/// Bảng applier của máy thật, chung với agent.
+fn real_appliers() -> Vec<Box<dyn Applier>> {
+    tos_core::win::setting_appliers()
 }
 
 /// Nhóm hiển thị của mục do collector `name` thu.
@@ -56,11 +73,16 @@ pub(crate) fn group_of(collector: &str, context: RunContext) -> String {
         "wifi_profile" => "Wi-Fi",
         "env_var" => "Biến môi trường",
         "dev_config" => "Cấu hình lập trình",
+        "regional" if context == RunContext::Admin => "Múi giờ",
+        "regional" => "Vùng và ngôn ngữ",
+        "power_plan" => "Gói điện năng",
+        "hosts" => "File hosts",
+        "proxy" => "Proxy",
         other => other,
     };
     match (collector, context) {
-        ("env_var", RunContext::Admin) => format!("{base} (máy)"),
-        ("env_var", RunContext::User) => format!("{base} (user)"),
+        ("env_var" | "proxy", RunContext::Admin) => format!("{base} (máy)"),
+        ("env_var" | "proxy", RunContext::User) => format!("{base} (user)"),
         _ => base.to_string(),
     }
 }
@@ -74,8 +96,9 @@ pub(crate) fn admin_applies_user_item(item: &Item) -> bool {
         // nên khóa SSH vẫn chỉ chủ hồ sơ đọc được. Test: `user_settings_become_manual_tasks`.
         ItemKind::File(f) => matches!(f.path.root, PathRoot::Profile(_)),
         ItemKind::Directory(d) => matches!(d.path.root, PathRoot::Profile(_)),
-        // Cài đặt của user ghi HKCU của phiên đang chạy (ở tos-cli là phiên admin, không phải user
-        // đích). Biến môi trường user: làm tay tới khi hoàn tác theo SID (R-P2-2) được gộp.
+        // Applier cài đặt của user ghi HKCU của phiên đang chạy (ở tos-cli là phiên admin, không
+        // phải user đích). Hoàn tác đã theo hive của SID đích (R-P2-2), nhưng áp thì chưa: biến
+        // môi trường, vùng, proxy của user vẫn làm tay tới khi applier áp được theo SID đích.
         ItemKind::Setting(_) | ItemKind::RegistryKey(_) => false,
     }
 }
@@ -236,6 +259,31 @@ impl Applier for Shared {
 
 #[cfg(test)]
 mod tests {
+    /// R-P2-9: mỗi loại cài đặt máy cũ thu đều có applier cùng tên trên máy mới (hoàn tác tra
+    /// theo tên); cấu hình lập trình là file, đi qua `FileApplier`. Font và cá nhân hóa chờ làn W.
+    #[test]
+    fn real_appliers_cover_every_collected_setting() {
+        let env = crate::Env::real(Box::new(|_| false));
+        let collected: Vec<_> = super::collectors(&env).iter().map(|c| c.name()).collect();
+        let appliers: Vec<_> = super::real_appliers().iter().map(|a| a.name()).collect();
+        let mut unique = appliers.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), appliers.len(), "{appliers:?}");
+        for name in &collected {
+            assert!(
+                *name == "dev_config" || appliers.contains(name),
+                "thiếu applier cho {name}"
+            );
+        }
+        for kind in ["regional", "power_plan", "hosts", "proxy"] {
+            assert!(collected.contains(&kind), "chưa thu {kind}");
+        }
+        for later in ["font", "personalization"] {
+            assert!(!collected.contains(&later) && !appliers.contains(&later));
+        }
+    }
+
     use super::*;
     use tos_model::{ItemId, LogicalPath, SettingItem};
 

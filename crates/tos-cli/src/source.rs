@@ -20,6 +20,7 @@ use tos_transport::net::DEFAULT_PORT;
 use tos_transport::{FileSink, NetSender};
 use tos_win::backup::FileSource;
 use tos_win::profile::{self, KnownFolder};
+use tos_win::settings::cloud::{self, CloudFolder};
 use tos_win::vss::Snapshot;
 use tos_win::walk::{Exclusions, walk};
 
@@ -99,8 +100,11 @@ impl Prepared {
 /// User và thư mục sẽ quét, chưa đọc file nào.
 pub struct Sources {
     profiles: Vec<UserProfile>,
-    /// (vị trí user trong `profiles`, tên thư mục, nhóm, đường dẫn thật)
-    roots: Vec<(usize, &'static str, &'static str, PathBuf)>,
+    /// (vị trí user trong `profiles`, tên thư mục, nhóm, đường dẫn thật, đường dẫn logic của
+    /// chỗ thật)
+    roots: Vec<(usize, &'static str, &'static str, PathBuf, LogicalPath)>,
+    /// Thư mục đồng bộ đám mây của các user đã chọn (P2-14): không chép, chỉ nhắc đăng nhập lại.
+    cloud: Vec<CloudFolder>,
 }
 
 impl Sources {
@@ -119,6 +123,26 @@ impl Sources {
             .map(|r| r.3.as_path())
             .chain(self.profiles.iter().map(|u| Path::new(&u.profile_dir)))
             .collect()
+    }
+}
+
+/// `rel` nằm trong (hoặc chính là) một thư mục khớp `synced`: thử từng thư mục cha, vì mẫu chỉ
+/// khớp đúng số phần của đường dẫn.
+fn under(synced: &Exclusions, rel: &str) -> bool {
+    let mut end = 0;
+    rel.split('\\').any(|part| {
+        end += part.len();
+        let hit = synced.matches(&rel[..end]);
+        end += 1;
+        hit
+    })
+}
+
+fn join_rel(base: &str, rest: &str) -> String {
+    if base.is_empty() {
+        rest.to_string()
+    } else {
+        format!(r"{base}\{rest}")
     }
 }
 
@@ -169,16 +193,36 @@ pub fn find_sources(env: &Env, users: &[String]) -> Result<Sources> {
         ));
     }
 
-    let mut roots: Vec<(usize, &'static str, &'static str, PathBuf)> = Vec::new();
+    let cloud: Vec<CloudFolder> = match &env.test {
+        Some(t) => t.cloud.clone(),
+        // Không đọc được registry của user thì chỉ dò theo file cấu hình (như `list_profiles`).
+        None => profiles
+            .iter()
+            .flat_map(|(u, _)| {
+                let hive = profile::UserHive::open(u).ok();
+                cloud::detect_cloud_folders(u, hive.as_ref())
+            })
+            .collect(),
+    };
+    let mut roots: Vec<(usize, &'static str, &'static str, PathBuf, LogicalPath)> = Vec::new();
     for (ui, (user, folders)) in profiles.iter().enumerate() {
         for &(name, group) in DATA_FOLDERS {
             let Some(kf) = folders.iter().find(|f| f.name == name) else {
                 continue;
             };
-            if kf.logical.is_none() {
+            let Some(at) = kf.logical.clone() else {
                 eprintln!(
                     "Cảnh báo: {}: {name} nằm ở ổ mạng ({}), không chuyển",
                     user.account, kf.path
+                );
+                continue;
+            };
+            // Documents đã chuyển vào OneDrive...: dữ liệu tự đồng bộ lại khi đăng nhập trên máy mới.
+            if let Some(c) = cloud.iter().find(|c| c.covers(&at)) {
+                eprintln!(
+                    "Cảnh báo: {}: {name} nằm trong thư mục {}, không chép (tự đồng bộ khi đăng nhập trên máy mới)",
+                    user.account,
+                    c.provider.display_name()
                 );
                 continue;
             }
@@ -188,7 +232,7 @@ pub fn find_sources(env: &Env, users: &[String]) -> Result<Sources> {
             }
             // Hai thư mục chuẩn trỏ cùng chỗ (hoặc lồng nhau) thì chỉ lấy lần đầu.
             let low = kf.path.trim_end_matches('\\').to_lowercase();
-            let overlap = roots.iter().any(|(_, _, _, p)| {
+            let overlap = roots.iter().any(|(_, _, _, p, _)| {
                 let other = p.to_string_lossy().trim_end_matches('\\').to_lowercase();
                 low == other
                     || low.starts_with(&format!("{other}\\"))
@@ -201,12 +245,13 @@ pub fn find_sources(env: &Env, users: &[String]) -> Result<Sources> {
                 );
                 continue;
             }
-            roots.push((ui, name, group, path));
+            roots.push((ui, name, group, path, at));
         }
     }
     Ok(Sources {
         profiles: profiles.into_iter().map(|(u, _)| u).collect(),
         roots,
+        cloud,
     })
 }
 
@@ -222,13 +267,23 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
     } else {
         None
     };
-    let Sources { profiles, roots } = src;
+    let Sources {
+        profiles,
+        roots,
+        cloud: clouds,
+    } = src;
+    for t in cloud::manual_tasks(&clouds) {
+        println!("Việc làm tay trên máy mới: {}. {}", t.title, t.detail);
+    }
+    // R-P2-3: mẫu theo gốc của chỗ thật (hồ sơ hoặc ổ), so với đường dẫn thật của từng mục.
+    let in_cloud = cloud::exclusion_patterns(&clouds);
 
     let excludes = Exclusions::default();
     let mut items = Vec::new();
     let mut paths = HashMap::new();
     let (mut total_bytes, mut skipped) = (0, 0);
-    for (ui, name, group, real) in &roots {
+    for (ui, name, group, real, at) in &roots {
+        let synced = Exclusions::new(in_cloud.patterns_for(&at.root));
         let user = &profiles[*ui];
         let dir = match &snapshot {
             Some(s) => s.map(real)?,
@@ -248,6 +303,19 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
             tracing::info!(path = %s.path.display(), reason = %s.reason, "skipped");
         }
         for kind in w.items {
+            let rel = match &kind {
+                ItemKind::File(f) => f.path.rel.as_str(),
+                ItemKind::Directory(d) => d.path.rel.as_str(),
+                _ => "",
+            };
+            let rest = rel[name.len().min(rel.len())..].trim_start_matches('\\');
+            if !rest.is_empty() && under(&synced, &join_rel(&at.rel, rest)) {
+                if let ItemKind::File(f) = &kind {
+                    total_bytes -= f.size.min(total_bytes);
+                }
+                skipped += 1;
+                continue;
+            }
             let id = ItemId(items.len() as u64);
             if let ItemKind::File(f) = &kind {
                 let rest = f.path.rel[name.len()..].trim_start_matches('\\');

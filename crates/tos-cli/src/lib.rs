@@ -102,6 +102,8 @@ pub struct TestMachine {
     pub collectors: Vec<settings::SharedCollector>,
     /// Applier cài đặt trên máy mới (ngoài `FileApplier`).
     pub appliers: Vec<settings::SharedApplier>,
+    /// Thư mục đồng bộ đám mây của user máy cũ (máy thật: dò từ registry và file cấu hình).
+    pub cloud: Vec<tos_win::settings::cloud::CloudFolder>,
 }
 
 impl Env {

@@ -239,6 +239,21 @@ pub fn current_user() -> Result<(Sid, String), ModelError> {
     Ok((sid, dir))
 }
 
+/// Applier cài đặt của máy thật (R-P2-9), dùng chung cho `tos-cli` và agent: áp mục
+/// `RunContext::Admin` theo `can_apply`, hoàn tác theo `name()` (các tên khác nhau). Font và cá
+/// nhân hóa chưa có: làn W đang chuyển hai loại này sang luồng (ADR 0010).
+pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
+    use tos_win::settings::{env, hosts, power, proxy, regional, wifi};
+    vec![
+        Box::new(wifi::WifiApplier),
+        Box::new(env::EnvApplier::new()),
+        Box::new(regional::RegionalApplier::new()),
+        Box::new(power::PowerApplier::new()),
+        Box::new(hosts::HostsApplier::new()),
+        Box::new(proxy::ProxyApplier::new()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

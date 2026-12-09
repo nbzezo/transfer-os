@@ -90,6 +90,7 @@ fn lab(dst_name: &str) -> Lab {
         stop_after: None,
         collectors: vec![],
         appliers: vec![],
+        cloud: vec![],
     };
     Lab {
         _tmp: tmp,
@@ -990,5 +991,71 @@ fn rollback_leaves_created_profile_in_place() {
             .entries()
             .is_empty(),
         "journal phải đóng sau khi hoàn tác"
+    );
+}
+
+/// P2-14, R-P2-3: thư mục đồng bộ đám mây không vào gói. Gốc nằm trong thư mục đồng bộ (Ảnh đã
+/// chuyển vào OneDrive) bị bỏ cả gốc; thư mục đồng bộ nằm trong một gốc (Dropbox trong Tài liệu)
+/// bị bỏ cùng mọi thứ bên trong, các file khác của gốc vẫn được chép.
+#[test]
+fn cloud_synced_folders_are_not_packed() {
+    use tos_model::{ItemKind, LogicalPath, PathRoot};
+    use tos_win::settings::cloud::{CloudFolder, CloudProvider};
+
+    let mut lab = lab("newuser");
+    fs::create_dir_all(lab.src.join(r"Documents\Dropbox\sâu")).unwrap();
+    fs::write(lab.src.join(r"Documents\Dropbox\sâu\x.txt"), "đồng bộ").unwrap();
+    fs::create_dir_all(lab.src.join("Pictures")).unwrap();
+    fs::write(lab.src.join(r"Pictures\p.jpg"), "ảnh").unwrap();
+    let all = {
+        let env = env(&lab, "data", Arc::default());
+        let src = source::find_sources(&env, &[]).unwrap();
+        source::prepare(&env, src, false, "a".repeat(32))
+            .unwrap()
+            .total_bytes
+    };
+    let sid = lab.machine.source_users[0].sid.clone();
+    let at = |rel: &str| Some(LogicalPath::new(PathRoot::Profile(sid.clone()), rel).unwrap());
+    lab.machine.cloud = vec![
+        CloudFolder {
+            provider: CloudProvider::Dropbox,
+            path: None,
+            logical: at(r"Documents\dropbox"),
+            account: None,
+        },
+        CloudFolder {
+            provider: CloudProvider::OneDrive,
+            path: None,
+            logical: at("Pictures"),
+            account: None,
+        },
+    ];
+    let env = env(&lab, "data", Arc::default());
+    let src = source::find_sources(&env, &[]).unwrap();
+    let p = source::prepare(&env, src, false, "a".repeat(32)).unwrap();
+    let rels: Vec<String> = p
+        .manifest
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::File(f) => Some(f.path.rel.clone()),
+            ItemKind::Directory(d) => Some(d.path.rel.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(rels.contains(&r"Documents\a.txt".to_string()), "{rels:?}");
+    assert!(rels.contains(&r"Desktop\x.txt".to_string()), "{rels:?}");
+    assert!(
+        !rels
+            .iter()
+            .any(|r| r.to_lowercase().contains("dropbox") || r.starts_with("Pictures")),
+        "{rels:?}"
+    );
+    // Dropbox\sâu\x.txt, Pictures\p.jpg và Pictures\Ảnh Tết\ảnh 1.jpg của `lab`.
+    let synced = ("đồng bộ".len() + "ảnh".len() + "jpeg".len()) as u64;
+    assert_eq!(
+        p.total_bytes,
+        all - synced,
+        "dung lượng không tính file đồng bộ"
     );
 }
