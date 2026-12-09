@@ -68,6 +68,10 @@ impl Machine for WinMachine {
     fn probe(&self) -> &dyn DestProbe {
         &WinProbe
     }
+
+    fn settings(&self) -> Vec<Box<dyn tos_model::Applier>> {
+        tos_core::win::setting_appliers()
+    }
 }
 
 /// Ghép đôi qua mạng cho máy đích (làn T, ADR 0004, ADR 0009 mục 2): nghe cổng, mở tường lửa,

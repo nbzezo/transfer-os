@@ -47,6 +47,9 @@ pub trait Machine: Send + Sync + 'static {
     fn fs(&self) -> &dyn FsOps;
     /// Đọc file đích cho planner: kích thước (bản sao lưu khi ghi đè), tiến trình giữ file.
     fn probe(&self) -> &dyn DestProbe;
+    /// Applier cài đặt (R-P2-9; máy thật: `tos_core::win::setting_appliers`). Áp mục
+    /// `RunContext::Admin` theo `can_apply`; hoàn tác tra theo `name()`. Tạo trên luồng của việc.
+    fn settings(&self) -> Vec<Box<dyn Applier>>;
 }
 
 /// Kết quả ghép đôi đến từ phía mạng, mang thế hệ của lần `pair` đã sinh ra nó.
@@ -686,9 +689,14 @@ impl Agent {
         self.spawn(move |_| {
             let files = FileApplier::new(machine.fs());
             let profiles = ProfileApplier::new(machine.profiles());
-            // TODO(C-2b, P2-5..P2-9): applier cài đặt và định tuyến bước phiên user (ADR 0007 mục 7).
+            let settings = machine.settings();
+            let mut appliers: Vec<&dyn Applier> = vec![&files, &profiles];
+            appliers.extend(settings.iter().map(|a| a.as_ref()));
+            // Bước của mục user do GUI ghi (ADR 0007) cũng hoàn tác ở đây: applier ghi vào hive
+            // của SID đích trong bản ghi (R-P2-2). TODO(C-3, ADR 0007 mục 7): bước chỉ phiên user
+            // hoàn tác được thì chuyển cho GUI.
             let failures = journal
-                .rollback(&[&files as &dyn Applier, &profiles])
+                .rollback(&appliers)
                 .unwrap_or_else(|e| vec![e.to_string()]);
             if failures.is_empty() {
                 let _ = fs::remove_file(dir.join(PACKAGE_MARKER));
@@ -846,6 +854,7 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
         }
     };
     let files = FileApplier::new(ctx.machine.fs());
+    let settings = ctx.machine.settings();
     let started = unix_now();
     let t0 = Instant::now();
     let total_items = job.items.len() as u64;
@@ -867,7 +876,7 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
         let r = {
             let mut guard = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
             match guard.as_mut() {
-                Some(journal) => apply_item(&files, &mut reader, item, &job, journal),
+                Some(journal) => apply_item(&files, &settings, &mut reader, item, &job, journal),
                 None => ItemResult {
                     id: item.id,
                     status: ItemStatus::Failed,
@@ -910,6 +919,7 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
 
 fn apply_item<S: tos_package::PackageSource>(
     files: &FileApplier,
+    settings: &[Box<dyn Applier>],
     reader: &mut PackageReader<S>,
     item: &Item,
     job: &Job,
@@ -920,17 +930,20 @@ fn apply_item<S: tos_package::PackageSource>(
             Some(mut data) => files.apply(item, Some(&mut data), &job.ctx, journal),
             None => files.apply(item, None, &job.ctx, journal),
         },
-        // TODO(C-2b, P2-5..P2-9): applier cài đặt/registry của agent và `Event::UserTask` cho mục
-        // phiên user (ADR 0007). Chưa có thì không sửa máy.
+        // R-P2-11 cách (a): applier của user ghi HKCU của phiên đang chạy, ở đây là dịch vụ.
+        // TODO(C-3, ADR 0007/0010): `Event::UserTask` để GUI áp trong phiên user đích.
         _ if item.context == RunContext::User => ItemResult {
             id: item.id,
             status: ItemStatus::Manual,
             message: Some("làm tay: cài đặt của user (agent chưa chạy việc phiên user)".into()),
         },
-        _ => ItemResult {
-            id: item.id,
-            status: ItemStatus::Failed,
-            message: Some("bản agent này chưa áp được loại mục này".into()),
+        _ => match settings.iter().find(|a| a.can_apply(&item.kind)) {
+            Some(a) => a.apply(item, None, &job.ctx, journal),
+            None => ItemResult {
+                id: item.id,
+                status: ItemStatus::Failed,
+                message: Some("bản agent này chưa áp được loại mục này".into()),
+            },
         },
     }
 }

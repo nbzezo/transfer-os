@@ -58,6 +58,54 @@ impl ProfileOps for FakeProfiles {
 struct FakeMachine {
     target: Mutex<TargetMachine>,
     profiles: FakeProfiles,
+    /// Các lần gọi applier cài đặt giả: "apply <tên>", "undo <tên>".
+    settings: Arc<Mutex<Vec<String>>>,
+}
+
+/// Applier cài đặt giả cho file hosts: ghi journal trước như applier thật, không sửa máy.
+struct FakeHosts(Arc<Mutex<Vec<String>>>);
+
+impl Applier for FakeHosts {
+    fn name(&self) -> &'static str {
+        "hosts"
+    }
+    fn can_apply(&self, kind: &ItemKind) -> bool {
+        matches!(kind, ItemKind::Setting(s) if s.kind == SettingKind::Hosts)
+    }
+    fn apply(
+        &self,
+        item: &Item,
+        _: Option<&mut dyn ItemData>,
+        _: &tos_model::ApplyContext,
+        journal: &mut dyn Journal,
+    ) -> ItemResult {
+        let ItemKind::Setting(s) = &item.kind else {
+            unreachable!()
+        };
+        journal
+            .record(JournalEntry {
+                owner: "hosts".into(),
+                user: None,
+                action: JournalAction::Setting {
+                    kind: SettingKind::Hosts,
+                    name: s.name.clone(),
+                    undo: serde_json::json!({}),
+                },
+            })
+            .unwrap();
+        self.0.lock().unwrap().push(format!("apply {}", s.name));
+        ItemResult {
+            id: item.id,
+            status: ItemStatus::Done,
+            message: None,
+        }
+    }
+    fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        if let JournalAction::Setting { name, .. } = &entry.action {
+            self.0.lock().unwrap().push(format!("undo {name}"));
+        }
+        Ok(())
+    }
 }
 
 impl Machine for FakeMachine {
@@ -96,6 +144,9 @@ impl Machine for FakeMachine {
     }
     fn probe(&self) -> &dyn DestProbe {
         &tos_core::win::WinProbe
+    }
+    fn settings(&self) -> Vec<Box<dyn Applier>> {
+        vec![Box::new(FakeHosts(self.settings.clone()))]
     }
 }
 
@@ -178,6 +229,7 @@ fn lab_with(profile_exists: bool) -> Lab {
     let machine = Arc::new(FakeMachine {
         target: Mutex::new(target),
         profiles,
+        settings: Arc::default(),
     });
     let pairing = FakePairing::default();
     let (tx, events) = mpsc::channel();
@@ -245,6 +297,11 @@ const CONTENT: &[u8] = "xin chào máy mới".as_bytes();
 
 /// Gói thật trên đĩa: thư mục `Documents` và file `Documents\a.txt` của user cũ.
 fn write_test_package(root: &Path) -> PathBuf {
+    write_test_package_with(root, vec![])
+}
+
+/// Như [`write_test_package`], thêm `extra` (id từ 3).
+fn write_test_package_with(root: &Path, extra: Vec<Item>) -> PathBuf {
     let p = || PathRoot::Profile(Sid(OLD.into()));
     let item = |id, kind| Item {
         id: ItemId(id),
@@ -286,7 +343,10 @@ fn write_test_package(root: &Path) -> PathBuf {
                     blake3: None,
                 }),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect(),
         apps: vec![],
     };
     let usb = root.join("usb");
@@ -832,6 +892,7 @@ fn start_stops_on_profile_read_error() {
             fail_read: true,
             ..Default::default()
         },
+        settings: Arc::default(),
     });
     let mut a = Agent::new(
         Config {
@@ -1091,5 +1152,84 @@ fn reserve_backup_and_user_task_done_rules() {
     assert_eq!(
         fails(&mut l.agent, Call::ReserveBackup { task_id: undo }).code,
         ErrorCode::InvalidState
+    );
+}
+
+// ---- Cài đặt (R-P2-9, R-P2-11) ------------------------------------------------------------------
+
+fn setting(id: u64, context: RunContext, kind: SettingKind, name: &str) -> Item {
+    Item {
+        id: ItemId(id),
+        group: "Cài đặt".into(),
+        context,
+        owner: (context == RunContext::User).then(|| Sid(OLD.into())),
+        kind: ItemKind::Setting(SettingItem {
+            kind,
+            name: name.into(),
+            payload: serde_json::json!({}),
+            streams: vec![],
+        }),
+    }
+}
+
+/// Mục máy (`RunContext::Admin`) đi qua applier cài đặt theo `can_apply`, ghi journal; mục user
+/// thành việc làm tay, không gọi applier; loại không có applier thì `Failed`, không sửa máy.
+/// Hoàn tác dùng cùng bảng applier.
+#[test]
+fn settings_go_through_applier_table_and_roll_back() {
+    let mut l = lab();
+    let dir = write_test_package_with(
+        &l.root,
+        vec![
+            setting(3, RunContext::Admin, SettingKind::Hosts, "hosts"),
+            setting(4, RunContext::User, SettingKind::Hosts, "proxy-user"),
+            setting(5, RunContext::Admin, SettingKind::PowerPlan, "Balanced"),
+        ],
+    );
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4), ItemId(5)]);
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start);
+    until_finished(&mut l);
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: PKG.into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    let status = |id| {
+        r.results
+            .iter()
+            .find(|x| x.id == ItemId(id))
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(3), ItemStatus::Done, "{r:?}");
+    assert_eq!(status(4), ItemStatus::Manual, "{r:?}");
+    assert_eq!(status(5), ItemStatus::Failed, "{r:?}");
+    assert_eq!(*l.machine.settings.lock().unwrap(), ["apply hosts"]);
+
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        *l.machine.settings.lock().unwrap(),
+        ["apply hosts", "undo hosts"]
     );
 }
