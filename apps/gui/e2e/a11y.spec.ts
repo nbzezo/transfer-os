@@ -10,6 +10,16 @@ for (const colorScheme of ["light", "dark"] as const)
   }) => {
     await page.emulateMedia({ colorScheme });
     await walk(page, "old", async (stop) => {
+      // Let entry animations finish first: `.panel` fades in from opacity 0 (panel-in), and axe measuring
+      // contrast mid-fade reports random color-contrast failures on slow runners. Infinite ones (spinner) skipped.
+      await page.evaluate(() =>
+        Promise.all(
+          document
+            .getAnimations()
+            .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+            .map((a) => a.finished.catch(() => undefined)),
+        ),
+      );
       const { violations } = await new AxeBuilder({ page }).analyze();
       const bad = violations
         .filter((v) => v.impact === "serious" || v.impact === "critical")
