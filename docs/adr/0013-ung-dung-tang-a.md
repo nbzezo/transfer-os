@@ -177,7 +177,7 @@ pub enum AppOutcome {
 "Chưa cài được <app>, cài đặt của app chưa được chép.") khi và chỉ khi mọi app có mục đó trong `components` đều có
 `strategy = Reinstall` và không app nào trong số đó ra `Installed*`/`AlreadyInstalled`. Mục không thuộc app nào, hoặc
 thuộc ít nhất một app `CopyWhole`/`ManualOnly`, hoặc một app đã cài được, thì áp như mọi mục được chọn. Mỗi app bị giữ mục
-có một `ManualTask { app: Some(id) }`. `notes` của app thành `ManualTask` khi app ra `Installed*`/`AlreadyInstalled`
+có một `ManualTask { app: Some(id) }`. Quy tắc giữ mục này chỉ áp cho app `strategy = Reinstall`; app `CopyWhole`: xem ADR 0014 mục 7. `notes` của app thành `ManualTask` khi app ra `Installed*`/`AlreadyInstalled`
 (và cả `ManualOnly`, để người dùng biết phải làm gì).
 
 ### 3. Sự kiện từng app (IPC)
@@ -369,9 +369,20 @@ một app chỉ dùng `AppId`, `name`, `winget_id`. `uninstall_keys` là đườ
 | M (Lead-P4) | Kiểu mục 1–5, `Manifest::check_apps` + lời gọi trong `tos_package::validate`, `narrowed` lọc `guessed`/`sensitive`, schema `docs/schema/*`, test | ADR 0013 |
 | A | `scope`, `arch` (P4-1); `winget_match` (P4-2); `rule`, `notes`, `sensitive`, `stop_processes` trong `AppRule` (P4-3); `guessed` (P4-4); `blocks`, `tier`, `strategy` đề xuất (P4-5); `install.rs`: bảng mã từng lệnh, dựng đối số, chính sách thử lại/hậu kiểm, runner tiêm được (P4-6) | P4-1..P4-6 |
 | A | Quy tắc 30 app (P4-7); trình duyệt: bookmark/lịch sử/cài đặt là file theo quy tắc, danh sách tiện ích thành `ManualTask` có link, không chép file mã hóa gắn máy (P4-8); Outlook: PST qua bản chụp VSS, chữ ký, hồ sơ qua khóa registry, **không** chép OST (đồng bộ lại) (P4-9). Không đổi hợp đồng | P4-7..P4-9 |
-| W | Collector cây khóa + applier `RegistryKey` (`tos-win/src/regkey.rs`, sao lưu `RegSaveKeyEx`, chặn khóa nguy hiểm gồm `Software\Classes`, `SYSTEM\*\Services`); đọc tập khóa Uninstall theo scope; P4-12 theo mục 7 | P4-3 (phần W), P4-6, P4-12 |
+| W | Collector cây khóa + applier `RegistryKey` (`tos-win/src/regkey.rs`, sao lưu `RegSaveKeyEx`, hoàn tác `RegRestoreKey`, theo hive SID đích); đọc tập khóa Uninstall theo scope; P4-12 theo mục 7 | P4-3 (phần W), P4-6, P4-12 |
 | C | Planner: pha `Installing`, ghép mục với app (mục 2), `AppResult`, `Event::App`, `CheckCode::Winget`, cưỡng chế Plan (mục 5), ánh xạ user của app; applier gọi `tos-apps::install`; journal hai bước; nối applier `RegistryKey` | P4-6 (sau C-4) |
 | U | Sheet app (P4-10): nhãn màu, lý do, `guessed`/`sensitive` không tích, `notes`; hàng app theo `Event::App`; xử lý `UserOp::Winget` theo mục 4.7 | P4-10 (sau C-4) |
+
+**Khóa applier `RegistryKey` từ chối ghi** (kiểm ở chính applier, kể cả với gói tự dựng; so theo cấu trúc đường dẫn,
+không phân biệt hoa thường; danh sách là hằng công khai trong `regkey.rs`, ADR 0014 dẫn chiếu):
+
+- toàn bộ `Software\Classes`: HKLM nhánh Native và WOW6432Node, HKCU, hive lớp riêng `HKEY_USERS\<SID>_Classes`
+  (ProgID `shell\open\command`, đuôi file, CLSID đều là đường kích hoạt exe; COM/liên kết file đi SettingKind của ADR 0014);
+- `HKLM\SYSTEM` (gồm `Services` dưới mọi ControlSet), `HKLM\SAM`, `HKLM\SECURITY`;
+- `...\Microsoft\Windows\CurrentVersion\Run`, `RunOnce`, `RunServices*`; mọi khóa `Policies`;
+  `...\Image File Execution Options`.
+
+Collector phía nguồn vẫn thu các khóa đó nếu quy tắc chỉ ra; mục bị từ chối ra `ItemStatus::Failed` với thông báo tiếng Việt.
 
 Test bắt buộc ở làn M: JSON `InstallScope` đúng hai dạng tag kề; `check_apps` từ chối từng ràng buộc mục 1; gói schema 2
 cũ (thiếu mọi trường mới, có `winget_id`) đọc được và qua `tos_package::validate`; `narrowed` bỏ chọn một mục `guessed`
