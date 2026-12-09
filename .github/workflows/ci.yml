@@ -45,6 +45,8 @@ jobs:
               - *ci
               - apps/gui/**
               - docs/schema/** # gen:types sinh kiểu TS từ schema
+              - crates/** # src-tauri dùng tos-ipc, tos-model, tos-win theo đường dẫn
+              - Cargo.toml # các crate đó kế thừa trường workspace của Cargo.toml gốc
             testlab:
               - *ci
               - testlab/**
@@ -157,6 +159,10 @@ jobs:
       - name: cargo clippy (src-tauri)
         working-directory: apps/gui/src-tauri
         run: cargo clippy --all-targets -- -D warnings
+      # Test phải có UAC/agent thật thì để #[ignore]; ở đây chỉ chạy test không cần chúng.
+      - name: cargo test (src-tauri)
+        working-directory: apps/gui/src-tauri
+        run: cargo test
 
   # Runner là VM dùng một lần nên được ghi HKCU: chạy tự kiểm tra testlab (cấm chạy trên máy dev thật).
   testlab:
