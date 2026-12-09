@@ -110,6 +110,7 @@ pub(crate) fn collected(
             kind,
             name: name.into(),
             payload: encode(payload)?,
+            streams: vec![],
         }),
     })
 }

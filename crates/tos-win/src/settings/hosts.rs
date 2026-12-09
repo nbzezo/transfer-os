@@ -602,6 +602,7 @@ mod tests {
                 kind: SettingKind::Hosts,
                 name: ITEM_NAME.into(),
                 payload,
+                streams: vec![],
             }),
         }
     }

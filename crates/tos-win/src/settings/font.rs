@@ -860,6 +860,7 @@ mod tests {
                     data: data.map(|d| Blob(d.to_vec())),
                 })
                 .unwrap(),
+                streams: vec![],
             }),
         }
     }

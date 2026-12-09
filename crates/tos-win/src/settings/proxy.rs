@@ -596,6 +596,7 @@ mod tests {
                 }
                 .into(),
                 payload,
+                streams: vec![],
             }),
         }
     }
