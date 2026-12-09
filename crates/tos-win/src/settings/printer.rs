@@ -5,7 +5,7 @@
 //!   `\\server\printer` của **phiên đang chạy** một mục (tên mục = đường dẫn, `owner` = SID của
 //!   phiên), kèm cờ máy in mặc định. Chỉ thu khi user của phiên nằm trong `users` được chọn.
 //! - `PrinterCollector::local()` (`RunContext::Admin`, `owner = None`): máy in cài trên máy, bỏ máy
-//!   in ảo (driver `Microsoft …`, OneNote, cổng `PORTPROMPT:`/`nul:`/`SHRFAX:`). Không chép driver:
+//!   in ảo (driver PDF/XPS/Fax/OneNote có sẵn, tên OneNote, cổng `PORTPROMPT:`/`nul:`/`SHRFAX:`). Không chép driver:
 //!   máy đích chưa có máy in cùng tên → `Manual` (cài driver bằng tay), không journal, không sửa máy.
 //! - Áp kết nối (phiên user đích, ADR 0007, `common::require_session_user`): đọc kết nối và máy in
 //!   mặc định → journal → `AddPrinterConnectionW` nếu chưa có → `SetDefaultPrinterW` nếu máy nguồn
@@ -180,11 +180,21 @@ fn check_name(name: &str) -> std::result::Result<(), ModelError> {
 }
 
 /// Máy in ảo hoặc không phải máy in cục bộ: không thu, không áp.
+/// Driver của máy in ảo có sẵn trong Windows (tiền tố, không phân biệt hoa thường). Không bỏ mọi
+/// driver `Microsoft …`: máy in IPP/WSD thật dùng "Microsoft IPP Class Driver" và cần được báo.
+const VIRTUAL_DRIVERS: [&str; 4] = [
+    "Microsoft Print To PDF",
+    "Microsoft XPS Document Writer",
+    "Microsoft Shared Fax Driver",
+    "Microsoft Software Printer Driver",
+];
+
 fn is_virtual(p: &LocalPrinter) -> bool {
-    p.driver
-        .get(..10)
-        .is_some_and(|d| d.eq_ignore_ascii_case("Microsoft "))
-        || p.name.to_uppercase().contains("ONENOTE")
+    VIRTUAL_DRIVERS.iter().any(|v| {
+        p.driver
+            .get(..v.len())
+            .is_some_and(|d| d.eq_ignore_ascii_case(v))
+    }) || p.name.to_uppercase().contains("ONENOTE")
         || ["PORTPROMPT:", "NUL:", "SHRFAX:"]
             .iter()
             .any(|x| p.port.eq_ignore_ascii_case(x))
@@ -889,11 +899,12 @@ mod tests {
                 local("Fax", "Microsoft Shared Fax Driver", "SHRFAX:"),
                 local("Ảo", "Generic", "NUL:"),
                 local("Không driver", "", "LPT1:"),
+                local("IPP", "Microsoft IPP Class Driver", "WSD-1234"),
             ],
             ..Default::default()
         });
         let got = collect_local(&fake).unwrap();
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 2, "Canon và máy in IPP thật");
         assert_eq!(got[0].owner, None);
         let ItemKind::Setting(s) = &got[0].kind else {
             unreachable!()
