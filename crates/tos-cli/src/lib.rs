@@ -11,8 +11,11 @@
 pub mod source;
 pub mod target;
 
+use std::any::Any;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tos_core::TargetMachine;
 use tos_model::UserProfile;
@@ -24,8 +27,10 @@ pub const EXIT_NOT_ADMIN: i32 = 3;
 pub const EXIT_BLOCKED: i32 = 4;
 /// Người dùng trả lời "n" (mã ghép đôi, xác nhận chép/hoàn tác).
 pub const EXIT_DECLINED: i32 = 5;
-/// Chép xong nhưng có mục lỗi (xem báo cáo).
+/// Chép xong nhưng có mục lỗi (xem báo cáo); máy cũ: gửi/đóng gói xong nhưng bỏ qua file đọc lỗi.
 pub const EXIT_PARTIAL: i32 = 6;
+/// Người dùng bấm Ctrl+C (quy ước 128 + SIGINT).
+pub const EXIT_CANCELLED: i32 = 130;
 
 /// Lỗi kèm mã thoát riêng; thông báo tiếng Việt cho người dùng.
 #[derive(Debug)]
@@ -61,6 +66,9 @@ pub type Ask = Box<dyn FnMut(&str) -> bool + Send>;
 /// Nơi in cảnh báo cố định cho người dùng: máy thật in ra stderr, test thu lại để kiểm.
 pub type Warn = Box<dyn FnMut(&str) + Send>;
 
+/// Mở nhật ký: `Some(file)` = ghi vào file, `None` = chỉ ra màn hình (máy cũ chỉ được đọc).
+pub type OpenLog = Box<dyn FnMut(Option<&Path>) + Send>;
+
 /// Cảnh báo khi ghi gói xuống đĩa (`export` ra ổ rời, `receive` vào `incoming\`), cho tới khi gói
 /// được mã hóa (P6-2). ADR 0008 mục 5: luôn hiện, không dò nội dung gói, không chặn chuyển.
 pub const PACKAGE_UNENCRYPTED_WARNING: &str = "Cảnh báo: gói chuyển máy CHƯA được mã hóa và có thể \
@@ -75,6 +83,8 @@ pub struct Env {
     pub ask: Ask,
     /// Cảnh báo cố định ([`PACKAGE_UNENCRYPTED_WARNING`]); máy thật: `eprintln!`.
     pub warn: Warn,
+    /// Mỗi lệnh gọi đúng một lần. Máy thật: `tracing` ra file hoặc stderr.
+    pub log: OpenLog,
 }
 
 /// Cấu hình thử cho test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm; bỏ VSS (trừ khi
@@ -85,6 +95,8 @@ pub struct TestMachine {
     pub source_users: Vec<UserProfile>,
     pub target: TargetMachine,
     pub vss: bool,
+    /// Giả lập mất điện/Ctrl+C khi áp: dừng (lỗi) ngay trước mục thứ `n` (đếm từ 0).
+    pub stop_after: Option<usize>,
 }
 
 impl Env {
@@ -96,7 +108,23 @@ impl Env {
             test: None,
             ask,
             warn: Box::new(|m| eprintln!("{m}")),
+            log: Box::new(|file| {
+                let r = match file {
+                    Some(f) => tos_core::init_file_log(f),
+                    None => tos_core::init_screen_log(),
+                };
+                if let Err(e) = r {
+                    eprintln!("Cảnh báo: {e}");
+                }
+                tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-cli start");
+            }),
         }
+    }
+
+    /// Nhật ký của máy mới: `logs\tos.log` trong thư mục dữ liệu.
+    fn log_to_data_dir(&mut self) {
+        let f = self.data_dir.join("logs").join("tos.log");
+        (self.log)(Some(&f));
     }
 
     pub fn journal_dir(&self) -> PathBuf {
@@ -120,6 +148,43 @@ impl Env {
     fn warn_unencrypted_package(&mut self) {
         (self.warn)(PACKAGE_UNENCRYPTED_WARNING)
     }
+}
+
+/// Việc phải làm nếu người dùng bấm Ctrl+C (gỡ luật tường lửa tạm...). Ctrl+C kết thúc tiến trình
+/// mà không chạy `Drop`, nên handler Ctrl+C gọi [`cancel_cleanup`] trước khi thoát.
+static ON_CANCEL: Mutex<Vec<(u64, Box<dyn Any + Send>)>> = Mutex::new(Vec::new());
+static NEXT_CANCEL: AtomicU64 = AtomicU64::new(0);
+
+/// Giữ `value` tới khi guard bị drop (bình thường) hoặc tới khi [`cancel_cleanup`] chạy (Ctrl+C);
+/// cả hai cách đều drop `value` đúng một lần.
+pub struct CancelGuard(u64);
+
+pub fn drop_on_cancel<T: Send + 'static>(value: T) -> CancelGuard {
+    let id = NEXT_CANCEL.fetch_add(1, Ordering::Relaxed);
+    lock_cancel().push((id, Box::new(value)));
+    CancelGuard(id)
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let mut list = lock_cancel();
+        let taken = list
+            .iter()
+            .position(|(id, _)| *id == self.0)
+            .map(|i| list.remove(i));
+        drop(list); // drop giá trị ngoài khóa
+        drop(taken);
+    }
+}
+
+/// Drop mọi giá trị đang giữ bằng [`drop_on_cancel`]. Handler Ctrl+C gọi rồi thoát.
+pub fn cancel_cleanup() {
+    let all = std::mem::take(&mut *lock_cancel());
+    drop(all);
+}
+
+fn lock_cancel() -> std::sync::MutexGuard<'static, Vec<(u64, Box<dyn Any + Send>)>> {
+    ON_CANCEL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Tên tài khoản không kèm máy/domain: `MAY\an` → `an`.
@@ -183,6 +248,28 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
         tos_transport::file::check_package_id(&a).unwrap();
+    }
+
+    /// Ctrl+C: giá trị giữ bằng `drop_on_cancel` bị drop đúng một lần, kể cả khi guard drop sau đó.
+    #[test]
+    fn cancel_drops_held_values_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        struct Rule(Arc<AtomicUsize>);
+        impl Drop for Rule {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let normal = drop_on_cancel(Rule(a.clone()));
+        drop(normal);
+        assert_eq!(a.load(Ordering::SeqCst), 1, "drop bình thường gỡ luật");
+        let held = drop_on_cancel(Rule(b.clone()));
+        cancel_cleanup(); // như handler Ctrl+C
+        assert_eq!(b.load(Ordering::SeqCst), 1, "Ctrl+C gỡ luật");
+        drop(held);
+        assert_eq!(b.load(Ordering::SeqCst), 1, "không gỡ lần hai");
     }
 
     /// ADR 0008 mục 5: nội dung cảnh báo gói chưa mã hóa.
