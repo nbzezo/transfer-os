@@ -13,6 +13,8 @@
     "ket-noi": "Kết nối",
     "quet": "Quét",
     "chon": "Chọn",
+    "dang-gui": "Đang gửi",
+    "dang-nhan": "Đang nhận",
     "kiem-tra": "Kiểm tra trước",
     "dang-chuyen": "Đang chuyển",
     "hoan-tat": "Hoàn tất",
@@ -166,7 +168,23 @@
     },
     "free": "Ổ {drive}: trên máy mới còn trống {free}",
     "noDrive": "Máy mới không có ổ {drive}:",
-    "refreshFree": "Cập nhật dung lượng trống"
+    "refreshFree": "Cập nhật dung lượng trống",
+    "newPc": "máy mới",
+    "drive": "ổ rời",
+    "send": "Gửi sang máy mới",
+    "export": "Ghi ra ổ rời",
+    "conflict": "Khi tệp đã có trên máy này",
+    "conflictPolicy": {
+      "keep_both": "Giữ cả hai (đổi tên tệp mới)",
+      "skip": "Giữ tệp đang có, bỏ tệp mới",
+      "overwrite": "Thay bằng tệp mới"
+    },
+    "strategy": {
+      "reinstall": "Cài lại bằng winget",
+      "copy_whole": "Chép nguyên khối",
+      "manual_only": "Để tôi tự cài",
+      "skip": "Không chuyển"
+    }
   },
   "setting": {
     "wifi_profile": "Mạng Wi‑Fi đã lưu",
@@ -226,7 +244,8 @@
       "applying": "Đang đưa tệp và cài đặt vào máy mới",
       "verifying": "Đang kiểm tra dữ liệu đã chuyển",
       "rolling_back": "Đang hoàn tác"
-    }
+    },
+    "from": "Từ {name}"
   },
   "done": {
     "title": "Đã chuyển xong",
@@ -268,5 +287,32 @@
     },
     "openLogFolder": "Mở thư mục nhật ký",
     "copyLog": "Sao chép"
+  },
+  "send": {
+    "network": {
+      "title": "Đang gửi sang máy mới",
+      "subtitle": "Đừng tắt máy hoặc cho máy ngủ cho tới khi gửi xong.",
+      "done": "Đã gửi xong",
+      "next": "Máy mới đã nhận đủ dữ liệu. Tiếp tục trên máy mới: chọn tài khoản nhận dữ liệu, bỏ bớt mục nếu cần, rồi bắt đầu chuyển."
+    },
+    "drive": {
+      "title": "Đang ghi gói ra ổ rời",
+      "subtitle": "Đừng rút ổ hoặc tắt máy cho tới khi ghi xong.",
+      "done": "Đã ghi gói ra ổ rời",
+      "next": "Rút ổ an toàn rồi cắm vào máy mới. Trên máy mới, mở Transfer OS, chọn \"Dùng ổ cứng rời\" rồi \"Nhận dữ liệu từ ổ rời vào máy này\"."
+    }
+  },
+  "receive": {
+    "network": {
+      "title": "Đang nhận từ máy cũ",
+      "subtitle": "Giữ hai máy bật và cùng mạng. Khi nhận đủ dữ liệu, máy này sẽ tự chuyển sang bước chọn.",
+      "waiting": "Đang chờ máy cũ gửi. Trên máy cũ, quét rồi chọn những gì cần chuyển."
+    },
+    "drive": {
+      "title": "Đang mở gói trên ổ rời",
+      "subtitle": "Đang kiểm tra gói trước khi chọn.",
+      "waiting": "Đang kiểm tra gói…"
+    },
+    "noPackage": "Máy này chưa nhận được gói nào. Ghép đôi với máy cũ hoặc nhận từ ổ rời trước."
   }
 }

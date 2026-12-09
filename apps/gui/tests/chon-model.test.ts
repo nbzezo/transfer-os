@@ -3,7 +3,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mockBackend } from "../src/ipc/mock.ts";
 import { MANIFEST } from "../src/ipc/mock-data.ts";
-import { buildPlan, groups, initial, itemLabel, needByDrive, withIds } from "../src/screens/chon/model.ts";
+import {
+  buildPlan,
+  groups,
+  initial,
+  itemLabel,
+  leftBehind,
+  needByDrive,
+  strategyChoices,
+  withIds,
+} from "../src/screens/chon/model.ts";
 
 const [LAN, MINH] = MANIFEST.users.map((u) => u.sid);
 const zalo = MANIFEST.apps.find((a) => a.name === "Zalo")!;
@@ -38,9 +47,9 @@ test("labels show real paths and registry keys", () => {
   assert.equal(label("Wi-Fi"), "VanPhong-5G");
 });
 
-test("default plan moves everything movable and is accepted by set_plan", async () => {
+test("default plan moves everything movable; the old machine's plan has no user map", async () => {
   const s = initial(MANIFEST);
-  const plan = buildPlan(MANIFEST, s.selected, s.apps, s.targets);
+  const plan = buildPlan(MANIFEST, "source", s);
   assert.equal(plan.package_id, MANIFEST.package_id);
   assert.deepEqual(
     plan.selected,
@@ -50,25 +59,71 @@ test("default plan moves everything movable and is accepted by set_plan", async 
     plan.apps.map((a) => a.strategy),
     ["reinstall", "copy_whole", "manual_only"],
   );
+  assert.deepEqual(plan.user_map, []);
+  const b = mockBackend({ tick: 0 });
+  await b.call({ method: "scan", params: {} });
+  assert.deepEqual(await b.call({ method: "set_plan", params: { plan } }), { type: "ok" });
+});
+
+test("the new machine's plan maps every user its items belong to, and keeps the chosen conflict policy", () => {
+  const s = initial(MANIFEST);
+  const plan = buildPlan(MANIFEST, "target", { ...s, onConflict: "skip" });
   assert.deepEqual(plan.user_map, [
     { source: LAN, target_account: "lan" },
     { source: MINH, target_account: "minh" },
   ]);
-  assert.equal(plan.on_conflict, "keep_both");
-  assert.deepEqual(await mockBackend({ tick: 0 }).call({ method: "set_plan", params: { plan } }), { type: "ok" });
+  assert.equal(plan.on_conflict, "skip");
+});
+
+test("a user only named by a profile path is mapped too", () => {
+  const file = MANIFEST.items.find((i) => i.owner === MINH && i.kind.type === "file")!;
+  const m = { ...MANIFEST, items: MANIFEST.items.map((i) => (i.id === file.id ? { ...i, owner: null } : i)) };
+  const plan = buildPlan(m, "target", { ...initial(m), selected: new Set([file.id]) });
+  assert.deepEqual(
+    plan.user_map.map((u) => u.source),
+    [MINH],
+  );
 });
 
 test("unticked user and app drop out of the plan", () => {
   const s = initial(MANIFEST);
   const minhItems = MANIFEST.items.filter((i) => i.owner === MINH).map((i) => i.id);
   const selected = withIds(withIds(s.selected, minhItems, false), zalo.components, false);
-  const plan = buildPlan(MANIFEST, selected, withIds(s.apps, [zalo.id], false), {
-    ...s.targets,
-    [LAN]: "  lan.nguyen ",
+  const plan = buildPlan(MANIFEST, "target", {
+    selected,
+    strategies: { ...s.strategies, [zalo.id]: "skip" },
+    targets: { ...s.targets, [LAN]: "  lan.nguyen " },
   });
   assert.deepEqual(plan.user_map, [{ source: LAN, target_account: "lan.nguyen" }]);
   assert.equal(plan.apps.find((a) => a.app === zalo.id)!.strategy, "skip");
   assert.ok(!plan.selected.some((id) => minhItems.includes(id) || zalo.components.includes(id)));
+});
+
+test("the new machine may only trim an app's strategy (ADR 0011 table)", () => {
+  const [, misa, kaspersky] = MANIFEST.apps;
+  assert.deepEqual(strategyChoices(zalo, "target"), ["reinstall", "manual_only", "skip"]);
+  assert.deepEqual(strategyChoices(misa, "target"), ["copy_whole", "manual_only", "skip"], "no winget id");
+  assert.deepEqual(strategyChoices({ ...misa, winget_id: "MISA.SME" }, "target"), [
+    "copy_whole",
+    "reinstall",
+    "manual_only",
+    "skip",
+  ]);
+  assert.deepEqual(strategyChoices(kaspersky, "target"), ["manual_only", "skip"]);
+  assert.deepEqual(strategyChoices({ ...zalo, strategy: "skip" }, "target"), ["skip"]);
+  assert.deepEqual(strategyChoices(zalo, "source"), ["reinstall", "skip"]);
+  assert.deepEqual(strategyChoices(kaspersky, "source"), ["manual_only"]);
+});
+
+test("an app left behind takes out only the parts no moving app shares", () => {
+  const shared = { ...MANIFEST.apps[1], components: zalo.components };
+  const m = { ...MANIFEST, apps: [zalo, shared] };
+  assert.deepEqual(
+    [...leftBehind(m, { [zalo.id]: "skip", [shared.id]: "copy_whole" })],
+    [],
+    "still moved by the other",
+  );
+  assert.deepEqual([...leftBehind(m, { [zalo.id]: "manual_only", [shared.id]: "skip" })], zalo.components);
 });
 
 test("need per target drive: profile files go to the profiles drive", () => {

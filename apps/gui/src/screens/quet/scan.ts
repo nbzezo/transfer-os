@@ -28,3 +28,9 @@ export function cancelScan() {
   pending = null;
   return call({ method: "cancel" });
 }
+
+/** Forget the last scan once its package is sent: choosing again needs a new scan and package id (ADR 0011). */
+export function forgetScan() {
+  pending = null;
+  manifest = null;
+}

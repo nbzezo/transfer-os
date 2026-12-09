@@ -3,6 +3,7 @@ import { CircleCheck, CircleX, Info, RefreshCw, TriangleAlert } from "lucide-rea
 import { formatBytes, t } from "../../i18n";
 import { call, expect, IpcFailure, type CheckSeverity, type Preflight as Result } from "../../ipc";
 import { go, step } from "../../nav";
+import { PackageWarning, PACKAGE_WARNING } from "../../ui/PackageWarning";
 import { Panel } from "../../ui/Panel";
 import { machineLink, machineRole, writesPackage } from "../chao-mung/role";
 import "./style.css";
@@ -83,7 +84,7 @@ export function Preflight() {
           <button
             className="btn btn--primary"
             disabled={blocked || checking || starting}
-            aria-describedby={warnPackage ? "package-warning-detail" : undefined}
+            aria-describedby={warnPackage ? PACKAGE_WARNING : undefined}
             onClick={start}
           >
             {t("preflight.start")}
@@ -91,19 +92,7 @@ export function Preflight() {
         </>
       }
     >
-      {warnPackage && (
-        <section className="package-warning" role="note" aria-labelledby="package-warning-title">
-          <TriangleAlert size={22} strokeWidth={1.75} className="package-warning__icon" aria-hidden="true" />
-          <div className="row__main">
-            <h2 id="package-warning-title" className="row__title">
-              {t("preflight.packageWarning.title")}
-            </h2>
-            <p id="package-warning-detail" className="package-warning__detail">
-              {t(`preflight.packageWarning.${link}`)}
-            </p>
-          </div>
-        </section>
-      )}
+      {warnPackage && <PackageWarning link={link} />}
       {checking && !result && (
         <p className="muted" role="status">
           {t("preflight.checking")}

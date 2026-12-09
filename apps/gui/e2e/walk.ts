@@ -12,8 +12,11 @@ export const STOPS = [
   "chao-mung",
   "ket-noi",
   "quet",
+  "dang-nhan",
   "chon",
   "chon-sheet",
+  "dang-gui",
+  "gui-xong",
   "kiem-tra",
   "dang-chuyen",
   "hoan-tat",
@@ -42,24 +45,27 @@ export async function pick(page: Page, name: string) {
  * with it ("Tiếp tục"). Wait for the new screen's title, or a visit may measure the old screen's controls just
  * before they are replaced (seen on CI: the High Contrast Tab check lost two controls on Cài đặt).
  */
-async function screen(page: Page, title: string) {
-  await expect(page.locator("#panel-title")).toHaveText(title);
+export async function screen(page: Page, title: string, timeout?: number) {
+  await expect(page.locator("#panel-title")).toHaveText(title, { timeout });
 }
 
+/** Old or new machine: what the walk does after Chào mừng (ADR 0011 mục 3). */
+const isOld = (path: Path) => path === "old" || path === "drive-export";
+
 export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promise<void> = async () => {}) {
+  const link = path.startsWith("drive") ? "drive" : "network";
   await page.goto("/#/chao-mung");
   await expect(button(page, vi.common.continue)).toBeEnabled(); // `hello` answered
-  const role = path.startsWith("drive") ? "drive" : path;
-  await pick(page, vi.welcome[role]);
-  if (path.startsWith("drive")) {
-    const job = path === "drive-export" ? "driveExport" : "driveImport";
-    await pick(page, vi.welcome[job]);
+  await mock(page, "hold()"); // the new machine's package waits until the walk has seen Đang nhận
+  await pick(page, vi.welcome[link === "drive" ? "drive" : path]);
+  if (link === "drive") {
+    await pick(page, vi.welcome[path === "drive-export" ? "driveExport" : "driveImport"]);
     await page.getByLabel(vi.welcome.driveDir).fill("E:\\TransferOS");
   }
   await visit("chao-mung");
   await button(page, vi.common.continue).click();
 
-  if (!path.startsWith("drive")) {
+  if (link === "network") {
     await expect(page).toHaveURL(/#\/ket-noi$/);
     if (path === "old") await pick(page, "DESKTOP-MOI");
     await expect(page.getByRole("heading", { name: vi.connect.pairTitle })).toBeVisible();
@@ -67,49 +73,70 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
     await button(page, vi.connect.match).click();
   }
 
-  await expect(page).toHaveURL(/#\/quet$/);
-  await screen(page, vi.scan.title);
-  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
-  await visit("quet");
-  await button(page, vi.common.continue).click();
+  if (isOld(path)) {
+    await expect(page).toHaveURL(/#\/quet$/);
+    await screen(page, vi.scan.title);
+    await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
+    await visit("quet");
+    await button(page, vi.common.continue).click();
+  } else {
+    await expect(page).toHaveURL(/#\/dang-nhan$/);
+    await screen(page, vi.receive[link].title);
+    await visit("dang-nhan");
+    await mock(page, "deliver()");
+  }
 
-  await expect(page).toHaveURL(/#\/chon$/);
+  await expect(page).toHaveURL(/#\/chon$/, { timeout: 15_000 });
   await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 }); // Chọn titles its panel by section
-  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
+  const next = isOld(path) ? (link === "drive" ? vi.select.export : vi.select.send) : vi.common.continue;
+  await expect(button(page, next)).toBeEnabled({ timeout: 15_000 });
   await visit("chon");
   await appButton(page, "Zalo").click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await visit("chon-sheet");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
-  await button(page, vi.common.continue).click();
+  await button(page, next).click();
 
-  await expect(page).toHaveURL(/#\/kiem-tra$/);
-  await screen(page, vi.preflight.title);
-  await expect(page.locator(".preflight__item").first()).toBeVisible(); // agent's preflight answered
-  await visit("kiem-tra");
-  await button(page, vi.preflight.start).click();
+  if (isOld(path)) {
+    await expect(page).toHaveURL(/#\/dang-gui$/);
+    await screen(page, vi.send[link].title);
+    await expect(page.locator(".transfer__percent")).not.toHaveText("—");
+    await button(page, vi.transfer.pause).click();
+    await expect(page.getByRole("heading", { name: vi.transfer.paused })).toBeVisible();
+    await visit("dang-gui"); // paused, so sending cannot finish mid-visit
+    await button(page, vi.transfer.resume).click();
+    await screen(page, vi.send[link].done, 30_000);
+    await expect(page.getByText(vi.send[link].next)).toBeVisible();
+    await visit("gui-xong");
+  } else {
+    await expect(page).toHaveURL(/#\/kiem-tra$/);
+    await screen(page, vi.preflight.title);
+    await expect(page.locator(".preflight__item").first()).toBeVisible(); // agent's preflight answered
+    await visit("kiem-tra");
+    await button(page, vi.preflight.start).click();
 
-  await expect(page).toHaveURL(/#\/dang-chuyen$/);
-  await screen(page, vi.transfer.title);
-  await expect(page.locator(".transfer__percent")).not.toHaveText("0%");
-  await button(page, vi.transfer.pause).click();
-  await expect(page.getByRole("heading", { name: vi.transfer.paused })).toBeVisible();
-  const percent = await page.locator(".transfer__percent").textContent();
-  await visit("dang-chuyen"); // paused, so the transfer cannot move on to Hoàn tất mid-visit
-  await expect(page.locator(".transfer__percent")).toHaveText(percent!);
-  await button(page, vi.transfer.resume).click();
+    await expect(page).toHaveURL(/#\/dang-chuyen$/);
+    await screen(page, vi.transfer.title);
+    await expect(page.locator(".transfer__percent")).not.toHaveText("0%");
+    await button(page, vi.transfer.pause).click();
+    await expect(page.getByRole("heading", { name: vi.transfer.paused })).toBeVisible();
+    const percent = await page.locator(".transfer__percent").textContent();
+    await visit("dang-chuyen"); // paused, so the transfer cannot move on to Hoàn tất mid-visit
+    await expect(page.locator(".transfer__percent")).toHaveText(percent!);
+    await button(page, vi.transfer.resume).click();
 
-  await expect(page).toHaveURL(/#\/hoan-tat$/, { timeout: 30_000 });
-  await expect(page.getByRole("heading", { name: vi.done.title })).toBeVisible();
-  await expect(page.getByRole("checkbox")).toHaveCount(3); // manual_tasks of the mock report
-  await visit("hoan-tat");
-  await button(page, vi.done.undo).click();
-  await expect(page.getByRole("dialog")).toBeVisible();
-  await visit("hoan-tac-sheet");
-  await page.getByRole("dialog").getByRole("button", { name: vi.done.undoConfirm, exact: true }).click();
-  await expect(page.getByRole("heading", { name: vi.done.undone })).toBeVisible({ timeout: 15_000 });
-  await visit("hoan-tac");
+    await expect(page).toHaveURL(/#\/hoan-tat$/, { timeout: 30_000 });
+    await expect(page.getByRole("heading", { name: vi.done.title })).toBeVisible();
+    await expect(page.getByRole("checkbox")).toHaveCount(3); // manual_tasks of the mock report
+    await visit("hoan-tat");
+    await button(page, vi.done.undo).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await visit("hoan-tac-sheet");
+    await page.getByRole("dialog").getByRole("button", { name: vi.done.undoConfirm, exact: true }).click();
+    await expect(page.getByRole("heading", { name: vi.done.undone })).toBeVisible({ timeout: 15_000 });
+    await visit("hoan-tac");
+  }
 
   await button(page, vi.app.settings).click();
   await expect(page).toHaveURL(/#\/cai-dat$/);
@@ -119,6 +146,30 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
   await page.getByRole("tab", { name: vi.settings.tabLog }).click();
   await expect(page.getByRole("tabpanel", { name: vi.settings.tabLog })).toBeVisible();
   await visit("nhat-ky");
+}
+
+/** Old machine on Chọn after a scan, paired over the network (`link` network) or writing to a drive. */
+export async function oldMachineChoosing(page: Page, link: "network" | "drive" = "network") {
+  await page.addInitScript((l) => {
+    sessionStorage.setItem("tos.role", "source");
+    sessionStorage.setItem("tos.link", l);
+    sessionStorage.setItem("tos.drive_dir", "E:\\TransferOS");
+  }, link);
+  await page.goto("/#/chon");
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+}
+
+/** New machine on Chọn: the package came over the network (`package_ready`, then `get_manifest`). */
+export async function newMachineChoosing(page: Page) {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("tos.role", "target");
+    sessionStorage.setItem("tos.link", "network");
+  });
+  await page.goto("/#/dang-nhan");
+  await screen(page, vi.receive.network.title);
+  await mock(page, "deliver()");
+  await expect(page).toHaveURL(/#\/chon$/, { timeout: 15_000 });
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
 }
 
 /**

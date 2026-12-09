@@ -66,6 +66,12 @@ export type Request = {
       method: "target_info";
     }
   | {
+      method: "get_manifest";
+      params: {
+        package_id: string;
+      };
+    }
+  | {
       method: "export_to";
       params: {
         dir: string;
@@ -402,6 +408,24 @@ export type Event =
         package_id: string;
       };
       event: "finished";
+    }
+  | {
+      data: {
+        package_id: string;
+        source: MachineInfo1;
+        /**
+         * Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.
+         */
+        total_bytes: number;
+        total_items: number;
+      };
+      event: "package_ready";
+    }
+  | {
+      data: {
+        package_id: string;
+      };
+      event: "package_sent";
     };
 export type LinkKind = ("ethernet" | "wifi" | "other") | "cable";
 /**
@@ -430,7 +454,8 @@ export type UnpairReason = "peer_cancelled" | "connection_lost";
 export type Phase = "scanning" | "snapshot" | "transferring" | "installing" | "applying" | "verifying" | "rolling_back";
 
 /**
- * Lựa chọn của người dùng trên máy đích.
+ * Lựa chọn của người dùng. Máy nguồn: nội dung gói (`selected`, `apps`); máy đích: ánh xạ user,
+ * xử lý trùng và phần giữ lại của gói (ADR 0011 mục 1).
  */
 export interface Plan {
   apps: AppChoice[];
@@ -789,4 +814,24 @@ export interface Progress {
   phase: Phase;
   total_bytes: number;
   total_items: number;
+}
+/**
+ * `Manifest::source` của gói.
+ */
+export interface MachineInfo1 {
+  arch: Arch;
+  hostname: string;
+  /**
+   * Ví dụ "vi-VN".
+   */
+  locale: string;
+  os_build: number;
+  /**
+   * Ví dụ "24H2".
+   */
+  os_display_version: string;
+  /**
+   * Ví dụ "Windows 11 Pro".
+   */
+  os_product: string;
 }

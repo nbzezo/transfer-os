@@ -6,7 +6,9 @@ import { Connect } from "./screens/ket-noi";
 import { Scan } from "./screens/quet";
 import { Select } from "./screens/chon";
 import { Preflight } from "./screens/kiem-tra";
-import { Transfer } from "./screens/dang-chuyen";
+import { Apply, Receive, Send } from "./screens/dang-chuyen";
+// Listens for `package_ready` from app start (ADR 0011 mục 2).
+import "./screens/dang-nhan/package";
 import { Done } from "./screens/hoan-tat";
 import { SettingsLog } from "./screens/cai-dat";
 
@@ -15,8 +17,10 @@ const SCREENS: Record<ScreenId, () => React.JSX.Element> = {
   "ket-noi": Connect,
   quet: Scan,
   chon: Select,
+  "dang-gui": Send,
+  "dang-nhan": Receive,
   "kiem-tra": Preflight,
-  "dang-chuyen": Transfer,
+  "dang-chuyen": Apply,
   "hoan-tat": Done,
   "cai-dat": SettingsLog,
 };

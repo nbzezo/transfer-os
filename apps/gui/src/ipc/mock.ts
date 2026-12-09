@@ -1,6 +1,6 @@
 // Mock agent: answers calls and pushes events like tos-agent would, from sample data. No Tauri, no pipe.
 import { IpcFailure, PROTOCOL, type Backend, type Call } from "./core.ts";
-import type { Check, CheckSeverity, ErrorCode, Event, Phase, Plan, Preflight, Reply } from "./types";
+import type { Check, CheckSeverity, ErrorCode, Event, Manifest, Phase, Plan, Preflight, Reply } from "./types";
 import { MANIFEST, report } from "./mock-data.ts";
 
 const fail = (code: ErrorCode, message: string) => Promise.reject(new IpcFailure({ code, message }));
@@ -80,16 +80,43 @@ export interface MockBackend extends Backend {
   emit(e: Event): void;
   /** Free bytes on the target's C: drive (default 64 GiB). */
   setFree(bytes: number): void;
+  /** New machine: the package comes now (the old machine sends, or the drive import finishes). */
+  deliver(): void;
+  /** Tests: keep the package back until `deliver()`, so a screen can be checked while it waits. */
+  hold(): void;
+  /** Tests: the last plan `set_plan` accepted. */
+  plan(): Plan | null;
 }
+
+type Role = "source" | "target";
+/** Agent state by role (ADR 0011 mục 1). */
+type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | "applying";
+
+// Survives a page reload like the real agent does, so a reloaded page can `get_manifest` again. Only ids: the
+// mock rebuilds the manifest from sample data, nothing secret is stored.
+const STORE = "tos.mock";
+const storage = () => (typeof sessionStorage === "undefined" ? null : sessionStorage);
 
 /** `tick`: ms between progress events (0 in tests). `steps`: progress events per phase. */
 export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   const listeners = new Set<(e: Event) => void>();
   const emit = (e: Event) => listeners.forEach((l) => l(e));
+  const saved = JSON.parse(storage()?.getItem(STORE) ?? "null") as { role: Role; pkg: string } | null;
   let free = 64 * GIB;
-  let pairing: ReturnType<typeof setTimeout>[] = [];
+  let timers: ReturnType<typeof setTimeout>[] = [];
+  let role: Role | null = saved?.role ?? null;
+  let state: State = saved ? "opened" : "idle";
+  let paired = false;
+  let scans = 0;
+  let held = false;
+  let importing = false;
+  /** Old machine: manifest of the last scan. New machine: manifest of the open package. */
+  let manifest: Manifest | null = saved ? { ...MANIFEST, package_id: saved.pkg } : null;
   let plan: Plan | null = null;
   let job: { timer?: ReturnType<typeof setTimeout>; paused: boolean; resume: () => void } | null = null;
+  const later = (f: () => void, ticks = 1) => timers.push(setTimeout(f, tick * ticks));
+  const bytesOf = (m: Manifest, ids?: number[]) =>
+    m.items.reduce((n, i) => n + (i.kind.type === "file" && (!ids || ids.includes(i.id)) ? i.kind.size : 0), 0);
 
   /** Emit `steps` progress events per phase, then call `onDone`. Only one job runs at a time. */
   function run(phases: Phase[], totalBytes: number, totalItems: number, onDone: () => void) {
@@ -124,6 +151,38 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     job.timer = setTimeout(next, tick);
   }
 
+  /** New machine: a package is complete and checked; announce it (ADR 0011 mục 2). */
+  function open(pkg: string) {
+    role = "target";
+    state = "opened";
+    plan = null;
+    const m: Manifest = { ...MANIFEST, package_id: pkg };
+    manifest = m;
+    storage()?.setItem(STORE, JSON.stringify({ role, pkg }));
+    emit({
+      event: "package_ready",
+      data: { package_id: pkg, source: m.source, total_items: m.items.length, total_bytes: bytesOf(m) },
+    });
+  }
+
+  /** New machine: the old one sends what its user chose, counted in source bytes on both ends. */
+  function receive() {
+    if (job || state === "applying") return;
+    state = "receiving";
+    run(["transferring"], bytesOf(MANIFEST), MANIFEST.items.length, () => open(`mock-pkg-${Date.now()}`));
+  }
+
+  /** Old machine: snapshot, pack and send (or export) the plan, then `package_sent`. */
+  function send(p: Plan, m: Manifest) {
+    state = "sending";
+    run(["snapshot", "transferring"], bytesOf(m, p.selected), p.selected.length, () => {
+      state = "sent";
+      emit({ event: "package_sent", data: { package_id: p.package_id } });
+    });
+  }
+
+  const busy = () => fail("invalid_state", "Đang có việc khác chạy.");
+
   function handle(c: Call): Promise<Reply> | Reply {
     switch (c.method) {
       case "hello":
@@ -133,35 +192,58 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
       case "ping":
         return { type: "pong" };
       case "scan":
-        if (job) return fail("invalid_state", "Đang có việc khác chạy.");
+        if (job) return busy();
+        role = "source";
         return new Promise((resolve) =>
-          run(["scanning"], 0, MANIFEST.items.length, () => resolve({ type: "manifest", value: MANIFEST })),
+          run(["scanning"], 0, MANIFEST.items.length, () => {
+            // One scan, one package id: choosing again after sending means scanning again (ADR 0011 mục 1).
+            const id = scans++ ? `${MANIFEST.package_id}-${scans}` : MANIFEST.package_id;
+            const m: Manifest = { ...MANIFEST, package_id: id };
+            manifest = m;
+            state = "scanned";
+            plan = null;
+            resolve({ type: "manifest", value: m });
+          }),
         );
-      case "pair":
-        pairing.push(
-          setTimeout(() => {
-            if (c.params.role === "source" && !c.params.peer) {
-              emit({ event: "peer_found", data: { name: "DESKTOP-MOI", addr: "192.168.1.57", link: "ethernet" } });
-              emit({ event: "peer_found", data: { name: "THINKPAD-X1", addr: "169.254.12.8", link: "cable" } });
-            }
-            emit({ event: "pairing_code", data: { code: "482913" } });
-          }, tick),
-        );
+      case "pair": {
+        const r = c.params.role;
+        role = r;
+        later(() => {
+          if (r === "source" && !c.params.peer) {
+            emit({ event: "peer_found", data: { name: "DESKTOP-MOI", addr: "192.168.1.57", link: "ethernet" } });
+            emit({ event: "peer_found", data: { name: "THINKPAD-X1", addr: "169.254.12.8", link: "cable" } });
+          }
+          emit({ event: "pairing_code", data: { code: "482913" } });
+        });
         return { type: "ok" };
+      }
       case "confirm_code":
         if (c.params.matches)
-          pairing.push(setTimeout(() => emit({ event: "paired", data: { peer: "DESKTOP-MOI" } }), tick));
+          later(() => {
+            paired = true;
+            emit({ event: "paired", data: { peer: role === "source" ? "DESKTOP-MOI" : "MAY-CU" } });
+            // The old machine's user now scans and chooses; here the package simply comes a little later.
+            if (role === "target" && !held) later(receive, 10);
+          });
         return { type: "ok" };
       case "cancel_pair":
-        if (job) return fail("invalid_state", "Đang chuyển dữ liệu; dùng Dừng chuyển.");
-        pairing.forEach(clearTimeout);
-        pairing = [];
+        if (job || state === "opened" || state === "applying")
+          return fail("invalid_state", "Đang chuyển dữ liệu; dùng Dừng chuyển.");
+        timers.forEach(clearTimeout);
+        timers = [];
+        paired = false;
         return { type: "ok" };
+      case "get_manifest":
+        if (role !== "target" || !manifest || manifest.package_id !== c.params.package_id)
+          return fail("invalid_state", "Không có gói này trên máy.");
+        return { type: "manifest", value: manifest };
       case "preflight":
         if (!plan) return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
-        if (job) return fail("invalid_state", "Đang có việc khác chạy.");
+        if (job) return busy();
         return { type: "preflight", value: preflight(plan, free) };
       case "target_info":
+        // Old machine: the new machine's numbers, known only once paired (ADR 0011 mục 3).
+        if (role === "source" && !paired) return fail("invalid_state", "Chưa ghép đôi với máy mới.");
         return {
           type: "target_info",
           value: {
@@ -177,24 +259,43 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           },
         };
       case "set_plan": {
-        const known = new Set(MANIFEST.items.map((i) => i.id));
-        if (!c.params.plan.selected.every((id) => known.has(id)))
-          return fail("bad_request", "Có mục không nằm trong danh sách đã quét.");
-        plan = c.params.plan;
+        const p = c.params.plan;
+        const open = role === "source" ? state === "scanned" : state === "opened";
+        if (!manifest || !open) return fail("invalid_state", "Chưa có gì để chọn, hoặc đã bắt đầu chuyển.");
+        if (p.package_id !== manifest.package_id) return fail("bad_request", "Lựa chọn không thuộc gói này.");
+        const known = new Set(manifest.items.map((i) => i.id));
+        if (!p.selected.every((id) => known.has(id))) return fail("bad_request", "Có mục không nằm trong danh sách.");
+        if (role === "source" && p.user_map.length)
+          return fail("bad_request", "Máy cũ không ánh xạ tài khoản; việc này làm ở máy mới.");
+        plan = p;
         return { type: "ok" };
       }
       case "export_to":
+        if (role !== "source" || state !== "scanned" || !plan || !manifest)
+          return fail("invalid_state", "Chọn những gì cần chuyển trước khi ghi ra ổ.");
+        send(plan, manifest);
+        return { type: "ok" };
       case "import_from":
+        if (state === "applying") return busy();
+        // The reply comes first, the package after (ADR 0011 mục 2).
+        if (held) importing = true;
+        else later(() => open(`mock-drive-${Date.now()}`));
         return { type: "ok" };
       case "start": {
-        if (!plan || plan.selected.length === 0) return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
-        if (job) return fail("invalid_state", "Đang có việc khác chạy.");
+        if (job) return busy();
+        if (role === "source") {
+          if (state !== "scanned" || !plan || !manifest) return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
+          if (!paired) return fail("invalid_state", "Chưa ghép đôi với máy mới.");
+          send(plan, manifest);
+          return { type: "ok" };
+        }
+        if (state !== "opened" || !plan || !manifest || plan.selected.length === 0)
+          return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
         if (preflight(plan, free).checks.some((k) => k.severity === "error"))
           return fail("invalid_state", "Kiểm tra trước còn lỗi. Xử lý rồi bắt đầu lại.");
-        const chosen = MANIFEST.items.filter((i) => plan!.selected.includes(i.id));
-        const bytes = chosen.reduce((n, i) => n + (i.kind.type === "file" ? i.kind.size : 0), 0);
         const id = plan.package_id;
-        run(["snapshot", "transferring", "applying", "verifying"], bytes, chosen.length, () =>
+        state = "applying";
+        run(["applying", "verifying"], bytesOf(manifest, plan.selected), plan.selected.length, () =>
           emit({ event: "finished", data: { package_id: id } }),
         );
         return { type: "ok" };
@@ -213,9 +314,11 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
       case "cancel":
         if (job) clearTimeout(job.timer);
         job = null;
+        if (state === "sending") state = "scanned";
+        if (state === "applying") state = "opened";
         return { type: "ok" };
       case "rollback": {
-        if (job) return fail("invalid_state", "Đang có việc khác chạy.");
+        if (job) return busy();
         const id = c.params.package_id;
         run(["rolling_back"], 0, MANIFEST.items.length, () => emit({ event: "finished", data: { package_id: id } }));
         return { type: "ok" };
@@ -238,5 +341,13 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     },
     emit,
     setFree: (bytes) => (free = bytes),
+    deliver: () => {
+      role = "target";
+      if (importing) open(`mock-drive-${Date.now()}`);
+      else receive();
+      importing = false;
+    },
+    hold: () => (held = true),
+    plan: () => plan,
   };
 }

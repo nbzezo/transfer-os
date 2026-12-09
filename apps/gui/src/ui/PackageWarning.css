@@ -1,0 +1,28 @@
+/* ADR 0008 §5: unencrypted package warning, fixed above the content. */
+.package-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-card);
+  background: var(--yellow-soft);
+}
+@media (forced-colors: active) {
+  .package-warning {
+    border: 2px solid CanvasText;
+  }
+}
+.package-warning__icon {
+  flex: none;
+  color: var(--yellow);
+}
+.package-warning .row__title {
+  font-size: inherit;
+  font-weight: var(--weight-semibold);
+}
+.package-warning__detail {
+  font-size: var(--text-sm);
+  margin-top: 2px;
+  line-height: 1.45;
+}

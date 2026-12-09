@@ -1,26 +1,30 @@
-// The four ways through the wizard (PR #19, #20, #22, #25 checked by hand), and the unencrypted package warning
-// (ADR 0008 §5): shown exactly when this machine writes the package to disk.
+// The four ways through the wizard by role (ADR 0011 mục 3), and the unencrypted package warning (ADR 0008 §5):
+// shown exactly when this machine is about to write the package to disk.
 import { expect, test } from "@playwright/test";
-import { vi, walk, type Path } from "./walk";
+import { vi, walk, type Path, type Stop } from "./walk";
 
-const CASES: { path: Path; warns: boolean }[] = [
-  { path: "old", warns: false }, // sends over the network, writes nothing
-  { path: "new", warns: true }, // receives over the network into a package on disk
-  { path: "drive-export", warns: true }, // writes the package to the drive
-  { path: "drive-import", warns: false }, // only reads a package already on the drive
+/** Where this machine is about to write the package, if it does: the warning shows there and only there. */
+const CASES: { path: Path; warnsOn: Stop | null }[] = [
+  { path: "old", warnsOn: null }, // sends over the network, writes nothing
+  { path: "new", warnsOn: "kiem-tra" }, // receives over the network into a package on disk
+  { path: "drive-export", warnsOn: "chon" }, // writes the package to the drive after choosing
+  { path: "drive-import", warnsOn: null }, // only reads a package already on the drive
 ];
 
-for (const { path, warns } of CASES) {
-  test(`${path}: whole flow, package warning ${warns ? "shown" : "hidden"}`, async ({ page }) => {
+for (const { path, warnsOn } of CASES) {
+  test(`${path}: whole flow, package warning ${warnsOn ? `on ${warnsOn}` : "hidden"}`, async ({ page }) => {
+    const seen: Stop[] = [];
     await walk(page, path, async (stop) => {
-      if (stop !== "kiem-tra") return;
+      if (stop !== "chon" && stop !== "kiem-tra") return;
+      seen.push(stop);
       const warning = page.getByRole("note").filter({ hasText: vi.preflight.packageWarning.title });
-      await expect(warning).toHaveCount(warns ? 1 : 0);
-      if (warns) {
+      await expect(warning, stop).toHaveCount(stop === warnsOn ? 1 : 0);
+      if (stop === warnsOn) {
         const link = path.startsWith("drive") ? "drive" : "network";
         await expect(warning).toContainText(vi.preflight.packageWarning[link]);
       }
     });
+    if (warnsOn) expect(seen).toContain(warnsOn);
   });
 }
 

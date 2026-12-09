@@ -3,7 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Settings, Square, X } from "lucide-react";
 import { t, type Key } from "../i18n";
-import { FLOW, go, leaveSettings, type ScreenId } from "../nav";
+import { flow, go, leaveSettings, type FlowId, type ScreenId } from "../nav";
 
 const win = isTauri() ? getCurrentWindow() : null;
 
@@ -19,7 +19,8 @@ export function TitleBar({ screen }: { screen: ScreenId }) {
     return () => void off.then((f) => f());
   }, []);
 
-  const index = FLOW.indexOf(screen as (typeof FLOW)[number]);
+  const steps = flow();
+  const index = steps.indexOf(screen as FlowId);
 
   return (
     <header className="titlebar" data-tauri-drag-region>
@@ -32,10 +33,10 @@ export function TitleBar({ screen }: { screen: ScreenId }) {
         {index >= 0 && (
           <div className="steps" data-tauri-drag-region>
             <span data-tauri-drag-region>
-              {t("app.stepOf", { n: index + 1, total: FLOW.length })} · {t(`steps.${screen}` as Key)}
+              {t("app.stepOf", { n: index + 1, total: steps.length })} · {t(`steps.${screen}` as Key)}
             </span>
             <div className="steps__dots" aria-hidden="true" data-tauri-drag-region>
-              {FLOW.map((id, i) => (
+              {steps.map((id, i) => (
                 <span
                   key={id}
                   className="steps__dot"
