@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -95,7 +96,8 @@ pub struct JournalEntry {
     pub action: JournalAction,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+// `Debug` viết tay: `Setting.undo` in thành `<ẩn>` (có thể là khóa cũ của máy đích), ADR 0008.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalAction {
     /// File mới tạo: hoàn tác = xóa.
@@ -133,4 +135,58 @@ pub enum JournalAction {
     AppInstalled {
         winget_id: String,
     },
+}
+
+impl fmt::Debug for JournalAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JournalAction::FileCreated { path } => {
+                f.debug_struct("FileCreated").field("path", path).finish()
+            }
+            JournalAction::FileReplaced { path, backup } => f
+                .debug_struct("FileReplaced")
+                .field("path", path)
+                .field("backup", backup)
+                .finish(),
+            JournalAction::DirCreated { path } => {
+                f.debug_struct("DirCreated").field("path", path).finish()
+            }
+            JournalAction::DirMetadataChanged {
+                path,
+                sddl,
+                attributes,
+            } => f
+                .debug_struct("DirMetadataChanged")
+                .field("path", path)
+                .field("sddl", sddl)
+                .field("attributes", attributes)
+                .finish(),
+            JournalAction::RegistryKey {
+                hive,
+                key,
+                view,
+                backup,
+            } => f
+                .debug_struct("RegistryKey")
+                .field("hive", hive)
+                .field("key", key)
+                .field("view", view)
+                .field("backup", backup)
+                .finish(),
+            JournalAction::Setting {
+                kind,
+                name,
+                undo: _,
+            } => f
+                .debug_struct("Setting")
+                .field("kind", kind)
+                .field("name", name)
+                .field("undo", &crate::redacted::Hidden)
+                .finish(),
+            JournalAction::AppInstalled { winget_id } => f
+                .debug_struct("AppInstalled")
+                .field("winget_id", winget_id)
+                .finish(),
+        }
+    }
 }

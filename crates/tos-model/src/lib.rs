@@ -5,6 +5,7 @@ mod apply;
 mod manifest;
 mod path;
 mod plan;
+mod redacted;
 mod sddl;
 
 pub use apply::*;

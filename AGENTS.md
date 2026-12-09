@@ -48,6 +48,10 @@ Tiến độ dự án và các phiên nằm ở `docs/TIEN-DO.md`, chỉ agent *
 - Gọi `vssadmin`, `wmic`, `reg save HKLM\SAM|SECURITY` (bị Defender coi là dấu hiệu ransomware/đánh cắp).
 - Ghi lên máy nguồn. Máy nguồn chỉ được đọc.
 - Đưa mật khẩu, khóa, token thật vào mã, test hoặc log.
+- Ghi dạng serialize (`to_string`, `to_vec`, `Value::to_string`, `Display` của `Value`) của `Manifest`, `Item`,
+  `Collected`, `SettingItem`, `payload`, `undo`, `JournalEntry`, `JournalAction`, `RegData` hay khung IPC mang chúng
+  ra log hoặc thông báo; nối nguyên văn lỗi giải mã `serde_json` (`{e}`) vào thông báo, chỉ ghi `classify()`, dòng,
+  cột. Log một mục chỉ dùng `ItemId`, `SettingKind`, `name` (ADR 0008).
 
 ## Quy ước mã
 

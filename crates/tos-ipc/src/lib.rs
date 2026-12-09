@@ -235,9 +235,60 @@ pub enum LinkKind {
 }
 
 /// Một dòng trên pipe → Frame. Dòng hỏng trả lỗi, không làm sập agent.
-pub fn decode(line: &str) -> Result<Frame, serde_json::Error> {
-    serde_json::from_str(line)
+pub fn decode(line: &str) -> Result<Frame, DecodeError> {
+    serde_json::from_str(line).map_err(|e| DecodeError {
+        kind: match e.classify() {
+            serde_json::error::Category::Io => DecodeErrorKind::Io,
+            serde_json::error::Category::Syntax => DecodeErrorKind::Syntax,
+            serde_json::error::Category::Data => DecodeErrorKind::Data,
+            serde_json::error::Category::Eof => DecodeErrorKind::Eof,
+        },
+        line: e.line(),
+        column: e.column(),
+    })
 }
+
+/// Khung IPC hỏng. Chỉ giữ loại lỗi và vị trí: lỗi gốc của `serde_json` có thể trích dữ liệu
+/// trong khung (payload, `undo` mang mật khẩu...), ADR 0008 mục 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    pub kind: DecodeErrorKind,
+    /// Đếm từ 1, như `serde_json::Error::line`; 0 = không rõ vị trí (lỗi trong phần serde phải
+    /// đọc trước vào bộ đệm: enum có tag, `flatten`, `untagged`).
+    pub line: usize,
+    /// Đếm từ 1; 0 = không rõ vị trí.
+    pub column: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeErrorKind {
+    /// Lỗi đọc từ nguồn (không xảy ra với `decode` trên chuỗi, giữ cho đủ loại).
+    Io,
+    /// Không phải JSON hợp lệ.
+    Syntax,
+    /// JSON hợp lệ nhưng không đúng cấu trúc `Frame`.
+    Data,
+    /// Dòng cụt giữa chừng.
+    Eof,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.kind {
+            DecodeErrorKind::Io => "lỗi đọc",
+            DecodeErrorKind::Syntax => "sai cú pháp JSON",
+            DecodeErrorKind::Data => "sai cấu trúc khung",
+            DecodeErrorKind::Eof => "dòng cụt giữa chừng",
+        };
+        write!(f, "khung IPC hỏng: {kind}")?;
+        if self.line > 0 {
+            write!(f, " ở dòng {}, cột {}", self.line, self.column)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 /// Frame → một dòng (không có `\n` bên trong, vì serde_json không xuống dòng ở chế độ gọn).
 pub fn encode(frame: &Frame) -> String {
@@ -337,5 +388,68 @@ mod tests {
     fn malformed_line_is_an_error() {
         assert!(decode("{not json").is_err());
         assert!(decode(r#"{"frame":"request","id":1,"method":"format_c"}"#).is_err());
+    }
+
+    /// ADR 0008: lỗi giải mã và `Debug` của khung không mang bí mật giả trong khung.
+    #[test]
+    fn secrets_stay_out_of_errors_and_debug() {
+        use tos_model::{JournalAction, SettingItem, SettingKind};
+        const SECRET: &str = "test-password";
+
+        let bad = [
+            // Biến thể lạ: serde_json trích nguyên tên biến thể.
+            format!(
+                r#"{{"frame":"request","id":1,"method":"journal_record","params":{{"task_id":1,"entry":{{"owner":"wifi","user":null,"action":{{"type":"setting","kind":"{SECRET}","name":"x","undo":null}}}}}}}}"#
+            ),
+            // Sai kiểu: serde_json trích nguyên chuỗi.
+            format!(r#"{{"frame":"request","id":"{SECRET}","method":"ping"}}"#),
+            format!(r#"{{"frame":"event","event":"warning","data":{{"message":"{SECRET}""#),
+            format!(r#"{{"frame":{SECRET}}}"#),
+        ];
+        for line in &bad {
+            let err = decode(line).unwrap_err();
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(!text.contains(SECRET), "lộ dữ liệu đầu vào: {text}");
+            }
+        }
+
+        let entry = JournalEntry {
+            owner: "wifi".into(),
+            user: None,
+            action: JournalAction::Setting {
+                kind: SettingKind::WifiProfile,
+                name: "NhaRieng".into(),
+                undo: serde_json::json!({ "key": SECRET }),
+            },
+        };
+        let item = Item {
+            id: tos_model::ItemId(1),
+            group: "Wi-Fi".into(),
+            context: tos_model::RunContext::User,
+            owner: Some(Sid("S-1-5-21-1".into())),
+            kind: tos_model::ItemKind::Setting(SettingItem {
+                kind: SettingKind::WifiProfile,
+                name: "NhaRieng".into(),
+                payload: serde_json::json!({ "key": SECRET }),
+            }),
+        };
+        let frames = [
+            Frame::Request(Request {
+                id: 1,
+                call: Call::JournalRecord { task_id: 1, entry },
+            }),
+            Frame::Event(Event::UserTask {
+                task_id: 2,
+                user: Sid("S-1-5-21-1".into()),
+                op: UserOp::Apply {
+                    item: Box::new(item),
+                    data_file: None,
+                },
+            }),
+        ];
+        for f in &frames {
+            let d = format!("{f:?}");
+            assert!(!d.contains(SECRET) && d.contains("NhaRieng"), "{d}");
+        }
     }
 }

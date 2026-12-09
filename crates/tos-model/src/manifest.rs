@@ -1,3 +1,5 @@
+use std::fmt;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -164,7 +166,8 @@ pub struct RegValue {
     pub data: RegData,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+// `Debug` viết tay: chỉ in kiểu và độ dài của chuỗi/byte (có thể chứa token), ADR 0008.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum RegData {
     Sz(String),
@@ -187,13 +190,55 @@ pub enum RegData {
     },
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+// `Debug` viết tay: `payload` in thành `<ẩn>` (mật khẩu Wi-Fi, khóa...), ADR 0008.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
 pub struct SettingItem {
     pub kind: SettingKind,
     /// Tên hiển thị, ví dụ tên mạng Wi-Fi.
     pub name: String,
     /// Dữ liệu riêng của từng loại; làn W định nghĩa khi làm Phase 2.
     pub payload: serde_json::Value,
+}
+
+impl fmt::Debug for RegData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegData::Sz(s) => f
+                .debug_tuple("Sz")
+                .field(&crate::redacted::Chars(s))
+                .finish(),
+            RegData::ExpandSz(s) => f
+                .debug_tuple("ExpandSz")
+                .field(&crate::redacted::Chars(s))
+                .finish(),
+            RegData::MultiSz(v) => f
+                .debug_tuple("MultiSz")
+                .field(&crate::redacted::Strings(v))
+                .finish(),
+            RegData::Dword(v) => f.debug_tuple("Dword").field(v).finish(),
+            RegData::Qword(v) => f.debug_tuple("Qword").field(v).finish(),
+            RegData::Binary(hex) => f
+                .debug_tuple("Binary")
+                .field(&crate::redacted::HexBytes(hex))
+                .finish(),
+            RegData::None => f.write_str("None"),
+            RegData::Other { reg_type, hex } => f
+                .debug_struct("Other")
+                .field("reg_type", reg_type)
+                .field("hex", &crate::redacted::HexBytes(hex))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for SettingItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingItem")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("payload", &crate::redacted::Hidden)
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Hash)]
