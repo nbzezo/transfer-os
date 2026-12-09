@@ -156,7 +156,21 @@ impl<S: PackageSource> Read for StreamReader<'_, S> {
     }
 }
 
+/// Lỗi chỉ ghi loại lỗi và vị trí: `Display` của lỗi serde có thể trích dữ liệu đầu vào
+/// (mật khẩu Wi-Fi trong payload...), ADR 0008 mục 2.
 fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8], name: &str) -> Result<T, ModelError> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| ModelError::InvalidPackage(format!("{name} hỏng: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        let kind = match e.classify() {
+            serde_json::error::Category::Io => "lỗi đọc",
+            serde_json::error::Category::Syntax => "sai cú pháp JSON",
+            serde_json::error::Category::Data => "sai cấu trúc dữ liệu",
+            serde_json::error::Category::Eof => "hết dữ liệu giữa chừng",
+        };
+        // Dòng 0: lỗi trong phần serde đọc trước vào bộ đệm (enum có tag), không rõ vị trí.
+        let at = match e.line() {
+            0 => String::new(),
+            line => format!(" ở dòng {line}, cột {}", e.column()),
+        };
+        ModelError::InvalidPackage(format!("{name} hỏng: {kind}{at}"))
+    })
 }

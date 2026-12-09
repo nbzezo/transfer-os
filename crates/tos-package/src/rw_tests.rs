@@ -423,3 +423,34 @@ proptest! {
         assert_reads_back(&mem, &m, &data);
     }
 }
+
+/// ADR 0008 mục 2: lỗi đọc manifest/index hỏng không trích dữ liệu đầu vào (bí mật giả).
+#[test]
+fn corrupt_manifest_error_does_not_quote_input() {
+    const SECRET: &str = "test-password";
+    let (m, data) = package(vec![(bytes(10, 0), vec![])]);
+    let mut mem = Mem::default();
+    write(&m, &data, &mut mem, 256).unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&mem.blobs[MANIFEST]).unwrap();
+
+    let mut wrong_type = good.clone();
+    wrong_type["schema_version"] = SECRET.into();
+    let mut unknown_variant = good.clone();
+    unknown_variant["items"][0]["kind"]["type"] = SECRET.into();
+    let cases = [
+        (MANIFEST, serde_json::to_vec(&wrong_type).unwrap()),
+        (MANIFEST, serde_json::to_vec(&unknown_variant).unwrap()),
+        (
+            MANIFEST,
+            format!(r#"{{"package_id": "{SECRET}""#).into_bytes(),
+        ),
+        (INDEX, format!(r#"{{"package_id": {SECRET}}}"#).into_bytes()),
+    ];
+    for (name, blob) in cases {
+        let mut bad = mem.clone();
+        bad.blobs.insert(name.into(), blob);
+        let err = PackageReader::open(bad).err().unwrap().to_string();
+        assert!(!err.contains(SECRET), "lộ dữ liệu đầu vào: {err}");
+        assert!(err.contains(name) && err.contains("dòng 1"), "{err}");
+    }
+}
