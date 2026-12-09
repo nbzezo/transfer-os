@@ -46,6 +46,24 @@ impl FsOps for WinFs {
     fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
         Ok(backup::rename_no_replace(from, to)?)
     }
+
+    fn protect_dir(&self, dir: &Path) -> Result<(), ModelError> {
+        if privilege::is_elevated()? {
+            return Ok(backup::protect_dir(dir, backup::ADMIN_ONLY_DIR_SDDL)?);
+        }
+        // Không chạy admin: chỉ gặp trong test (tos-cli thật đòi admin ở `main`, agent chạy
+        // SYSTEM). Đặt `O:BA` sẽ bị Windows từ chối, còn bỏ user này khỏi DACL thì tự khóa mình
+        // ngoài thư mục. Nên vẫn khóa (chặn user khác), giữ thêm quyền cho chính user này.
+        let me = tos_win::profile::current_user_sid()?;
+        tracing::warn!(
+            dir = %dir.display(),
+            "journal: not elevated, journal directory also grants the current user"
+        );
+        Ok(backup::protect_dir(
+            dir,
+            &format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
+        )?)
+    }
 }
 
 /// `SetThreadExecutionState`: bật và tắt trên cùng một luồng (`AwakeGuard` lo việc này).
@@ -200,6 +218,130 @@ mod tests {
         let m = ops.read_meta(&b).unwrap();
         assert!(m.sddl.as_deref().unwrap().starts_with("O:SY"), "{m:?}");
         assert_eq!(ops.read_meta(&a).unwrap().sddl, m.sddl);
+    }
+
+    /// Phần DACL của một chuỗi SDDL: (cờ sau `D:`, danh sách `(cờ ACE, quyền, SID)` của ACE cho phép).
+    fn dacl(sddl: &str) -> (String, Vec<(String, String, String)>) {
+        let d = &sddl[sddl.find("D:").expect(sddl) + 2..];
+        let d = d.split("S:").next().unwrap();
+        let flags = d[..d.find('(').unwrap_or(d.len())].to_string();
+        let aces = d
+            .split(['(', ')'])
+            .filter(|s| !s.is_empty() && s.contains(';'))
+            .map(|ace| {
+                let f: Vec<&str> = ace.split(';').collect();
+                assert_eq!(f[0], "A", "chỉ ACE cho phép: {sddl}");
+                (f[1].to_string(), f[2].to_string(), f[5].to_string())
+            })
+            .collect();
+        (flags, aces)
+    }
+
+    /// Mở journal thật (`FileJournal::resume` → `WinFs`), ghi một bước và giữ chỗ một bản sao lưu;
+    /// trả SDDL của thư mục journal, `backup/`, `journal.jsonl`, file sao lưu, file có từ trước.
+    fn open_real_journal(dir: &Path) -> [String; 5] {
+        use tos_model::{Journal, JournalAction, JournalEntry};
+        // Journal cũ (trước khi có DACL): file có sẵn kế thừa ACL của thư mục tạm.
+        fs::create_dir_all(dir).unwrap();
+        let old = dir.join("journal.finished.0.jsonl");
+        fs::write(&old, "").unwrap();
+        let mut j = crate::FileJournal::resume(dir).unwrap();
+        j.record(JournalEntry {
+            owner: "rec".into(),
+            user: None,
+            action: JournalAction::FileCreated { path: "a".into() },
+        })
+        .unwrap();
+        let backup_file = j.reserve_backup().unwrap();
+        drop(j);
+        let read = |p: &Path| tos_win::walk::read_sddl(p).unwrap();
+        [
+            read(dir),
+            read(&dir.join("backup")),
+            read(&dir.join("journal.jsonl")),
+            read(&backup_file),
+            read(&old),
+        ]
+    }
+
+    /// Kiểm SDDL của `open_real_journal`: hai thư mục được bảo vệ, file con kế thừa (`ID`), mọi
+    /// ACE toàn quyền và chỉ cho đúng `sids`.
+    fn assert_journal_dacl(sddls: &[String; 5], owner: &str, sids: &[&str]) {
+        let mut want: Vec<&str> = sids.to_vec();
+        want.sort();
+        for (i, s) in sddls.iter().enumerate() {
+            let (flags, aces) = dacl(s);
+            let is_dir = i < 2;
+            assert_eq!(flags.contains('P'), is_dir, "bảo vệ chỉ ở thư mục: {s}");
+            let mut got: Vec<&str> = aces.iter().map(|(_, _, sid)| sid.as_str()).collect();
+            got.sort();
+            assert_eq!(got, want, "{s}");
+            for (f, rights, _) in &aces {
+                assert_eq!(rights, "FA", "{s}");
+                if is_dir {
+                    assert!(
+                        f.contains("OI") && f.contains("CI"),
+                        "kế thừa xuống con: {s}"
+                    );
+                } else {
+                    assert_eq!(f, "ID", "file kế thừa: {s}");
+                }
+            }
+        }
+        assert!(sddls[0].starts_with(&format!("O:{owner}")), "{}", sddls[0]);
+    }
+
+    /// Không cần admin: chạy thường thì thư mục vẫn được bảo vệ (chặn user khác) nhưng giữ quyền cho
+    /// chính user này; chạy admin (CI) thì chỉ BA + SY.
+    #[test]
+    fn win_fs_journal_dir_is_protected() {
+        let d = tempfile::tempdir().unwrap();
+        let sddls = open_real_journal(&d.path().join("journal"));
+        if privilege::is_elevated().unwrap() {
+            assert_journal_dacl(&sddls, "BA", &["BA", "SY"]);
+        } else {
+            let (me, _) = current_user().unwrap();
+            assert_journal_dacl(&sddls, &me.0, &["BA", "SY", &me.0]);
+        }
+    }
+
+    /// Không cần admin: `journal.jsonl` cài sẵn với DACL riêng được bảo vệ (khóa thư mục cha
+    /// không đè được) → không mở journal, file giữ nguyên.
+    #[test]
+    fn win_fs_planted_protected_journal_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("journal");
+        fs::create_dir_all(&dir).unwrap();
+        let planted = dir.join("journal.jsonl");
+        fs::write(&planted, "").unwrap();
+        let (me, _) = current_user().unwrap();
+        backup::set_sddl(&planted, &format!("D:P(A;;FA;;;{})", me.0)).unwrap();
+        let err = crate::FileJournal::resume(&dir).err().unwrap().to_string();
+        assert!(
+            err.contains("mục lạ") && err.contains("journal.jsonl"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&planted).unwrap(), b"");
+        let s = tos_win::walk::read_sddl(&planted).unwrap();
+        assert!(
+            s.contains(&format!("D:P(A;;FA;;;{})", me.0)),
+            "không sửa ACL: {s}"
+        );
+    }
+
+    /// Cần admin: thư mục journal và `backup/` chỉ Administrators + SYSTEM (ADR 0007 mục 5), chủ
+    /// sở hữu Administrators; file trong đó (kể cả file có từ trước) kế thừa đúng hai ACE đó.
+    /// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-core -- --ignored win_fs_`
+    #[test]
+    #[ignore = "cần quyền Administrator"]
+    fn win_fs_journal_dir_admin_only_as_admin() {
+        assert!(privilege::is_elevated().unwrap(), "chạy bằng quyền admin");
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("journal");
+        let sddls = open_real_journal(&dir);
+        assert_journal_dacl(&sddls, "BA", &["BA", "SY"]);
+        // Mở lại journal đã khóa vẫn được (admin có toàn quyền).
+        assert_eq!(crate::FileJournal::resume(&dir).unwrap().entries().len(), 1);
     }
 
     #[test]

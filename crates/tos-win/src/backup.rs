@@ -7,6 +7,7 @@
 //! - Cùng máy: [`copy_file`] chép nguyên khối bằng `BackupRead`/`BackupWrite` (journal hoàn tác).
 //! - Thao tác lẻ cho applier (`tos_core::FsOps`): [`attributes`]/[`set_attributes`],
 //!   [`rename_no_replace`], [`sync_dir`]. Không thao tác nào đi theo reparse point.
+//! - Khóa thư mục journal chỉ cho admin: [`protect_dir`] + [`ADMIN_ONLY_DIR_SDDL`].
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -18,19 +19,21 @@ use std::path::{Path, PathBuf};
 use tos_model::{DirItem, FileItem, ItemData, ModelError};
 use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE};
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetSecurityInfo,
 };
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
     GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OBJECT_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SetKernelObjectSecurity,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SetKernelObjectSecurity,
 };
 use windows::Win32::Storage::FileSystem::{
     BackupRead, BackupWrite, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
     FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    GetFileInformationByHandleEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
-    WRITE_DAC, WRITE_OWNER,
+    GetFileInformationByHandleEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL,
+    SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
 };
 use windows::core::{BOOL, HSTRING};
 
@@ -224,6 +227,81 @@ pub fn set_sddl(path: &Path, sddl: &str) -> Result<()> {
         .open(&path)
         .ctx(format!("mở {}", path.display()))?;
     set_security(&f, sddl)
+}
+
+/// Thư mục chỉ admin (ADR 0007 mục 5, ADR 0008 mục 6): chủ sở hữu Administrators; DACL được bảo
+/// vệ (không kế thừa từ cha), Administrators + SYSTEM toàn quyền, kế thừa xuống file/thư mục con.
+pub const ADMIN_ONLY_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)";
+
+/// Đặt chủ sở hữu và DACL **được bảo vệ** (`PROTECTED_DACL`) của `sddl` lên thư mục `dir`, rồi
+/// lan các ACE kế thừa xuống file/thư mục con đang có (journal cũ, `backup/`...).
+///
+/// Khác [`set_sddl`] (`SetKernelObjectSecurity`, đặt nguyên văn lên một đối tượng, không lan xuống
+/// con): ở đây dùng `SetSecurityInfo`, hàm tự lan kế thừa. Con có DACL được bảo vệ riêng thì giữ
+/// nguyên DACL của nó: muốn chắc thì gọi lại hàm này cho từng con cần khóa.
+///
+/// `dir` phải là thư mục thật: liên kết (junction, symlink) thì lỗi, không đặt ACL chỗ nó trỏ tới.
+/// Chủ sở hữu là nhóm (`O:BA`) thì tiến trình phải có nhóm đó trong token (chạy admin), không thì
+/// Windows từ chối cả lệnh, không đổi gì.
+pub fn protect_dir(dir: &Path, sddl: &str) -> Result<()> {
+    let dir = verbatim(dir)?;
+    let f = OpenOptions::new()
+        .access_mode(READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0)
+        .share_mode(SHARE_ALL)
+        .custom_flags(OPEN_FLAGS)
+        .open(&dir)
+        .ctx(format!("mở {}", dir.display()))?;
+    let meta = f.metadata().ctx(format!("đọc {}", dir.display()))?;
+    if meta.file_attributes() & REPARSE != 0 || !meta.is_dir() {
+        return Err(WinError::Invalid(format!(
+            "{} không phải thư mục thật (liên kết hoặc file)",
+            dir.display()
+        )));
+    }
+
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: HSTRING is NUL-terminated and alive; `sd` receives a LocalAlloc'd descriptor.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .ctx(format!("SDDL không hợp lệ: {sddl}"))?;
+    let _sd = LocalMem(sd.0);
+    let mut owner = PSID::default();
+    let mut acl = std::ptr::null_mut();
+    let (mut present, mut defaulted) = (BOOL(0), BOOL(0));
+    // SAFETY: `sd` is a valid descriptor until `_sd` drops; out-pointers are locals.
+    unsafe {
+        GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted).ctx("đọc chủ sở hữu")?;
+        GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).ctx("đọc DACL")?;
+    }
+    if owner.is_invalid() || !present.as_bool() || acl.is_null() {
+        return Err(WinError::Invalid(format!(
+            "SDDL bảo vệ thư mục phải có chủ sở hữu và DACL: {sddl}"
+        )));
+    }
+    let info = OWNER_SECURITY_INFORMATION
+        | DACL_SECURITY_INFORMATION
+        | PROTECTED_DACL_SECURITY_INFORMATION;
+    // SAFETY: handle is open with READ_CONTROL/WRITE_DAC/WRITE_OWNER; `owner` and `acl` point into
+    // `sd`, which stays alive (`_sd`) for the call.
+    unsafe {
+        SetSecurityInfo(
+            HANDLE(f.as_raw_handle()),
+            SE_FILE_OBJECT,
+            info,
+            Some(owner),
+            None,
+            Some(acl),
+            None,
+        )
+    }
+    .ok()
+    .ctx(format!("đặt DACL bảo vệ cho {}", dir.display()))
 }
 
 /// Đặt nguyên văn (không tính lại kế thừa từ thư mục cha), giống `BackupWrite`.
@@ -624,6 +702,62 @@ mod tests {
         assert_eq!(attributes(&sub).unwrap() & SETTABLE_ATTRS, 0);
         sync_dir(&sub).unwrap();
         sync_dir(&d.0).unwrap();
+    }
+
+    /// Không cần admin (chủ sở hữu là chính user này): DACL được bảo vệ, lan xuống con đang có,
+    /// con mới kế thừa; junction và SDDL thiếu chủ sở hữu bị từ chối. Bản chỉ BA + SY (cần admin)
+    /// do `tos-core` kiểm (`win_fs_journal_dir_admin_only_as_admin`).
+    #[test]
+    fn protect_dir_is_protected_and_inherited() {
+        let d = TempDir::new("tos-test-protect").unwrap();
+        let me = current_user_sid().unwrap();
+        let (old_file, old_sub) = (d.0.join("old.txt"), d.0.join("sub"));
+        fs::write(&old_file, "cũ").unwrap();
+        fs::create_dir(&old_sub).unwrap();
+        let sddl = format!("O:{me}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})");
+        protect_dir(&d.0, &sddl).unwrap();
+        let new_file = d.0.join("new.txt");
+        fs::write(&new_file, "mới").unwrap();
+
+        let got = crate::walk::read_sddl(&d.0).unwrap();
+        assert!(got.starts_with(&format!("O:{me}")), "{got}");
+        let dacl = &got[got.find("D:").unwrap()..];
+        assert!(dacl.starts_with("D:P"), "{got}");
+        assert!(
+            dacl.contains("(A;OICI;FA;;;SY)") && dacl.contains(&format!("(A;OICI;FA;;;{me})")),
+            "{got}"
+        );
+        assert_eq!(dacl.matches('(').count(), 2, "chỉ 2 ACE: {got}");
+        for child in [&old_file, &new_file] {
+            let s = crate::walk::read_sddl(child).unwrap();
+            let dacl = &s[s.find("D:").unwrap()..];
+            assert!(!dacl.starts_with("D:P"), "con kế thừa, không bảo vệ: {s}");
+            assert!(
+                dacl.contains("(A;ID;FA;;;SY)") && dacl.contains(&format!("(A;ID;FA;;;{me})")),
+                "{s}"
+            );
+            assert_eq!(dacl.matches('(').count(), 2, "{s}");
+        }
+        let s = crate::walk::read_sddl(&old_sub).unwrap();
+        assert!(s.contains("(A;OICIID;FA;;;SY)"), "{s}");
+
+        assert!(protect_dir(&old_file, &sddl).is_err(), "file");
+        assert!(
+            protect_dir(&d.0, "D:P(A;OICI;FA;;;SY)").is_err(),
+            "thiếu O:"
+        );
+        let (target, link) = (d.0.join("target"), d.0.join("link"));
+        fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J");
+        let before = crate::walk::read_sddl(&target).unwrap();
+        assert!(protect_dir(&link, &sddl).is_err(), "junction");
+        assert_eq!(crate::walk::read_sddl(&target).unwrap(), before);
     }
 
     /// Junction trỏ sang thư mục khác: đổi thuộc tính và flush không đi theo nó.

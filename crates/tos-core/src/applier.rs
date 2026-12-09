@@ -53,6 +53,10 @@ pub trait FsOps {
     /// Đổi tên trong cùng thư mục, lỗi nếu `to` đã có (kể cả file chỉ đọc ở `from`).
     /// tos-win: `MoveFileExW(from, to, 0)` (không `MOVEFILE_REPLACE_EXISTING`).
     fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError>;
+    /// Khóa thư mục journal/sao lưu: DACL được bảo vệ, chỉ Administrators + SYSTEM, kế thừa xuống
+    /// con (ADR 0007 mục 5, ADR 0008 mục 6). Lỗi thì journal không được mở.
+    /// tos-win: `backup::protect_dir` (`SetSecurityInfo`, không đi theo reparse point).
+    fn protect_dir(&self, dir: &Path) -> Result<(), ModelError>;
 }
 
 pub struct FileApplier<'a> {
@@ -661,6 +665,10 @@ pub(crate) mod fake {
         pub meta: RefCell<BTreeMap<PathBuf, Meta>>,
         /// Giả lập chết ngay trước khi đổi tên file tạm.
         pub fail_rename: std::cell::Cell<bool>,
+        /// Thư mục đã khóa bằng `protect_dir`, theo thứ tự gọi.
+        pub protected: RefCell<Vec<PathBuf>>,
+        /// `protect_dir` lỗi ở các thư mục này.
+        pub fail_protect: RefCell<Vec<PathBuf>>,
     }
 
     impl FsOps for FakeOps {
@@ -710,6 +718,20 @@ pub(crate) mod fake {
                 Some(m) => meta.insert(to.to_path_buf(), m),
                 None => meta.remove(to),
             };
+            Ok(())
+        }
+
+        fn protect_dir(&self, dir: &Path) -> Result<(), ModelError> {
+            if !fs::symlink_metadata(dir)?.is_dir() {
+                return Err(ModelError::Other(format!(
+                    "{} không phải thư mục",
+                    dir.display()
+                )));
+            }
+            if self.fail_protect.borrow().iter().any(|p| p == dir) {
+                return Err(ModelError::Other("giả lập lỗi đặt DACL".into()));
+            }
+            self.protected.borrow_mut().push(dir.to_path_buf());
             Ok(())
         }
     }
