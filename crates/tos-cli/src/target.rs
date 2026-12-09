@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tos_core::win::{WinFs, WinSleep, create_profile, detect_target};
 use tos_core::{AwakeGuard, FileApplier, FileJournal, Job, Severity, TargetMachine, fmt_bytes};
-use tos_model::{Applier, ConflictPolicy, ItemStatus, Plan, Report, UserMapping};
+use tos_model::{
+    Applier, ConflictPolicy, Item, ItemKind, ItemResult, ItemStatus, ManualTask, Plan, Report,
+    UserMapping,
+};
 use tos_package::{PackageReader, PackageSource};
 use tos_transport::{FileSource, NetReceiver};
 
 use crate::{
-    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, fail, same_name, short_name,
-    unix_now,
+    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, fail, same_name, settings,
+    short_name, unix_now,
 };
 
 /// Tốc độ ghi đĩa ước lượng khi áp (gói đã nằm trên máy mới hoặc ổ rời).
@@ -297,6 +300,13 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         fmt_bytes(job.total_bytes),
         job.estimate_secs.div_ceil(60)
     );
+    let manual = job.items.iter().filter(|i| settings::is_manual(i)).count();
+    if manual > 0 {
+        println!(
+            "{manual} mục cài đặt của user sẽ thành việc làm tay: tos-cli chạy bằng admin, không áp \
+             được vào phiên của user (danh sách in ở cuối và trong báo cáo)."
+        );
+    }
     for &i in &missing {
         println!(
             "Sẽ tạo hồ sơ cho tài khoản {} (chưa đăng nhập lần nào). Hoàn tác không xóa hồ sơ này.",
@@ -327,18 +337,35 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
 
     let fs_ops = WinFs;
     let applier = FileApplier::new(&fs_ops);
+    let setting_appliers = settings::appliers(env);
     let _awake = AwakeGuard::new(&WinSleep)?;
     let started = unix_now();
     let mut results = Vec::with_capacity(job.items.len());
     let mut last = Instant::now();
     let stop_at = env.test.as_ref().and_then(|t| t.stop_after);
+    let mut manual_items: Vec<&Item> = Vec::new();
     for (n, item) in job.items.iter().enumerate() {
         if stop_at == Some(n) {
             return Err(anyhow::anyhow!("test: dừng giữa lúc áp (mục {n})"));
         }
-        let r = match reader.item_data(item.id) {
-            Some(mut data) => applier.apply(item, Some(&mut data), &job.ctx, &mut journal),
-            None => applier.apply(item, None, &job.ctx, &mut journal),
+        let r = if settings::is_manual(item) {
+            // R-P2-11: không gọi applier, không ghi journal.
+            manual_items.push(item);
+            settings::manual_result(item)
+        } else if let ItemKind::Setting(_) = &item.kind {
+            match setting_appliers.iter().find(|a| a.can_apply(&item.kind)) {
+                Some(a) => a.apply(item, None, &job.ctx, &mut journal),
+                None => ItemResult {
+                    id: item.id,
+                    status: ItemStatus::Failed,
+                    message: Some("bản tos-cli này chưa áp được loại cài đặt này".into()),
+                },
+            }
+        } else {
+            match reader.item_data(item.id) {
+                Some(mut data) => applier.apply(item, Some(&mut data), &job.ctx, &mut journal),
+                None => applier.apply(item, None, &job.ctx, &mut journal),
+            }
         };
         if r.status == ItemStatus::Failed {
             eprintln!(
@@ -353,16 +380,22 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
             println!("  {}/{} mục", n + 1, job.items.len());
         }
     }
+    let manual_tasks = settings::manual_tasks(&manual_items, |owner| {
+        owner
+            .and_then(|o| plan.user_map.iter().find(|m| &m.source == o))
+            .map_or_else(|| "của bạn".to_string(), |m| m.target_account.clone())
+    });
     let report = Report {
         package_id: manifest.package_id.clone(),
         started_unix: started,
         finished_unix: unix_now(),
         results,
-        manual_tasks: vec![],
+        manual_tasks,
     };
     let report_dir = env.reports_dir().join(&manifest.package_id);
     tos_core::write_report(&report_dir, &report, &manifest)?;
     let failed = print_summary(&report);
+    print_manual_tasks(&report.manual_tasks);
     println!(
         "Báo cáo: {}\nKiểm tra máy mới rồi chạy `tos-cli accept` để giữ kết quả, hoặc `tos-cli rollback` để hoàn tác.",
         report_dir.join("report.html").display()
@@ -390,11 +423,23 @@ fn print_summary(report: &Report) -> usize {
     let count = |s| report.results.iter().filter(|r| r.status == s).count();
     let failed = count(ItemStatus::Failed);
     println!(
-        "Xong: {} · Bỏ qua: {} · Lỗi: {failed}",
+        "Xong: {} · Bỏ qua: {} · Làm tay: {} · Lỗi: {failed}",
         count(ItemStatus::Done),
-        count(ItemStatus::Skipped)
+        count(ItemStatus::Skipped),
+        count(ItemStatus::Manual)
     );
     failed
+}
+
+/// Khối "Việc cần làm tay", đánh số (chỉ tên mục, không có dữ liệu bí mật).
+fn print_manual_tasks(tasks: &[ManualTask]) {
+    if tasks.is_empty() {
+        return;
+    }
+    println!("\nViệc cần làm tay:");
+    for (i, t) in tasks.iter().enumerate() {
+        println!("  {}. {}\n     {}", i + 1, t.title, t.detail);
+    }
 }
 
 /// Journal của lần chuyển này. Còn lần dở của **cùng gói** thì làm tiếp (mục đã chép bị bỏ qua vì
@@ -457,7 +502,12 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
     }
     let fs_ops = WinFs;
     let applier = FileApplier::new(&fs_ops);
-    let failures = journal.rollback(&[&applier as &dyn Applier])?;
+    let setting_appliers = settings::appliers(env);
+    // Mục làm tay không có bước nào trong journal nên không có gì để hoàn tác.
+    let all: Vec<&dyn Applier> = std::iter::once(&applier as &dyn Applier)
+        .chain(setting_appliers.iter().map(|a| a.as_ref()))
+        .collect();
+    let failures = journal.rollback(&all)?;
     if failures.is_empty() {
         let _ = fs::remove_file(env.journal_dir().join(PACKAGE_MARKER));
         println!("Đã hoàn tác xong.");
@@ -535,6 +585,7 @@ pub fn report(env: &mut Env, package: Option<&str>) -> Result<()> {
             r.message.as_deref().unwrap_or_default()
         );
     }
+    print_manual_tasks(&report.manual_tasks);
     println!("Chi tiết: {}", dir.join("report.html").display());
     Ok(())
 }

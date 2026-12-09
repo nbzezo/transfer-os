@@ -104,11 +104,20 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// Chữ ổ chứa dữ liệu được chuyển: cũng là các ổ được chụp VSS.
+    /// Chữ ổ chứa dữ liệu được chuyển (thư mục dữ liệu và hồ sơ, nơi có cấu hình lập trình):
+    /// cũng là các ổ được chụp VSS.
     pub fn drives(&self) -> BTreeSet<char> {
+        self.snapshot_paths()
+            .iter()
+            .filter_map(|p| drive_letter(p))
+            .collect()
+    }
+
+    fn snapshot_paths(&self) -> Vec<&Path> {
         self.roots
             .iter()
-            .filter_map(|r| drive_letter(&r.3))
+            .map(|r| r.3.as_path())
+            .chain(self.profiles.iter().map(|u| Path::new(&u.profile_dir)))
             .collect()
     }
 }
@@ -204,17 +213,16 @@ pub fn find_sources(env: &Env, users: &[String]) -> Result<Sources> {
 /// Quét `src` thành manifest. `use_vss`: đọc từ bản chụp (cần admin; file đang mở như PST vẫn
 /// đọc được).
 pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Result<Prepared> {
-    let Sources { profiles, roots } = src;
     let vss = use_vss && env.test.as_ref().is_none_or(|t| t.vss);
-    let snapshot = if vss && !roots.is_empty() {
+    let snapshot = if vss && !src.profiles.is_empty() {
         println!("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
-        let paths: Vec<&Path> = roots.iter().map(|r| r.3.as_path()).collect();
-        let s = Snapshot::create(&paths).context("chụp ổ đĩa (VSS)")?;
+        let s = Snapshot::create(&src.snapshot_paths()).context("chụp ổ đĩa (VSS)")?;
         s.warnings().iter().for_each(|w| eprintln!("Cảnh báo: {w}"));
         Some(s)
     } else {
         None
     };
+    let Sources { profiles, roots } = src;
 
     let excludes = Exclusions::default();
     let mut items = Vec::new();
@@ -254,6 +262,7 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
             });
         }
     }
+    collect_settings(env, &profiles, snapshot.as_ref(), &mut items, &mut paths)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         package_id,
@@ -271,6 +280,58 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
         skipped,
         unreadable: vec![],
     })
+}
+
+/// Chạy các collector cài đặt (Wi-Fi, biến môi trường, cấu hình lập trình) cho các user đã chọn.
+/// Máy cũ thu đủ mục của user (GUI áp sau); khi áp bằng tos-cli chúng thành việc làm tay.
+/// Một collector lỗi (dịch vụ tắt...) thì cảnh báo và bỏ loại đó, không dừng cả lần chuyển.
+fn collect_settings(
+    env: &Env,
+    profiles: &[UserProfile],
+    snapshot: Option<&Snapshot>,
+    items: &mut Vec<Item>,
+    paths: &mut HashMap<ItemId, PathBuf>,
+) -> Result<()> {
+    for c in crate::settings::collectors(env) {
+        let got = match c.collect(profiles) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(collector = c.name(), error = %e, "collector failed");
+                eprintln!(
+                    "Cảnh báo: không đọc được {}: {e}",
+                    crate::settings::group_of(c.name(), c.context())
+                );
+                continue;
+            }
+        };
+        tracing::info!(collector = c.name(), count = got.len(), "collected");
+        for col in got {
+            let id = ItemId(items.len() as u64);
+            if let ItemKind::File(f) = &col.kind {
+                // File trong hồ sơ (cấu hình lập trình): đọc từ bản chụp như thư mục dữ liệu.
+                let PathRoot::Profile(sid) = &f.path.root else {
+                    continue;
+                };
+                let Some(user) = profiles.iter().find(|u| &u.sid == sid) else {
+                    continue;
+                };
+                let real = f.path.resolve(&user.profile_dir)?;
+                let real = match snapshot {
+                    Some(s) => s.map(&real)?,
+                    None => real,
+                };
+                paths.insert(id, real);
+            }
+            items.push(Item {
+                id,
+                group: crate::settings::group_of(c.name(), c.context()),
+                context: c.context(),
+                owner: col.owner,
+                kind: col.kind,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `scan`: in user, thư mục, số file và dung lượng sẽ chuyển. Không chụp, không ghi gì.
@@ -301,6 +362,7 @@ pub fn scan(env: &mut Env, users: &[String]) -> Result<()> {
             }
         }
     }
+    print_settings_summary(&p.manifest);
     println!(
         "\nTổng: {} mục, {}. Bỏ qua {} mục (cache, file tạm, liên kết, file OneDrive chưa tải; đặt RUST_LOG=info để xem từng mục).",
         p.manifest.items.len(),
@@ -309,6 +371,36 @@ pub fn scan(env: &mut Env, users: &[String]) -> Result<()> {
     );
     p.finish();
     Ok(())
+}
+
+/// In số mục cài đặt theo nhóm; mục sẽ thành việc làm tay khi áp bằng tos-cli thì nói trước.
+fn print_settings_summary(m: &Manifest) {
+    let mut groups: Vec<(&str, usize, usize)> = Vec::new();
+    for i in &m.items {
+        let data = DATA_FOLDERS.iter().any(|&(_, g)| g == i.group);
+        if data {
+            continue;
+        }
+        let manual = usize::from(crate::settings::is_manual(i));
+        match groups.iter_mut().find(|g| g.0 == i.group) {
+            Some(g) => {
+                g.1 += 1;
+                g.2 += manual;
+            }
+            None => groups.push((&i.group, 1, manual)),
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    println!("\nCài đặt:");
+    for (g, n, manual) in &groups {
+        if *manual > 0 {
+            println!("  {g:<26} {n:>6} mục ({manual} thành việc làm tay khi chép bằng tos-cli)");
+        } else {
+            println!("  {g:<26} {n:>6} mục");
+        }
+    }
 }
 
 /// Gói dở trong `to` (đã ghi khối, chưa có `manifest.json`): dùng lại mã gói để chỉ ghi phần thiếu.
