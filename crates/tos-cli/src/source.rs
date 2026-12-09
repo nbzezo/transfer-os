@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use tos_core::win::WinSleep;
 use tos_core::{AwakeGuard, fmt_bytes};
 use tos_model::{
-    Item, ItemData, ItemId, ItemKind, LogicalPath, Manifest, ModelError, PathRoot, RunContext,
-    SCHEMA_VERSION, UserProfile,
+    Collected, Item, ItemData, ItemId, ItemKind, LogicalPath, Manifest, ModelError, PathRoot,
+    RunContext, SCHEMA_VERSION, UserProfile,
 };
 use tos_transport::net::DEFAULT_PORT;
 use tos_transport::{FileSink, NetSender};
@@ -45,6 +45,8 @@ pub const DATA_FOLDERS: &[(&str, &str)] = &[
 pub struct Prepared {
     pub manifest: Manifest,
     paths: HashMap<ItemId, PathBuf>,
+    /// Luồng của mục cài đặt (ADR 0010): mục → (tên luồng, file trong bản chụp).
+    streams: HashMap<ItemId, Vec<(String, PathBuf)>>,
     snapshot: Option<Snapshot>,
     pub total_bytes: u64,
     pub skipped: usize,
@@ -58,6 +60,18 @@ impl Prepared {
         let Some(pos) = self.manifest.items.iter().position(|i| i.id == id) else {
             return;
         };
+        if let ItemKind::Setting(s) = &mut self.manifest.items[pos].kind {
+            // ADR 0010 mục 1: bỏ luồng, giữ mục; payload còn tên luồng → máy mới làm tay.
+            s.streams.clear();
+            self.streams.remove(&id);
+            let what = format!("dữ liệu đi kèm của \"{}\"", s.name);
+            tracing::warn!(item = id.0, error = %format!("{e:#}"), "setting stream unreadable");
+            warn(&format!(
+                "Cảnh báo: không đọc được {what} ({e:#}); máy mới sẽ làm tay mục này."
+            ));
+            self.unreadable.push(what);
+            return;
+        }
         let item = self.manifest.items.remove(pos);
         self.paths.remove(&id);
         let rel = match &item.kind {
@@ -259,9 +273,14 @@ pub fn find_sources(env: &Env, users: &[String]) -> Result<Sources> {
 /// đọc được).
 pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Result<Prepared> {
     let vss = use_vss && env.test.as_ref().is_none_or(|t| t.vss);
+    // Thu cài đặt trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
+    let gathered = collect_settings(env, &src.profiles);
+    let extra: Vec<PathBuf> = stream_sources(&gathered, &src.profiles).collect();
     let snapshot = if vss && !src.profiles.is_empty() {
         println!("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
-        let s = Snapshot::create(&src.snapshot_paths()).context("chụp ổ đĩa (VSS)")?;
+        let mut at = src.snapshot_paths();
+        at.extend(extra.iter().map(PathBuf::as_path));
+        let s = Snapshot::create(&at).context("chụp ổ đĩa (VSS)")?;
         s.warnings().iter().for_each(|w| eprintln!("Cảnh báo: {w}"));
         Some(s)
     } else {
@@ -279,9 +298,8 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
     let in_cloud = cloud::exclusion_patterns(&clouds);
 
     let excludes = Exclusions::default();
-    let mut items = Vec::new();
-    let mut paths = HashMap::new();
-    let (mut total_bytes, mut skipped) = (0, 0);
+    let mut scan = Scanned::default();
+    let mut skipped = 0;
     for (ui, name, group, real, at) in &roots {
         let synced = Exclusions::new(in_cloud.patterns_for(&at.root));
         let user = &profiles[*ui];
@@ -297,7 +315,7 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
                 continue;
             }
         };
-        total_bytes += w.total_bytes;
+        scan.total_bytes += w.total_bytes;
         skipped += w.skipped.len();
         for s in &w.skipped {
             tracing::info!(path = %s.path.display(), reason = %s.reason, "skipped");
@@ -311,17 +329,17 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
             let rest = rel[name.len().min(rel.len())..].trim_start_matches('\\');
             if !rest.is_empty() && under(&synced, &join_rel(&at.rel, rest)) {
                 if let ItemKind::File(f) = &kind {
-                    total_bytes -= f.size.min(total_bytes);
+                    scan.total_bytes -= f.size.min(scan.total_bytes);
                 }
                 skipped += 1;
                 continue;
             }
-            let id = ItemId(items.len() as u64);
+            let id = ItemId(scan.items.len() as u64);
             if let ItemKind::File(f) = &kind {
                 let rest = f.path.rel[name.len()..].trim_start_matches('\\');
-                paths.insert(id, dir.join(rest));
+                scan.paths.insert(id, dir.join(rest));
             }
-            items.push(Item {
+            scan.items.push(Item {
                 id,
                 group: (*group).to_string(),
                 context: RunContext::Admin,
@@ -330,52 +348,124 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
             });
         }
     }
-    collect_settings(env, &profiles, snapshot.as_ref(), &mut items, &mut paths)?;
+    add_settings(gathered, &profiles, snapshot.as_ref(), &mut scan)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         package_id,
         created_unix: unix_now(),
         source: tos_win::system::machine_info()?,
         users: profiles,
-        items,
+        items: scan.items,
         apps: vec![],
     };
     Ok(Prepared {
         manifest,
-        paths,
+        paths: scan.paths,
+        streams: scan.streams,
         snapshot,
-        total_bytes,
+        total_bytes: scan.total_bytes,
         skipped,
         unreadable: vec![],
     })
 }
 
-/// Chạy các collector cài đặt (Wi-Fi, biến môi trường, cấu hình lập trình) cho các user đã chọn.
-/// Máy cũ thu đủ mục của user (GUI áp sau); khi áp bằng tos-cli chúng thành việc làm tay.
-/// Một collector lỗi (dịch vụ tắt...) thì cảnh báo và bỏ loại đó, không dừng cả lần chuyển.
-fn collect_settings(
-    env: &Env,
-    profiles: &[UserProfile],
-    snapshot: Option<&Snapshot>,
-    items: &mut Vec<Item>,
-    paths: &mut HashMap<ItemId, PathBuf>,
-) -> Result<()> {
+/// Mục và nơi đọc dữ liệu của chúng, dựng dần khi quét.
+#[derive(Default)]
+struct Scanned {
+    items: Vec<Item>,
+    paths: HashMap<ItemId, PathBuf>,
+    streams: HashMap<ItemId, Vec<(String, PathBuf)>>,
+    total_bytes: u64,
+}
+
+/// Mục cài đặt đã thu: (nhóm hiển thị, ngữ cảnh, mục).
+type Gathered = Vec<(String, RunContext, Collected)>;
+
+/// Chạy các collector cài đặt cho các user đã chọn. Máy cũ thu đủ mục của user (GUI áp sau); khi
+/// áp bằng tos-cli chúng thành việc làm tay. Một collector lỗi (dịch vụ tắt...) thì cảnh báo và
+/// bỏ loại đó, không dừng cả lần chuyển.
+///
+/// Chặn đọc hộ quá quyền (ADR 0010 mục 4): `source` của luồng mục `RunContext::User` lấy từ dữ
+/// liệu user sửa được (đường hình nền, font trong hive của user), còn tos-cli đọc bằng quyền admin
+/// và không có token của user để `AccessCheck`. Nên tos-cli **bỏ luồng của mục user** (payload còn
+/// tên luồng → máy mới làm tay, như mọi mục user khi áp bằng tos-cli); agent kiểm bằng token GUI
+/// (C-4). Luồng của mục `Admin` do chính mã collector khai từ vị trí của hệ thống: giữ.
+fn collect_settings(env: &Env, profiles: &[UserProfile]) -> Gathered {
+    let mut out: Gathered = Vec::new();
     for c in crate::settings::collectors(env) {
+        let group = crate::settings::group_of(c.name(), c.context());
         let got = match c.collect(profiles) {
             Ok(g) => g,
             Err(e) => {
                 tracing::warn!(collector = c.name(), error = %e, "collector failed");
-                eprintln!(
-                    "Cảnh báo: không đọc được {}: {e}",
-                    crate::settings::group_of(c.name(), c.context())
-                );
+                eprintln!("Cảnh báo: không đọc được {group}: {e}");
                 continue;
             }
         };
         tracing::info!(collector = c.name(), count = got.len(), "collected");
-        for col in got {
-            let id = ItemId(items.len() as u64);
-            if let ItemKind::File(f) = &col.kind {
+        out.extend(got.into_iter().map(|col| (group.clone(), c.context(), col)));
+    }
+    let mut dropped = 0;
+    for (_, context, col) in &mut out {
+        if let (RunContext::User, ItemKind::Setting(s)) = (*context, &mut col.kind) {
+            dropped += s.streams.len();
+            s.streams.clear();
+        }
+    }
+    if dropped > 0 {
+        tracing::info!(
+            streams = dropped,
+            "user setting streams not packed by tos-cli"
+        );
+    }
+    out
+}
+
+/// File thật trên máy này của luồng cài đặt (trước khi ánh xạ vào bản chụp).
+fn stream_sources<'a>(
+    gathered: &'a Gathered,
+    profiles: &'a [UserProfile],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    gathered
+        .iter()
+        .filter_map(|(_, _, c)| match &c.kind {
+            ItemKind::Setting(s) => Some(&s.streams),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|st| source_path(profiles, &st.source))
+}
+
+/// Đường dẫn thật trên máy cũ của `p`; gốc không biết → `None`.
+fn source_path(profiles: &[UserProfile], p: &LogicalPath) -> Option<PathBuf> {
+    let base = match &p.root {
+        PathRoot::Profile(sid) => profiles.iter().find(|u| &u.sid == sid)?.profile_dir.clone(),
+        PathRoot::Drive(c) => format!("{}:\\", c.to_ascii_uppercase()),
+        PathRoot::ProgramFiles => std::env::var("ProgramFiles").ok()?,
+        PathRoot::ProgramFilesX86 => std::env::var("ProgramFiles(x86)").ok()?,
+        PathRoot::ProgramData => std::env::var("ProgramData").ok()?,
+    };
+    p.resolve(&base).ok()
+}
+
+/// Đưa mục cài đặt vào manifest: file (cấu hình lập trình) và luồng (font, hình nền, VPN) đọc từ
+/// bản chụp. Luồng không tìm được chỗ đọc thì bỏ khỏi `streams` (payload còn tên luồng → máy mới
+/// làm tay, ADR 0010 mục 1).
+fn add_settings(
+    gathered: Gathered,
+    profiles: &[UserProfile],
+    snapshot: Option<&Snapshot>,
+    out: &mut Scanned,
+) -> Result<()> {
+    let in_snapshot = |real: PathBuf| match snapshot {
+        Some(s) => s.map(&real).ok(),
+        None => Some(real),
+    };
+    for (group, context, col) in gathered {
+        let id = ItemId(out.items.len() as u64);
+        let mut kind = col.kind;
+        match &mut kind {
+            ItemKind::File(f) => {
                 // File trong hồ sơ (cấu hình lập trình): đọc từ bản chụp như thư mục dữ liệu.
                 let PathRoot::Profile(sid) = &f.path.root else {
                     continue;
@@ -388,16 +478,41 @@ fn collect_settings(
                     Some(s) => s.map(&real)?,
                     None => real,
                 };
-                paths.insert(id, real);
+                out.paths.insert(id, real);
             }
-            items.push(Item {
-                id,
-                group: crate::settings::group_of(c.name(), c.context()),
-                context: c.context(),
-                owner: col.owner,
-                kind: col.kind,
-            });
+            ItemKind::Setting(s) if !s.streams.is_empty() => {
+                let before = s.streams.len();
+                let mut files = Vec::new();
+                s.streams.retain(|st| {
+                    match source_path(profiles, &st.source).and_then(in_snapshot) {
+                        Some(real) => {
+                            files.push((st.name.clone(), real));
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                if s.streams.len() < before {
+                    eprintln!(
+                        "Cảnh báo: {group}: không đọc được dữ liệu đi kèm của \"{}\"; máy mới sẽ làm tay.",
+                        s.name
+                    );
+                }
+                let bytes = s.streams.iter().map(|st| st.size).sum::<u64>();
+                out.total_bytes = out.total_bytes.saturating_add(bytes);
+                if !files.is_empty() {
+                    out.streams.insert(id, files);
+                }
+            }
+            _ => {}
         }
+        out.items.push(Item {
+            id,
+            group,
+            context,
+            owner: col.owner,
+            kind,
+        });
     }
     Ok(())
 }
@@ -705,7 +820,7 @@ fn pack(
     prep: &Prepared,
     sink: &mut (impl tos_package::PackageSink + Send),
 ) -> std::result::Result<tos_package::PackageIndex, PackError> {
-    let total = prep.paths.len();
+    let total = prep.paths.len() + prep.streams.len();
     let (mut n, mut last) = (0usize, Instant::now());
     let bad = Cell::new(None);
     let open = |item: &Item| -> std::result::Result<Watched<'_>, ModelError> {
@@ -714,18 +829,35 @@ fn pack(
             last = Instant::now();
             println!("  đã đọc {n}/{total} file");
         }
-        let (Some(path), ItemKind::File(f)) = (prep.paths.get(&item.id), &item.kind) else {
-            bad.set(Some(item.id));
-            return Err(ModelError::Other(format!(
-                "mục {} không có dữ liệu",
-                item.id.0
-            )));
+        let (src, sizes) = match (&item.kind, prep.paths.get(&item.id)) {
+            (ItemKind::File(f), Some(path)) => (
+                Src::File(FileSource::new(path)),
+                std::iter::once((None, f.size))
+                    .chain(f.alt_streams.iter().map(|s| (Some(s.name.clone()), s.size)))
+                    .collect(),
+            ),
+            (ItemKind::Setting(s), _) if prep.streams.contains_key(&item.id) => (
+                Src::Streams(
+                    prep.streams[&item.id]
+                        .iter()
+                        .map(|(n, p)| (n.clone(), FileSource::new(p)))
+                        .collect(),
+                ),
+                s.streams
+                    .iter()
+                    .map(|st| (Some(st.name.clone()), st.size))
+                    .collect(),
+            ),
+            _ => {
+                bad.set(Some(item.id));
+                return Err(ModelError::Other(format!(
+                    "mục {} không có dữ liệu",
+                    item.id.0
+                )));
+            }
         };
-        let sizes = std::iter::once((None, f.size))
-            .chain(f.alt_streams.iter().map(|s| (Some(s.name.clone()), s.size)))
-            .collect();
         Ok(Watched {
-            src: FileSource::new(path),
+            src,
             item: item.id,
             sizes,
             bad: &bad,
@@ -737,9 +869,33 @@ fn pack(
     })
 }
 
-/// Dữ liệu một file, ghi lại vào `bad` nếu chính file này lỗi: mở/đọc lỗi hoặc dài khác lúc quét.
+/// Nơi đọc dữ liệu của một mục: file (luồng chính + ADS) hoặc các file luồng của mục cài đặt.
+enum Src {
+    File(FileSource),
+    Streams(Vec<(String, FileSource)>),
+}
+
+impl ItemData for Src {
+    fn stream(
+        &mut self,
+        name: Option<&str>,
+    ) -> std::result::Result<Box<dyn Read + '_>, ModelError> {
+        match (self, name) {
+            (Src::File(f), _) => f.stream(name),
+            (Src::Streams(list), Some(n)) => match list.iter_mut().find(|(s, _)| s == n) {
+                Some((_, f)) => f.stream(None),
+                None => Err(ModelError::Other(format!("không có luồng {n}"))),
+            },
+            (Src::Streams(_), None) => {
+                Err(ModelError::Other("mục cài đặt không có luồng chính".into()))
+            }
+        }
+    }
+}
+
+/// Dữ liệu một mục, ghi lại vào `bad` nếu chính mục này lỗi: mở/đọc lỗi hoặc dài khác lúc quét.
 struct Watched<'a> {
-    src: FileSource,
+    src: Src,
     item: ItemId,
     sizes: Vec<(Option<String>, u64)>,
     bad: &'a Cell<Option<ItemId>>,

@@ -50,6 +50,9 @@ pub trait Machine: Send + Sync + 'static {
     /// Applier cài đặt (R-P2-9; máy thật: `tos_core::win::setting_appliers`). Áp mục
     /// `RunContext::Admin` theo `can_apply`; hoàn tác tra theo `name()`. Tạo trên luồng của việc.
     fn settings(&self) -> Vec<Box<dyn Applier>>;
+    /// Điền `target.setting_space` cho mục cài đặt có luồng đã chọn (ADR 0010 mục 5; máy thật:
+    /// `tos_core::win::fill_setting_space`). Mặc định không điền: planner cảnh báo và ước lượng.
+    fn fill_setting_space(&self, _target: &mut TargetMachine, _manifest: &Manifest, _plan: &Plan) {}
 }
 
 /// Kết quả ghép đôi đến từ phía mạng, mang thế hệ của lần `pair` đã sinh ra nó.
@@ -519,9 +522,14 @@ impl Agent {
             .iter()
             .map(|m| m.target_account.as_str())
             .collect();
-        self.machine
+        let mut target = self
+            .machine
             .target(&accounts, &self.cfg.journal_dir())
-            .map_err(failed)
+            .map_err(failed)?;
+        if let Some(manifest) = &self.manifest {
+            self.machine.fill_setting_space(&mut target, manifest, plan);
+        }
+        Ok(target)
     }
 
     fn replan(&self, target: &TargetMachine) -> Result<Job, IpcError> {
@@ -939,8 +947,12 @@ fn apply_item<S: tos_package::PackageSource>(
             status: ItemStatus::Manual,
             message: Some("làm tay: cài đặt của user (agent chưa chạy việc phiên user)".into()),
         },
+        // Mục có luồng (font, VPN): dữ liệu đọc từ gói (ADR 0010 mục 5).
         _ => match settings.iter().find(|a| a.can_apply(&item.kind)) {
-            Some(a) => a.apply(item, None, &job.ctx, journal),
+            Some(a) => match reader.item_data(item.id) {
+                Some(mut data) => a.apply(item, Some(&mut data), &job.ctx, journal),
+                None => a.apply(item, None, &job.ctx, journal),
+            },
             None => ItemResult {
                 id: item.id,
                 status: ItemStatus::Failed,

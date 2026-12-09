@@ -1062,3 +1062,171 @@ fn cloud_synced_folders_are_not_packed() {
         "dung lượng không tính file đồng bộ"
     );
 }
+
+/// Collector giả kiểu font: mỗi tên một mục có luồng `file` khai từ file trong hồ sơ nguồn.
+struct StreamCollector {
+    sid: Sid,
+    context: tos_model::RunContext,
+    files: Vec<(&'static str, &'static str, u64)>,
+}
+
+impl tos_model::Collector for StreamCollector {
+    fn name(&self) -> &'static str {
+        "font"
+    }
+
+    fn context(&self) -> tos_model::RunContext {
+        self.context
+    }
+
+    fn collect(
+        &self,
+        _users: &[UserProfile],
+    ) -> Result<Vec<tos_model::Collected>, tos_model::ModelError> {
+        use tos_model::{LogicalPath, PathRoot, SettingStream};
+        Ok(self
+            .files
+            .iter()
+            .map(|(name, rel, size)| tos_model::Collected {
+                owner: (self.context == tos_model::RunContext::User).then(|| self.sid.clone()),
+                kind: tos_model::ItemKind::Setting(tos_model::SettingItem {
+                    kind: tos_model::SettingKind::Font,
+                    name: name.to_string(),
+                    payload: serde_json::json!({ "stream": "file" }),
+                    streams: vec![SettingStream {
+                        name: "file".into(),
+                        size: *size,
+                        source: LogicalPath::new(PathRoot::Profile(self.sid.clone()), *rel)
+                            .unwrap(),
+                    }],
+                }),
+            })
+            .collect())
+    }
+}
+
+/// Một lần áp: tên mục, `manifest_version`, byte luồng `file` (nếu applier nhận dữ liệu).
+type Applied = (String, u32, Option<Vec<u8>>);
+
+/// Applier giả kiểu font: đọc hết luồng `file` (nếu có) rồi ghi journal.
+#[derive(Default)]
+struct StreamApplier {
+    got: Mutex<Vec<Applied>>,
+}
+
+impl tos_model::Applier for StreamApplier {
+    fn name(&self) -> &'static str {
+        "font"
+    }
+
+    fn can_apply(&self, kind: &tos_model::ItemKind) -> bool {
+        matches!(kind, tos_model::ItemKind::Setting(s) if s.kind == tos_model::SettingKind::Font)
+    }
+
+    fn apply(
+        &self,
+        item: &tos_model::Item,
+        data: Option<&mut dyn tos_model::ItemData>,
+        ctx: &tos_model::ApplyContext,
+        journal: &mut dyn tos_model::Journal,
+    ) -> tos_model::ItemResult {
+        let tos_model::ItemKind::Setting(st) = &item.kind else {
+            unreachable!()
+        };
+        let bytes = data.map(|d| {
+            let mut v = Vec::new();
+            std::io::Read::read_to_end(&mut d.stream(Some("file")).unwrap(), &mut v).unwrap();
+            v
+        });
+        journal
+            .record(tos_model::JournalEntry {
+                owner: "font".into(),
+                user: None,
+                action: tos_model::JournalAction::Setting {
+                    kind: st.kind,
+                    name: st.name.clone(),
+                    undo: serde_json::json!({}),
+                },
+            })
+            .unwrap();
+        self.got
+            .lock()
+            .unwrap()
+            .push((st.name.clone(), ctx.manifest_version, bytes));
+        tos_model::ItemResult {
+            id: item.id,
+            status: tos_model::ItemStatus::Done,
+            message: None,
+        }
+    }
+
+    fn undo(&self, _: &tos_model::JournalEntry) -> Result<(), tos_model::ModelError> {
+        Ok(())
+    }
+}
+
+/// ADR 0010 mục 3–5: luồng của mục cài đặt được đọc từ máy cũ, nén vào gói cùng dòng khối, và
+/// applier máy mới đọc lại đúng byte (kèm `manifest_version`). Luồng đọc lỗi khi đóng gói → bỏ
+/// luồng, giữ mục (applier không nhận dữ liệu → làm tay), lệnh báo thiếu một phần. Mục 4: luồng
+/// của mục user (nguồn do user khai được, tos-cli không có token để kiểm) không vào gói.
+#[test]
+fn setting_streams_are_packed_and_read_back() {
+    let mut lab = lab("olduser");
+    let font: Vec<u8> = (0..300_000u32).map(|i| (i * 31 + i / 7) as u8).collect();
+    fs::create_dir_all(lab.src.join("Fonts")).unwrap();
+    fs::write(lab.src.join(r"Fonts\a.ttf"), &font).unwrap();
+    let sid = lab.machine.source_users[0].sid.clone();
+    lab.machine.collectors = vec![
+        Arc::new(StreamCollector {
+            sid: sid.clone(),
+            context: tos_model::RunContext::Admin,
+            files: vec![
+                ("co-du-lieu", r"Fonts\a.ttf", font.len() as u64),
+                ("mat-file", r"Fonts\khong-co.ttf", 5),
+            ],
+        }),
+        Arc::new(StreamCollector {
+            sid,
+            context: tos_model::RunContext::User,
+            files: vec![("cua-user", r"Fonts\a.ttf", font.len() as u64)],
+        }),
+    ];
+    let fake = Arc::new(StreamApplier::default());
+    lab.machine.appliers = vec![fake.clone()];
+    let warned = Arc::new(Mutex::new(vec![]));
+    let mut e = env_warned(&lab, "data", Arc::default(), warned.clone());
+    let usb = lab.root.join("usb");
+    let err = source::export(&mut e, &usb, &[]).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_PARTIAL, "{err:#}");
+    assert!(
+        warnings(&warned)
+            .iter()
+            .any(|w| w.contains("mat-file") && w.contains("làm tay")),
+        "{:?}",
+        warnings(&warned)
+    );
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+    let manifest = fs::read_to_string(pkg.join("manifest.json")).unwrap();
+    assert!(manifest.contains("mat-file"), "mục vẫn trong gói");
+    let m: tos_model::Manifest = serde_json::from_str(&manifest).unwrap();
+    let streams_of = |name: &str| {
+        m.items
+            .iter()
+            .find_map(|i| match &i.kind {
+                tos_model::ItemKind::Setting(s) if s.name == name => Some(s.streams.len()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(streams_of("co-du-lieu"), 1);
+    assert_eq!(streams_of("mat-file"), 0, "luồng đọc lỗi bị bỏ");
+    assert_eq!(streams_of("cua-user"), 0, "luồng mục user không vào gói");
+
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    // Mục user thành việc làm tay, applier chỉ thấy hai mục Admin.
+    let got = fake.got.lock().unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let v = tos_model::SCHEMA_VERSION;
+    assert_eq!(got[0], ("co-du-lieu".to_string(), v, Some(font.clone())));
+    assert_eq!(got[1], ("mat-file".to_string(), v, None));
+}
