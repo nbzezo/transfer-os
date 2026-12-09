@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 # Dữ liệu nhị phân trong payload cài đặt (file hình nền, font, value registry), P2-5..P2-9.
 base64 = "0.22"
+blake3 = "1.8.9"
 # Đọc XML hồ sơ Wi-Fi (R-P2-4): chỉ đọc, không phụ thuộc gì, mặc định từ chối DTD.
 roxmltree = "0.21.2"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -20,13 +20,16 @@ use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
     Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, UserProfile,
 };
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, LPARAM, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{AddFontResourceW, RemoveFontResourceW};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_FONTCHANGE,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::{RegKey, RegValue};
 
@@ -67,11 +70,14 @@ pub struct FontPayload {
 ///
 /// ```json
 /// { "machine": true, "registry_name": "Roboto Bold (TrueType)",
-///   "created_file": "C:\\Windows\\Fonts\\Roboto-Bold.ttf",
+///   "created_file": { "path": "C:\\Windows\\Fonts\\Roboto-Bold.ttf", "size": 167000,
+///                     "blake3": "<64 ký tự hex>" },
 ///   "registered_path": "C:\\Windows\\Fonts\\Roboto-Bold.ttf" }
 /// ```
 /// - `machine`: `true` = HKLM, `false` = hive của `JournalEntry::user`.
-/// - `created_file`: file do lần áp này tạo (`null` = dùng lại file có sẵn cùng nội dung, không xóa).
+/// - `created_file`: file do lần áp này tạo, kèm độ dài và băm BLAKE3 của nội dung đã ghi
+///   (`null` = dùng lại file có sẵn cùng nội dung, không xóa). Hoàn tác chỉ xóa khi file trên đĩa
+///   khớp cả hai: file người khác tạo đúng tên đó giữa lúc chọn tên và lúc ghi không bị xóa.
 /// - `registered_path`: file đã đăng ký và nạp (để gỡ nạp, và chỉ xóa value còn trỏ vào nó).
 ///
 /// Value cùng tên luôn chưa có trước khi áp (có thì đã bỏ qua), nên hoàn tác = xóa value.
@@ -79,8 +85,17 @@ pub struct FontPayload {
 pub struct FontUndo {
     pub machine: bool,
     pub registry_name: String,
-    pub created_file: Option<String>,
+    pub created_file: Option<CreatedFile>,
     pub registered_path: String,
+}
+
+/// File font do lần áp tạo ra.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CreatedFile {
+    pub path: String,
+    pub size: u64,
+    /// BLAKE3 của nội dung, hex chữ thường.
+    pub blake3: String,
 }
 
 fn allowed_extension(file_name: &str) -> bool {
@@ -90,7 +105,7 @@ fn allowed_extension(file_name: &str) -> bool {
         .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-/// Tên file đơn giản (không thư mục, không `..`), đuôi font hợp lệ.
+/// Tên file đơn giản (không thư mục, không `..`, không tên thiết bị), đuôi font hợp lệ.
 fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= 255
@@ -98,7 +113,24 @@ fn valid_file_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
         && name.trim_end_matches(['.', ' ']) == name
         && !name.starts_with('.')
+        && !is_device_name(name)
         && allowed_extension(name)
+}
+
+/// Tên thiết bị DOS (`CON`, `NUL`, `COM1`, `LPT9`...): Windows hiểu `NUL.ttf` là thiết bị, không
+/// phải file. So phần trước dấu chấm đầu tiên (bỏ khoảng trắng cuối), không phân biệt hoa thường.
+fn is_device_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            base.strip_prefix(p)
+                .is_some_and(|n| n.len() == 1 && (b'1'..=b'9').contains(&n.as_bytes()[0]))
+        })
 }
 
 fn valid_registry_name(name: &str) -> bool {
@@ -263,7 +295,14 @@ pub struct FontApplier {
     user_key: String,
     /// `None` = phiên không có `LOCALAPPDATA` (font user báo lỗi).
     user_dir: Option<PathBuf>,
-    notify: bool,
+    /// Nạp/gỡ nạp font cho phiên (`AddFontResourceW`/`RemoveFontResourceW` + `WM_FONTCHANGE`).
+    /// Test thay bằng bản không gọi API font thật.
+    load: fn(&Path),
+    unload: fn(&Path),
+    /// Trần dữ liệu font nhận từ gói (`MAX_FONT_BYTES`; test hạ xuống).
+    max_bytes: u64,
+    /// Hẹn xóa file khi khởi động lại (file đang được dùng). Test thay bằng bản ghi lại.
+    delete_later: fn(&Path) -> io::Result<()>,
 }
 
 impl Default for FontApplier {
@@ -284,7 +323,10 @@ impl FontApplier {
             user_key: USER_FONTS_KEY.into(),
             user_dir: std::env::var_os("LOCALAPPDATA")
                 .map(|d| PathBuf::from(d).join(r"Microsoft\Windows\Fonts")),
-            notify: true,
+            load: load_font,
+            unload: unload_font,
+            max_bytes: MAX_FONT_BYTES,
+            delete_later: delete_on_reboot,
         }
     }
 
@@ -318,26 +360,43 @@ impl FontApplier {
             })?;
             (&self.user.session, &self.user_key, dir)
         };
-        let key = root
-            .create_subkey_with_flags(key_path, KEY_READ | KEY_WRITE)
-            .map(|(k, _)| k)
-            .ctx("mở danh sách font")?;
-        if read_raw(&key, name).ctx("đọc danh sách font")?.is_some() {
+        if p.data.as_ref().is_some_and(|d| d.0.is_empty()) {
+            return Err(ModelError::Other(format!(
+                "dữ liệu font \"{name}\" trong gói rỗng"
+            )));
+        }
+        // Chỉ đọc trước khi ghi journal: chưa tạo khóa nào.
+        let existing = match root.open_subkey_with_flags(key_path, KEY_READ) {
+            Ok(k) => read_raw(&k, name).ctx("đọc danh sách font")?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let r: io::Result<()> = Err(e);
+                r.ctx("mở danh sách font")?;
+                None
+            }
+        };
+        if existing.is_some() {
             return Ok((
                 ItemStatus::Skipped,
                 format!("máy mới đã có font \"{name}\", giữ nguyên"),
             ));
         }
-        let Some(data) = &p.data else {
-            return Ok((
+        let manual = || -> Result<(ItemStatus, String), ModelError> {
+            Ok((
                 ItemStatus::Manual,
                 format!(
                     "Font \"{name}\" quá lớn hoặc không đọc được trên máy cũ: hãy chép file {} \
                      sang máy mới rồi bấm chuột phải, chọn Install.",
                     p.file_name
                 ),
-            ));
+            ))
         };
+        let Some(data) = &p.data else {
+            return manual();
+        };
+        if data.0.len() as u64 > self.max_bytes {
+            return manual();
+        }
         let (dest, create) = choose_dest(&dir, &p.file_name, &data.0)?;
         // Font máy trong thư mục Fonts đăng ký bằng tên file, như Windows tự làm.
         let registered = if machine && dest.parent() == Some(dir.as_path()) {
@@ -351,7 +410,11 @@ impl FontApplier {
         let undo = FontUndo {
             machine,
             registry_name: name.clone(),
-            created_file: create.then(|| dest.display().to_string()),
+            created_file: create.then(|| CreatedFile {
+                path: dest.display().to_string(),
+                size: data.0.len() as u64,
+                blake3: blake3::hash(&data.0).to_hex().to_string(),
+            }),
             registered_path: dest.display().to_string(),
         };
         journal.record(JournalEntry {
@@ -364,12 +427,16 @@ impl FontApplier {
             },
         })?;
         if create {
+            // `create_new`: tên vừa bị người khác chiếm thì lỗi, không ghi đè (undo không xóa file
+            // đó vì nội dung không khớp băm).
             write_new(&dest, &data.0).ctx(format!("chép font {}", dest.display()))?;
         }
+        let key = root
+            .create_subkey_with_flags(key_path, KEY_READ | KEY_WRITE)
+            .map(|(k, _)| k)
+            .ctx("mở danh sách font")?;
         write_raw(&key, name, &RawValue::sz(&registered)).ctx("đăng ký font")?;
-        if self.notify {
-            load_font(&dest);
-        }
+        (self.load)(&dest);
         Ok((ItemStatus::Done, format!("đã cài font \"{name}\"")))
     }
 }
@@ -475,9 +542,6 @@ impl Applier for FontApplier {
         let (name, undo) = undo_of(entry, SettingKind::Font)?;
         let undo: FontUndo = decode(undo, &format!("hoàn tác font \"{name}\""))?;
         let registered = PathBuf::from(&undo.registered_path);
-        if self.notify {
-            unload_font(&registered);
-        }
         let hive;
         let (root, key_path) = if undo.machine {
             (&self.machine.root, &self.machine.key)
@@ -488,8 +552,12 @@ impl Applier for FontApplier {
         match root.open_subkey_with_flags(key_path, KEY_READ | KEY_WRITE) {
             Ok(key) => {
                 let current = read_raw(&key, &undo.registry_name).ctx("đọc danh sách font")?;
-                // Chỉ xóa value còn trỏ tới file mình đăng ký (không xóa font người khác cài sau).
+                // Chỉ đụng value còn trỏ tới file mình đăng ký (không gỡ font người khác cài sau).
                 if current.is_some_and(|c| points_to(&c, &registered)) {
+                    // Gỡ nạp chỉ khi file do mình tạo (file dùng lại có thể đang được nạp từ trước).
+                    if undo.created_file.is_some() {
+                        (self.unload)(&registered);
+                    }
                     delete_value(&key, &undo.registry_name).ctx("gỡ đăng ký font")?;
                 }
             }
@@ -499,14 +567,77 @@ impl Applier for FontApplier {
                 r.ctx("mở danh sách font")?;
             }
         }
-        if let Some(file) = &undo.created_file {
-            match fs::remove_file(file) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                r => r.ctx(format!("xóa font {file}"))?,
-            }
+        if let Some(created) = &undo.created_file {
+            remove_created(created, self.delete_later)?;
         }
         Ok(())
     }
+}
+
+/// Xóa file font do mình tạo nếu nội dung còn khớp (độ dài + BLAKE3); không còn thì thôi, khác
+/// thì để nguyên (file của người khác). Đang được dùng (hoàn tác chạy ở agent/phiên khác nên
+/// không gỡ nạp được khỏi phiên user): hẹn xóa khi khởi động lại rồi coi như xong. Lặp lại được.
+fn remove_created(
+    created: &CreatedFile,
+    delete_later: fn(&Path) -> io::Result<()>,
+) -> Result<(), ModelError> {
+    let path = Path::new(&created.path);
+    let what = || format!("xóa font {}", created.path);
+    match file_matches(path, created) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            let r: io::Result<()> = Err(e);
+            r.ctx(what())?;
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if in_use(&e) => delete_later(path).ctx(what()).map_err(Into::into),
+        Err(e) => {
+            let r: io::Result<()> = Err(e);
+            Ok(r.ctx(what())?)
+        }
+    }
+}
+
+/// File có đúng độ dài và băm BLAKE3 đã lưu.
+fn file_matches(path: &Path, created: &CreatedFile) -> io::Result<bool> {
+    let mut f = fs::File::open(path)?;
+    if f.metadata()?.len() != created.size {
+        return Ok(false);
+    }
+    let mut h = blake3::Hasher::new();
+    io::copy(&mut f, &mut h)?;
+    Ok(h.finalize().to_hex().eq_ignore_ascii_case(&created.blake3))
+}
+
+/// Lỗi xóa vì file đang mở/đang nạp (font trong phiên user khác).
+fn in_use(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(|c| {
+        [
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+            ERROR_ACCESS_DENIED,
+        ]
+        .iter()
+        .any(|x| x.0 as i32 == c)
+    })
+}
+
+/// `MoveFileExW(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`: xóa khi khởi động lại (cần admin).
+fn delete_on_reboot(path: &Path) -> io::Result<()> {
+    // SAFETY: HSTRING is NUL-terminated and alive for the call; NULL destination means delete.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(path.as_os_str()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
 #[cfg(test)]
@@ -644,8 +775,19 @@ mod tests {
                 },
                 user_key: "Fonts".into(),
                 user_dir: Some(self.user_dir.0.clone()),
-                notify: false,
+                load: |_| {},
+                unload: record_unload,
+                max_bytes: MAX_FONT_BYTES,
+                delete_later: record_delete_later,
             }
+        }
+
+        /// Khóa Fonts giả có tồn tại không (không tạo như `value`/`state`).
+        fn fonts_key_exists(&self, machine: bool) -> bool {
+            let sub = if machine { "machine" } else { "session" };
+            winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                .open_subkey(format!(r"{}\{sub}\Fonts", self.tk.0))
+                .is_ok()
         }
 
         fn value(&self, machine: bool, name: &str) -> Option<String> {
@@ -931,5 +1073,217 @@ mod tests {
         ] {
             assert!(!valid_file_name(bad), "{bad}");
         }
+    }
+
+    thread_local! {
+        static DELETE_LATER: std::cell::RefCell<Vec<PathBuf>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    /// Thay `MoveFileExW(DELAY_UNTIL_REBOOT)` trong test: chỉ ghi lại (không đụng HKLM thật).
+    fn record_delete_later(path: &Path) -> io::Result<()> {
+        DELETE_LATER.with(|d| d.borrow_mut().push(path.to_path_buf()));
+        Ok(())
+    }
+
+    fn undo_of_entry(e: &JournalEntry) -> FontUndo {
+        match &e.action {
+            JournalAction::Setting { undo, .. } => serde_json::from_value(undo.clone()).unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Điểm 6: tên thiết bị DOS và dữ liệu rỗng → Failed, không ghi journal.
+    #[test]
+    fn rejects_device_names_and_empty_data() {
+        for dev in [
+            "CON.ttf", "nul.otf", "Aux.ttc", "PRN.fon", "com1.ttf", "LPT9.otf", "con .ttf",
+        ] {
+            assert!(!valid_file_name(dev), "{dev}");
+        }
+        for ok in [
+            "COM10.ttf",
+            "com.ttf",
+            "CONSOLAS.ttf",
+            "lpt0.ttf",
+            "nullable.otf",
+        ] {
+            assert!(valid_file_name(ok), "{ok}");
+        }
+        let env = Env::new("font-dev");
+        let a = env.applier();
+        let mut journal = RecJournal::new(String::new);
+        for it in [
+            item("X (TrueType)", "NUL.ttf", Some(b"x"), None),
+            item("X (TrueType)", "ok.ttf", Some(b""), None),
+        ] {
+            let r = a.apply(&it, None, &ctx(), &mut journal);
+            assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        }
+        assert!(journal.entries.is_empty());
+        assert!(!env.fonts_key_exists(true));
+    }
+
+    /// Điểm 3 + 5: bỏ qua/làm tay/quá trần không tạo khóa Fonts, không ghi journal, không ghi file.
+    #[test]
+    fn manual_and_oversized_create_nothing() {
+        let env = Env::new("font-manual");
+        let mut a = env.applier();
+        a.max_bytes = 4;
+        let mut journal = RecJournal::new(String::new);
+        for it in [
+            item("Big (TrueType)", "Big.ttf", None, None),
+            item("Big2 (TrueType)", "Big2.ttf", Some(b"12345"), None),
+            item("Big3 (TrueType)", "Big3.ttf", Some(b"12345"), Some(SOURCE)),
+        ] {
+            let r = a.apply(&it, None, &ctx(), &mut journal);
+            assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+        }
+        assert!(journal.entries.is_empty());
+        assert!(!env.fonts_key_exists(true) && !env.fonts_key_exists(false));
+        assert!(env.files(true).is_empty() && env.files(false).is_empty());
+        // Vừa trần thì cài.
+        let r = a.apply(
+            &item("Ok (TrueType)", "Ok.ttf", Some(b"1234"), None),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    }
+
+    /// Điểm 2: undo lưu độ dài + BLAKE3; file trên đĩa khác nội dung (người khác tạo trùng tên
+    /// giữa lúc chọn tên và lúc ghi, hoặc ghi đè sau) thì không xóa.
+    #[test]
+    fn undo_deletes_only_file_with_matching_hash() {
+        let env = Env::new("font-hash");
+        let a = env.applier();
+        let mut journal = RecJournal::new(String::new);
+        let r = a.apply(
+            &item("New (TrueType)", "New.ttf", Some(b"new font"), None),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let entry = journal.entries[0].0.clone();
+        let created = undo_of_entry(&entry).created_file.unwrap();
+        assert_eq!(created.size, 8);
+        assert_eq!(
+            created.blake3,
+            blake3::hash(b"new font").to_hex().to_string()
+        );
+
+        // Cùng độ dài, khác nội dung: giữ.
+        let path = env.machine_dir.0.join("New.ttf");
+        fs::write(&path, b"NEW FONT").unwrap();
+        a.undo(&entry).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"NEW FONT");
+        assert_eq!(env.value(true, "New (TrueType)"), None, "value vẫn gỡ");
+
+        // Tên bị chiếm giữa choose_dest và create_new: apply lỗi sau khi đã ghi journal; undo
+        // không xóa file của người khác.
+        let mut undo = undo_of_entry(&entry);
+        undo.registered_path = env.machine_dir.0.join("Other.ttf").display().to_string();
+        let other = env.machine_dir.0.join("Other.ttf");
+        fs::write(&other, b"someone else").unwrap();
+        undo.created_file = Some(CreatedFile {
+            path: other.display().to_string(),
+            size: 8,
+            blake3: blake3::hash(b"new font").to_hex().to_string(),
+        });
+        let mut e2 = entry.clone();
+        e2.action = JournalAction::Setting {
+            kind: SettingKind::Font,
+            name: "Other (TrueType)".into(),
+            undo: serde_json::to_value(&undo).unwrap(),
+        };
+        a.undo(&e2).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"someone else");
+    }
+
+    /// Điểm 1: file đang được dùng (khóa không chia sẻ) → hẹn xóa khi khởi động lại, undo thành
+    /// công và lặp lại được.
+    #[test]
+    fn undo_schedules_delete_of_file_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let env = Env::new("font-inuse");
+        let a = env.applier();
+        let mut journal = RecJournal::new(String::new);
+        let r = a.apply(
+            &item("Busy (TrueType)", "Busy.ttf", Some(b"busy"), Some(SOURCE)),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let path = env.user_dir.0.join("Busy.ttf");
+        // Mở không chia sẻ xóa (như font đang nạp trong phiên user khác).
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&path)
+            .unwrap();
+        DELETE_LATER.with(|d| d.borrow_mut().clear());
+        for _ in 0..2 {
+            a.undo(&journal.entries[0].0).unwrap();
+        }
+        assert_eq!(env.value(false, "Busy (TrueType)"), None);
+        assert!(path.exists(), "đang mở thì chưa xóa được");
+        assert_eq!(
+            DELETE_LATER.with(|d| d.borrow().clone()),
+            [path.clone(), path.clone()]
+        );
+        drop(lock);
+        a.undo(&journal.entries[0].0).unwrap();
+        assert!(!path.exists());
+    }
+
+    thread_local! {
+        static UNLOADED: std::cell::RefCell<Vec<PathBuf>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    fn record_unload(path: &Path) {
+        UNLOADED.with(|d| d.borrow_mut().push(path.to_path_buf()));
+    }
+
+    /// Điểm 4: chỉ gỡ nạp khi value còn trỏ vào file và file do mình tạo; không gỡ file dùng lại
+    /// hay file mà value đã trỏ đi chỗ khác.
+    #[test]
+    fn unloads_only_own_registered_file() {
+        let env = Env::new("font-unload");
+        let a = env.applier();
+        fs::write(env.machine_dir.0.join("Reuse.ttf"), b"reuse").unwrap();
+        let mut journal = RecJournal::new(String::new);
+        for it in [
+            item("Mine (TrueType)", "Mine.ttf", Some(b"mine"), None),
+            item("Reuse (TrueType)", "Reuse.ttf", Some(b"reuse"), None),
+            item("Moved (TrueType)", "Moved.ttf", Some(b"moved"), None),
+        ] {
+            let r = a.apply(&it, None, &ctx(), &mut journal);
+            assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        }
+        let k = env.tk.key("machine").create_subkey("Fonts").unwrap().0;
+        write_raw(&k, "Moved (TrueType)", &RawValue::sz("elsewhere.ttf")).unwrap();
+        UNLOADED.with(|d| d.borrow_mut().clear());
+        for _ in 0..2 {
+            for (e, _) in journal.entries.iter().rev() {
+                a.undo(e).unwrap();
+            }
+        }
+        assert_eq!(
+            UNLOADED.with(|d| d.borrow().clone()),
+            [env.machine_dir.0.join("Mine.ttf")],
+            "chỉ gỡ nạp một lần, đúng file mình tạo"
+        );
+
+        let reg = Path::new(r"C:\F\New.ttf");
+        assert!(points_to(&RawValue::sz("new.TTF"), reg));
+        assert!(points_to(&RawValue::sz(r"c:\f\new.ttf"), reg));
+        assert!(!points_to(&RawValue::sz("other.ttf"), reg));
+        assert!(!points_to(&RawValue::dword(1), reg));
     }
 }

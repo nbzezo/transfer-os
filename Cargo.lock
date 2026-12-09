@@ -1406,6 +1406,7 @@ name = "tos-win"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake3",
  "roxmltree",
  "serde",
  "serde_json",
