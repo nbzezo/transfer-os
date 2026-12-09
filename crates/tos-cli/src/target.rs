@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tos_core::win::{WinFs, WinSleep, create_profile, detect_target};
-use tos_core::{AwakeGuard, FileApplier, FileJournal, Job, Severity, TargetMachine, fmt_bytes};
+use tos_core::{AwakeGuard, FileApplier, FileJournal, Job, TargetMachine, fmt_bytes};
 use tos_model::{
     Applier, ApplyContext, ConflictPolicy, Item, ItemData, ItemKind, ItemResult, ItemStatus,
     Journal, JournalAction, JournalEntry, ManualTask, ModelError, Plan, Report, UserMapping,
@@ -259,24 +259,8 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
             detect_target(&accounts, &journal_dir)?
         }
     };
-    // Tài khoản đích chưa có hồ sơ: lập kế hoạch với thư mục dự kiến; chỉ tạo hồ sơ thật sau khi
-    // kiểm tra trước đạt và người dùng đồng ý.
-    let missing: Vec<usize> = (0..target.users.len())
-        .filter(|&i| {
-            target.users[i].profile_dir.is_none()
-                && user_map
-                    .iter()
-                    .any(|m| same_name(&m.target_account, &target.users[i].account))
-        })
-        .collect();
-    let users_root = format!(
-        r"{}\Users",
-        std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())
-    );
-    for &i in &missing {
-        let name = short_name(&target.users[i].account).to_string();
-        target.users[i].profile_dir = Some(format!(r"{users_root}\{name}"));
-    }
+    // Tài khoản đích chưa có hồ sơ: planner tính chỗ theo thư mục hồ sơ dự kiến (`profile_create`);
+    // chỉ tạo hồ sơ thật sau khi kiểm tra trước đạt và người dùng đồng ý.
     let plan = Plan {
         package_id: manifest.package_id.clone(),
         selected: manifest.items.iter().map(|i| i.id).collect(),
@@ -284,7 +268,13 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         apps: vec![],
         on_conflict: opts.on_conflict,
     };
-    let mut job = tos_core::plan(&manifest, &plan, &target, APPLY_BYTES_PER_SEC);
+    let mut job = tos_core::plan_with(
+        &manifest,
+        &plan,
+        &target,
+        APPLY_BYTES_PER_SEC,
+        Some(&tos_core::dest_file_size),
+    );
     print_checks(&job);
     if !job.can_start() {
         return Err(fail(
@@ -307,32 +297,37 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
              được vào phiên của user (danh sách in ở cuối và trong báo cáo)."
         );
     }
-    for &i in &missing {
-        println!(
-            "Sẽ tạo hồ sơ cho tài khoản {} (chưa đăng nhập lần nào). Hoàn tác không xóa hồ sơ này.",
-            target.users[i].account
-        );
+    if !job.create_profiles.is_empty() {
+        println!("Hoàn tác không xóa hồ sơ do tos-cli tạo.");
     }
     if !opts.yes && !env.ask("Bắt đầu chép vào máy này?") {
         return Err(fail(EXIT_DECLINED, "đã hủy; chưa thay đổi gì trên máy này"));
     }
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
-        if !missing.is_empty() {
-            for &i in &missing {
-                let dir = create_profile(&target.users[i])?;
+        if !job.create_profiles.is_empty() {
+            for user in &job.create_profiles {
+                let dir = create_profile(user)?;
                 println!("Đã tạo hồ sơ {dir}.");
-                target.users[i].profile_dir = Some(dir);
+                if let Some(u) = target.users.iter_mut().find(|u| u.sid == user.sid) {
+                    u.profile_dir = Some(dir);
+                }
             }
-            job = tos_core::plan(&manifest, &plan, &target, APPLY_BYTES_PER_SEC);
-            if !job.can_start() {
-                print_checks(&job);
-                return Err(fail(
-                    EXIT_BLOCKED,
-                    "kiểm tra lại sau khi tạo hồ sơ không đạt",
-                ));
-            }
+            job = tos_core::plan_with(
+                &manifest,
+                &plan,
+                &target,
+                APPLY_BYTES_PER_SEC,
+                Some(&tos_core::dest_file_size),
+            );
         }
+    }
+    if !job.ready_to_apply() {
+        print_checks(&job);
+        return Err(fail(
+            EXIT_BLOCKED,
+            "kiểm tra lại sau khi tạo hồ sơ không đạt",
+        ));
     }
 
     let fs_ops = WinFs;
@@ -409,11 +404,20 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
     Ok(())
 }
 
+/// In kiểm tra trước theo mức (đã sắp sẵn: lỗi → cảnh báo → lưu ý → đạt).
 fn print_checks(job: &Job) {
+    use tos_model::CheckSeverity as S;
     for c in &job.checks {
+        let line = if c.detail.is_empty() {
+            c.title.clone()
+        } else {
+            format!("{}. {}", c.title, c.detail)
+        };
         match c.severity {
-            Severity::Blocker => eprintln!("Không thể bắt đầu: {}", c.message),
-            Severity::Warning => eprintln!("Cảnh báo: {}", c.message),
+            S::Error => eprintln!("Không thể bắt đầu: {line}"),
+            S::Warning => eprintln!("Cảnh báo: {line}"),
+            S::Info => println!("Lưu ý: {line}"),
+            S::Ok => println!("Đạt: {line}"),
         }
     }
 }
@@ -683,6 +687,8 @@ pub fn test_target(users: Vec<tos_core::TargetUser>, drive: char) -> TargetMachi
         program_data: r"C:\ProgramData".into(),
         protected_drives: Default::default(),
         journal_drive: drive,
+        profiles_dir: format!(r"{drive}:\Users"),
+        onedrive_folders: Default::default(),
     }
 }
 

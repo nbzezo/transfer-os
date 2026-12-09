@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tos_model::{
-    ApplyContext, Arch, ConflictPolicy, Item, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Sid,
+    AppChoice, AppRecord, AppStrategy, ApplyContext, Arch, Check, CheckCode, CheckSeverity,
+    ConflictPolicy, Item, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Preflight, Sid, Tier,
     UserProfile,
 };
 
@@ -31,6 +32,11 @@ pub struct TargetMachine {
     pub protected_drives: BTreeSet<char>,
     /// Ổ chứa journal: bản sao lưu file bị ghi đè nằm ở đây.
     pub journal_drive: char,
+    /// Thư mục `ProfilesDirectory`: hồ sơ sắp tạo nằm ở đây (ADR 0009 mục 1).
+    pub profiles_dir: String,
+    /// Known Folder của user đích có nằm trong OneDrive; `Err` = không dò được. Thiếu SID = chưa
+    /// dò (không sinh kiểm tra).
+    pub onedrive_folders: BTreeMap<Sid, Result<bool, String>>,
 }
 
 /// Dò ổ cần bảo vệ trong `letters`: ổ `%SystemDrive%` và ổ có `Windows`, `Users`,
@@ -62,19 +68,23 @@ pub struct TargetUser {
     pub profile_dir: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Severity {
-    /// Không được bắt đầu.
-    Blocker,
-    /// Báo người dùng, vẫn chạy được.
-    Warning,
-}
+/// Mỗi hồ sơ sắp tạo chiếm thêm chừng này trên ổ `ProfilesDirectory` (ADR 0009 mục 1).
+pub const NEW_PROFILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Sau khi chép mà ổ còn dưới chừng này thì cảnh báo `low_space`.
+pub const LOW_SPACE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Check {
-    pub severity: Severity,
-    /// Tiếng Việt, cho người dùng đọc.
-    pub message: String,
+/// Kích thước file đích đang có tại đường dẫn đã giải (`Ok(None)` = chưa có file), để ước lượng
+/// bản sao lưu khi ghi đè. Không tính ADS.
+pub type DestSize<'a> = &'a dyn Fn(&Path) -> std::io::Result<Option<u64>>;
+
+/// `DestSize` thật: kích thước luồng chính của file đang có, không theo liên kết.
+/// TODO(C-2b, W2-2): mở theo handle nofollow của làn W; tạm dùng `symlink_metadata`.
+pub fn dest_file_size(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,38 +92,128 @@ pub struct Job {
     /// Thư mục trước (nông → sâu), rồi file, registry, cài đặt.
     pub items: Vec<Item>,
     pub ctx: ApplyContext,
+    /// Sắp theo mức rồi theo thứ tự khai báo của `CheckCode` (ADR 0009 mục 1).
     pub checks: Vec<Check>,
+    /// Tài khoản đích có mục được chọn mà chưa có hồ sơ (`profile_create`): phải tạo hồ sơ rồi
+    /// lập kế hoạch lại trước khi áp; mục của họ chưa có gốc trong `ctx`.
+    pub create_profiles: Vec<TargetUser>,
     pub total_bytes: u64,
     pub estimate_secs: u64,
 }
 
 impl Job {
+    /// Không còn kiểm tra mức `error`.
     pub fn can_start(&self) -> bool {
-        self.checks.iter().all(|c| c.severity != Severity::Blocker)
+        self.checks
+            .iter()
+            .all(|c| c.severity != CheckSeverity::Error)
+    }
+
+    /// Áp được ngay: `can_start` và không còn hồ sơ phải tạo.
+    pub fn ready_to_apply(&self) -> bool {
+        self.can_start() && self.create_profiles.is_empty()
+    }
+
+    pub fn preflight(&self) -> Preflight {
+        Preflight {
+            checks: self.checks.clone(),
+            total_bytes: self.total_bytes,
+            estimate_secs: self.estimate_secs,
+        }
+    }
+
+    /// `title` các kiểm tra mức `error`, nối bằng "; " (lời từ chối `start`).
+    pub fn error_titles(&self) -> String {
+        self.checks
+            .iter()
+            .filter(|c| c.severity == CheckSeverity::Error)
+            .map(|c| c.title.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 }
 
-/// `bytes_per_sec`: tốc độ đường truyền ước lượng (ổ rời hoặc LAN).
+#[derive(Default)]
+struct Checks(Vec<Check>);
+
+impl Checks {
+    fn add(&mut self, code: CheckCode, severity: CheckSeverity, title: String, detail: String) {
+        self.0.push(Check {
+            code,
+            severity,
+            title,
+            detail,
+        });
+    }
+    fn error(&mut self, code: CheckCode, title: String, detail: impl Into<String>) {
+        self.add(code, CheckSeverity::Error, title, detail.into());
+    }
+    fn warn(&mut self, code: CheckCode, title: String, detail: impl Into<String>) {
+        self.add(code, CheckSeverity::Warning, title, detail.into());
+    }
+    fn has(&self, code: CheckCode) -> bool {
+        self.0.iter().any(|c| c.code == code)
+    }
+}
+
+/// Như [`plan_with`] không có `dest_size`: bản sao lưu khi ghi đè tính bằng kích thước file mới.
 pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_sec: u64) -> Job {
-    let mut checks = Vec::new();
-    let mut block = |m: String| {
-        checks.push(Check {
-            severity: Severity::Blocker,
-            message: m,
-        })
-    };
+    plan_with(manifest, plan, target, bytes_per_sec, None)
+}
+
+/// Lập kế hoạch và sinh mọi kiểm tra trước (ADR 0009 mục 1). Không sửa máy, không tự đọc đĩa:
+/// mọi thông tin máy đích đến từ `target` và `dest_size`.
+/// `bytes_per_sec`: tốc độ đường truyền ước lượng (ổ rời hoặc LAN).
+pub fn plan_with(
+    manifest: &Manifest,
+    plan: &Plan,
+    target: &TargetMachine,
+    bytes_per_sec: u64,
+    dest_size: Option<DestSize>,
+) -> Job {
+    use CheckCode as C;
+    let mut checks = Checks::default();
 
     if plan.package_id != manifest.package_id {
-        block("lựa chọn không thuộc gói dữ liệu này".into());
+        checks.error(
+            C::PlanInvalid,
+            "Lựa chọn không thuộc gói dữ liệu này".into(),
+            "Chọn lại mục từ gói đang mở.",
+        );
     }
 
     let by_id: BTreeMap<_, _> = manifest.items.iter().map(|i| (i.id, i)).collect();
     let mut items = Vec::new();
+    let mut unknown = Vec::new();
     for id in &plan.selected {
         match by_id.get(id) {
             Some(item) => items.push((*item).clone()),
-            None => block(format!("mục số {} không có trong gói", id.0)),
+            None => unknown.push(id.0.to_string()),
         }
+    }
+    let apps: BTreeMap<_, _> = manifest.apps.iter().map(|a| (&a.id, a)).collect();
+    let unknown_apps = plan
+        .apps
+        .iter()
+        .filter(|c| !apps.contains_key(&c.app))
+        .count();
+    if !unknown.is_empty() || unknown_apps > 0 {
+        let mut detail = Vec::new();
+        if !unknown.is_empty() {
+            detail.push(format!(
+                "{} mục (số {}) không có trong gói",
+                unknown.len(),
+                name_list(&unknown, "mục")
+            ));
+        }
+        if unknown_apps > 0 {
+            detail.push(format!("{unknown_apps} ứng dụng không có trong gói"));
+        }
+        checks.error(
+            C::PlanInvalid,
+            "Lựa chọn có mục không có trong gói".into(),
+            format!("{}. Chọn lại rồi kiểm tra lại.", detail.join("; ")),
+        );
     }
 
     let mut ctx = ApplyContext {
@@ -125,6 +225,10 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         on_conflict: plan.on_conflict,
         ..Default::default()
     };
+    // Gốc hồ sơ sắp tạo: chỉ để tính chỗ trống, không vào `ctx`.
+    let mut pending_roots: BTreeMap<PathRoot, String> = BTreeMap::new();
+    let mut create_profiles: Vec<TargetUser> = Vec::new();
+    let mut mapped: Vec<&TargetUser> = Vec::new();
 
     // User nguồn liên quan tới các mục đã chọn: chủ sở hữu hoặc gốc hồ sơ.
     let mut sources: Vec<&Sid> = items
@@ -138,7 +242,11 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         let src = manifest.users.iter().find(|u| &u.sid == sid);
         let name = src.map_or(sid.0.as_str(), |u| u.account.as_str());
         let Some(mapping) = plan.user_map.iter().find(|m| &m.source == sid) else {
-            block(format!("chưa chọn tài khoản trên máy mới cho {name}"));
+            checks.error(
+                C::TargetAccount,
+                format!("Chưa chọn tài khoản trên máy mới cho {name}"),
+                "Chọn tài khoản nhận dữ liệu của user này, hoặc bỏ các mục của user đó.",
+            );
             continue;
         };
         let found: Vec<&TargetUser> = target
@@ -149,32 +257,51 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         let dst = match found[..] {
             [dst] => dst,
             [] => {
-                block(format!(
-                    "máy mới chưa có tài khoản {}; hãy tạo tài khoản trước",
-                    mapping.target_account
-                ));
+                checks.error(
+                    C::TargetAccount,
+                    format!("Máy mới chưa có tài khoản {}", mapping.target_account),
+                    "Hãy tạo tài khoản trước rồi kiểm tra lại.",
+                );
                 continue;
             }
             _ => {
-                block(format!(
-                    "tên tài khoản {} khớp nhiều tài khoản trên máy mới ({}); hãy ghi rõ dạng MÁY\\tên",
-                    mapping.target_account,
-                    found
-                        .iter()
-                        .map(|u| u.account.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                checks.error(
+                    C::TargetAccount,
+                    format!(
+                        "Tên tài khoản {} khớp nhiều tài khoản trên máy mới",
+                        mapping.target_account
+                    ),
+                    format!(
+                        "Các tài khoản: {}. Hãy ghi rõ dạng MÁY\\tên.",
+                        found
+                            .iter()
+                            .map(|u| u.account.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
                 continue;
             }
         };
+        mapped.push(dst);
         let Some(dst_dir) = &dst.profile_dir else {
-            // Bên gọi tạo hồ sơ (`win::create_profile`) sau khi kiểm tra trước đạt rồi lập kế
-            // hoạch lại; tới đây vẫn chưa có thì tạo hồ sơ đã lỗi.
-            block(format!(
-                "tài khoản {} chưa có hồ sơ trên máy mới; hãy đăng nhập tài khoản này một lần rồi chạy lại",
-                dst.account
-            ));
+            if !create_profiles.iter().any(|u| u.sid == dst.sid) {
+                checks.add(
+                    C::ProfileCreate,
+                    CheckSeverity::Info,
+                    format!("Sẽ tạo hồ sơ cho tài khoản {}", dst.account),
+                    "Tài khoản này chưa đăng nhập lần nào trên máy mới; hồ sơ được tạo khi bắt đầu \
+                     chép."
+                        .into(),
+                );
+                create_profiles.push(dst.clone());
+            }
+            let planned = format!(
+                "{}\\{}",
+                target.profiles_dir.trim_end_matches('\\'),
+                short_name(&dst.account)
+            );
+            pending_roots.insert(PathRoot::Profile(sid.clone()), planned);
             continue;
         };
         ctx.roots
@@ -193,6 +320,28 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
     let mut total_bytes = Some(0u64);
     let mut overflow = false;
     let mut files = 0u64;
+    let mut unsized_files = 0u64;
+    let mut bad_drives: BTreeSet<char> = BTreeSet::new();
+    let mut bad_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut add = |need: &mut BTreeMap<char, u64>, drive: char, n: u64| {
+        let slot = need.entry(drive).or_default();
+        match slot.checked_add(n) {
+            Some(v) => *slot = v,
+            None => overflow = true,
+        }
+    };
+    if !create_profiles.is_empty() {
+        match drive_letter(&target.profiles_dir) {
+            Some(d) => add(
+                &mut need,
+                d,
+                NEW_PROFILE_BYTES.saturating_mul(create_profiles.len() as u64),
+            ),
+            None => {
+                bad_dirs.insert(target.profiles_dir.clone());
+            }
+        }
+    }
     for item in &items {
         let (path, size) = match &item.kind {
             ItemKind::File(f) => (&f.path, f.size),
@@ -203,10 +352,7 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         let root_dir = match &path.root {
             PathRoot::Drive(c) if target.protected_drives.contains(&c.to_ascii_uppercase()) => {
                 // Không thêm gốc: `ApplyContext::resolve` sẽ từ chối mục này.
-                block(format!(
-                    "gói muốn ghi thẳng vào ổ {}: (ổ có Windows/hồ sơ người dùng); không cho phép",
-                    c.to_ascii_uppercase()
-                ));
+                bad_drives.insert(c.to_ascii_uppercase());
                 continue;
             }
             PathRoot::Drive(c) => {
@@ -214,27 +360,31 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
                 ctx.roots.insert(path.root.clone(), dir.clone());
                 dir
             }
-            r => match ctx.roots.get(r) {
+            r => match ctx.roots.get(r).or_else(|| pending_roots.get(r)) {
                 Some(d) => d.clone(),
                 None => continue, // đã báo thiếu ánh xạ user ở trên
             },
         };
-        let mut add = |drive: char| {
-            let slot = need.entry(drive).or_default();
-            match slot.checked_add(size) {
-                Some(v) => *slot = v,
-                None => overflow = true,
-            }
-        };
         match drive_letter(&root_dir) {
-            Some(d) => add(d),
-            None => block(format!(
-                "thư mục đích {root_dir} không nằm trên ổ đĩa cục bộ"
-            )),
+            Some(d) => add(&mut need, d, size),
+            None => {
+                bad_dirs.insert(root_dir);
+            }
         }
-        if plan.on_conflict == ConflictPolicy::Overwrite {
-            // Cận trên: file bị ghi đè cỡ bằng file mới.
-            add(target.journal_drive.to_ascii_uppercase());
+        if plan.on_conflict == ConflictPolicy::Overwrite && matches!(item.kind, ItemKind::File(_)) {
+            // Bản sao lưu của file sẽ bị ghi đè: kích thước file đích đang có; không đọc được
+            // thì lấy kích thước file mới và báo.
+            let backup = match (dest_size, ctx.resolve(path)) {
+                (Some(probe), Ok(dst)) => match probe(&dst) {
+                    Ok(n) => n.unwrap_or(0),
+                    Err(_) => {
+                        unsized_files += 1;
+                        size
+                    }
+                },
+                _ => size,
+            };
+            add(&mut need, target.journal_drive.to_ascii_uppercase(), backup);
         }
         total_bytes = total_bytes.and_then(|t| t.checked_add(size));
     }
@@ -243,50 +393,215 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         u64::MAX
     });
     if overflow {
-        block("dung lượng ghi trong gói không hợp lệ (tràn số)".into());
+        checks.error(
+            C::PlanInvalid,
+            "Dung lượng ghi trong gói không hợp lệ (tràn số)".into(),
+            "Gói có thể bị hỏng; tạo lại gói trên máy cũ.",
+        );
     }
+    for d in &bad_drives {
+        checks.error(
+            C::TargetPath,
+            format!("Gói muốn ghi thẳng vào ổ {d}: (ổ có Windows/hồ sơ người dùng)"),
+            "Không cho phép; bỏ các mục này khỏi lựa chọn.",
+        );
+    }
+    for dir in &bad_dirs {
+        checks.error(
+            C::TargetPath,
+            format!("Thư mục đích {dir} không nằm trên ổ đĩa cục bộ"),
+            "Chỉ ghi được vào ổ cục bộ có chữ ổ.",
+        );
+    }
+    let mut space = Vec::new();
     for (drive, bytes) in &need {
         match target.free_bytes.get(drive) {
-            None => block(format!("máy mới không có ổ {drive}:")),
-            Some(&free) if free < *bytes => block(format!(
-                "ổ {drive}: trên máy mới thiếu chỗ: cần {}, còn trống {}",
+            None => checks.error(
+                C::TargetPath,
+                format!("Máy mới không có ổ {drive}:"),
+                "Bỏ các mục ghi vào ổ này hoặc gắn ổ rồi kiểm tra lại.",
+            ),
+            Some(&free) if free < *bytes => checks.error(
+                C::LowSpace,
+                format!("Ổ {drive}: trên máy mới thiếu chỗ"),
+                format!(
+                    "Cần khoảng {}, còn trống {}. Bỏ bớt mục hoặc dọn ổ {drive}: rồi kiểm tra lại.",
+                    fmt_bytes(*bytes),
+                    fmt_bytes(free)
+                ),
+            ),
+            Some(&free) if free - bytes < LOW_SPACE_MARGIN => checks.warn(
+                C::LowSpace,
+                format!("Ổ {drive}: trên máy mới sẽ gần đầy"),
+                format!(
+                    "Sau khi chép chỉ còn khoảng {}; Windows cần chỗ trống để chạy ổn định.",
+                    fmt_bytes(free - bytes)
+                ),
+            ),
+            Some(&free) => space.push(format!(
+                "Ổ {drive}: cần khoảng {}, còn trống {}",
                 fmt_bytes(*bytes),
                 fmt_bytes(free)
             )),
-            _ => {}
         }
     }
-
-    if !target.is_admin
-        && items
-            .iter()
-            .any(|i| i.context == tos_model::RunContext::Admin)
-    {
-        block("cần chạy với quyền quản trị (admin) trên máy mới".into());
+    if unsized_files > 0 {
+        checks.warn(
+            C::LowSpace,
+            format!("Không kiểm tra được kích thước {unsized_files} file sẽ bị ghi đè"),
+            "Đã ước lượng bản sao lưu bằng kích thước file mới.",
+        );
+    }
+    if !checks.has(C::LowSpace) {
+        let detail = if space.is_empty() {
+            "Không có file nào cần chép.".to_string()
+        } else {
+            format!("{}.", space.join("; "))
+        };
+        checks.add(
+            C::LowSpace,
+            CheckSeverity::Ok,
+            "Đủ chỗ trống".into(),
+            detail,
+        );
     }
 
-    let mut warn = |m: String| {
-        checks.push(Check {
-            severity: Severity::Warning,
-            message: m,
-        })
-    };
+    let needs_admin = items
+        .iter()
+        .any(|i| i.context == tos_model::RunContext::Admin);
+    if needs_admin && !target.is_admin {
+        checks.error(
+            C::Admin,
+            "Cần chạy với quyền quản trị (admin) trên máy mới".into(),
+            "Một số mục chỉ ghi được bằng quyền quản trị.",
+        );
+    } else {
+        let title = if target.is_admin {
+            "Đang chạy với quyền quản trị"
+        } else {
+            "Các mục đã chọn không cần quyền quản trị"
+        };
+        checks.add(C::Admin, CheckSeverity::Ok, title.into(), String::new());
+    }
+
+    let before = checks.0.len();
     if target.info.os_build < MIN_BUILD {
-        warn(format!(
-            "máy mới chạy {} (bản dựng {}), cũ hơn Windows 10 22H2: chưa được hỗ trợ đầy đủ",
-            target.info.os_product, target.info.os_build
-        ));
+        checks.warn(
+            C::WindowsVersion,
+            "Máy mới chạy Windows cũ hơn Windows 10 22H2".into(),
+            format!(
+                "{} (bản dựng {}) chưa được hỗ trợ đầy đủ.",
+                target.info.os_product, target.info.os_build
+            ),
+        );
     }
     if target.info.os_build < manifest.source.os_build {
-        warn("máy mới chạy Windows cũ hơn máy cũ; một số cài đặt có thể không áp được".into());
+        checks.warn(
+            C::WindowsVersion,
+            "Máy mới chạy Windows cũ hơn máy cũ".into(),
+            "Một số cài đặt có thể không áp được.",
+        );
+    }
+    if checks.0.len() == before {
+        checks.add(
+            C::WindowsVersion,
+            CheckSeverity::Ok,
+            "Phiên bản Windows trên máy mới được hỗ trợ".into(),
+            format!(
+                "{} (bản dựng {}).",
+                target.info.os_product, target.info.os_build
+            ),
+        );
     }
     if target.info.arch != manifest.source.arch {
-        warn(format!(
-            "khác kiến trúc ({} → {}): ứng dụng chép nguyên khối có thể không chạy",
-            arch_name(manifest.source.arch),
-            arch_name(target.info.arch)
-        ));
+        checks.warn(
+            C::Arch,
+            format!(
+                "Khác kiến trúc máy ({} → {})",
+                arch_name(manifest.source.arch),
+                arch_name(target.info.arch)
+            ),
+            "Ứng dụng chép nguyên khối có thể không chạy.",
+        );
     }
+
+    // App được chuyển (người dùng không đặt `skip`).
+    let moved: Vec<(&AppChoice, &AppRecord)> = plan
+        .apps
+        .iter()
+        .filter(|c| c.strategy != AppStrategy::Skip)
+        .filter_map(|c| apps.get(&c.app).map(|a| (c, *a)))
+        .collect();
+    let names = |pick: &dyn Fn(&AppChoice, &AppRecord) -> bool| {
+        let n: Vec<String> = moved
+            .iter()
+            .filter(|(c, a)| pick(c, a))
+            .map(|(_, a)| a.name.clone())
+            .collect();
+        (n.len(), name_list(&n, "ứng dụng"))
+    };
+    let (n, list) =
+        names(&|c, _| matches!(c.strategy, AppStrategy::Reinstall | AppStrategy::CopyWhole));
+    if n > 0 {
+        checks.add(
+            C::License,
+            CheckSeverity::Info,
+            format!("{n} ứng dụng có thể cần đăng nhập hoặc kích hoạt lại bản quyền"),
+            format!("{list}."),
+        );
+    }
+    let (n, list) = names(&|c, _| c.strategy == AppStrategy::CopyWhole);
+    if n > 0 {
+        checks.warn(
+            C::Wholesale,
+            format!("{n} ứng dụng sẽ được chép nguyên khối"),
+            format!("{list}. Có thể cần cài lại nếu không chạy."),
+        );
+    }
+    let (n, list) = names(&|c, a| a.tier == Tier::Red || c.strategy == AppStrategy::ManualOnly);
+    if n > 0 {
+        checks.warn(
+            C::Antivirus,
+            format!("{n} ứng dụng phải cài tay trên máy mới"),
+            format!(
+                "{list}. Antivirus, driver hoặc bản quyền gắn máy không chuyển tự động được; \
+                 việc cần làm có trong báo cáo sau khi chuyển."
+            ),
+        );
+    }
+
+    let in_onedrive = items
+        .iter()
+        .filter(|i| profile_root(&i.kind).is_some() && under_onedrive(&i.kind))
+        .count();
+    if in_onedrive > 0 {
+        checks.warn(
+            C::Onedrive,
+            format!("{in_onedrive} mục nằm trong thư mục OneDrive"),
+            "Nên đăng nhập OneDrive trên máy mới để tự tải về; chép tay dễ bị trùng. File chỉ có \
+             trên mây đã bị bỏ qua lúc quét.",
+        );
+    }
+    mapped.sort_by(|a, b| a.sid.cmp(&b.sid));
+    mapped.dedup_by(|a, b| a.sid == b.sid);
+    for u in &mapped {
+        match target.onedrive_folders.get(&u.sid) {
+            Some(Ok(true)) => checks.warn(
+                C::Onedrive,
+                format!("Thư mục của tài khoản {} đang đồng bộ OneDrive", u.account),
+                "Tài liệu, Màn hình nền hoặc Ảnh nằm trong OneDrive: file chép vào sẽ bị tải lên.",
+            ),
+            Some(Err(_)) => checks.warn(
+                C::Onedrive,
+                format!("Không kiểm tra được OneDrive của tài khoản {}", u.account),
+                String::new(),
+            ),
+            // `None`: chưa dò (TODO(C-2b, W2-2): `known_folders_in_onedrive`).
+            Some(Ok(false)) | None => {}
+        }
+    }
+    // TODO(C-2b, W2-2): `locked_files` cần `tos_win::...::locked_by` (Restart Manager) trên các
+    // file sẽ bị ghi đè.
 
     let machine_bound = items
         .iter()
@@ -301,10 +616,11 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         })
         .count();
     if machine_bound > 0 {
-        warn(format!(
-            "{machine_bound} mục có quyền (ACL) ghi theo tài khoản riêng của máy/miền cũ \
-             (LA, LG, DA, DU...); quyền đó có thể không đúng trên máy mới"
-        ));
+        checks.warn(
+            C::MachineAcl,
+            format!("{machine_bound} mục có quyền (ACL) theo tài khoản riêng của máy/miền cũ"),
+            "Bí danh LA, LG, DA, DU...; quyền đó có thể không đúng trên máy mới.",
+        );
     }
 
     items.sort_by_key(|i| match &i.kind {
@@ -313,6 +629,8 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         ItemKind::RegistryKey(_) => (2, 0),
         ItemKind::Setting(_) => (3, 0),
     });
+    let mut checks = checks.0;
+    checks.sort_by_key(|c| (c.severity, c.code));
 
     let estimate_ms = (total_bytes as u128 * 1000 / bytes_per_sec.max(1) as u128
         + files as u128 * PER_FILE_MS as u128)
@@ -321,9 +639,40 @@ pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_
         items,
         ctx,
         checks,
+        create_profiles,
         total_bytes,
         estimate_secs: estimate_ms.div_ceil(1000),
     }
+}
+
+/// Tối đa 10 tên, còn lại "và N <unit> khác".
+fn name_list(names: &[String], unit: &str) -> String {
+    let mut s = names
+        .iter()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 10 {
+        s.push_str(&format!(" và {} {unit} khác", names.len() - 10));
+    }
+    s
+}
+
+/// Mục nằm dưới `OneDrive` hoặc `OneDrive - <tổ chức>` ở gốc hồ sơ.
+fn under_onedrive(kind: &ItemKind) -> bool {
+    let rel = match kind {
+        ItemKind::File(f) => &f.path.rel,
+        ItemKind::Directory(d) => &d.path.rel,
+        _ => return false,
+    };
+    let first = rel.split('\\').next().unwrap_or_default().to_lowercase();
+    first == "onedrive" || first.starts_with("onedrive - ")
+}
+
+/// "MAY\\ten" → "ten".
+fn short_name(account: &str) -> &str {
+    account.rsplit('\\').next().unwrap_or(account)
 }
 
 /// Bí danh SID trong SDDL chỉ có nghĩa với máy hoặc miền đã sinh ra nó (Administrator/Guest
@@ -418,7 +767,7 @@ pub fn fmt_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use tos_model::{
-        ConflictPolicy, DirItem, FileItem, ItemId, LogicalPath, RunContext, SCHEMA_VERSION,
+        AppId, ConflictPolicy, DirItem, FileItem, ItemId, LogicalPath, RunContext, SCHEMA_VERSION,
         UserMapping,
     };
 
@@ -509,14 +858,38 @@ mod tests {
                 sid: Sid(NEW.into()),
                 profile_dir: Some(r"C:\Users\an.tuan".into()),
             }],
-            free_bytes: BTreeMap::from([('C', 10_000_000), ('D', 10_000_000)]),
+            // Đủ rộng để không chạm ngưỡng `LOW_SPACE_MARGIN`; test cần thiếu chỗ thì tự đặt.
+            free_bytes: BTreeMap::from([('C', 100 << 30), ('D', 100 << 30)]),
             program_files: r"C:\Program Files".into(),
             program_files_x86: r"C:\Program Files (x86)".into(),
             program_data: r"C:\ProgramData".into(),
             protected_drives: BTreeSet::from(['C']),
             journal_drive: 'C',
+            profiles_dir: r"C:\Users".into(),
+            onedrive_folders: BTreeMap::new(),
         };
         (manifest, plan, target)
+    }
+
+    /// (mã, mức, tiêu đề + nội dung) của mọi kiểm tra.
+    fn all(job: &Job) -> Vec<(CheckCode, CheckSeverity, String)> {
+        job.checks
+            .iter()
+            .map(|c| (c.code, c.severity, format!("{} | {}", c.title, c.detail)))
+            .collect()
+    }
+
+    /// Kiểm tra mức `error`: (mã, tiêu đề + nội dung).
+    fn blockers(job: &Job) -> Vec<(CheckCode, String)> {
+        all(job)
+            .into_iter()
+            .filter(|c| c.1 == CheckSeverity::Error)
+            .map(|c| (c.0, c.2))
+            .collect()
+    }
+
+    fn has(b: &[(CheckCode, String)], code: CheckCode, text: &str) -> bool {
+        b.iter().any(|(c, m)| *c == code && m.contains(text))
     }
 
     #[test]
@@ -524,7 +897,17 @@ mod tests {
         let (m, p, t) = fixture();
         let job = plan(&m, &p, &t, 1_000_000);
         assert!(job.can_start(), "{:?}", job.checks);
-        assert!(job.checks.is_empty(), "{:?}", job.checks);
+        // Chỉ các mã "luôn có", đều đạt.
+        assert_eq!(
+            all(&job).iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(),
+            [
+                (CheckCode::LowSpace, CheckSeverity::Ok),
+                (CheckCode::Admin, CheckSeverity::Ok),
+                (CheckCode::WindowsVersion, CheckSeverity::Ok),
+            ],
+            "{:?}",
+            job.checks
+        );
         let ids: Vec<u64> = job.items.iter().map(|i| i.id.0).collect();
         assert_eq!(ids, [3, 2, 1, 4]);
         assert_eq!(
@@ -546,14 +929,7 @@ mod tests {
         assert_eq!(job.estimate_secs, 5);
     }
 
-    fn blockers(job: &Job) -> Vec<&str> {
-        job.checks
-            .iter()
-            .filter(|c| c.severity == Severity::Blocker)
-            .map(|c| c.message.as_str())
-            .collect()
-    }
-
+    /// Mọi blocker cũ của planner còn nguyên, mang đúng mã và mức `error` (ADR 0009 mục 1).
     #[test]
     fn blockers_for_space_admin_users_and_ids() {
         let (m, mut p, mut t) = fixture();
@@ -561,26 +937,329 @@ mod tests {
         t.free_bytes.remove(&'D');
         t.is_admin = false;
         p.selected.push(ItemId(99));
+        p.selected.push(ItemId(98));
         let job = plan(&m, &p, &t, 1);
         let b = blockers(&job);
         assert!(!job.can_start());
         assert!(
-            b.iter()
-                .any(|m| m.contains("ổ C:") && m.contains("thiếu chỗ")),
+            has(&b, CheckCode::LowSpace, "Ổ C: trên máy mới thiếu chỗ"),
             "{b:?}"
         );
-        assert!(b.iter().any(|m| m.contains("không có ổ D:")), "{b:?}");
-        assert!(b.iter().any(|m| m.contains("quản trị")), "{b:?}");
-        assert!(b.iter().any(|m| m.contains("99")), "{b:?}");
+        assert!(has(&b, CheckCode::TargetPath, "không có ổ D:"), "{b:?}");
+        assert!(has(&b, CheckCode::Admin, "quản trị"), "{b:?}");
+        // Một kiểm tra cho cả nhóm mục lạ, nêu số mục.
+        let invalid: Vec<_> = b.iter().filter(|c| c.0 == CheckCode::PlanInvalid).collect();
+        assert_eq!(invalid.len(), 1, "{b:?}");
+        assert!(invalid[0].1.contains("2 mục (số 99, 98)"), "{b:?}");
+        assert!(
+            !all(&job)
+                .iter()
+                .any(|c| c.0 == CheckCode::Admin && c.1 == CheckSeverity::Ok)
+        );
 
         let (m, mut p, mut t) = fixture();
+        p.package_id = "khac".into();
+        assert!(has(
+            &blockers(&plan(&m, &p, &t, 1)),
+            CheckCode::PlanInvalid,
+            "không thuộc gói"
+        ));
+        let (_, mut p, _) = fixture();
         p.user_map[0].target_account = "khach".into();
-        assert!(blockers(&plan(&m, &p, &t, 1))[0].contains("chưa có tài khoản khach"));
+        let b = blockers(&plan(&m, &p, &t, 1));
+        assert!(
+            has(&b, CheckCode::TargetAccount, "chưa có tài khoản khach"),
+            "{b:?}"
+        );
         p.user_map.clear();
-        assert!(blockers(&plan(&m, &p, &t, 1))[0].contains(r"MAYCU\an"));
+        let b = blockers(&plan(&m, &p, &t, 1));
+        assert!(has(&b, CheckCode::TargetAccount, r"MAYCU\an"), "{b:?}");
+
+        // Chưa có hồ sơ: không còn là blocker mà là `profile_create` (info).
         let (_, p, _) = fixture();
         t.users[0].profile_dir = None;
-        assert!(blockers(&plan(&m, &p, &t, 1))[0].contains("chưa có hồ sơ"));
+        let job = plan(&m, &p, &t, 1);
+        assert!(job.can_start(), "{:?}", job.checks);
+        assert!(!job.ready_to_apply());
+        assert!(all(&job).iter().any(|c| c.0 == CheckCode::ProfileCreate
+            && c.1 == CheckSeverity::Info
+            && c.2.contains(r"Sẽ tạo hồ sơ cho tài khoản MAYMOI\an.tuan")));
+        assert_eq!(job.create_profiles.len(), 1);
+        assert!(
+            !job.ctx
+                .roots
+                .contains_key(&PathRoot::Profile(Sid(OLD.into()))),
+            "chưa có hồ sơ thì chưa có gốc để áp"
+        );
+    }
+
+    /// Hồ sơ sắp tạo: mục của user đó và 256 MiB mỗi hồ sơ tính vào ổ `ProfilesDirectory`.
+    #[test]
+    fn profile_create_space_counts_on_profiles_drive() {
+        let (m, p, mut t) = fixture();
+        t.users[0].profile_dir = None;
+        t.profiles_dir = r"D:\Users".into();
+        t.free_bytes
+            .insert('D', NEW_PROFILE_BYTES + 3_000_000 + 1_000_000 - 1);
+        t.free_bytes.insert('C', u64::MAX);
+        let b = blockers(&plan(&m, &p, &t, 1));
+        assert!(has(&b, CheckCode::LowSpace, "Ổ D:"), "{b:?}");
+        t.free_bytes
+            .insert('D', NEW_PROFILE_BYTES + 4_000_000 + LOW_SPACE_MARGIN);
+        assert!(plan(&m, &p, &t, 1).can_start());
+    }
+
+    #[test]
+    fn low_space_margin_warning_and_ok_detail() {
+        let (m, p, mut t) = fixture();
+        t.free_bytes.insert('C', 3_000_000 + LOW_SPACE_MARGIN - 1);
+        let job = plan(&m, &p, &t, 1);
+        assert!(job.can_start());
+        let c = all(&job);
+        assert!(
+            c.iter().any(|c| c.0 == CheckCode::LowSpace
+                && c.1 == CheckSeverity::Warning
+                && c.2.contains("Ổ C:")),
+            "{c:?}"
+        );
+        assert!(
+            !c.iter()
+                .any(|c| c.0 == CheckCode::LowSpace && c.1 == CheckSeverity::Ok),
+            "có cảnh báo thì không có dấu tích"
+        );
+        let (m, p, mut t) = fixture();
+        t.free_bytes = BTreeMap::from([('C', u64::MAX / 2), ('D', u64::MAX / 2)]);
+        let ok = all(&plan(&m, &p, &t, 1))
+            .into_iter()
+            .find(|c| c.0 == CheckCode::LowSpace)
+            .unwrap();
+        assert_eq!(ok.1, CheckSeverity::Ok);
+        assert!(ok.2.starts_with("Đủ chỗ trống | Ổ C: cần khoảng"), "{ok:?}");
+        assert!(ok.2.contains("; Ổ D:"), "{ok:?}");
+    }
+
+    /// Bản sao lưu khi ghi đè tính theo kích thước file đích đang có (ADR 0009 mục 1).
+    #[test]
+    fn overwrite_backup_uses_existing_dest_size() {
+        let (m, mut p, mut t) = fixture();
+        p.on_conflict = ConflictPolicy::Overwrite;
+        // C cần 3 MB file mới + sao lưu; D 1 MB.
+        t.free_bytes.insert('C', 3_000_100);
+        let small = |_: &Path| Ok(Some(10));
+        let job = plan_with(&m, &p, &t, 1, Some(&small));
+        assert!(job.can_start(), "{:?}", job.checks);
+        let none = |_: &Path| Ok(None);
+        assert!(plan_with(&m, &p, &t, 1, Some(&none)).can_start());
+        // Không có probe: cận trên cũ (kích thước file mới) → thiếu chỗ ở C.
+        assert!(!plan(&m, &p, &t, 1).can_start());
+        // Không đọc được: lấy kích thước file mới và báo.
+        let broken = |_: &Path| Err(std::io::Error::other("x"));
+        let job = plan_with(&m, &p, &t, 1, Some(&broken));
+        assert!(!job.can_start());
+        assert!(
+            all(&job).iter().any(|c| c.0 == CheckCode::LowSpace
+                && c.1 == CheckSeverity::Warning
+                && c.2.contains("Không kiểm tra được kích thước 2 file")),
+            "{:?}",
+            job.checks
+        );
+    }
+
+    fn app(id: u64, name: &str, tier: Tier) -> AppRecord {
+        AppRecord {
+            id: AppId(id),
+            name: name.into(),
+            version: None,
+            publisher: None,
+            install_dir: None,
+            sources: vec![],
+            winget_id: None,
+            tier,
+            reasons: vec![],
+            strategy: AppStrategy::Reinstall,
+            components: vec![],
+        }
+    }
+
+    #[test]
+    fn app_checks_license_wholesale_antivirus() {
+        let (mut m, mut p, t) = fixture();
+        m.apps = vec![
+            app(1, "Zalo", Tier::Yellow),
+            app(2, "Foxit Reader", Tier::Yellow),
+            app(3, "Kaspersky", Tier::Red),
+            app(4, "VLC", Tier::Green),
+            app(5, "Bỏ qua", Tier::Red),
+        ];
+        p.apps = vec![
+            AppChoice {
+                app: AppId(1),
+                strategy: AppStrategy::CopyWhole,
+            },
+            AppChoice {
+                app: AppId(2),
+                strategy: AppStrategy::CopyWhole,
+            },
+            AppChoice {
+                app: AppId(3),
+                strategy: AppStrategy::ManualOnly,
+            },
+            AppChoice {
+                app: AppId(4),
+                strategy: AppStrategy::Reinstall,
+            },
+            AppChoice {
+                app: AppId(5),
+                strategy: AppStrategy::Skip,
+            },
+        ];
+        let job = plan(&m, &p, &t, 1);
+        assert!(job.can_start());
+        let c = all(&job);
+        let find = |code| c.iter().find(|x| x.0 == code).cloned().unwrap();
+        let lic = find(CheckCode::License);
+        assert_eq!(lic.1, CheckSeverity::Info);
+        assert!(
+            lic.2.contains("3 ứng dụng") && lic.2.contains("Zalo, Foxit Reader, VLC"),
+            "{lic:?}"
+        );
+        let w = find(CheckCode::Wholesale);
+        assert_eq!(
+            (w.1, w.2.as_str()),
+            (
+                CheckSeverity::Warning,
+                "2 ứng dụng sẽ được chép nguyên khối | Zalo, Foxit Reader. Có thể cần cài lại nếu không chạy."
+            )
+        );
+        let av = find(CheckCode::Antivirus);
+        assert_eq!(av.1, CheckSeverity::Warning);
+        assert!(av.2.starts_with("1 ứng dụng phải cài tay") && av.2.contains("Kaspersky"));
+        assert!(
+            !c.iter().any(|x| x.2.contains("Bỏ qua")),
+            "app đặt skip không tính"
+        );
+
+        // Hơn 10 tên: "và N ứng dụng khác"; app không có trong gói: plan_invalid.
+        m.apps = (1..=12)
+            .map(|i| app(i, &format!("A{i}"), Tier::Green))
+            .collect();
+        p.apps = (1..=13)
+            .map(|i| AppChoice {
+                app: AppId(i),
+                strategy: AppStrategy::Reinstall,
+            })
+            .collect();
+        let job = plan(&m, &p, &t, 1);
+        assert!(
+            all(&job)
+                .iter()
+                .any(|x| x.0 == CheckCode::License && x.2.contains("A10 và 2 ứng dụng khác"))
+        );
+        assert!(has(
+            &blockers(&job),
+            CheckCode::PlanInvalid,
+            "1 ứng dụng không có trong gói"
+        ));
+    }
+
+    #[test]
+    fn onedrive_items_and_target_folders() {
+        let (mut m, mut p, mut t) = fixture();
+        let root = || PathRoot::Profile(Sid(OLD.into()));
+        m.items.push(item(6, file(r"OneDrive\a.txt", 1, root())));
+        m.items
+            .push(item(7, file(r"OneDrive - Cong Ty\b.txt", 1, root())));
+        m.items
+            .push(item(8, file(r"OneDriveKhac\c.txt", 1, root())));
+        p.selected.extend([ItemId(6), ItemId(7), ItemId(8)]);
+        let c = all(&plan(&m, &p, &t, 1));
+        let od: Vec<_> = c.iter().filter(|x| x.0 == CheckCode::Onedrive).collect();
+        assert_eq!(od.len(), 1, "{c:?}");
+        assert!(
+            od[0].2.starts_with("2 mục nằm trong thư mục OneDrive"),
+            "{od:?}"
+        );
+
+        t.onedrive_folders.insert(Sid(NEW.into()), Ok(true));
+        let c = all(&plan(&m, &p, &t, 1));
+        assert!(
+            c.iter()
+                .any(|x| x.0 == CheckCode::Onedrive && x.2.contains("đang đồng bộ OneDrive"))
+        );
+        t.onedrive_folders
+            .insert(Sid(NEW.into()), Err("lỗi".into()));
+        let c = all(&plan(&m, &p, &t, 1));
+        assert!(c.iter().any(|x| x.0 == CheckCode::Onedrive
+            && x.1 == CheckSeverity::Warning
+            && x.2.starts_with("Không kiểm tra được OneDrive")));
+    }
+
+    /// JSON mẫu của ADR 0009 mục 1 (low_space, wholesale, admin) là kết quả mong đợi.
+    #[test]
+    fn matches_adr_sample_checks() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let (mut m, mut p, mut t) = fixture();
+        let ItemKind::File(f) = &mut m.items[0].kind else {
+            unreachable!()
+        };
+        f.size = 120 * GB - 1_000_000;
+        t.free_bytes.insert('C', 80 * GB + GB / 2);
+        m.apps = vec![
+            app(1, "Zalo", Tier::Yellow),
+            app(2, "Foxit Reader", Tier::Yellow),
+        ];
+        p.apps = vec![
+            AppChoice {
+                app: AppId(1),
+                strategy: AppStrategy::CopyWhole,
+            },
+            AppChoice {
+                app: AppId(2),
+                strategy: AppStrategy::CopyWhole,
+            },
+        ];
+        let job = plan(&m, &p, &t, 1);
+        let sample: Vec<Check> = serde_json::from_str(
+            r#"[
+    {"code":"low_space","severity":"error","title":"Ổ C: trên máy mới thiếu chỗ",
+     "detail":"Cần khoảng 120,0 GB, còn trống 80,5 GB. Bỏ bớt mục hoặc dọn ổ C: rồi kiểm tra lại."},
+    {"code":"wholesale","severity":"warning","title":"2 ứng dụng sẽ được chép nguyên khối",
+     "detail":"Zalo, Foxit Reader. Có thể cần cài lại nếu không chạy."},
+    {"code":"admin","severity":"ok","title":"Đang chạy với quyền quản trị","detail":""}
+  ]"#,
+        )
+        .unwrap();
+        let got: Vec<&Check> = job
+            .checks
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.code,
+                    CheckCode::LowSpace | CheckCode::Wholesale | CheckCode::Admin
+                )
+            })
+            .collect();
+        assert_eq!(got, sample.iter().collect::<Vec<_>>());
+        assert_eq!(job.error_titles(), "Ổ C: trên máy mới thiếu chỗ");
+        let pf = job.preflight();
+        assert_eq!(
+            (pf.total_bytes, pf.estimate_secs),
+            (job.total_bytes, job.estimate_secs)
+        );
+    }
+
+    #[test]
+    fn checks_sorted_by_severity_then_code() {
+        let (m, mut p, mut t) = fixture();
+        t.info = machine(19044, Arch::Arm64);
+        t.is_admin = false;
+        p.user_map[0].target_account = "khach".into();
+        let job = plan(&m, &p, &t, 1);
+        let keys: Vec<_> = job.checks.iter().map(|c| (c.severity, c.code)).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        assert_eq!(keys[0].0, CheckSeverity::Error);
     }
 
     #[test]
@@ -593,11 +1272,8 @@ mod tests {
         p.selected.push(ItemId(6));
         let job = plan(&m, &p, &t, 1);
         let b = blockers(&job);
-        assert!(
-            b.iter()
-                .any(|m| m.contains("ổ C:") && m.contains("không cho phép")),
-            "{b:?}"
-        );
+        assert!(has(&b, CheckCode::TargetPath, "ổ C:"), "{b:?}");
+        assert!(has(&b, CheckCode::TargetPath, "Không cho phép"), "{b:?}");
         assert!(!job.ctx.roots.contains_key(&PathRoot::Drive('c')));
         assert!(job.ctx.roots.contains_key(&PathRoot::Drive('d')));
         let evil = job.items.iter().find(|i| i.id == ItemId(6)).unwrap();
@@ -624,7 +1300,11 @@ mod tests {
         });
         let b = plan(&m, &p, &t, 1);
         assert!(
-            blockers(&b)[0].contains("khớp nhiều tài khoản"),
+            has(
+                &blockers(&b),
+                CheckCode::TargetAccount,
+                "khớp nhiều tài khoản"
+            ),
             "{:?}",
             b.checks
         );
@@ -640,7 +1320,7 @@ mod tests {
         }
         let job = plan(&m, &p, &t, 1);
         assert!(
-            blockers(&job).iter().any(|m| m.contains("tràn số")),
+            has(&blockers(&job), CheckCode::PlanInvalid, "tràn số"),
             "{:?}",
             job.checks
         );
@@ -652,7 +1332,7 @@ mod tests {
         p.on_conflict = ConflictPolicy::Overwrite;
         let job = plan(&m, &p, &t, 1);
         assert!(
-            blockers(&job).iter().any(|m| m.contains("ổ C:")),
+            has(&blockers(&job), CheckCode::LowSpace, "Ổ C:"),
             "{:?}",
             job.checks
         );
@@ -675,7 +1355,9 @@ mod tests {
         let job = plan(&m, &p, &t, 1);
         assert!(job.can_start());
         assert!(
-            job.checks.iter().any(|c| c.message.contains("LA, LG")),
+            all(&job).iter().any(|c| c.0 == CheckCode::MachineAcl
+                && c.1 == CheckSeverity::Warning
+                && c.2.contains("LA, LG")),
             "{:?}",
             job.checks
         );
@@ -687,9 +1369,25 @@ mod tests {
         t.info = machine(19044, Arch::Arm64);
         let job = plan(&m, &p, &t, 1);
         assert!(job.can_start());
-        let w: Vec<_> = job.checks.iter().map(|c| c.message.as_str()).collect();
+        let w: Vec<_> = all(&job)
+            .into_iter()
+            .filter(|c| c.1 == CheckSeverity::Warning)
+            .collect();
         assert_eq!(w.len(), 3, "{w:?}");
-        assert!(w[2].contains("x64 → ARM64"));
+        assert_eq!(
+            w.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [
+                CheckCode::WindowsVersion,
+                CheckCode::WindowsVersion,
+                CheckCode::Arch
+            ]
+        );
+        assert!(w[2].2.contains("x64 → ARM64"));
+        assert!(
+            !all(&job)
+                .iter()
+                .any(|c| c.0 == CheckCode::WindowsVersion && c.1 == CheckSeverity::Ok)
+        );
     }
 
     #[test]

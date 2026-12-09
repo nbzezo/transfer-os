@@ -141,6 +141,11 @@ pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMach
         program_data: env("ProgramData", r"C:\ProgramData"),
         protected_drives: protected_drives(vols.iter().map(|v| v.letter)),
         journal_drive,
+        // TODO(C-2b, W2-2): `profiles_directory()` (ProfilesDirectory thật); tạm %SystemDrive%\Users.
+        profiles_dir: format!(r"{}\Users", env("SystemDrive", "C:")),
+        // TODO(C-2b, W2-2): `known_folders_in_onedrive(sid)` cho từng user đích; chưa dò thì không
+        // sinh kiểm tra `onedrive` (b).
+        onedrive_folders: BTreeMap::new(),
     })
 }
 
