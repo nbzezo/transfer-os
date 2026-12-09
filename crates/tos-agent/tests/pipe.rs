@@ -1,4 +1,5 @@
-//! `tos-agent.exe` thật qua named pipe (ADR 0003), chế độ test `--no-elevate`: không cần admin.
+//! `tos-agent.exe` thật qua named pipe (ADR 0003), chế độ test `--no-elevate`: chạy được cả khi có
+//! hay không có quyền admin.
 #![cfg(windows)]
 
 use std::io::Write;
@@ -58,7 +59,8 @@ fn hello_ping_bad_frame_then_clean_exit() {
             id: 1,
             result: Reply::Hello {
                 protocol: PROTOCOL_VERSION,
-                elevated: false
+                // `--no-elevate`: agent mang token của tiến trình test (CI chạy admin).
+                elevated: tos_win::privilege::is_elevated().unwrap()
             }
         }
     );
