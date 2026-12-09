@@ -37,6 +37,12 @@ pub enum Error {
     Protocol(String),
     #[error("máy nhận báo lỗi: {0}")]
     Remote(String),
+    /// Hủy bằng [`net::CancelHandle`] ở máy này.
+    #[error("đã hủy ghép đôi")]
+    Cancelled,
+    /// Máy bên kia gửi thông điệp hủy ghép đôi (ADR 0009 mục 2).
+    #[error("máy bên kia đã hủy ghép đôi ({0})")]
+    PeerCancelled(String),
 }
 
 impl From<Error> for io::Error {
@@ -46,7 +52,11 @@ impl From<Error> for io::Error {
             Error::BadPackageId(_) => K::InvalidInput,
             Error::NoSpace { .. } => K::StorageFull,
             Error::HashMismatch(_) | Error::Protocol(_) => K::InvalidData,
-            Error::PairingLimit(_) | Error::PeerChanged | Error::Rejected(_) => K::PermissionDenied,
+            Error::PairingLimit(_)
+            | Error::PeerChanged
+            | Error::Rejected(_)
+            | Error::PeerCancelled(_) => K::PermissionDenied,
+            Error::Cancelled => K::Interrupted,
             Error::Timeout(_) => K::TimedOut,
             Error::Remote(_) => K::Other,
         };

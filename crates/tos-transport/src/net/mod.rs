@@ -10,10 +10,14 @@
 //! - **Blob**: S `put{name, len}` + `len` byte + `seal{blake3}` → R kiểm tên, vừa nhận vừa băm vào
 //!   file tạm, so băm, fsync, đổi tên, ghi `received.jsonl` (qua [`FileSink`]) rồi mới `ack`.
 //!   Hết: `finish` → `done`.
+//! - **Hủy** (ADR 0009 mục 2): `cancel{reason}` gửi được ở mọi bước chờ, cả hai chiều (người dùng hủy
+//!   qua [`CancelHandle`], hoặc không đồng ý mã); bên nhận dừng với `PeerCancelled`. Đứt mà không có
+//!   `cancel` là mất kết nối. Máy gửi báo cỡ gói trong `open` để máy nhận kiểm chỗ trống (R-P1-9).
 //!
 //! Tường lửa (việc của agent): mở TCP vào cổng [`NetReceiver::local_addr`] và UDP 5353 (mDNS)
 //! cho `tos-agent.exe` khi bắt đầu nhận, gỡ khi xong.
 
+mod control;
 mod proto;
 #[cfg(test)]
 mod tests;
@@ -24,20 +28,30 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
+use tokio::sync::watch;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
 use crate::file::{FileSink, check_package_id};
 use crate::{Error, MAX_BLOB, PackageSink, check_blob_name};
-use proto::{BIG, Fingerprint, Have, Identity, Msg, PIECE, SMALL, recv, send, timed, unexpected};
+pub use control::{CancelHandle, EventKind, SessionEvent, space_check};
+use control::{Events, is_cancelled, is_peer_cancel, report, until};
+use proto::{
+    BIG, Fingerprint, Have, Identity, Msg, PIECE, SMALL, cancel_msg, last_word, recv, send, timed,
+    unexpected,
+};
 
 /// Sau chừng này lần ghép đôi hỏng (kể cả bên kia ngắt sau khi nhận nonce), dừng hẳn.
 /// Kẻ giả máy nhận có thể ngắt mọi lần mã không trùng ý nó (ADR 0004 §2): không tự thử lại ngầm.
 pub const MAX_PAIR_FAILURES: u32 = 3;
 pub const DEFAULT_PORT: u16 = 47820;
 pub const MDNS_SERVICE: &str = "_transfer-os._tcp.local.";
+
+/// Lý do trong thông điệp hủy (máy kia hiện lại cho người dùng).
+const USER_CANCELLED: &str = "người dùng đã hủy";
+const CODE_MISMATCH: &str = "mã ghép đôi không khớp";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
@@ -80,12 +94,65 @@ fn tune(tcp: &TcpStream) -> io::Result<()> {
     socket2::SockRef::from(tcp).set_tcp_keepalive(&ka)
 }
 
+/// `block_on` dừng được bằng `cancel`.
+fn block<T>(
+    rt: &Runtime,
+    cancel: &CancelHandle,
+    f: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    rt.block_on(cancel.guard(f))
+}
+
+/// Hỏi `confirm(code)` trong lúc một luồng khác chờ thông điệp kế tiếp của máy kia: thông điệp hủy của
+/// máy kia tới ngay cả khi người dùng còn đang so mã (báo qua `events` để GUI đóng hộp so mã).
+/// `keep`: người dùng đồng ý thì vẫn chờ tiếp thông điệp đó (máy nhận chờ `open`); không thì thôi đọc
+/// (khi đó `Err(Cancelled)` nghĩa là chưa có gì tới).
+#[allow(clippy::too_many_arguments)]
+fn confirm_reading<S: AsyncRead + Unpin + Send>(
+    rt: &Runtime,
+    cancel: &CancelHandle,
+    events: &mut Events,
+    s: &mut S,
+    wait: Duration,
+    code: &str,
+    confirm: &mut dyn FnMut(&str) -> bool,
+    keep: bool,
+) -> (bool, io::Result<Msg>) {
+    let (stop, _) = watch::channel(false);
+    std::thread::scope(|sc| {
+        let stop_ref = &stop;
+        let reader = sc.spawn(move || {
+            let r = rt
+                .block_on(cancel.guard(until(stop_ref, recv(s, SMALL, wait, "máy bên kia so mã"))));
+            if let Err(e) = &r
+                && is_peer_cancel(e)
+            {
+                let kind = EventKind::of(e);
+                report(events, SessionEvent { kind, peer: true });
+            }
+            r
+        });
+        let ok = confirm(code);
+        if !(ok && keep) || cancel.is_cancelled() {
+            stop.send_replace(true);
+        }
+        let next = reader
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("luồng đọc bị lỗi")));
+        (ok, next)
+    })
+}
+
 /// Phía gửi: giữ chứng chỉ, vân tay máy nhận đã ghim và số lần ghép hỏng qua các lần kết nối lại.
 pub struct NetSender {
     id: Identity,
     pin: Option<Fingerprint>,
     failures: u32,
+    cancel: CancelHandle,
+    events: Events,
     pub timeouts: Timeouts,
+    /// Cỡ gói ước tính, gửi trong `open` để máy nhận kiểm chỗ trống trước khi nhận (R-P1-9).
+    pub total_bytes: Option<u64>,
 }
 
 impl NetSender {
@@ -94,7 +161,10 @@ impl NetSender {
             id: Identity::new()?,
             pin: None,
             failures: 0,
+            cancel: CancelHandle::new(),
+            events: None,
             timeouts: Timeouts::default(),
+            total_bytes: None,
         })
     }
 
@@ -103,8 +173,20 @@ impl NetSender {
         self.pin.is_some()
     }
 
+    /// Hủy `connect` (và sink tạo từ nó) từ luồng khác; xem [`CancelHandle`].
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
+    /// Nhận sự kiện trong lúc `connect` đang chặn: hiện chỉ có máy nhận hủy khi người dùng máy này
+    /// còn đang so mã (để đóng hộp so mã). Kết cục của `connect` vẫn trả qua `Result`.
+    pub fn on_event(&mut self, f: impl FnMut(SessionEvent) + Send + 'static) {
+        self.events = Some(Box::new(f));
+    }
+
     /// Kết nối (lần đầu: ghép đôi, `confirm(mã)` = người dùng máy này thấy đúng mã trên máy kia).
     /// Mất kết nối giữa chừng: gọi lại `connect` rồi bỏ qua blob mà `has` báo đã có.
+    /// Lỗi phân loại được bằng [`EventKind::of`] (máy kia hủy, mất kết nối, hết giờ...).
     pub fn connect(
         &mut self,
         addr: SocketAddr,
@@ -112,13 +194,16 @@ impl NetSender {
         confirm: &mut dyn FnMut(&str) -> bool,
     ) -> io::Result<NetSink> {
         check_package_id(package_id)?;
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
         if self.pin.is_none() && self.failures >= MAX_PAIR_FAILURES {
             return Err(Error::PairingLimit(self.failures).into());
         }
         let t = self.timeouts;
         let rt = runtime()?;
         let tls = TlsConnector::from(self.id.client_config()?);
-        let mut s = rt.block_on(async {
+        let mut s = rt.block_on(self.cancel.guard(async {
             let tcp = timed(t.connect, "kết nối", TcpStream::connect(addr)).await?;
             tune(&tcp)?;
             timed(
@@ -127,14 +212,41 @@ impl NetSender {
                 tls.connect(proto::server_name(), tcp),
             )
             .await
-        })?;
+        }))?;
+        match self.talk(&rt, &mut s, package_id, confirm) {
+            Ok(have) => Ok(NetSink {
+                rt,
+                s,
+                have,
+                t,
+                cancel: self.cancel.clone(),
+            }),
+            Err(e) => {
+                if is_cancelled(&e) {
+                    let bye = cancel_msg(USER_CANCELLED);
+                    let _ = rt.block_on(last_word(&mut s, &bye, t.handshake));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn talk(
+        &mut self,
+        rt: &Runtime,
+        s: &mut client::TlsStream<TcpStream>,
+        package_id: &str,
+        confirm: &mut dyn FnMut(&str) -> bool,
+    ) -> io::Result<HashMap<String, String>> {
+        let t = self.timeouts;
+        let cancel = self.cancel.clone();
         let conn = s.get_ref().1;
         let peer = proto::peer_fp(conn.peer_certificates())?;
         if self.pin.is_some_and(|p| p != peer) {
             return Err(Error::PeerChanged.into());
         }
         let ekm = proto::exporter(conn)?;
-        let commit = match rt.block_on(recv(&mut s, SMALL, t.handshake, "lời chào"))? {
+        let commit = match block(rt, &cancel, recv(s, SMALL, t.handshake, "lời chào"))? {
             Msg::Hello { version, commit } if version == proto::VERSION => commit,
             Msg::Hello { version, .. } => {
                 return Err(
@@ -155,51 +267,65 @@ impl NetSender {
                 // Từ khi gửi nonce, mọi kết cục không phải ghép xong = một lần thất bại.
                 self.failures += 1;
                 let ns = proto::random32()?;
-                let nr = rt.block_on(async {
-                    send(&mut s, &Msg::Nonce { nonce: ns }, t.handshake).await?;
-                    match recv(&mut s, SMALL, t.handshake, "mở cam kết").await? {
-                        Msg::Reveal { nonce } => Ok(nonce),
-                        m => Err(unexpected(&m)),
-                    }
-                })?;
+                rt.block_on(send(s, &Msg::Nonce { nonce: ns }, t.handshake))?;
+                let nr = match block(rt, &cancel, recv(s, SMALL, t.handshake, "mở cam kết"))? {
+                    Msg::Reveal { nonce } => nonce,
+                    m => return Err(unexpected(&m)),
+                };
                 if blake3::hash(&nr).as_bytes() != &commit {
                     return Err(Error::Protocol("máy nhận không giữ đúng cam kết".into()).into());
                 }
                 let code = proto::pair_code(&self.id.fp, &peer, &ekm, &ns, &nr);
-                if !confirm(&code) {
+                let (ok, next) = confirm_reading(
+                    rt,
+                    &cancel,
+                    &mut self.events,
+                    s,
+                    t.confirm,
+                    &code,
+                    confirm,
+                    false,
+                );
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled.into());
+                }
+                if !ok {
+                    let bye = cancel_msg(CODE_MISMATCH);
+                    let _ = rt.block_on(last_word(s, &bye, t.handshake));
                     return Err(Error::Rejected("bạn chưa đồng ý mã".into()).into());
+                }
+                match next {
+                    // Chưa có gì tới trong lúc so mã (luồng đọc đã được dừng).
+                    Err(e) if is_cancelled(&e) => {}
+                    Err(e) => return Err(e),
+                    Ok(m) => return Err(unexpected(&m)),
                 }
             }
             (None, None) => {
                 return Err(Error::Rejected(
-                    "máy nhận coi máy này đã ghép đôi nhưng máy này thì chưa;                      hãy bắt đầu lại ở cả hai máy để ghép đôi lại"
+                    "máy nhận coi máy này đã ghép đôi nhưng máy này thì chưa; \
+                     hãy bắt đầu lại ở cả hai máy để ghép đôi lại"
                         .into(),
                 )
                 .into());
             }
         }
-        let wait = if commit.is_none() { t.io } else { t.confirm };
-        let have = rt.block_on(async {
-            let open = Msg::Open {
-                package_id: package_id.into(),
-            };
-            send(&mut s, &open, t.handshake).await?;
-            match recv(&mut s, BIG, wait, "máy nhận đồng ý").await? {
-                Msg::Accept { have } => Ok(have),
-                Msg::Reject { msg } => Err(proto::remote_reject(&msg)),
-                m => Err(unexpected(&m)),
-            }
-        })?;
+        let open = Msg::Open {
+            package_id: package_id.into(),
+            total_bytes: self.total_bytes,
+        };
+        rt.block_on(send(s, &open, t.handshake))?;
+        let dur = if commit.is_none() { t.io } else { t.confirm };
+        let have = match block(rt, &cancel, recv(s, BIG, dur, "máy nhận đồng ý"))? {
+            Msg::Accept { have } => have,
+            Msg::Reject { msg } => return Err(proto::remote_reject(&msg)),
+            m => return Err(unexpected(&m)),
+        };
         if commit.is_some() {
             self.failures = 0; // giới hạn là số lần hỏng liên tiếp
         }
         self.pin = Some(peer);
-        Ok(NetSink {
-            rt,
-            s,
-            have: have.into_iter().map(|h| (h.name, h.blake3)).collect(),
-            t,
-        })
+        Ok(have.into_iter().map(|h| (h.name, h.blake3)).collect())
     }
 }
 
@@ -210,6 +336,32 @@ pub struct NetSink {
     /// Blob máy nhận đã có (tên → băm), từ `accept` và các `put` thành công.
     have: HashMap<String, String>,
     t: Timeouts,
+    cancel: CancelHandle,
+}
+
+impl NetSink {
+    /// Hủy ghép đôi khi đã ghép mà chưa có việc nào được nhận: gửi thông điệp hủy rồi đóng.
+    /// Máy nhận dừng `serve` với `PeerCancelled`.
+    pub fn cancel(mut self) -> io::Result<()> {
+        let bye = cancel_msg(USER_CANCELLED);
+        self.rt
+            .block_on(last_word(&mut self.s, &bye, self.t.handshake))
+    }
+
+    /// Chờ trả lời của máy nhận; bị hủy thì báo máy nhận rồi trả `Cancelled`.
+    fn reply(&mut self, what: &'static str) -> io::Result<Msg> {
+        let (t, s) = (self.t, &mut self.s);
+        let r = self
+            .rt
+            .block_on(self.cancel.guard(recv(s, SMALL, t.io, what)));
+        if let Err(e) = &r
+            && is_cancelled(e)
+        {
+            let bye = cancel_msg(USER_CANCELLED);
+            let _ = self.rt.block_on(last_word(s, &bye, t.handshake));
+        }
+        r
+    }
 }
 
 impl PackageSink for NetSink {
@@ -222,11 +374,15 @@ impl PackageSink for NetSink {
                 format!("blob {name} quá lớn"),
             ));
         }
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
         let (t, s) = (self.t, &mut self.s);
         let put = Msg::Put {
             name: name.into(),
             len: data.len() as u64,
         };
+        // Gửi trọn blob (không cắt giữa chừng), chỉ chỗ chờ `ack` mới hủy được.
         let hash = self.rt.block_on(async {
             send(s, &put, t.io).await?;
             let blake3 = proto::write_data(s, data, t.io).await?;
@@ -238,12 +394,13 @@ impl PackageSink for NetSink {
                 t.io,
             )
             .await?;
-            match recv(s, SMALL, t.io, "máy nhận xác nhận blob").await? {
-                Msg::Ack { name: n } if n == name => Ok(blake3),
-                Msg::Nack { msg, .. } => Err(Error::Remote(proto::clip(&msg)).into()),
-                m => Err(unexpected(&m)),
-            }
+            Ok::<_, io::Error>(blake3)
         })?;
+        match self.reply("máy nhận xác nhận blob")? {
+            Msg::Ack { name: n } if n == name => {}
+            Msg::Nack { msg, .. } => return Err(Error::Remote(proto::clip(&msg)).into()),
+            m => return Err(unexpected(&m)),
+        }
         self.have.insert(name.into(), hash);
         Ok(())
     }
@@ -257,32 +414,50 @@ impl PackageSink for NetSink {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        let (t, s) = (self.t, &mut self.s);
-        self.rt.block_on(async {
-            send(s, &Msg::Finish, t.io).await?;
-            match recv(s, SMALL, t.io, "máy nhận kết thúc").await? {
-                Msg::Done => Ok(()),
-                m => Err(unexpected(&m)),
-            }
-        })
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        self.rt
+            .block_on(send(&mut self.s, &Msg::Finish, self.t.io))?;
+        match self.reply("máy nhận kết thúc")? {
+            Msg::Done => Ok(()),
+            m => Err(unexpected(&m)),
+        }
     }
 }
+
+type SpaceCheck = Box<dyn FnMut(u64) -> Result<(), String> + Send>;
 
 /// Phía nhận: nghe một cổng, phục vụ lần lượt từng kết nối tới khi máy gửi `finish`.
 pub struct NetReceiver {
     id: Identity,
     rt: Runtime,
-    listener: tokio::net::TcpListener,
+    /// `None` sau khi hủy: cổng đã đóng.
+    listener: Option<tokio::net::TcpListener>,
     pin: Option<Fingerprint>,
     package_id: Option<String>,
     failures: u32,
+    cancel: CancelHandle,
+    events: Events,
+    space: Option<SpaceCheck>,
+    /// Phiên hiện tại đã tới bước ghép đôi (nonce) hoặc là máy đã ghim: xem [`SessionEvent::peer`].
+    engaged: bool,
     pub timeouts: Timeouts,
 }
 
-/// Kết cục một phiên: lỗi mạng/ghép đôi thì chờ kết nối khác; lỗi đĩa, dữ liệu xấu thì dừng hẳn.
+/// Kết cục một phiên: lỗi mạng/ghép đôi thì chờ kết nối khác; lỗi đĩa, dữ liệu xấu, hủy thì dừng hẳn.
 enum Stop {
-    Retry,
+    Retry(EventKind),
     Fatal(io::Error),
+}
+
+/// Hủy (ở máy này hay máy kia) thì dừng hẳn; lỗi khác của phiên thì chờ kết nối khác.
+fn stop(e: io::Error) -> Stop {
+    if is_cancelled(&e) || is_peer_cancel(&e) {
+        Stop::Fatal(e)
+    } else {
+        Stop::Retry(EventKind::of(&e))
+    }
 }
 
 impl NetReceiver {
@@ -293,21 +468,64 @@ impl NetReceiver {
         Ok(Self {
             id: Identity::new()?,
             rt,
-            listener,
+            listener: Some(listener),
             pin: None,
             package_id: None,
             failures: 0,
+            cancel: CancelHandle::new(),
+            events: None,
+            space: None,
+            engaged: false,
             timeouts: Timeouts::default(),
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        match &self.listener {
+            Some(l) => l.local_addr(),
+            None => Err(Error::Cancelled.into()),
+        }
+    }
+
+    /// Hủy `serve` từ luồng khác; xem [`CancelHandle`].
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
+    /// Nhận sự kiện khi một phiên kết thúc mà `serve` vẫn chờ kết nối khác (R-P1-17), và khi máy
+    /// gửi hủy trong lúc người dùng máy này còn đang so mã. Không đặt thì ghi `tracing::warn!`.
+    pub fn on_event(&mut self, f: impl FnMut(SessionEvent) + Send + 'static) {
+        self.events = Some(Box::new(f));
+    }
+
+    /// Kiểm chỗ trống khi ghép đôi gói mới mà máy gửi có báo cỡ gói (`NetSender::total_bytes`):
+    /// `Err(lời)` thì từ chối máy gửi bằng `lời` và `serve` trả lỗi `StorageFull`. Máy gửi không báo
+    /// cỡ (bản cũ) thì không kiểm. Quy tắc gợi ý: [`space_check`].
+    pub fn set_space_check(&mut self, f: impl FnMut(u64) -> Result<(), String> + Send + 'static) {
+        self.space = Some(Box::new(f));
+    }
+
+    fn wait<T>(&self, f: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        self.rt.block_on(self.cancel.guard(f))
     }
 
     /// Nhận vào `<root>/<package_id>/` (qua [`FileSink`]); trả thư mục gói khi máy gửi `finish`.
     /// `confirm(mã)` chỉ được gọi ở lần ghép đôi; các lần nối lại sau khi đứt thì không.
+    /// Phiên lỗi mà vẫn chờ kết nối khác: báo qua [`Self::on_event`]. Hủy: `Error::Cancelled`
+    /// (cổng đã đóng); máy gửi hủy: `Error::PeerCancelled`.
     pub fn serve(
+        &mut self,
+        root: &Path,
+        confirm: &mut dyn FnMut(&str) -> bool,
+    ) -> io::Result<PathBuf> {
+        let r = self.serve_loop(root, confirm);
+        if self.cancel.is_cancelled() {
+            self.listener = None; // đóng cổng
+        }
+        r
+    }
+
+    fn serve_loop(
         &mut self,
         root: &Path,
         confirm: &mut dyn FnMut(&str) -> bool,
@@ -317,12 +535,21 @@ impl NetReceiver {
             if self.pin.is_none() && self.failures >= MAX_PAIR_FAILURES {
                 return Err(Error::PairingLimit(self.failures).into());
             }
-            let (tcp, _) = self.rt.block_on(self.listener.accept())?;
+            let Some(listener) = &self.listener else {
+                return Err(Error::Cancelled.into());
+            };
+            let tcp = self.wait(async { Ok(listener.accept().await?.0) })?;
+            self.engaged = false;
             match self.session(&acceptor, tcp, root, confirm) {
                 Ok(dir) => return Ok(dir),
                 Err(Stop::Fatal(e)) => return Err(e),
-                // shortcut: lỗi phiên bị bỏ qua im lặng, nên báo cho GUI khi lõi có kênh sự kiện.
-                Err(Stop::Retry) => {}
+                Err(Stop::Retry(kind)) => {
+                    let ev = SessionEvent {
+                        kind,
+                        peer: self.engaged,
+                    };
+                    report(&mut self.events, ev);
+                }
             }
         }
     }
@@ -335,55 +562,74 @@ impl NetReceiver {
         confirm: &mut dyn FnMut(&str) -> bool,
     ) -> Result<PathBuf, Stop> {
         let t = self.timeouts;
-        let retry = |_| Stop::Retry;
         let mut s = self
-            .rt
-            .block_on(async {
+            .wait(async {
                 tune(&tcp)?;
                 timed(t.handshake, "bắt tay TLS", acceptor.accept(tcp)).await
             })
-            .map_err(retry)?;
+            .map_err(|e| match stop(e) {
+                Stop::Retry(EventKind::TimedOut(w)) => Stop::Retry(EventKind::TimedOut(w)),
+                Stop::Retry(_) => Stop::Retry(EventKind::TlsFailed),
+                fatal => fatal,
+            })?;
+        let r = self.talk(&mut s, root, confirm);
+        if let Err(Stop::Fatal(e)) = &r
+            && is_cancelled(e)
+        {
+            let bye = cancel_msg(USER_CANCELLED);
+            let _ = self.rt.block_on(last_word(&mut s, &bye, t.handshake));
+        }
+        r
+    }
+
+    fn talk(
+        &mut self,
+        s: &mut server::TlsStream<TcpStream>,
+        root: &Path,
+        confirm: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<PathBuf, Stop> {
+        let t = self.timeouts;
         let conn = s.get_ref().1;
-        let peer = proto::peer_fp(conn.peer_certificates()).map_err(retry)?;
-        let ekm = proto::exporter(conn).map_err(retry)?;
+        let peer = proto::peer_fp(conn.peer_certificates()).map_err(stop)?;
+        let ekm = proto::exporter(conn).map_err(stop)?;
 
         let package_id = match self.pin {
             Some(pin) if pin != peer => {
-                let msg = "máy nhận đang chờ một máy gửi khác".into();
-                let _ = self
-                    .rt
-                    .block_on(send(&mut s, &Msg::Reject { msg }, t.handshake));
-                return Err(Stop::Retry);
+                let msg = "máy nhận đang chờ một máy gửi khác";
+                let reject = Msg::Reject { msg: msg.into() };
+                let _ = self.rt.block_on(send(s, &reject, t.handshake));
+                return Err(Stop::Retry(EventKind::Refused(msg)));
             }
             Some(_) => {
-                let id = self
-                    .rt
-                    .block_on(async {
-                        let hello = Msg::Hello {
-                            version: proto::VERSION,
-                            commit: None,
-                        };
-                        send(&mut s, &hello, t.handshake).await?;
-                        match recv(&mut s, SMALL, t.handshake, "mở gói").await? {
-                            Msg::Open { package_id } => Ok(package_id),
-                            m => Err(unexpected(&m)),
-                        }
-                    })
-                    .map_err(retry)?;
+                self.engaged = true;
+                let hello = Msg::Hello {
+                    version: proto::VERSION,
+                    commit: None,
+                };
+                self.rt
+                    .block_on(send(s, &hello, t.handshake))
+                    .map_err(stop)?;
+                let id = match self
+                    .wait(recv(s, SMALL, t.handshake, "mở gói"))
+                    .map_err(stop)?
+                {
+                    // Gói đang nhận dở: không kiểm chỗ trống lại (phần đã nhận đã chiếm chỗ).
+                    Msg::Open { package_id, .. } => package_id,
+                    m => return Err(stop(unexpected(&m))),
+                };
                 if !self
                     .package_id
                     .as_ref()
                     .is_some_and(|p| p.eq_ignore_ascii_case(&id))
                 {
-                    let msg = "máy nhận đang nhận một gói khác".into();
-                    let _ = self
-                        .rt
-                        .block_on(send(&mut s, &Msg::Reject { msg }, t.handshake));
-                    return Err(Stop::Retry);
+                    let msg = "máy nhận đang nhận một gói khác";
+                    let reject = Msg::Reject { msg: msg.into() };
+                    let _ = self.rt.block_on(send(s, &reject, t.handshake));
+                    return Err(Stop::Retry(EventKind::Refused(msg)));
                 }
                 id
             }
-            None => self.pair(&mut s, &peer, &ekm, confirm).map_err(retry)?,
+            None => self.pair(s, &peer, &ekm, confirm)?,
         };
         // Ghim máy gửi khi blob đầu tiên (hoặc `finish`) xong, không phải ngay sau khi ghép: nếu
         // `accept` thất lạc, máy gửi chưa ghim sẽ đòi ghép lại và máy nhận phải chịu ghép lại.
@@ -399,15 +645,14 @@ impl NetReceiver {
             })
             .collect();
         self.rt
-            .block_on(send(&mut s, &Msg::Accept { have }, t.io))
-            .map_err(retry)?;
+            .block_on(send(s, &Msg::Accept { have }, t.io))
+            .map_err(stop)?;
 
         let mut buf = vec![0; PIECE];
         loop {
             match self
-                .rt
-                .block_on(recv(&mut s, SMALL, t.idle, "chờ máy gửi"))
-                .map_err(retry)?
+                .wait(recv(s, SMALL, t.idle, "chờ máy gửi"))
+                .map_err(stop)?
             {
                 Msg::Put { name, len } => {
                     // Tên xấu, quá lớn, ổ đầy: máy đã ghép mà gửi vậy thì dừng hẳn.
@@ -418,15 +663,14 @@ impl NetReceiver {
                                 name,
                                 msg: e.to_string(),
                             };
-                            let _ = self.rt.block_on(send(&mut s, &nack, t.io));
+                            let _ = self.rt.block_on(send(s, &nack, t.io));
                             return Err(Stop::Fatal(e));
                         }
                     };
                     // Lỗi mạng → chờ nối lại (`w` drop thì xóa file tạm). Lỗi ghi đĩa → đọc nốt
                     // phần còn lại (để máy gửi kịp đọc `nack`, không bị RST), `nack`, dừng hẳn.
                     let (disk_err, blake3) = self
-                        .rt
-                        .block_on(async {
+                        .wait(async {
                             let mut disk_err = None;
                             let mut left = len;
                             while left > 0 {
@@ -437,19 +681,19 @@ impl NetReceiver {
                                 }
                                 left -= n as u64;
                             }
-                            match recv(&mut s, SMALL, t.io, "băm blob").await? {
+                            match recv(s, SMALL, t.io, "băm blob").await? {
                                 Msg::Seal { blake3 } => Ok((disk_err, blake3)),
                                 m => Err(unexpected(&m)),
                             }
                         })
-                        .map_err(retry)?;
+                        .map_err(stop)?;
                     if let Some(e) = disk_err {
                         drop(w);
                         let nack = Msg::Nack {
                             name,
                             msg: e.to_string(),
                         };
-                        let _ = self.rt.block_on(send(&mut s, &nack, t.io));
+                        let _ = self.rt.block_on(send(s, &nack, t.io));
                         return Err(Stop::Fatal(e));
                     }
                     let reply = match sink.commit(w, &blake3) {
@@ -468,23 +712,21 @@ impl NetReceiver {
                                 name,
                                 msg: e.to_string(),
                             };
-                            let _ = self.rt.block_on(send(&mut s, &nack, t.io));
+                            let _ = self.rt.block_on(send(s, &nack, t.io));
                             return Err(Stop::Fatal(e));
                         }
                     };
-                    self.rt
-                        .block_on(send(&mut s, &reply, t.io))
-                        .map_err(retry)?;
+                    self.rt.block_on(send(s, &reply, t.io)).map_err(stop)?;
                 }
                 Msg::Finish => {
                     sink.finish().map_err(Stop::Fatal)?;
                     if let Some((p, id)) = pin_now.take() {
                         self.pin_sender(p, id);
                     }
-                    let _ = self.rt.block_on(send(&mut s, &Msg::Done, t.io)); // bên kia có thể đã đóng
+                    let _ = self.rt.block_on(send(s, &Msg::Done, t.io)); // bên kia có thể đã đóng
                     return Ok(sink.dir().to_path_buf());
                 }
-                _ => return Err(Stop::Retry),
+                m => return Err(stop(unexpected(&m))),
             }
         }
     }
@@ -502,43 +744,68 @@ impl NetReceiver {
         peer: &Fingerprint,
         ekm: &[u8; 32],
         confirm: &mut dyn FnMut(&str) -> bool,
-    ) -> io::Result<String> {
+    ) -> Result<String, Stop> {
         let t = self.timeouts;
-        let nr = proto::random32()?;
-        let ns = self.rt.block_on(async {
-            let hello = Msg::Hello {
-                version: proto::VERSION,
-                commit: Some(*blake3::hash(&nr).as_bytes()),
-            };
-            send(s, &hello, t.handshake).await?;
-            match recv(s, SMALL, t.handshake, "nonce máy gửi").await? {
-                Msg::Nonce { nonce } => Ok(nonce),
-                m => Err(unexpected(&m)),
-            }
-        })?;
+        let nr = proto::random32().map_err(Stop::Fatal)?;
+        let hello = Msg::Hello {
+            version: proto::VERSION,
+            commit: Some(*blake3::hash(&nr).as_bytes()),
+        };
+        self.rt
+            .block_on(send(s, &hello, t.handshake))
+            .map_err(stop)?;
+        let ns = match self
+            .wait(recv(s, SMALL, t.handshake, "nonce máy gửi"))
+            .map_err(stop)?
+        {
+            Msg::Nonce { nonce } => nonce,
+            m => return Err(stop(unexpected(&m))),
+        };
         // Kết nối treo hoặc quét cổng chưa tới đây thì không tính; từ đây mọi lần hỏng đều tính.
+        self.engaged = true;
         self.failures += 1;
         self.rt
-            .block_on(send(s, &Msg::Reveal { nonce: nr }, t.handshake))?;
+            .block_on(send(s, &Msg::Reveal { nonce: nr }, t.handshake))
+            .map_err(stop)?;
         let code = proto::pair_code(&self.id.fp, peer, ekm, &ns, &nr);
-        let ok = confirm(&code);
-        // Đọc câu trả lời của máy gửi trước khi đáp: đóng khi còn dữ liệu chưa đọc thì Windows gửi
-        // RST và máy gửi không kịp đọc `reject`. Máy gửi từ chối thì nó đóng → lỗi ở đây.
-        let id = match self
-            .rt
-            .block_on(recv(s, SMALL, t.confirm, "máy gửi đồng ý"))?
-        {
-            Msg::Open { package_id } => package_id,
-            m => return Err(unexpected(&m)),
-        };
-        if !ok {
-            let msg = "người dùng máy nhận không đồng ý mã".to_string();
-            let _ = self
-                .rt
-                .block_on(send(s, &Msg::Reject { msg: msg.clone() }, t.handshake));
-            return Err(Error::Rejected(msg).into());
+        // Luồng đọc chờ `open` trong lúc người dùng so mã: thấy ngay nếu máy gửi hủy, và không đóng
+        // khi còn dữ liệu chưa đọc (Windows gửi RST, máy gửi mất thông điệp cuối).
+        let (ok, next) = confirm_reading(
+            &self.rt,
+            &self.cancel,
+            &mut self.events,
+            s,
+            t.confirm,
+            &code,
+            confirm,
+            true,
+        );
+        if self.cancel.is_cancelled() {
+            return Err(Stop::Fatal(Error::Cancelled.into()));
         }
-        check_package_id(&id)?;
+        if !ok {
+            // Như trước: tính một lần hỏng, chờ kết nối khác. Máy gửi nhận `PeerCancelled` ngay.
+            let bye = cancel_msg(CODE_MISMATCH);
+            let _ = self.rt.block_on(last_word(s, &bye, t.handshake));
+            let e = Error::Rejected("người dùng máy nhận không đồng ý mã".into());
+            return Err(stop(e.into()));
+        }
+        let (id, total) = match next.map_err(stop)? {
+            Msg::Open {
+                package_id,
+                total_bytes,
+            } => (package_id, total_bytes),
+            m => return Err(stop(unexpected(&m))),
+        };
+        check_package_id(&id).map_err(stop)?;
+        if let (Some(total), Some(check)) = (total, self.space.as_mut())
+            && let Err(msg) = check(total)
+        {
+            let msg = proto::clip(&msg);
+            let reject = Msg::Reject { msg: msg.clone() };
+            let _ = self.rt.block_on(last_word(s, &reject, t.handshake));
+            return Err(Stop::Fatal(io::Error::new(io::ErrorKind::StorageFull, msg)));
+        }
         Ok(id)
     }
 }
@@ -603,11 +870,25 @@ pub struct Peer {
 
 /// Dò máy nhận trong `wait`. Nhập tay `host:cổng` luôn dùng được nếu mDNS bị chặn.
 pub fn discover(wait: Duration) -> io::Result<Vec<Peer>> {
+    discover_with(wait, &CancelHandle::new())
+}
+
+/// Như [`discover`], dừng sớm (trả `Error::Cancelled`) khi `cancel` bị hủy từ luồng khác.
+pub fn discover_with(wait: Duration, cancel: &CancelHandle) -> io::Result<Vec<Peer>> {
     let d = mdns_sd::ServiceDaemon::new().map_err(io::Error::other)?;
     let rx = d.browse(MDNS_SERVICE).map_err(io::Error::other)?;
     let end = Instant::now() + wait;
     let mut found: Vec<Peer> = Vec::new();
-    while let Ok(ev) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || cancel.is_cancelled() {
+            break;
+        }
+        let ev = match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(ev) => ev,
+            Err(_) if rx.is_disconnected() => break,
+            Err(_) => continue,
+        };
         if let mdns_sd::ServiceEvent::ServiceResolved(s) = ev {
             let mut addrs: Vec<SocketAddr> = s
                 .addresses
@@ -624,6 +905,9 @@ pub fn discover(wait: Duration) -> io::Result<Vec<Peer>> {
         }
     }
     let _ = d.shutdown();
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled.into());
+    }
     Ok(found)
 }
 

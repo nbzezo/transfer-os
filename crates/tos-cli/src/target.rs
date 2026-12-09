@@ -494,6 +494,11 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
         "Sẽ hoàn tác {} bước của gói {id}: xóa file và thư mục đã chép, trả lại file bị ghi đè.",
         journal.entries().len()
     );
+    // TODO(C-2b, W2-2): đổi `ProfileLeftInPlace` sang `tos_core::ProfileApplier` (xóa thật) và
+    // truyền `true` khi có `delete_profile` của làn W.
+    for line in profile_rollback_notice(journal.entries(), false) {
+        println!("{line}");
+    }
     if !yes && !env.ask("Hoàn tác?") {
         return Err(fail(EXIT_DECLINED, "đã hủy; chưa hoàn tác gì"));
     }
@@ -524,6 +529,30 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
             failures.len()
         ),
     ))
+}
+
+/// Câu báo trước khi hỏi xác nhận hoàn tác, mỗi hồ sơ do Transfer OS tạo một câu (ADR 0009 mục 4).
+/// `deletes`: bộ hoàn tác đang dùng có xóa hồ sơ thật không. Tên tài khoản lấy theo tên thư mục
+/// hồ sơ (Windows đặt theo tên tài khoản lúc tạo).
+fn profile_rollback_notice(entries: &[JournalEntry], deletes: bool) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.action {
+            JournalAction::ProfileCreated { path, .. } => Some(path),
+            _ => None,
+        })
+        .map(|path| {
+            let name = path.rsplit('\\').next().unwrap_or(path);
+            if deletes {
+                format!("Hồ sơ của tài khoản {name} do Transfer OS tạo sẽ bị xóa cùng mọi thứ trong đó.")
+            } else {
+                format!(
+                    "Hồ sơ của tài khoản {name} ({path}) do Transfer OS tạo sẽ được giữ lại: bản tos-cli \
+                     này chưa xóa hồ sơ. Xóa tay nếu không cần."
+                )
+            }
+        })
+        .collect()
 }
 
 /// Hoàn tác bước `ProfileCreated` (`owner = "profile"`, ADR 0009 mục 4) ở `tos-cli`: **không xóa**
@@ -654,5 +683,42 @@ pub fn test_target(users: Vec<tos_core::TargetUser>, drive: char) -> TargetMachi
         program_data: r"C:\ProgramData".into(),
         protected_drives: Default::default(),
         journal_drive: drive,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_notice_names_created_profiles() {
+        let sid = tos_model::Sid("S-1-5-21-1-2-3-1002".into());
+        let entries = [
+            JournalEntry {
+                owner: "file".into(),
+                user: None,
+                action: JournalAction::FileCreated { path: "x".into() },
+            },
+            JournalEntry {
+                owner: "profile".into(),
+                user: Some(sid.clone()),
+                action: JournalAction::ProfileCreated {
+                    sid,
+                    path: r"C:\Users\lan".into(),
+                    dir_id: "0-0".into(),
+                },
+            },
+        ];
+        assert_eq!(
+            profile_rollback_notice(&entries, true),
+            ["Hồ sơ của tài khoản lan do Transfer OS tạo sẽ bị xóa cùng mọi thứ trong đó."]
+        );
+        let kept = profile_rollback_notice(&entries, false);
+        assert_eq!(kept.len(), 1);
+        assert!(
+            kept[0].contains("lan") && kept[0].contains("giữ lại"),
+            "{kept:?}"
+        );
+        assert!(profile_rollback_notice(&entries[..1], true).is_empty());
     }
 }
