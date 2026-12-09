@@ -10,14 +10,39 @@
 ## Quy ước một quy tắc
 
 - Tên file = `slug(name)`: chữ thường, chữ số, `-`.
-- `files`: bắt đầu bằng `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, `%PROGRAMFILES%` hoặc `%PROGRAMFILES(X86)%`; kết thúc bằng `\` là thư mục.
-- `registry`: bắt đầu bằng `HKCU\` hoặc `HKLM\`.
+- `display_match`: mẫu khớp **toàn bộ** `DisplayName` trong khóa Uninstall, `*` = chuỗi bất kỳ (ký tự đại diện duy nhất),
+  không phân biệt hoa thường (cả chữ có dấu). Mỗi mẫu phải có chữ ngoài `*`. Nhiều quy tắc cùng khớp một app thì
+  chọn mẫu cụ thể nhất: nhiều ký tự ngoài `*` nhất, rồi ít `*` nhất, hòa thì theo tên quy tắc. Tránh mẫu ngắn
+  như `*Go*`, `*Box*`: chúng khớp cả tên app khác (`Google`, `Dropbox`).
+- `always: true`: không gắn với app nào (khóa SSH, phông chữ), không cần `display_match`.
+- `files`: bắt đầu bằng `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, `%PROGRAMFILES%` hoặc `%PROGRAMFILES(X86)%`
+  (đúng chữ hoa); kết thúc bằng `\` là thư mục. Không được là cả thư mục của biến, không `..`, ký tự cấm, tên thiết bị.
+  Mục nằm trong một thư mục khác của cùng quy tắc được gộp.
+- `exclude`: đường dẫn bỏ qua khi chép `files` (cache, log, bộ nhớ đệm GPU), viết cùng kiểu biến như `files`.
+  Mỗi mục phải nằm bên trong một thư mục của `files`; khi so, `%APPDATA%` được hiểu là `%USERPROFILE%\AppData\Roaming`
+  và `%LOCALAPPDATA%` là `%USERPROFILE%\AppData\Local`. Bỏ qua cả chính mục đó lẫn mọi thứ bên trong.
+- `registry`: bắt đầu bằng `HKCU\` (mỗi user nguồn một khóa) hoặc `HKLM\`. `HKLM\SOFTWARE\WOW6432Node\X` là khóa `SOFTWARE\X`
+  ở nhánh 32-bit. `*` trong khóa là tên khóa thật (`Classes\*`).
 - `sensitive: true`: chứa bí mật (khóa SSH, token), mặc định không tích.
+- `stop_processes`: tên file exe (không đường dẫn) phải đóng trên máy đích trước khi chép cài đặt (trình cài hay tự mở app),
+  ví dụ `["Zalo.exe"]`. Mỗi tên 1–64 ký tự, đuôi `.exe`, không `\ / : * ? " < > |`, không trùng; tối đa 8 tên.
+  Không được là tiến trình hệ thống (`explorer.exe`, `svchost.exe`... xem `tos_apps::rules::SYSTEM_PROCESSES`).
+- `notes`: ghi chú chung cho người dùng (tiếng Việt).
+- `license`: một câu về bản quyền/kích hoạt (tiếng Việt), GUI hiện riêng, ví dụ "Cần nhập lại khóa bản quyền trên máy mới.".
+- `post`: việc người dùng làm tay sau khi chuyển (tiếng Việt), ví dụ "Đăng nhập lại Zalo bằng mã QR.".
+- `notes`, `post`: tối đa 8 câu; mỗi câu của `notes`, `post`, `license` có chữ, tối đa 500 ký tự.
 - `source`: `"tos"` cho quy tắc tự viết; script nhập không bao giờ ghi đè quy tắc `"tos"`.
 - **Không** đưa vào `files` các file Chromium mã hóa gắn máy: `Login Data`, `Local State`, `Cookies`, `Web Data`.
+- Trường lạ bị từ chối; trường mới đều có mặc định nên file cũ vẫn hợp lệ.
+
+Engine (`tos_apps::rules`): `RuleSet::load` đọc thư mục, `match_app(tên hiển thị)` chọn quy tắc, `by_name` tra theo `name`,
+`always_rules()` liệt kê quy tắc `always`; `AppRule::resolve(users, known_folders)` giải `files`/`exclude`/`registry` thành
+`LogicalPath` và khóa theo từng user nguồn. Không đọc đĩa hay registry của máy.
 
 Kiểm tra: `cargo test -p tos-apps` đọc và kiểm toàn bộ thư mục này (`crates/tos-apps/tests/repo_rules.rs`).
-Quy tắc tự viết (`source: "tos"`) kèm một test riêng `crates/tos-apps/tests/rule_<slug>.rs` (dấu `-` trong slug thành `_`).
+Quy tắc tự viết (`source: "tos"`) kèm một test riêng `crates/tos-apps/tests/rule_<slug>.rs` (dấu `-` trong slug thành `_`),
+chép theo mẫu `crates/tos-apps/tests/rule_winrar.rs`: file đọc được và hợp lệ; khớp tên hiển thị thật của app; không khớp
+tên app khác gần giống; giải ra đúng `LogicalPath` và khóa cho một user giả.
 
 ## Nguồn
 
