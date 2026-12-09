@@ -40,10 +40,28 @@ const USER_ENV: &str = "Environment";
 ///
 /// Biến của máy: `owner = None` (áp vào HKLM, cần admin). Biến của user: `owner = SID nguồn`
 /// (áp vào HKCU của phiên user đích).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct EnvValue {
     pub value: String,
     pub expand: bool,
+}
+
+/// Giá trị biến có thể là token (`GITHUB_TOKEN`...): `Debug` chỉ in độ dài (ADR 0008).
+impl std::fmt::Debug for EnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvValue")
+            .field(
+                "value",
+                &format_args!("<ẩn, {} ký tự>", self.value.chars().count()),
+            )
+            .field("expand", &self.expand)
+            .finish()
+    }
+}
+
+/// Lỗi serde có thể trích nguyên văn giá trị (ADR 0008): chỉ giữ vị trí và loại lỗi.
+fn serde_brief(e: &serde_json::Error) -> String {
+    format!("{:?} ở dòng {}, cột {}", e.classify(), e.line(), e.column())
 }
 
 /// `undo` trong `JournalAction::Setting { kind: EnvVar, name, undo }`:
@@ -410,7 +428,10 @@ impl EnvApplier {
             ));
         }
         let mut source: EnvValue = serde_json::from_value(s.payload.clone()).map_err(|e| {
-            ModelError::Other(format!("dữ liệu biến {name} trong gói bị hỏng: {e}"))
+            ModelError::Other(format!(
+                "dữ liệu biến {name} trong gói bị hỏng: {}",
+                serde_brief(&e)
+            ))
         })?;
         if source.value.contains('\0') {
             return Err(ModelError::Other(format!(
@@ -498,8 +519,12 @@ impl Applier for EnvApplier {
                 "bản ghi hoàn tác không phải biến môi trường".into(),
             ));
         };
-        let undo: EnvUndo = serde_json::from_value(undo.clone())
-            .map_err(|e| ModelError::Other(format!("bản ghi hoàn tác biến {name} hỏng: {e}")))?;
+        let undo: EnvUndo = serde_json::from_value(undo.clone()).map_err(|e| {
+            ModelError::Other(format!(
+                "bản ghi hoàn tác biến {name} hỏng: {}",
+                serde_brief(&e)
+            ))
+        })?;
         let key = self
             .location(undo.system)
             .open()
@@ -759,7 +784,8 @@ mod tests {
         let ItemKind::Setting(s) = &mut it.kind else {
             unreachable!()
         };
-        s.payload = serde_json::json!({ "value": 5 });
+        // `expand` sai kiểu, `value` là bí mật giả: serde sẽ trích nó nếu nối `{e}`.
+        s.payload = serde_json::json!({ "value": "test-secret", "expand": "test-secret" });
         let mut journal = FakeJournal {
             loc: tk.at("user"),
             entries: Vec::new(),
@@ -768,7 +794,9 @@ mod tests {
             .applier()
             .apply(&it, None, &ApplyContext::default(), &mut journal);
         assert_eq!(r.status, ItemStatus::Failed);
+        assert!(!r.message.unwrap().contains("test-secret"));
         assert!(journal.entries.is_empty());
+        assert!(!format!("{:?}", v("test-secret", false)).contains("test-secret"));
     }
 
     #[test]
