@@ -590,3 +590,4 @@ user `highest` tính là phần chạy quyền cao (2); kiểm cả cây chươn
 Codex xác nhận các cách sửa còn lại của lượt 2 không còn điểm chặn.
 Lượt 4 (chỉ mục 2.2a) nêu 2 điểm, đã sửa: duyệt thật cả cây dưới thư mục cài thay vì chỉ `app_files` (1); tổ tiên chỉ xét
 quyền thay/đổi tên thành phần đường dẫn, không xét trên gốc ổ (2).
+Lượt 5 (chỉ mục 2.2a): không còn điểm chặn.
