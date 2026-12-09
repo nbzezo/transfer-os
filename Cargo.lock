@@ -1355,6 +1355,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tos-model",
+ "tos-package",
  "tos-win",
  "tracing",
  "tracing-subscriber",
