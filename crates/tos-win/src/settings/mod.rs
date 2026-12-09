@@ -24,4 +24,6 @@ pub(crate) mod common;
 pub mod devconfig;
 pub mod env;
 pub(crate) mod hive;
+pub mod personalization;
+pub mod regional;
 pub mod wifi;
