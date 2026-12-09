@@ -1412,6 +1412,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tos-model",
+ "tracing",
  "windows",
  "windows-core",
  "winreg",

@@ -4,12 +4,15 @@
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, HANDLE,
+};
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
     LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO, POLICY_INFORMATION_CLASS,
@@ -21,13 +24,15 @@ use windows::Win32::Security::{
     LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{HSTRING, PWSTR};
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
 use winreg::{RegKey, RegValue};
 
+use crate::walk::{OPEN_FLAGS, REPARSE, SHARE_ALL};
 use crate::{Ctx, LocalMem, Result, TempDir, WinError};
 
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
@@ -543,12 +548,57 @@ pub fn profile_dir(sid: &Sid) -> Option<String> {
     Path::new(&dir).is_dir().then_some(dir)
 }
 
-/// Tạo hồ sơ cho tài khoản chưa đăng nhập lần nào (`CreateProfile`, userenv.dll; cần admin),
-/// trả thư mục hồ sơ. Đã có hồ sơ thì trả thư mục đó. `user_name`: tên không kèm máy/domain,
-/// Windows dùng làm tên thư mục (`C:\Users\<tên>`, trùng thì thêm hậu tố).
-pub fn create_profile(sid: &Sid, user_name: &str) -> Result<String> {
-    if let Some(dir) = profile_dir(sid) {
-        return Ok(dir);
+// ---------------------------------------------------------------------------------------------
+// ADR 0009 mục 4: tạo, đọc, xóa hồ sơ (R-P1-15)
+// ---------------------------------------------------------------------------------------------
+
+/// Kết quả `create_profile_ex`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileCreate {
+    /// Vừa tạo thật: chỉ trường hợp này mới ghi `JournalAction::ProfileCreated`.
+    Created { path: String, dir_id: String },
+    /// Đã có từ trước, hoặc ai đó vừa đăng nhập (`ERROR_ALREADY_EXISTS`): không ghi journal.
+    Existed { path: String },
+}
+
+/// Khóa ProfileList của một SID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileEntry {
+    /// `ProfileImagePath` đã thay biến môi trường; `None` khi khóa không có giá trị này.
+    pub path: Option<String>,
+}
+
+/// Khóa ProfileList của `sid`: `Ok(None)` = không có khóa; lỗi đọc khác → `Err` (không coi là
+/// "không có").
+pub fn profile_state(sid: &Sid) -> Result<Option<ProfileEntry>> {
+    let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(format!(r"{PROFILE_LIST}\{}", sid.0), KEY_READ)
+    {
+        Ok(k) => k,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).ctx(format!("đọc ProfileList của {}", sid.0)),
+    };
+    let path = match key.get_value::<String, _>("ProfileImagePath") {
+        Ok(raw) => Some(expand(&raw, &system_vars())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).ctx(format!("đọc ProfileImagePath của {}", sid.0)),
+    };
+    Ok(Some(ProfileEntry { path }))
+}
+
+/// Tạo hồ sơ cho tài khoản chưa đăng nhập lần nào (`CreateProfile`, cần admin).
+/// `user_name`: tên không kèm máy/domain, Windows dùng làm tên thư mục (trùng thì thêm hậu tố).
+pub fn create_profile_ex(sid: &Sid, user_name: &str) -> Result<ProfileCreate> {
+    let existed = |sid: &Sid| -> Result<ProfileCreate> {
+        match profile_state(sid)? {
+            Some(ProfileEntry { path: Some(path) }) => Ok(ProfileCreate::Existed { path }),
+            _ => Err(WinError::Invalid(format!(
+                "Windows báo đã có hồ sơ của {user_name} nhưng ProfileList không ghi thư mục"
+            ))),
+        }
+    };
+    if profile_state(sid)?.is_some() {
+        return existed(sid);
     }
     let mut path = [0u16; 260];
     // SAFETY: both HSTRINGs are NUL-terminated and alive; the wrapper passes the buffer length.
@@ -562,20 +612,250 @@ pub fn create_profile(sid: &Sid, user_name: &str) -> Result<String> {
     match made {
         Ok(()) => {
             let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-            Ok(String::from_utf16_lossy(&path[..len]))
+            let path = String::from_utf16_lossy(&path[..len]);
+            let dir_id = dir_id_of(Path::new(&path))?;
+            Ok(ProfileCreate::Created { path, dir_id })
         }
-        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
-            profile_dir(sid).ok_or_else(|| {
-                WinError::Invalid(format!(
-                    "Windows báo đã có hồ sơ của {user_name} nhưng không tìm thấy thư mục"
-                ))
-            })
-        }
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => existed(sid),
         Err(source) => Err(WinError::Api {
             what: format!("tạo hồ sơ cho {user_name} (CreateProfile)"),
             source,
         }),
     }
+}
+
+/// Bản cũ: trả thư mục cho cả hai trường hợp. `tos-core` (C-2) chuyển sang
+/// `create_profile_ex` để chỉ ghi journal khi `Created`. Không gắn `#[deprecated]` vì
+/// `clippy -D warnings` sẽ làm đỏ `tos-core` trước khi C-2 kịp đổi.
+pub fn create_profile(sid: &Sid, user_name: &str) -> Result<String> {
+    Ok(match create_profile_ex(sid, user_name)? {
+        ProfileCreate::Created { path, .. } | ProfileCreate::Existed { path } => path,
+    })
+}
+
+/// Định danh thư mục trên volume: serial volume (16 hex) + "-" + file ID 128 bit (32 hex),
+/// từ `GetFileInformationByHandleEx(FileIdInfo)`. Mở không theo liên kết; thư mục là reparse
+/// point → lỗi. Tạo lại thư mục cùng tên ra ID khác.
+pub fn dir_id_of(path: &Path) -> Result<String> {
+    let dir = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(SHARE_ALL)
+        .custom_flags(OPEN_FLAGS)
+        .open(crate::verbatim(path)?)
+        .ctx(format!("mở {}", path.display()))?;
+    let md = dir
+        .metadata()
+        .ctx(format!("đọc thuộc tính {}", path.display()))?;
+    if md.file_attributes() & REPARSE != 0 {
+        return Err(WinError::Invalid(format!(
+            "{} là liên kết (junction/symlink), không phải thư mục hồ sơ thật",
+            path.display()
+        )));
+    }
+    if !md.is_dir() {
+        return Err(WinError::Invalid(format!(
+            "{} không phải thư mục",
+            path.display()
+        )));
+    }
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: open handle; the buffer is a FILE_ID_INFO of exactly the size passed.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(dir.as_raw_handle()),
+            FileIdInfo,
+            &mut info as *mut FILE_ID_INFO as *mut c_void,
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .ctx(format!("đọc định danh {}", path.display()))?;
+    Ok(format_dir_id(
+        info.VolumeSerialNumber,
+        info.FileId.Identifier,
+    ))
+}
+
+/// File ID 128 bit lưu little-endian; in như một số 128 bit.
+fn format_dir_id(volume_serial: u64, file_id: [u8; 16]) -> String {
+    format!("{volume_serial:016x}-{:032x}", u128::from_le_bytes(file_id))
+}
+
+/// Các phép đọc/ghi hệ thống mà việc xóa hồ sơ cần; tách ra để test 6 bước không cần admin.
+trait ProfileOps {
+    /// Hive `HKEY_USERS\<sid>` đang nạp.
+    fn logged_on(&self, sid: &Sid) -> Result<bool>;
+    fn key_exists(&self, sid: &Sid) -> Result<bool>;
+    /// `None` = thư mục không có.
+    fn dir_id(&self, path: &str) -> Result<Option<String>>;
+    fn delete(&self, sid: &Sid, path: &str) -> Result<()>;
+}
+
+struct SystemProfiles;
+
+impl ProfileOps for SystemProfiles {
+    fn logged_on(&self, sid: &Sid) -> Result<bool> {
+        match RegKey::predef(HKEY_USERS).open_subkey_with_flags(&sid.0, KEY_READ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).ctx(format!(r"đọc HKEY_USERS\{}", sid.0)),
+        }
+    }
+
+    fn key_exists(&self, sid: &Sid) -> Result<bool> {
+        Ok(profile_state(sid)?.is_some())
+    }
+
+    fn dir_id(&self, path: &str) -> Result<Option<String>> {
+        match dir_id_of(Path::new(path)) {
+            Ok(id) => Ok(Some(id)),
+            Err(WinError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn delete(&self, sid: &Sid, path: &str) -> Result<()> {
+        // SAFETY: NUL-terminated strings alive for the call; null computer name = this machine.
+        unsafe {
+            windows::Win32::UI::Shell::DeleteProfileW(
+                &HSTRING::from(sid.0.as_str()),
+                &HSTRING::from(path),
+                windows::core::PCWSTR::null(),
+            )
+        }
+        .ctx(format!("DeleteProfileW({path})"))
+    }
+}
+
+/// Hoàn tác `JournalAction::ProfileCreated` (ADR 0009 mục 4), lặp lại được:
+/// 1. User đang đăng nhập → lỗi.
+/// 2. Đọc khóa ProfileList và thư mục `path` (reparse point → lỗi, không xóa).
+/// 3. Thư mục có mà `dir_id` khác → không phải hồ sơ đã tạo: không xóa, `Ok`, cảnh báo log (chỉ SID).
+/// 4. Kiểm lại bước 1 và `dir_id` ngay trước `DeleteProfileW`.
+/// 5. Hậu kiểm: `Ok` chỉ khi cả khóa lẫn thư mục đều không còn. Khóa mất mà thư mục (đúng
+///    `dir_id`) còn → lỗi cần xử lý tay, không tự xóa thư mục.
+/// 6. Cả hai không có ngay từ đầu → `Ok`.
+///
+/// Mọi lỗi đọc trả lỗi, không xóa. `DeleteProfileW` xóa cả thư mục hồ sơ.
+pub fn delete_profile(sid: &Sid, path: &str, dir_id: &str) -> Result<()> {
+    let who = lookup_account(&sid.0).unwrap_or_else(|_| sid.0.clone());
+    delete_with(&SystemProfiles, sid, path, dir_id, &who)
+}
+
+fn delete_with(ops: &dyn ProfileOps, sid: &Sid, path: &str, dir_id: &str, who: &str) -> Result<()> {
+    let logged_on = || {
+        WinError::Invalid(format!(
+            "Tài khoản {who} đang đăng nhập; đăng xuất rồi hoàn tác lại"
+        ))
+    };
+    let not_done = |why: String| {
+        WinError::Invalid(format!(
+            "Xóa hồ sơ của {who} chưa xong; {why}. Journal được giữ để chạy lại hoàn tác."
+        ))
+    };
+    let keep_other = || {
+        tracing::warn!(sid = %sid.0, "profile directory is not the one Transfer OS created; kept");
+        Ok(())
+    };
+    // 1
+    if ops.logged_on(sid)? {
+        return Err(logged_on());
+    }
+    // 2
+    let key = ops.key_exists(sid)?;
+    let dir = ops.dir_id(path)?;
+    match (key, dir.as_deref()) {
+        (false, None) => return Ok(()),                     // 6
+        (_, Some(d)) if d != dir_id => return keep_other(), // 3
+        (false, Some(_)) => {
+            return Err(not_done(format!(
+                "khóa ProfileList đã mất nhưng thư mục {path} vẫn còn, cần xóa tay"
+            )));
+        }
+        (true, _) => {}
+    }
+    // 4
+    if ops.logged_on(sid)? {
+        return Err(logged_on());
+    }
+    if ops.dir_id(path)?.is_some_and(|d| d != dir_id) {
+        return keep_other();
+    }
+    let deleted = ops.delete(sid, path);
+    // 5
+    let key = ops.key_exists(sid)?;
+    let dir = ops.dir_id(path)?;
+    if !key && dir.is_none() {
+        return Ok(());
+    }
+    let mut left = Vec::new();
+    if key {
+        left.push("khóa ProfileList vẫn còn".to_string());
+    }
+    if dir.is_some() {
+        left.push(format!("thư mục {path} vẫn còn"));
+    }
+    if let Err(e) = deleted {
+        left.push(e.to_string());
+    }
+    Err(not_done(left.join("; ")))
+}
+
+/// Thư mục chứa hồ sơ mới (`GetProfilesDirectoryW`, thường `C:\Users`). Lỗi thì trả lỗi,
+/// không đoán.
+pub fn profiles_directory() -> Result<PathBuf> {
+    let mut len = 0u32;
+    // SAFETY: size query with a null buffer; only `len` is written.
+    let _ = unsafe { windows::Win32::UI::Shell::GetProfilesDirectoryW(None, &mut len) };
+    if len == 0 {
+        return Err(WinError::Invalid(
+            "GetProfilesDirectoryW không trả độ dài thư mục hồ sơ".into(),
+        ));
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: buffer of `len` UTF-16 units, as the call above asked for.
+    unsafe {
+        windows::Win32::UI::Shell::GetProfilesDirectoryW(Some(PWSTR(buf.as_mut_ptr())), &mut len)
+    }
+    .ctx("GetProfilesDirectoryW")?;
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+}
+
+/// Desktop, Documents hoặc Pictures của `sid` đã chuyển hướng vào thư mục OneDrive (ADR 0009
+/// mục 1, cảnh báo `onedrive`). Chỉ đọc registry (hive bản chép nếu user không đăng nhập),
+/// không ghi. Chưa có hồ sơ → `false`.
+pub fn known_folders_in_onedrive(sid: &Sid) -> Result<bool> {
+    let Some(ProfileEntry { path: Some(dir) }) = profile_state(sid)? else {
+        return Ok(false);
+    };
+    let user = UserProfile {
+        sid: sid.clone(),
+        account: lookup_account(&sid.0).unwrap_or_default(),
+        profile_dir: dir,
+        is_domain: false,
+    };
+    let hive = UserHive::open(&user)?;
+    let folders = known_folders(Some(&hive), &user);
+    let clouds = crate::settings::cloud::detect_cloud_folders(&user, Some(&hive));
+    Ok(redirected_into_onedrive(&folders, &clouds))
+}
+
+fn redirected_into_onedrive(
+    folders: &[KnownFolder],
+    clouds: &[crate::settings::cloud::CloudFolder],
+) -> bool {
+    use crate::settings::cloud::CloudProvider::{OneDrive, OneDriveBusiness};
+    folders
+        .iter()
+        .filter(|f| matches!(f.name, "Desktop" | "Documents" | "Pictures"))
+        .filter_map(|f| f.logical.as_ref())
+        .any(|lp| {
+            clouds
+                .iter()
+                .any(|c| matches!(c.provider, OneDrive | OneDriveBusiness) && c.covers(lp))
+        })
 }
 
 #[cfg(test)]
@@ -746,5 +1026,265 @@ mod tests {
         // Đã có hồ sơ: trả thư mục cũ, không gọi CreateProfile (nên không cần admin).
         let dir = profile_dir(&me).unwrap();
         assert_eq!(create_profile(&me, short).unwrap(), dir);
+    }
+
+    #[test]
+    fn dir_id_format_matches_adr_sample() {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&0x0005_0000_0000_a3f1u64.to_le_bytes());
+        assert_eq!(
+            format_dir_id(0xa1b2_c3d4, id),
+            "00000000a1b2c3d4-0000000000000000000500000000a3f1"
+        );
+    }
+
+    #[test]
+    fn dir_id_of_real_dir_and_link() {
+        let tmp = TempDir::new("tos-test-dirid").unwrap();
+        let a = tmp.0.join("a");
+        fs::create_dir(&a).unwrap();
+        let id = dir_id_of(&a).unwrap();
+        assert_eq!(id.len(), 16 + 1 + 32, "{id}");
+        assert_eq!(dir_id_of(&a).unwrap(), id);
+        // Tạo lại cùng tên → ID khác.
+        fs::remove_dir(&a).unwrap();
+        fs::create_dir(&a).unwrap();
+        assert_ne!(dir_id_of(&a).unwrap(), id);
+        crate::walk::tests::junction(&tmp.0.join("j"), &a);
+        assert!(
+            dir_id_of(&tmp.0.join("j"))
+                .unwrap_err()
+                .to_string()
+                .contains("liên kết")
+        );
+        let missing = SystemProfiles
+            .dir_id(tmp.0.join("x").to_str().unwrap())
+            .unwrap();
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn profiles_directory_exists() {
+        let dir = profiles_directory().unwrap();
+        assert!(dir.is_absolute() && dir.is_dir(), "{}", dir.display());
+    }
+
+    #[test]
+    fn current_user_profile_state() {
+        let me = Sid(current_user_sid().unwrap());
+        let entry = profile_state(&me).unwrap().unwrap();
+        assert!(Path::new(entry.path.as_deref().unwrap()).is_dir());
+        assert_eq!(
+            profile_state(&Sid("S-1-5-21-1-2-3-999999".into())).unwrap(),
+            None
+        );
+        // Đang chạy test nên user này đang đăng nhập: xóa phải bị chặn ở bước 1.
+        assert!(SystemProfiles.logged_on(&me).unwrap());
+    }
+
+    #[test]
+    fn onedrive_redirect_detection() {
+        use crate::settings::cloud::{CloudFolder, CloudProvider};
+        let u = user();
+        let lp = |rel: &str| Some(LogicalPath::new(PathRoot::Profile(u.sid.clone()), rel).unwrap());
+        let folder = |name, rel: &str| KnownFolder {
+            name,
+            path: format!(r"C:\Users\olduser\{rel}"),
+            logical: lp(rel),
+        };
+        let cloud = |provider| CloudFolder {
+            provider,
+            path: Some(r"C:\Users\olduser\OneDrive".into()),
+            logical: lp("OneDrive"),
+            account: None,
+        };
+        let plain = [
+            folder("Documents", "Documents"),
+            folder("Music", r"OneDrive\Music"),
+        ];
+        let moved = [
+            folder("Desktop", "Desktop"),
+            folder("Pictures", r"OneDrive\Pictures"),
+        ];
+        let od = [cloud(CloudProvider::OneDrive)];
+        assert!(!redirected_into_onedrive(&plain, &od), "Music không tính");
+        assert!(redirected_into_onedrive(&moved, &od));
+        assert!(redirected_into_onedrive(
+            &moved,
+            &[cloud(CloudProvider::OneDriveBusiness)]
+        ));
+        assert!(!redirected_into_onedrive(
+            &moved,
+            &[cloud(CloudProvider::Dropbox)]
+        ));
+        assert!(!redirected_into_onedrive(&moved, &[]));
+    }
+
+    /// Hệ thống giả cho 6 bước xóa hồ sơ.
+    #[derive(Default)]
+    struct Fake {
+        /// Trả lời lần lượt cho mỗi lần hỏi đăng nhập; hết thì `false`.
+        logged_on: std::cell::RefCell<std::collections::VecDeque<bool>>,
+        key: std::cell::Cell<bool>,
+        dir: std::cell::RefCell<Option<String>>,
+        dir_read_fails: bool,
+        /// `DeleteProfileW` xóa được gì: (khóa, thư mục), và có trả lỗi không.
+        deletes: (bool, bool),
+        delete_fails: bool,
+        delete_calls: std::cell::Cell<u32>,
+    }
+
+    impl ProfileOps for Fake {
+        fn logged_on(&self, _: &Sid) -> Result<bool> {
+            Ok(self.logged_on.borrow_mut().pop_front().unwrap_or(false))
+        }
+        fn key_exists(&self, _: &Sid) -> Result<bool> {
+            Ok(self.key.get())
+        }
+        fn dir_id(&self, _: &str) -> Result<Option<String>> {
+            if self.dir_read_fails {
+                return Err(WinError::Invalid("đọc thư mục lỗi".into()));
+            }
+            Ok(self.dir.borrow().clone())
+        }
+        fn delete(&self, _: &Sid, _: &str) -> Result<()> {
+            self.delete_calls.set(self.delete_calls.get() + 1);
+            if self.deletes.0 {
+                self.key.set(false);
+            }
+            if self.deletes.1 {
+                *self.dir.borrow_mut() = None;
+            }
+            if self.delete_fails {
+                return Err(WinError::Invalid(
+                    "DeleteProfileW: truy cập bị từ chối".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    const ID: &str = "00000000a1b2c3d4-0000000000000000000500000000a3f1";
+
+    fn fake(key: bool, dir: Option<&str>) -> Fake {
+        let f = Fake {
+            deletes: (true, true),
+            ..Fake::default()
+        };
+        f.key.set(key);
+        *f.dir.borrow_mut() = dir.map(String::from);
+        f
+    }
+
+    fn run(f: &Fake) -> std::result::Result<(), String> {
+        let sid = Sid("S-1-5-21-1-2-3-1002".into());
+        delete_with(f, &sid, r"C:\Users\lan", ID, "MAY\\lan").map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn delete_profile_six_steps() {
+        // 5 thành công: khóa + thư mục đúng ID, xóa sạch cả hai.
+        let f = fake(true, Some(ID));
+        assert_eq!(run(&f), Ok(()));
+        assert_eq!(f.delete_calls.get(), 1);
+        // Khóa còn, thư mục đã mất: vẫn xóa khóa.
+        let f = fake(true, None);
+        assert_eq!(run(&f), Ok(()));
+        assert_eq!(f.delete_calls.get(), 1);
+        // 6: cả hai không có từ đầu → Ok, không gọi xóa. Chạy lại sau khi xóa xong cũng vậy.
+        let f = fake(false, None);
+        assert_eq!(run(&f), Ok(()));
+        assert_eq!(f.delete_calls.get(), 0);
+        // 3: thư mục đã bị tạo lại (ID khác) → giữ nguyên, Ok.
+        let f = fake(
+            true,
+            Some("00000000a1b2c3d4-00000000000000000000000000000001"),
+        );
+        assert_eq!(run(&f), Ok(()));
+        assert_eq!(f.delete_calls.get(), 0);
+    }
+
+    #[test]
+    fn delete_profile_refuses_or_reports_unfinished() {
+        // 1: đang đăng nhập.
+        let f = fake(true, Some(ID));
+        f.logged_on.borrow_mut().push_back(true);
+        let e = run(&f).unwrap_err();
+        assert!(e.contains("MAY\\lan đang đăng nhập"), "{e}");
+        assert_eq!(f.delete_calls.get(), 0);
+        // 4: đăng nhập giữa lúc đọc và lúc xóa.
+        let f = fake(true, Some(ID));
+        f.logged_on.borrow_mut().extend([false, true]);
+        assert!(run(&f).unwrap_err().contains("đang đăng nhập"));
+        assert_eq!(f.delete_calls.get(), 0);
+        // 2: lỗi đọc thư mục → lỗi, không xóa.
+        let f = Fake {
+            dir_read_fails: true,
+            ..fake(true, Some(ID))
+        };
+        assert!(run(&f).is_err());
+        assert_eq!(f.delete_calls.get(), 0);
+        // Khóa đã mất mà thư mục đúng ID còn → làm tay, không xóa.
+        let f = fake(false, Some(ID));
+        let e = run(&f).unwrap_err();
+        assert!(e.contains("chưa xong") && e.contains("xóa tay"), "{e}");
+        assert_eq!(f.delete_calls.get(), 0);
+        // 5: xóa khóa được nhưng thư mục còn.
+        let f = Fake {
+            deletes: (true, false),
+            ..fake(true, Some(ID))
+        };
+        let e = run(&f).unwrap_err();
+        assert!(
+            e.contains("chưa xong") && e.contains(r"thư mục C:\Users\lan vẫn còn"),
+            "{e}"
+        );
+        // 5: DeleteProfileW lỗi, không xóa được gì → kể cả lỗi API.
+        let f = Fake {
+            deletes: (false, false),
+            delete_fails: true,
+            ..fake(true, Some(ID))
+        };
+        let e = run(&f).unwrap_err();
+        assert!(
+            e.contains("khóa ProfileList vẫn còn") && e.contains("truy cập bị từ chối"),
+            "{e}"
+        );
+        // DeleteProfileW báo lỗi nhưng hậu kiểm thấy sạch → Ok.
+        let f = Fake {
+            delete_fails: true,
+            ..fake(true, Some(ID))
+        };
+        assert_eq!(run(&f), Ok(()));
+    }
+
+    #[test]
+    #[ignore = "cần admin và một tài khoản cục bộ thật chưa có hồ sơ (gom vào lượt VM): \
+                đặt TOS_TEST_PROFILE_USER=<tên> rồi chạy \
+                cargo test -p tos-win -- --ignored --exact profile::tests::create_and_delete_profile_as_admin"]
+    fn create_and_delete_profile_as_admin() {
+        let name = std::env::var("TOS_TEST_PROFILE_USER").expect("TOS_TEST_PROFILE_USER");
+        let (sid, _) = lookup_account_name(&name).unwrap();
+        let ProfileCreate::Created { path, dir_id } = create_profile_ex(&sid, &name).unwrap()
+        else {
+            panic!("tài khoản thử đã có hồ sơ");
+        };
+        assert!(matches!(
+            create_profile_ex(&sid, &name).unwrap(),
+            ProfileCreate::Existed { .. }
+        ));
+        // ID khác (hồ sơ bị tạo lại) → giữ nguyên.
+        delete_profile(
+            &sid,
+            &path,
+            "0000000000000000-00000000000000000000000000000000",
+        )
+        .unwrap();
+        assert!(Path::new(&path).is_dir());
+        delete_profile(&sid, &path, &dir_id).unwrap();
+        assert_eq!(profile_state(&sid).unwrap(), None);
+        assert!(!Path::new(&path).exists());
+        // Chạy lại sau khi đã xóa: Ok.
+        delete_profile(&sid, &path, &dir_id).unwrap();
     }
 }

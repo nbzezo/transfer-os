@@ -7,6 +7,7 @@
 //!   [`firewall`] (luật tạm cho cổng nhận): phần nối cho `tos-cli` (P1-11).
 //! - [`pipe`]: named pipe GUI ↔ agent, khởi động agent qua UAC (ADR 0003, R-P3-3).
 //! - [`nofollow`]: mở file/thư mục từng cấp từ một gốc, không đi qua liên kết (R-P1-14).
+//! - [`locks`]: tiến trình đang giữ file (Restart Manager, ADR 0009).
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
@@ -16,6 +17,7 @@ compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối ti�
 pub mod backup;
 pub mod disk;
 pub mod firewall;
+pub mod locks;
 pub mod net;
 pub mod nofollow;
 pub mod pipe;
