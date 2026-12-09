@@ -4,7 +4,7 @@ import { t } from "../../i18n";
 import { call, expect, IpcFailure } from "../../ipc";
 import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
-import { setMachineRole } from "./role";
+import { setMachineLink, setMachineRole } from "./role";
 import "./style.css";
 
 const PROTOCOL = 1; // tos_ipc::PROTOCOL_VERSION
@@ -46,6 +46,7 @@ export function Welcome() {
     setError(null);
     if (role !== "drive") {
       setMachineRole(role === "old" ? "source" : "target");
+      setMachineLink("network");
       step("chao-mung", 1);
       return;
     }
@@ -54,6 +55,7 @@ export function Welcome() {
       const params = { dir: dir.trim() };
       expect(await call(job === "export" ? { method: "export_to", params } : { method: "import_from", params }), "ok");
       setMachineRole(job === "export" ? "source" : "target");
+      setMachineLink("drive");
       go("quet"); // the drive replaces the network link, so there is nothing to pair
     } catch (e) {
       setError(failureText(e));
