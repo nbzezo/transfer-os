@@ -41,4 +41,5 @@ pub mod proxy;
 pub mod regional;
 pub mod space;
 pub(crate) mod stream;
+pub mod vpn;
 pub mod wifi;
