@@ -320,6 +320,8 @@ pub struct Prepared {
     /// Luồng của mục cài đặt (ADR 0010): mục → (tên luồng, file trong bản chụp).
     streams: HashMap<ItemId, Vec<(String, PathBuf)>>,
     snapshot: Option<Snapshot>,
+    /// Chữ ổ đọc dữ liệu (thư mục dữ liệu, hồ sơ, file của luồng): nơi không được ghi gói.
+    drives: BTreeSet<char>,
     pub total_bytes: u64,
     pub skipped: usize,
     /// File đọc lỗi khi đóng gói (đã bỏ khỏi manifest): đường dẫn trong hồ sơ.
@@ -327,6 +329,69 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Chữ ổ chứa dữ liệu được chuyển (cũng là ổ được chụp): không ghi gói lên các ổ này.
+    pub fn drives(&self) -> &BTreeSet<char> {
+        &self.drives
+    }
+
+    /// Thu gói về lựa chọn của máy nguồn (ADR 0011 mục 1, `Manifest::narrowed`); bỏ nơi đọc của
+    /// mục không còn trong gói và tính lại `total_bytes`. Lỗi → không đổi gì.
+    pub fn narrow(&mut self, plan: &tos_model::Plan) -> Result<(), ModelError> {
+        let m = self.manifest.narrowed(plan)?;
+        let keep: BTreeSet<ItemId> = m.items.iter().map(|i| i.id).collect();
+        self.paths.retain(|id, _| keep.contains(id));
+        self.streams.retain(|id, _| keep.contains(id));
+        self.manifest = m;
+        self.total_bytes = data_bytes(&self.manifest);
+        Ok(())
+    }
+
+    /// ADR 0010 mục 4: chuẩn hóa luồng của mục phiên user thuộc `user` trước khi đóng gói. `token`:
+    /// token của tiến trình GUI chạy bằng `user` (`None` → bỏ mọi luồng của user đó). Nguồn của
+    /// luồng được kiểm **trong bản chụp** (nếu có), nơi agent sẽ đọc.
+    pub fn normalize_user(
+        &mut self,
+        user: &tos_model::Sid,
+        token: Option<&tos_win::access::UserToken>,
+    ) -> Vec<crate::DroppedStream> {
+        let profiles = self.manifest.users.clone();
+        let snapshot = self.snapshot.as_ref();
+        let locate = |p: &LogicalPath| -> Option<(PathBuf, PathBuf)> {
+            let real = source_path(&profiles, p)?;
+            let letter = drive_letter(&real)?;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            let rel = real
+                .to_str()?
+                .strip_prefix(r"\\?\")
+                .unwrap_or(real.to_str()?)
+                .get(3..)?
+                .to_string();
+            let root = match snapshot {
+                Some(s) => s.map(&root).ok()?,
+                None => root,
+            };
+            Some((root, PathBuf::from(rel)))
+        };
+        let dropped =
+            crate::win::normalize_with_token(&mut self.manifest.items, user, token, locate);
+        for d in &dropped {
+            if let Some(files) = self.streams.get_mut(&d.item) {
+                files.retain(|(name, _)| name != &d.stream);
+                if files.is_empty() {
+                    self.streams.remove(&d.item);
+                }
+            }
+        }
+        if !dropped.is_empty() {
+            tracing::info!(
+                streams = dropped.len(),
+                "user setting streams dropped by access check"
+            );
+            self.total_bytes = data_bytes(&self.manifest);
+        }
+        dropped
+    }
+
     /// Bỏ mục đọc lỗi khỏi gói; lần đóng gói sau gửi tiếp các file khác. Trả lời nhắn cho người
     /// dùng (không kèm tiền tố "Cảnh báo:"); `None` nếu mục không còn trong gói. `reason`: lỗi đã
     /// định dạng (không chứa nội dung file).
@@ -377,6 +442,8 @@ pub fn prepare(
 ) -> Result<Prepared, ModelError> {
     // Cài đặt đã thu trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
     let extra: Vec<PathBuf> = stream_sources(&gathered, &src.profiles).collect();
+    let mut drives = src.drives();
+    drives.extend(extra.iter().filter_map(|p| drive_letter(p)));
     let snapshot = if vss && !src.profiles.is_empty() {
         notes.say("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
         let mut at = src.snapshot_paths();
@@ -468,10 +535,33 @@ pub fn prepare(
         paths: scan.paths,
         streams: scan.streams,
         snapshot,
+        drives,
         total_bytes: scan.total_bytes,
         skipped,
         unreadable: vec![],
     })
+}
+
+/// Tổng byte dữ liệu gốc của `m`: file (luồng chính + ADS) và luồng của mục cài đặt.
+pub fn data_bytes(m: &Manifest) -> u64 {
+    m.items.iter().map(item_bytes).fold(0, u64::saturating_add)
+}
+
+/// Byte dữ liệu gốc của một mục (0 với mục không có dữ liệu).
+pub fn item_bytes(item: &Item) -> u64 {
+    match &item.kind {
+        ItemKind::File(f) => f
+            .alt_streams
+            .iter()
+            .map(|s| s.size)
+            .fold(f.size, u64::saturating_add),
+        ItemKind::Setting(s) => s
+            .streams
+            .iter()
+            .map(|st| st.size)
+            .fold(0, u64::saturating_add),
+        _ => 0,
+    }
 }
 
 fn unix_now() -> i64 {
@@ -567,19 +657,19 @@ pub enum PackError {
     Other(ModelError),
 }
 
-/// Đóng gói `prep` vào `sink`. `on_open(n, total)`: trước khi mở dữ liệu của mục thứ `n` trong
-/// `total` mục có dữ liệu.
+/// Đóng gói `prep` vào `sink`. `on_open(item, n, total)`: trước khi mở dữ liệu của `item`, mục
+/// thứ `n` trong `total` mục có dữ liệu.
 pub fn pack(
     prep: &Prepared,
     sink: &mut (impl PackageSink + Send),
-    on_open: &mut dyn FnMut(usize, usize),
+    on_open: &mut dyn FnMut(&Item, usize, usize),
 ) -> Result<PackageIndex, PackError> {
     let total = prep.paths.len() + prep.streams.len();
     let mut n = 0usize;
     let bad = Cell::new(None);
     let open = |item: &Item| -> Result<Watched<'_>, ModelError> {
         n += 1;
-        on_open(n, total);
+        on_open(item, n, total);
         let (src, sizes) = match (&item.kind, prep.paths.get(&item.id)) {
             (ItemKind::File(f), Some(path)) => (
                 Src::File(FileSource::new(path)),
@@ -760,6 +850,86 @@ mod tests {
         }
     }
 
+    /// Luồng của mục user (hình nền trong hồ sơ): không có token → bỏ luồng, bỏ nơi đọc, tính lại
+    /// byte; `narrow` chỉ giữ mục đã chọn (cộng thư mục cha) và tính lại byte; lựa chọn sai → lỗi,
+    /// không đổi gì.
+    #[test]
+    fn narrow_and_normalize_user_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.txt"), b"1234").unwrap();
+        fs::write(docs.join("b.txt"), b"123456").unwrap();
+        fs::write(tmp.path().join("nen.jpg"), b"hinh").unwrap();
+        let u = user(tmp.path());
+        let folders = profile::known_folders(None, &u);
+        let mut notes = Collect::default();
+        let src = find_roots(vec![(u.clone(), folders)], vec![], &mut notes);
+        let wallpaper = Collected {
+            owner: Some(u.sid.clone()),
+            kind: ItemKind::Setting(tos_model::SettingItem {
+                kind: tos_model::SettingKind::Personalization,
+                name: "Hình nền".into(),
+                payload: serde_json::json!({}),
+                streams: vec![tos_model::SettingStream {
+                    name: "wallpaper".into(),
+                    size: 4,
+                    source: LogicalPath::new(PathRoot::Profile(u.sid.clone()), "nen.jpg").unwrap(),
+                }],
+            }),
+        };
+        let gathered = vec![("Cá nhân hóa".to_string(), RunContext::User, wallpaper)];
+        let mut prep = prepare(src, gathered, false, "goi-2".into(), &mut notes).unwrap();
+        assert_eq!(prep.total_bytes, 14);
+        assert_eq!(data_bytes(&prep.manifest), 14);
+        assert!(prep.drives().contains(&drive_letter(tmp.path()).unwrap()));
+
+        let dropped = prep.normalize_user(&u.sid, None);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].stream, "wallpaper");
+        assert_eq!(prep.total_bytes, 10);
+        let mut opened = Vec::new();
+        pack(&prep, &mut Mem::default(), &mut |i, _, _| opened.push(i.id)).unwrap();
+        assert_eq!(opened.len(), 2, "chỉ còn hai file");
+
+        let file = |name: &str| {
+            prep.manifest
+                .items
+                .iter()
+                .find(|i| matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with(name)))
+                .unwrap()
+                .id
+        };
+        let a = file("a.txt");
+        let mut plan = tos_model::Plan {
+            package_id: "goi-2".into(),
+            selected: vec![a],
+            user_map: vec![],
+            apps: vec![],
+            on_conflict: tos_model::ConflictPolicy::default(),
+        };
+        let wrong = tos_model::Plan {
+            package_id: "khac".into(),
+            ..plan.clone()
+        };
+        assert!(prep.narrow(&wrong).is_err());
+        assert_eq!(prep.total_bytes, 10, "lỗi không đổi gì");
+        prep.narrow(&plan).unwrap();
+        assert_eq!(prep.total_bytes, 4);
+        assert!(prep.manifest.items.iter().any(|i| i.id == a));
+        assert!(
+            prep.manifest
+                .items
+                .iter()
+                .all(|i| !matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with("b.txt")))
+        );
+        let mut opened = Vec::new();
+        pack(&prep, &mut Mem::default(), &mut |i, _, _| opened.push(i.id)).unwrap();
+        assert_eq!(opened, [a]);
+        plan.selected.push(ItemId(999));
+        assert!(prep.narrow(&plan).is_err());
+    }
+
     #[test]
     fn under_and_drive_letter() {
         let synced = Exclusions::new(vec![r"OneDrive".to_string()]);
@@ -809,11 +979,14 @@ mod tests {
         assert_eq!(files, 2);
 
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), &mut |n, t| opened.push((n, t))).unwrap();
+        pack(&prep, &mut Mem::default(), &mut |_, n, t| {
+            opened.push((n, t))
+        })
+        .unwrap();
         assert_eq!(opened, [(1, 2), (2, 2)]);
 
         fs::remove_file(docs.join("a.txt")).unwrap();
-        let Err(PackError::Unreadable(id, _)) = pack(&prep, &mut Mem::default(), &mut |_, _| {})
+        let Err(PackError::Unreadable(id, _)) = pack(&prep, &mut Mem::default(), &mut |_, _, _| {})
         else {
             panic!("phải báo mục đọc lỗi")
         };
@@ -824,7 +997,7 @@ mod tests {
         );
         assert_eq!(prep.unreadable, [r"Documents\a.txt"]);
         assert!(prep.drop_unreadable(id, "x").is_none(), "đã bỏ");
-        pack(&prep, &mut Mem::default(), &mut |_, _| {}).unwrap();
+        pack(&prep, &mut Mem::default(), &mut |_, _, _| {}).unwrap();
         prep.finish(&mut notes);
     }
 }
