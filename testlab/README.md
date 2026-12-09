@@ -3,15 +3,16 @@
 Lab Hyper-V lặp lại được để chạy E2E cho Transfer OS: máy nguồn Win11 → máy đích Win11 (hỗ trợ
 nguồn Win10 làm sau, P6-8: truyền thêm `-Win10Iso` cho `New-Lab.ps1`), cùng tên
 user hoặc khác tên user, rồi kiểm tra tự động băm file, ADS, junction, registry (đã đổi đường dẫn hồ sơ
-cũ → mới) và biến môi trường.
+cũ → mới), biến môi trường, thời gian tạo/sửa và ACL (SID user mới, không còn SID máy cũ).
 
 | File | Chạy ở đâu | Việc |
 |---|---|---|
 | `New-Lab.ps1` | Host, PowerShell **admin** | Tạo switch + 2 VM Gen2 `TOS-SRC`, `TOS-DST`; lượt 2 (`-Checkpoint`) chụp checkpoint `clean` |
 | `Restore-Lab.ps1` | Host | Đưa 2 VM về `clean` và bật lại (khoảng 1 phút) |
-| `seed-source.ps1` | Trong `TOS-SRC`, user `olduser` | Sinh dữ liệu mẫu + `Desktop\expected.json` |
-| `verify-target.ps1` | Trong `TOS-DST`, user đích | Đọc `expected.json`, in bảng PASS/FAIL, ghi `Desktop\verify-result.json`, thoát mã 1 nếu có FAIL |
-| `Test-Scripts.ps1` | Máy dev, không cần VM | Tự kiểm tra 4 script trên (parse, seed → verify → giả lập đổi hồ sơ → làm hỏng → phải FAIL) |
+| `seed-source.ps1` | Trong `TOS-SRC`, user `olduser`, **quyền admin** | Sinh dữ liệu mẫu + `Desktop\expected.json` |
+| `verify-target.ps1` | Trong `TOS-DST`, user đích | Đọc `expected.json`, in bảng PASS/FAIL, ghi `Desktop\verify-result.json`, thoát mã 1 nếu có FAIL. Một file lỗi IO chỉ làm FAIL dòng đó |
+| `Run-E2E.ps1` | Host, PowerShell **admin** | Một lệnh chạy T1-1..T1-5 (`docs/TON-DONG.md`) qua PowerShell Direct, in bảng ĐẠT/KHÔNG ĐẠT, thoát mã 1 nếu có bước hỏng |
+| `Test-Scripts.ps1` | VM bất kỳ hoặc CI (ghi HKCU: **không** chạy trên máy thật) | Tự kiểm tra các script (parse, seed → verify → giả lập đổi hồ sơ → làm hỏng 8 mục → phải FAIL đúng 8 mục đó) |
 
 Mọi script chạy được trên Windows PowerShell 5.1 (có sẵn trong Win10/11) và phải lưu **UTF-8 có BOM**:
 không BOM thì 5.1 đọc theo ANSI và làm hỏng tên file tiếng Việt. `Test-Scripts.ps1` kiểm tra điều này.
@@ -108,6 +109,9 @@ Trong hồ sơ người dùng (`%USERPROFILE%`):
 - Tên tiếng Việt có dấu (`Documents\Tài liệu\Báo cáo tháng 12 – đặc biệt.txt`, …).
 - Một file có đường dẫn > 260 ký tự.
 - File chỉ đọc (`Documents\TOSTest\readonly.txt`): kiểm tra cả thuộc tính ReadOnly.
+- Chủ sở hữu: mọi file thuộc `olduser`, riêng `Documents\TOSTest\admin-owned.txt` thuộc Administrators
+  (như file do bộ cài tạo trong hồ sơ). Vì đặt chủ Administrators cần quyền admin, seed từ chối chạy khi
+  không có quyền admin; PowerShell Direct bằng tài khoản admin là đủ.
 - ADS: `ads.txt:tos.meta` và Mark-of-the-Web `setup-mau.bin:Zone.Identifier`.
 - File lớn `Downloads\big-2048MB.bin`, mỗi khối 1 MB khác nhau.
 - Junction vòng lặp `Documents\TOSTest\Application Data` → `Documents\TOSTest`. Bản chuyển đúng phải
@@ -122,10 +126,13 @@ Trong hồ sơ người dùng (`%USERPROFILE%`):
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "sourceProfile": "C:\\Users\\olduser",
   "sourceUser": "olduser",
-  "files":     [{ "path": "Desktop\\ghi-chu.txt", "sha256": "…", "size": 30, "readOnly": false }],
+  "sourceUserSid": "S-1-5-21-…-1001",
+  "sourceMachineSid": "S-1-5-21-…",
+  "files":     [{ "path": "Desktop\\ghi-chu.txt", "sha256": "…", "size": 30, "readOnly": false,
+                  "createdFt": 132593175670000000, "modifiedFt": 132594039670000000 }],
   "streams":   [{ "path": "Documents\\TOSTest\\ads.txt", "stream": "tos.meta", "sha256": "…" }],
   "junctions": [{ "path": "Documents\\TOSTest\\Application Data", "target": "Documents\\TOSTest" }],
   "registry":  [{ "key": "HKCU:\\Software\\TOSTest", "name": "Count", "kind": "DWord", "value": 42 }],
@@ -133,7 +140,19 @@ Trong hồ sơ người dùng (`%USERPROFILE%`):
 }
 ```
 
-Đường dẫn file tương đối với hồ sơ. Binary lưu dạng hex, MultiString dạng mảng. Khi kiểm tra,
+Đường dẫn file tương đối với hồ sơ. Binary lưu dạng hex, MultiString dạng mảng. Mọi băm, thời gian
+(FILETIME UTC) đọc lại từ đĩa sau khi ghi; seed đặt thời gian cố định năm 2021 nên bản chuyển không giữ
+thời gian lộ ngay. Schema 2 thêm SID và thời gian; verify vẫn đọc được schema 1 (bỏ qua dòng time/acl).
+
+Kiểm ACL (dòng `acl`, T1-4), theo `owner` của từng file trong expected.json:
+
+- chủ sở hữu và mọi ACE của file đích phải có SID user đích (mặc định user chạy verify, đổi bằng
+  `-TargetUserSid`) và không còn SID nào thuộc máy cũ (`sourceMachineSid`) hay của user cũ;
+- file ở máy cũ do user cũ sở hữu thì ở máy đích phải do **user đích** sở hữu: Administrators, SYSTEM hay
+  SID cũ đều FAIL;
+- file vốn do Administrators, SYSTEM hoặc TrustedInstaller sở hữu thì phải **giữ nguyên** chủ đó.
+
+Chạy trên cùng máy (tự kiểm tra) thì không coi SID máy này là SID lạ. Khi kiểm tra,
 `verify-target.ps1` thay tiền tố `sourceProfile` bằng hồ sơ đích (không phân biệt hoa thường, không khớp nhầm
 `C:\Users\olduser2`) trong các giá trị String, ExpandString, MultiString và biến môi trường.
 
@@ -143,15 +162,33 @@ Trong hồ sơ người dùng (`%USERPROFILE%`):
 powershell -ExecutionPolicy Bypass -File .\testlab\Test-Scripts.ps1
 ```
 
-Ghi tạm `HKCU\Software\TOSTest` và `TOS_TEST_*` của bạn rồi xóa khi xong; dữ liệu ở `%TEMP%\tos-*user-*`.
-Sau khi sửa bất kỳ script nào, chạy lại lệnh này.
+Cần quyền admin (seed đặt chủ sở hữu Administrators). Ghi tạm `HKCU\Software\TOSTest` và `TOS_TEST_*` rồi xóa khi xong; dữ liệu ở `%TEMP%\tos-*user-*`. Vì ghi
+HKCU nên chỉ chạy trong VM hoặc trên runner CI (job `testlab` trong `.github/workflows/ci.yml` chạy nó ở
+mọi PR). Trên máy dev chỉ kiểm cú pháp bằng `[System.Management.Automation.Language.Parser]::ParseFile`.
 
 ## Chưa kiểm tra
 
-- ACL, chủ sở hữu, thời gian tạo/sửa file (cần khi test khác SID ở P1-12).
 - Wi-Fi, ứng dụng cài sẵn, file đang bị khóa (VSS): sẽ thêm khi các phase tương ứng có chức năng.
 
 ## Chạy E2E P1-12 bằng `tos-cli`
+
+> **Chưa chạy, gom vào lượt chạy VM sau.** Máy dev hiện không đủ tài nguyên chạy VM; `Run-E2E.ps1` và
+> `Test-Scripts.ps1` trong VM sẽ chạy cùng mọi việc cần VM/máy thật khác trong một lượt.
+
+**Một lệnh** (host, PowerShell admin, gốc repo, sau `cargo build --release -p tos-cli`):
+
+```powershell
+.\testlab\Run-E2E.ps1                      # cả hai nhóm Usb (T1-1, T1-3, T1-4) và Lan (T1-2, T1-5)
+.\testlab\Run-E2E.ps1 -Group Lan -BigFileSizeMB 4096
+```
+
+Script tự khôi phục checkpoint, chép `tos-cli.exe` và script vào VM, seed, chạy các kịch bản dưới đây
+(ổ rời bằng VHDX gắn nóng, ngắt card mạng bằng `Disconnect-VMNetworkAdapter`), chạy `verify-target.ps1`
+dưới quyền user đích, rồi in bảng ĐẠT/KHÔNG ĐẠT từng bước và thoát mã 1 nếu có bước hỏng. Log `tos-cli`,
+`verify-*.json` và `e2e-result.json` nằm trong `.\target\e2e\<thời điểm>\`. Chạy trên host chứ không trong VM vì
+chuyển ổ giữa hai VM và ngắt mạng chỉ host làm được. Cần `TOS-SRC\olduser` và `TOS-DST\newuser` là admin
+(script hỏi mật khẩu bằng `Get-Credential`). Câu hỏi mã ghép đôi được trả lời qua stdin; script so mã hai
+máy in ra. Các mục dưới là cách chạy tay từng kịch bản.
 
 Phase 1 chỉ chuyển **file và thư mục** trong Desktop, Documents, Downloads, Pictures, Music, Videos,
 Favorites của từng user. Vì vậy với `verify-target.ps1` hiện tại, các dòng sau **dự kiến FAIL** ở
@@ -247,7 +284,8 @@ Connect-VMNetworkAdapter TOS-SRC -SwitchName 'Default Switch'   # hoặc tên sw
 
 Máy cũ phải in "Mất kết nối …; thử lại sau 5 giây" rồi gửi tiếp **không hỏi lại mã** (mặc định thử
 trong 10 phút, đổi bằng `--retry-minutes`). Lặp lại 3 lần. Kiểm `received.jsonl` trong
-`C:\ProgramData\TransferOS\incoming\<mã gói>\` của máy mới: mỗi khối một dòng.
+`C:\ProgramData\TransferOS\incoming\<mã gói>\` của máy mới **trong lúc còn đang nhận** (áp xong không lỗi
+thì `receive` xóa thư mục này): mỗi khối một dòng.
 
 Dừng hẳn (Ctrl+C ở cả hai máy): chạy lại `receive` trên máy mới, rồi trên máy cũ
 `send --to … --resume <mã gói in lúc bắt đầu>`. Phải so mã lại (chứng chỉ mới) nhưng chỉ khối
@@ -255,5 +293,5 @@ còn thiếu được gửi.
 
 ### Ghi kết quả
 
-Điền dòng P1-12 trong `docs/TON-DONG.md`: kịch bản, PASS/FAIL của `verify-target`, tốc độ (MB/s)
-và lỗi nếu có (kèm `tos.log`, `report.json`).
+Điền dòng P1-12 trong `docs/TON-DONG.md`: kịch bản, PASS/FAIL của `verify-target` (hoặc bảng của
+`Run-E2E.ps1`), tốc độ (MB/s) và lỗi nếu có (kèm `tos.log`, `report.json`, thư mục `target\e2e\…`).

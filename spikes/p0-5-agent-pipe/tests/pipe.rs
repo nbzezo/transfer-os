@@ -157,7 +157,13 @@ fn pipe_acl_allows_only_user_and_system() {
     let expected = pipe_sddl(&sid)
         .replace("(A;;GA;;;SY)", "(A;;FA;;;SY)")
         .replace("S:(", "S:AI(");
-    assert_eq!(handle_sddl(file.as_handle()).unwrap(), expected);
+    let mut got = handle_sddl(file.as_handle()).unwrap();
+    // Tài khoản Administrator gốc của máy (RID 500, như runner CI) được Windows viết tắt là "LA"
+    // khi xuất SDDL: đổi lại thành SID đầy đủ. Chỉ áp dụng khi user chạy test đúng là tài khoản đó.
+    if sid.ends_with("-500") {
+        got = got.replace(";;;LA)", &format!(";;;{sid})"));
+    }
+    assert_eq!(got, expected);
 }
 
 #[test]
