@@ -1384,6 +1384,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tos-package",
+ "tracing",
 ]
 
 [[package]]

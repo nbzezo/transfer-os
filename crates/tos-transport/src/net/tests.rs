@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 
 use tokio::io::AsyncWriteExt;
 
+use super::proto::cancel_msg;
 use super::*;
 use crate::{FileSource, PackageSource};
 
@@ -504,4 +505,444 @@ fn mdns_names_are_sanitized() {
         mdns_names("\n..\t"),
         ("transfer-os".into(), "transfer-os".into())
     );
+}
+
+// ---- R-P1-17: lỗi phiên; ADR 0009: hủy ghép đôi; R-P1-9: chỗ trống ----
+
+type Seen = Arc<Mutex<Vec<SessionEvent>>>;
+
+/// Máy nhận có hàm nhận sự kiện; `answers`: lần lượt câu trả lời khi được hỏi mã.
+fn watched_receiver(
+    root: &Path,
+    t: Timeouts,
+    setup: impl FnOnce(&mut NetReceiver),
+    mut confirm: impl FnMut(&str) -> bool + Send + 'static,
+) -> (
+    SocketAddr,
+    CancelHandle,
+    Seen,
+    JoinHandle<io::Result<PathBuf>>,
+) {
+    let mut r = NetReceiver::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    r.timeouts = t;
+    let seen = Seen::default();
+    let s = seen.clone();
+    r.on_event(move |e| s.lock().unwrap().push(e));
+    setup(&mut r);
+    let addr = r.local_addr().unwrap();
+    let cancel = r.cancel_handle();
+    let root = root.to_path_buf();
+    let h = std::thread::spawn(move || r.serve(&root, &mut confirm));
+    (addr, cancel, seen, h)
+}
+
+fn answers<const N: usize>(a: [bool; N]) -> impl FnMut(&str) -> bool + Send + 'static {
+    let mut a = a.into_iter();
+    move |_| a.next().expect("hỏi mã quá số lần dự kiến")
+}
+
+/// Chờ tới khi có ít nhất `n` sự kiện.
+fn wait_events(seen: &Seen, n: usize) -> Vec<SessionEvent> {
+    let end = Instant::now() + Duration::from_secs(10);
+    while seen.lock().unwrap().len() < n && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    seen.lock().unwrap().clone()
+}
+
+fn event_kind<T>(r: io::Result<T>) -> EventKind {
+    EventKind::of(&r.err().expect("phải lỗi"))
+}
+
+fn is_cancelled_err<T>(r: &io::Result<T>) -> bool {
+    r.as_ref().err().is_some_and(control::is_cancelled)
+}
+
+/// Chạy `f` ở luồng khác, đợi tối đa `limit`.
+fn finishes_within<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()).unwrap());
+    rx.recv_timeout(limit).expect("không thoát kịp")
+}
+
+#[test]
+fn session_errors_are_reported_not_swallowed() {
+    let t = Timeouts {
+        handshake: Duration::from_secs(1),
+        ..quick()
+    };
+    let root = tmpdir("net-events");
+    let codes = Codes::default();
+    let c = codes.clone();
+    let mut ans = answers([true, false, true]);
+    let (addr, _, seen, h) = watched_receiver(
+        &root,
+        t,
+        |_| {},
+        move |code| {
+            c.lock().unwrap().push(code.into());
+            ans(code)
+        },
+    );
+    let d = quick().io;
+
+    // Kết nối TCP rồi im lặng: hết giờ bắt tay.
+    let hung = std::net::TcpStream::connect(addr).unwrap();
+    wait_events(&seen, 1);
+    drop(hung);
+    // Không phải TLS.
+    {
+        use std::io::Write;
+        let mut junk = std::net::TcpStream::connect(addr).unwrap();
+        junk.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut junk, &mut b);
+    }
+    wait_events(&seen, 2);
+    // Vào ghép đôi (đã trao nonce) rồi đứt, không gửi hủy.
+    let (rt, mut s) = raw_client(addr);
+    rt.block_on(async {
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // hello
+        send(&mut s, &Msg::Nonce { nonce: [3; 32] }, d)
+            .await
+            .unwrap();
+        recv(&mut s, SMALL, d, "test").await.unwrap(); // reveal
+    });
+    drop((s, rt));
+    wait_events(&seen, 3);
+    // Người dùng máy nhận không đồng ý mã: máy gửi nhận thông điệp hủy ngay.
+    let mut snd = sender();
+    let started = Instant::now();
+    let e = snd.connect(addr, "p", &mut |_| true).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    assert!(
+        matches!(EventKind::of(&e), EventKind::PeerCancelled(_)),
+        "{e}"
+    );
+    assert!(e.to_string().contains("mã ghép đôi không khớp"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let got = wait_events(&seen, 4);
+
+    let kinds: Vec<(EventKind, bool)> = got.iter().map(|e| (e.kind.clone(), e.peer)).collect();
+    assert_eq!(kinds[0], (EventKind::TimedOut("bắt tay TLS"), false));
+    assert_eq!(kinds[1], (EventKind::TlsFailed, false));
+    assert_eq!(kinds[2], (EventKind::ConnectionLost, true));
+    assert!(
+        matches!(kinds[3], (EventKind::Declined(_), true)),
+        "{kinds:?}"
+    );
+    assert_eq!(got.len(), 4, "{kinds:?}");
+    // Thông báo tiếng Việt, không lộ mã ghép đôi.
+    for e in &got {
+        let text = e.to_string();
+        assert!(!text.is_empty());
+        for code in codes.lock().unwrap().iter() {
+            assert!(!text.contains(code.as_str()), "{text}");
+        }
+    }
+
+    // Máy nhận vẫn chờ: ghép đôi thật vẫn được.
+    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    sink.finish().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn cancel_stops_waiting_quickly_and_frees_port() {
+    // Máy nhận đang chờ kết nối.
+    let root = tmpdir("net-cancel-idle");
+    let mut rcv = NetReceiver::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let addr = rcv.local_addr().unwrap();
+    let cancel = rcv.cancel_handle();
+    let h = std::thread::spawn(move || {
+        let r = rcv.serve(&root, &mut no_prompt);
+        (rcv, r)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    cancel.cancel();
+    cancel.cancel(); // lặp lại được
+    let (mut rcv, r) = h.join().unwrap();
+    assert!(is_cancelled_err(&r), "{r:?}");
+    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Cổng đã đóng dù máy nhận chưa bị drop: mở lại được đúng cổng đó.
+    let again = NetReceiver::bind(addr).unwrap();
+    assert!(rcv.local_addr().is_err());
+    assert!(is_cancelled_err(
+        &rcv.serve(&tmpdir("net-cancel-idle2"), &mut no_prompt)
+    ));
+    drop(again);
+
+    // Máy gửi hủy trước khi kết nối.
+    let mut snd = sender();
+    snd.cancel_handle().cancel();
+    assert!(is_cancelled_err(&snd.connect(addr, "p", &mut no_prompt)));
+
+    // Máy gửi đang chờ lời chào của máy nhận (máy nhận im lặng): hủy từ luồng khác.
+    let addr = fake_receiver(|_, _| {});
+    let mut snd = sender();
+    let cancel = snd.cancel_handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    assert!(is_cancelled_err(&snd.connect(addr, "p", &mut no_prompt)));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn sender_cancel_at_each_step_stops_receiver() {
+    let d = quick().io;
+    for step in 0..2 {
+        let root = tmpdir(&format!("net-cancel-step{step}"));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut asked = false;
+        let (addr, _, seen, h) = watched_receiver(
+            &root,
+            quick(),
+            |r| {
+                r.on_event(move |e| {
+                    if matches!(e.kind, EventKind::PeerCancelled(_)) {
+                        let _ = tx.send(());
+                    }
+                })
+            },
+            move |_| {
+                // Máy gửi hủy trong lúc người dùng máy này còn đang so mã: sự kiện tới ngay.
+                assert!(!asked);
+                asked = true;
+                rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            },
+        );
+        let (rt, mut s) = raw_client(addr);
+        rt.block_on(async {
+            recv(&mut s, SMALL, d, "test").await.unwrap(); // hello
+            if step >= 1 {
+                send(&mut s, &Msg::Nonce { nonce: [4; 32] }, d)
+                    .await
+                    .unwrap();
+                recv(&mut s, SMALL, d, "test").await.unwrap(); // reveal
+            }
+        });
+        // Bước 0: máy nhận chờ nonce. Bước 1: người dùng máy nhận đang so mã.
+        rt.block_on(async {
+            send(&mut s, &cancel_msg("người dùng đã hủy"), d)
+                .await
+                .unwrap();
+            drain(&mut s).await;
+        });
+        let r = finishes_within(Duration::from_secs(5), move || h.join().unwrap());
+        let e = r.unwrap_err();
+        assert!(
+            matches!(EventKind::of(&e), EventKind::PeerCancelled(_)),
+            "bước {step}: {e}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "bước {step}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "bước {step}");
+    }
+
+    // Đã ghép xong (`accept`), chưa gửi blob nào: máy gửi hủy.
+    let root = tmpdir("net-cancel-accepted");
+    let (addr, _, _, h) = watched_receiver(&root, quick(), |_| {}, answers([true]));
+    let sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    sink.cancel().unwrap();
+    let e = finishes_within(Duration::from_secs(5), move || h.join().unwrap()).unwrap_err();
+    assert!(
+        matches!(EventKind::of(&e), EventKind::PeerCancelled(_)),
+        "{e}"
+    );
+}
+
+#[test]
+fn receiver_cancel_reaches_sender() {
+    // Máy nhận hủy trong lúc so mã (hộp so mã đóng lại, trả false).
+    let root = tmpdir("net-rcancel-code");
+    let (tx, rx) = std::sync::mpsc::channel::<CancelHandle>();
+    let (addr, cancel, _, h) = watched_receiver(
+        &root,
+        quick(),
+        |_| {},
+        move |_| {
+            rx.recv().unwrap().cancel();
+            false
+        },
+    );
+    tx.send(cancel).unwrap();
+    let mut snd = sender();
+    let e = snd.connect(addr, "p", &mut |_| true).err().unwrap();
+    assert_eq!(
+        EventKind::of(&e),
+        EventKind::PeerCancelled("người dùng đã hủy".into())
+    );
+    assert!(!snd.is_paired());
+    assert!(is_cancelled_err(&h.join().unwrap()));
+
+    // Máy nhận hủy khi đã `accept`, đang chờ blob.
+    let root = tmpdir("net-rcancel-accepted");
+    let (addr, cancel, _, h) = watched_receiver(&root, quick(), |_| {}, answers([true]));
+    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    cancel.cancel();
+    assert!(is_cancelled_err(&h.join().unwrap()));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let r = sink
+        .rt
+        .block_on(recv(&mut sink.s, SMALL, sink.t.io, "test"));
+    assert!(
+        matches!(event_kind(r), EventKind::PeerCancelled(_)),
+        "máy gửi phải nhận thông điệp hủy"
+    );
+}
+
+#[test]
+fn declines_send_cancel_and_pairing_again_works() {
+    // Người dùng máy gửi từ chối trong lúc máy nhận còn đang so mã: máy nhận thấy ngay.
+    let root = tmpdir("net-sdecline");
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (addr, _, _, h) = watched_receiver(
+        &root,
+        quick(),
+        |r| {
+            r.on_event(move |e| {
+                if matches!(e.kind, EventKind::PeerCancelled(_)) {
+                    let _ = tx.send(());
+                }
+            })
+        },
+        move |_| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("phải báo ngay khi máy gửi hủy");
+            true
+        },
+    );
+    let mut snd = sender();
+    let e = snd.connect(addr, "p", &mut |_| false).err().unwrap();
+    assert!(matches!(EventKind::of(&e), EventKind::Declined(_)), "{e}");
+    let e = finishes_within(Duration::from_secs(5), move || h.join().unwrap()).unwrap_err();
+    assert_eq!(
+        EventKind::of(&e),
+        EventKind::PeerCancelled("mã ghép đôi không khớp".into())
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    // Sau khi hủy: máy nhận mới, máy gửi mới ghép lại bình thường.
+    let (addr, _, h) = receiver(&root, true, quick());
+    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    sink.put("manifest.json", b"{}").unwrap();
+    sink.finish().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+const MB: u64 = 1 << 20;
+
+#[test]
+fn space_is_checked_before_receiving() {
+    // Thiếu chỗ: từ chối ngay sau khi so mã, không ghi gì, máy gửi không thử lại.
+    let root = tmpdir("net-space");
+    let asked = Arc::new(Mutex::new(vec![]));
+    let a = asked.clone();
+    let (addr, _, seen, h) = watched_receiver(
+        &root,
+        quick(),
+        move |r| {
+            r.set_space_check(move |total| {
+                a.lock().unwrap().push(total);
+                space_check(total, 1000 * MB)
+            })
+        },
+        answers([true]),
+    );
+    let mut snd = sender();
+    snd.total_bytes = Some(800 * MB);
+    let e = snd.connect(addr, "p", &mut |_| true).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    assert!(
+        e.to_string()
+            .contains("Máy mới không đủ chỗ trống: cần khoảng 1,6 GB, còn 1000 MB"),
+        "{e}"
+    );
+    assert!(!snd.is_paired());
+    let e = h.join().unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
+    assert_eq!(*asked.lock().unwrap(), [800 * MB]);
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    // Đủ chỗ: nhận bình thường. Máy gửi không báo cỡ (bản cũ): không kiểm.
+    for total in [Some(10 * MB), None] {
+        let root = tmpdir("net-space-ok");
+        let asked = Arc::new(Mutex::new(vec![]));
+        let a = asked.clone();
+        let (addr, _, _, h) = watched_receiver(
+            &root,
+            quick(),
+            move |r| {
+                r.set_space_check(move |total| {
+                    a.lock().unwrap().push(total);
+                    space_check(total, 1000 * MB)
+                })
+            },
+            answers([true]),
+        );
+        let mut snd = sender();
+        snd.total_bytes = total;
+        let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
+        sink.finish().unwrap();
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            total.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn space_rule_is_twice_the_package() {
+    assert!(space_check(3 << 30, 6 << 30).is_ok());
+    assert_eq!(
+        space_check(3 << 30, 5 << 30).unwrap_err(),
+        "Máy mới không đủ chỗ trống: cần khoảng 6,0 GB, còn 5,0 GB"
+    );
+    assert!(space_check(u64::MAX, u64::MAX).is_ok());
+}
+
+#[test]
+fn old_and_new_messages_interoperate() {
+    // Máy gửi cũ: `open` không có cỡ gói.
+    let m: Msg = serde_json::from_str(r#"{"t":"open","package_id":"p"}"#).unwrap();
+    assert!(matches!(
+        m,
+        Msg::Open {
+            total_bytes: None,
+            ..
+        }
+    ));
+    let open = |total_bytes| Msg::Open {
+        package_id: "p".into(),
+        total_bytes,
+    };
+    assert_eq!(
+        serde_json::to_string(&open(None)).unwrap(),
+        r#"{"t":"open","package_id":"p"}"#
+    );
+    // Máy nhận cũ (không biết `total_bytes`, `cancel`): bỏ qua trường lạ; gặp `cancel` thì báo lỗi.
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum Old {
+        Open { package_id: String },
+    }
+    let j = serde_json::to_string(&open(Some(5))).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<Old>(&j),
+        Ok(Old::Open { .. })
+    ));
+    let j = serde_json::to_string(&cancel_msg("x")).unwrap();
+    assert!(serde_json::from_str::<Old>(&j).is_err());
 }

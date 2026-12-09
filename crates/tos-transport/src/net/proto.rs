@@ -24,6 +24,8 @@ pub(crate) const SMALL: usize = 64 * 1024;
 pub(crate) const BIG: usize = 256 * 1024 * 1024;
 /// Dữ liệu blob đi theo từng mẩu; mỗi mẩu có timeout riêng (phát hiện treo, không giới hạn cỡ blob).
 pub(crate) const PIECE: usize = 1 << 20;
+/// Chờ bên kia đóng sau thông điệp cuối.
+const LINGER: Duration = Duration::from_secs(1);
 
 pub(crate) type Fingerprint = [u8; 32];
 
@@ -39,8 +41,13 @@ pub(crate) enum Msg {
     Nonce { nonce: [u8; 32] },
     /// R→S: mở cam kết.
     Reveal { nonce: [u8; 32] },
-    /// S→R: người dùng máy gửi đã đồng ý (hoặc đang tiếp tục).
-    Open { package_id: String },
+    /// S→R: người dùng máy gửi đã đồng ý (hoặc đang tiếp tục). `total_bytes`: cỡ gói ước tính để máy
+    /// nhận kiểm chỗ trống trước khi nhận; máy gửi bản cũ không gửi (`None`), máy nhận bản cũ bỏ qua.
+    Open {
+        package_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+    },
     /// R→S: người dùng máy nhận đã đồng ý; kèm blob đã có của gói này.
     Accept { have: Vec<Have> },
     /// R→S
@@ -57,6 +64,9 @@ pub(crate) enum Msg {
     Finish,
     /// R→S
     Done,
+    /// Hai chiều: hủy ghép đôi (ADR 0009 mục 2), gửi được ở mọi bước chờ. Bên nhận dừng, báo
+    /// `PeerCancelled`. Máy bản cũ không biết thông điệp này: báo sai giao thức và đóng kết nối.
+    Cancel { reason: String },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -99,9 +109,37 @@ pub(crate) async fn recv<S: AsyncRead + Unpin>(
         }
         let mut b = vec![0; len];
         s.read_exact(&mut b).await?;
-        serde_json::from_slice(&b).map_err(|e| Error::Protocol(e.to_string()).into())
+        match serde_json::from_slice(&b) {
+            Ok(Msg::Cancel { reason }) => Err(Error::PeerCancelled(clip(&reason)).into()),
+            Ok(m) => Ok(m),
+            Err(e) => Err(Error::Protocol(e.to_string()).into()),
+        }
     })
     .await
+}
+
+/// Gửi thông điệp cuối (`cancel`, `reject`) rồi đóng êm: báo đóng TLS, đọc bỏ những gì bên kia còn gửi
+/// tới khi nó đóng (tối đa `LINGER`). Đóng khi còn dữ liệu chưa đọc thì Windows gửi RST và bên kia có
+/// thể mất thông điệp cuối.
+pub(crate) async fn last_word<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    m: &Msg,
+    t: Duration,
+) -> io::Result<()> {
+    send(s, m, t).await?;
+    let _ = tokio::time::timeout(LINGER, async {
+        let _ = s.shutdown().await;
+        let mut b = [0u8; 4096];
+        while s.read(&mut b).await.is_ok_and(|n| n > 0) {}
+    })
+    .await;
+    Ok(())
+}
+
+pub(crate) fn cancel_msg(reason: &str) -> Msg {
+    Msg::Cancel {
+        reason: reason.into(),
+    }
 }
 
 /// Gửi dữ liệu theo mẩu, băm từng mẩu ngay trước khi gửi; trả băm hex.
