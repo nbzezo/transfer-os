@@ -1,0 +1,883 @@
+//! Bộ xử lý lệnh của `tos-agent` (R-P3-4): nhận `Request` của `tos-ipc`, gọi `tos-core`, trả
+//! `Response` và phát `Event`. Làn C.
+//!
+//! Thuần: phần chạm máy (đĩa, ProfileList, hồ sơ) đi qua [`Machine`], ghép đôi qua mạng đi qua
+//! [`Pairing`]; test dùng bản giả. `main.rs` chỉ nối pipe thật (ADR 0003) vào [`Agent`].
+//!
+//! Request xử lý tuần tự; việc dài (áp gói, hoàn tác) chạy trên luồng riêng và báo bằng
+//! `Event::Progress`/`Event::Finished`. Khi có việc, chỉ các lệnh trong [`allowed_while_busy`]
+//! được nhận, còn lại trả `InvalidState` (ADR 0009 cuối mục 1).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tos_core::{FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine};
+use tos_ipc::{
+    Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind, PROTOCOL_VERSION, Phase,
+    Progress, Reply, Request, Response, Role, TargetInfo, UnpairReason, UserOp, UserTaskOutcome,
+};
+use tos_model::{
+    Applier, Item, ItemKind, ItemResult, ItemStatus, Journal, JournalAction, JournalEntry,
+    Manifest, ModelError, Plan, Report, RunContext, Sid,
+};
+use tos_package::PackageReader;
+use tos_transport::file::{FileSource, check_package_id};
+
+/// Tốc độ ghi ước lượng khi áp từ ổ rời (như `tos-cli`).
+pub const APPLY_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
+/// ADR 0007 mục 1: tối đa bấy nhiêu lần giữ chỗ sao lưu mỗi task.
+pub const MAX_BACKUPS_PER_TASK: u32 = 16;
+/// Tên file trong thư mục journal ghi mã gói của lần chuyển đang mở (chung với `tos-cli`).
+const PACKAGE_MARKER: &str = "package.txt";
+
+/// Phần chạm máy đích.
+pub trait Machine: Send + Sync + 'static {
+    /// Như `tos_core::win::detect_target`: user có hồ sơ + `accounts` chưa đăng nhập lần nào.
+    fn target(&self, accounts: &[&str], journal_dir: &Path) -> Result<TargetMachine, ModelError>;
+    /// Ổ cố định cục bộ có chữ ổ (`tos_win::disk::volumes`).
+    fn drives(&self) -> Result<Vec<DriveSpace>, ModelError>;
+    fn profiles(&self) -> &dyn ProfileOps;
+    fn fs(&self) -> &dyn FsOps;
+    /// Kích thước file đích đang có (bản sao lưu khi ghi đè).
+    fn dest_size(&self, path: &Path) -> io::Result<Option<u64>> {
+        tos_core::dest_file_size(path)
+    }
+}
+
+/// Kết quả ghép đôi đến từ phía mạng, mang thế hệ của lần `pair` đã sinh ra nó.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PairingEvent {
+    PeerFound {
+        name: String,
+        addr: String,
+        link: LinkKind,
+    },
+    Code(String),
+    Paired {
+        peer: String,
+    },
+    /// Máy kia hủy hoặc mất kết nối (làn T phân biệt hai trường hợp).
+    Lost(UnpairReason),
+}
+
+/// Ghép đôi qua mạng (làn T). Mỗi lệnh `pair` có một thế hệ mới; kết quả gửi về
+/// [`Agent::pairing_event`] kèm thế hệ đó.
+pub trait Pairing: Send {
+    fn start(&mut self, generation: u64, role: Role, peer: Option<&str>) -> Result<(), String>;
+    fn confirm(&mut self, generation: u64) -> Result<(), String>;
+    /// Gửi thông điệp hủy nếu đã có kết nối, dừng dò mDNS, đóng cổng nghe, gỡ luật tường lửa, bỏ
+    /// mã ghép đôi. Lặp lại được.
+    fn cancel(&mut self, generation: u64) -> Result<(), String>;
+}
+
+/// Bản chưa có mạng: `pair` báo lỗi rõ. TODO(C-2b, T-2): ghép đôi thật, thông điệp hủy trên kết
+/// nối ghép đôi, báo mất kết nối phân biệt với hủy.
+pub struct NoPairing;
+
+impl Pairing for NoPairing {
+    fn start(&mut self, _: u64, _: Role, _: Option<&str>) -> Result<(), String> {
+        Err("Bản agent này chưa ghép đôi qua mạng được; dùng ổ rời (xuất/nhập gói).".into())
+    }
+    fn confirm(&mut self, _: u64) -> Result<(), String> {
+        Err("Chưa ghép đôi.".into())
+    }
+    fn cancel(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
+
+pub struct Config {
+    /// `%ProgramData%\TransferOS`: `journal\`, `reports\<gói>\` (chung với `tos-cli`).
+    pub data_dir: PathBuf,
+    /// Agent chạy với quyền admin (trả trong `hello`).
+    pub elevated: bool,
+}
+
+impl Config {
+    pub fn journal_dir(&self) -> PathBuf {
+        self.data_dir.join("journal")
+    }
+    pub fn reports_dir(&self) -> PathBuf {
+        self.data_dir.join("reports")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairState {
+    Idle,
+    /// Đã nhận `pair`: đang dò/nghe/hiện mã, chờ `confirm_code`.
+    Pairing,
+    Paired,
+}
+
+/// Việc phiên user đang mở (ADR 0007 mục 4).
+struct UserTask {
+    user: Sid,
+    op: UserOp,
+    backups: u32,
+}
+
+#[derive(Default)]
+struct Control {
+    paused: AtomicBool,
+    cancel: AtomicBool,
+}
+
+struct Running {
+    ctrl: Arc<Control>,
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+pub struct Agent {
+    cfg: Config,
+    machine: Arc<dyn Machine>,
+    pairing: Box<dyn Pairing>,
+    emit: Emit,
+    greeted: bool,
+    /// Gói đã đọc bằng `import_from`: thư mục chứa và mã gói.
+    package: Option<(PathBuf, String)>,
+    manifest: Option<Manifest>,
+    plan: Option<Plan>,
+    pair: PairState,
+    generation: u64,
+    /// Đã trả `Ok` cho `start`/`export_to`/`import_from`: không còn `cancel_pair` được.
+    accepted: bool,
+    job: Option<Running>,
+    journal: Arc<Mutex<Option<FileJournal>>>,
+    tasks: BTreeMap<u64, UserTask>,
+    next_task: u64,
+    /// Kết quả `user_task_done` cho phần định tuyến việc phiên user (C-2b).
+    pub task_results: BTreeMap<u64, UserTaskOutcome>,
+}
+
+/// Lệnh vẫn nhận khi có việc đang chạy (ADR 0009 cuối mục 1).
+pub fn allowed_while_busy(call: &Call) -> bool {
+    matches!(
+        call,
+        Call::Hello { .. }
+            | Call::Ping
+            | Call::Pause
+            | Call::Resume
+            | Call::Cancel
+            | Call::JournalRecord { .. }
+            | Call::ReserveBackup { .. }
+            | Call::UserTaskDone { .. }
+            | Call::TargetInfo
+            | Call::GetReport { .. }
+    )
+}
+
+fn err(code: ErrorCode, message: impl Into<String>) -> IpcError {
+    IpcError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> IpcError {
+    err(ErrorCode::InvalidState, message)
+}
+
+fn failed(e: impl std::fmt::Display) -> IpcError {
+    err(ErrorCode::Failed, e.to_string())
+}
+
+/// Chữ ổ (hoa) của một đường dẫn `X:\...` (bỏ tiền tố `\\?\`).
+fn drive_of(path: &str) -> Option<char> {
+    let p = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut c = p.chars();
+    match (c.next(), c.next()) {
+        (Some(d), Some(':')) if d.is_ascii_alphabetic() => Some(d.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn short_name(account: &str) -> &str {
+    account.rsplit('\\').next().unwrap_or(account)
+}
+
+impl Agent {
+    pub fn new(
+        cfg: Config,
+        machine: Arc<dyn Machine>,
+        pairing: Box<dyn Pairing>,
+        emit: Emit,
+    ) -> Self {
+        Self {
+            cfg,
+            machine,
+            pairing,
+            emit,
+            greeted: false,
+            package: None,
+            manifest: None,
+            plan: None,
+            pair: PairState::Idle,
+            generation: 0,
+            accepted: false,
+            job: None,
+            journal: Arc::new(Mutex::new(None)),
+            tasks: BTreeMap::new(),
+            next_task: 1,
+            task_results: BTreeMap::new(),
+        }
+    }
+
+    /// Một khung từ pipe → khung trả lời. Khung hỏng → `BadRequest`, không sập (ADR 0001 mục 8).
+    /// Lỗi giải mã không trích nội dung khung (ADR 0008 mục 2). `id` lấy được thì giữ, không thì 0.
+    pub fn handle_frame(&mut self, bytes: &[u8]) -> Frame {
+        let line = match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => return Frame::Response(bad_frame(0, "khung không phải UTF-8")),
+        };
+        match tos_ipc::decode(line) {
+            Ok(Frame::Request(req)) => Frame::Response(self.handle(req)),
+            Ok(_) => Frame::Response(bad_frame(peek_id(line), "agent chỉ nhận khung request")),
+            Err(e) => Frame::Response(bad_frame(peek_id(line), &e.to_string())),
+        }
+    }
+
+    pub fn handle(&mut self, req: Request) -> Response {
+        let id = req.id;
+        match self.call(req.call) {
+            Ok(result) => Response::Ok { id, result },
+            Err(error) => Response::Err { id, error },
+        }
+    }
+
+    fn busy(&mut self) -> bool {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.done.load(Ordering::Acquire))
+            && let Some(j) = self.job.take()
+        {
+            let _ = j.handle.join();
+        }
+        self.job.is_some()
+    }
+
+    fn call(&mut self, call: Call) -> Result<Reply, IpcError> {
+        if !self.greeted && !matches!(call, Call::Hello { .. } | Call::Ping) {
+            return Err(invalid("Chưa chào hỏi agent (hello)."));
+        }
+        if self.busy() && !allowed_while_busy(&call) {
+            return Err(invalid(
+                "Đang có việc chạy; đợi xong hoặc dừng việc đó trước.",
+            ));
+        }
+        match call {
+            Call::Hello { protocol } => {
+                if protocol != PROTOCOL_VERSION {
+                    return Err(err(
+                        ErrorCode::ProtocolMismatch,
+                        format!(
+                            "Giao diện và agent khác phiên bản giao thức ({protocol} ≠ {PROTOCOL_VERSION}); \
+                             cài lại Transfer OS."
+                        ),
+                    ));
+                }
+                self.greeted = true;
+                Ok(Reply::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    elevated: self.cfg.elevated,
+                })
+            }
+            Call::Ping => Ok(Reply::Pong),
+            Call::Pair { role, peer } => self.pair(role, peer.as_deref()),
+            Call::ConfirmCode { matches } => self.confirm_code(matches),
+            Call::CancelPair => self.cancel_pair(),
+            Call::SetPlan { plan } => {
+                if self.manifest.is_none() {
+                    return Err(invalid("Chưa có gói dữ liệu; nhận hoặc nhập gói trước."));
+                }
+                self.plan = Some(plan);
+                Ok(Reply::Ok)
+            }
+            Call::Preflight => {
+                let job = self.plan_now()?;
+                Ok(Reply::Preflight(Box::new(job.preflight())))
+            }
+            Call::TargetInfo => self.target_info(),
+            Call::ImportFrom { dir } => self.import_from(Path::new(&dir)),
+            Call::Start => self.start(),
+            Call::Pause | Call::Resume | Call::Cancel => {
+                let Some(job) = &self.job else {
+                    return Err(invalid("Không có việc nào đang chạy."));
+                };
+                match call {
+                    Call::Pause => job.ctrl.paused.store(true, Ordering::Release),
+                    Call::Resume => job.ctrl.paused.store(false, Ordering::Release),
+                    _ => job.ctrl.cancel.store(true, Ordering::Release),
+                }
+                Ok(Reply::Ok)
+            }
+            Call::Rollback { package_id } => self.rollback(&package_id),
+            Call::GetReport { package_id } => self.get_report(&package_id),
+            Call::JournalRecord { task_id, entry } => self.journal_record(task_id, entry),
+            Call::ReserveBackup { task_id } => self.reserve_backup(task_id),
+            Call::UserTaskDone { task_id, outcome } => {
+                if self.tasks.remove(&task_id).is_none() {
+                    return Err(invalid(format!(
+                        "Không có việc phiên user số {task_id} đang mở."
+                    )));
+                }
+                self.task_results.insert(task_id, outcome);
+                Ok(Reply::Ok)
+            }
+            // TODO(C-2b): quét và xuất gói trên máy nguồn bằng agent (hiện chỉ `tos-cli`).
+            Call::Scan { .. } | Call::ExportTo { .. } => Err(failed(
+                "Bản agent này chưa quét/xuất gói được; dùng tos-cli trên máy cũ.",
+            )),
+        }
+    }
+
+    // ---- Ghép đôi (ADR 0009 mục 2) -----------------------------------------------------------
+
+    fn pair(&mut self, role: Role, peer: Option<&str>) -> Result<Reply, IpcError> {
+        if self.accepted {
+            return Err(invalid("Đang chuyển dữ liệu; không ghép đôi lại được."));
+        }
+        if self.pair != PairState::Idle {
+            self.pairing.cancel(self.generation).map_err(failed)?;
+            self.pair = PairState::Idle;
+        }
+        self.generation += 1;
+        self.pairing
+            .start(self.generation, role, peer)
+            .map_err(failed)?;
+        self.pair = PairState::Pairing;
+        Ok(Reply::Ok)
+    }
+
+    fn confirm_code(&mut self, matches: bool) -> Result<Reply, IpcError> {
+        if self.pair != PairState::Pairing {
+            return Err(invalid("Không có mã ghép đôi nào đang chờ xác nhận."));
+        }
+        if !matches {
+            // Dọn như `cancel_pair`; không phát `Unpaired` cho chính GUI đã bấm.
+            self.unpair()?;
+            return Ok(Reply::Ok);
+        }
+        self.pairing.confirm(self.generation).map_err(failed)?;
+        Ok(Reply::Ok)
+    }
+
+    fn cancel_pair(&mut self) -> Result<Reply, IpcError> {
+        if self.accepted {
+            return Err(invalid("Đang chuyển dữ liệu; dùng Dừng chuyển."));
+        }
+        if self.pair != PairState::Idle {
+            self.unpair()?;
+        }
+        Ok(Reply::Ok)
+    }
+
+    fn unpair(&mut self) -> Result<(), IpcError> {
+        self.pairing.cancel(self.generation).map_err(failed)?;
+        self.pair = PairState::Idle;
+        Ok(())
+    }
+
+    /// Kết quả ghép đôi từ phía mạng. Thế hệ cũ hoặc đã hủy → bỏ, không phát gì (trả `false`).
+    pub fn pairing_event(&mut self, generation: u64, ev: PairingEvent) -> bool {
+        if generation != self.generation || self.pair == PairState::Idle {
+            return false;
+        }
+        let event = match ev {
+            PairingEvent::PeerFound { name, addr, link } => Event::PeerFound { name, addr, link },
+            PairingEvent::Code(code) => Event::PairingCode { code },
+            PairingEvent::Paired { peer } => {
+                self.pair = PairState::Paired;
+                Event::Paired { peer }
+            }
+            PairingEvent::Lost(reason) => {
+                if self.accepted {
+                    // TODO(C-2b, T-2): mất kết nối giữa lúc chuyển đi qua lỗi của việc đang chạy.
+                    return false;
+                }
+                let _ = self.pairing.cancel(generation);
+                self.pair = PairState::Idle;
+                Event::Unpaired { reason }
+            }
+        };
+        (self.emit)(event);
+        true
+    }
+
+    // ---- Máy đích: gói, kiểm tra trước, bắt đầu ------------------------------------------------
+
+    fn import_from(&mut self, dir: &Path) -> Result<Reply, IpcError> {
+        let id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| err(ErrorCode::BadRequest, "Thư mục gói không hợp lệ."))?
+            .to_string();
+        check_package_id(&id).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+        let root = dir
+            .parent()
+            .ok_or_else(|| err(ErrorCode::BadRequest, "Thư mục gói không hợp lệ."))?;
+        let source = FileSource::open(root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+        let (manifest, _) =
+            PackageReader::open(source).map_err(|e| failed(format!("Đọc gói: {e}")))?;
+        if manifest.package_id != id {
+            return Err(failed(format!(
+                "Gói {id} mang mã khác trong manifest; gói hỏng hoặc bị sửa."
+            )));
+        }
+        self.package = Some((root.to_path_buf(), id));
+        self.manifest = Some(manifest);
+        self.plan = None;
+        self.accepted = true;
+        Ok(Reply::Ok)
+    }
+
+    fn target(&self, plan: &Plan) -> Result<TargetMachine, IpcError> {
+        let accounts: Vec<&str> = plan
+            .user_map
+            .iter()
+            .map(|m| m.target_account.as_str())
+            .collect();
+        self.machine
+            .target(&accounts, &self.cfg.journal_dir())
+            .map_err(failed)
+    }
+
+    fn replan(&self, target: &TargetMachine) -> Result<Job, IpcError> {
+        let (Some(manifest), Some(plan)) = (&self.manifest, &self.plan) else {
+            return Err(invalid("Chưa có gói và lựa chọn (set_plan)."));
+        };
+        let machine = self.machine.clone();
+        let probe = move |p: &Path| machine.dest_size(p);
+        Ok(tos_core::plan_with(
+            manifest,
+            plan,
+            target,
+            APPLY_BYTES_PER_SEC,
+            Some(&probe),
+        ))
+    }
+
+    /// Kiểm tra trên trạng thái máy lúc nhận lệnh; không sửa máy.
+    fn plan_now(&self) -> Result<Job, IpcError> {
+        let plan = self
+            .plan
+            .as_ref()
+            .ok_or_else(|| invalid("Chưa có gói và lựa chọn (set_plan)."))?;
+        if self.manifest.is_none() {
+            return Err(invalid("Chưa có gói và lựa chọn (set_plan)."));
+        }
+        let target = self.target(plan)?;
+        self.replan(&target)
+    }
+
+    fn target_info(&self) -> Result<Reply, IpcError> {
+        let drives = self.machine.drives().map_err(failed)?;
+        let t = self
+            .machine
+            .target(&[], &self.cfg.journal_dir())
+            .map_err(failed)?;
+        let letter = |what: &str, path: &str| {
+            drive_of(path)
+                .ok_or_else(|| failed(format!("Không xác định được ổ của {what} ({path}).")))
+        };
+        Ok(Reply::TargetInfo(TargetInfo {
+            drives,
+            program_files_drive: letter("Program Files", &t.program_files)?,
+            program_files_x86_drive: letter("Program Files (x86)", &t.program_files_x86)?,
+            program_data_drive: letter("ProgramData", &t.program_data)?,
+            profiles_drive: letter("thư mục hồ sơ", &t.profiles_dir)?,
+            journal_drive: t.journal_drive.to_ascii_uppercase(),
+        }))
+    }
+
+    /// `start` (ADR 0009 mục 1): kiểm tra lại, tạo hồ sơ, lập kế hoạch lại, rồi nhận việc.
+    fn start(&mut self) -> Result<Reply, IpcError> {
+        let Some((root, id)) = self.package.clone() else {
+            return Err(invalid("Chưa có gói (nhập gói trước)."));
+        };
+        let plan = self
+            .plan
+            .clone()
+            .ok_or_else(|| invalid("Chưa có lựa chọn (set_plan)."))?;
+        // 1. Kiểm tra như `preflight`.
+        let mut target = self.target(&plan)?;
+        let job = self.replan(&target)?;
+        if !job.can_start() {
+            return Err(invalid(job.error_titles()));
+        }
+        let mut journal = self.open_journal(&id)?;
+        // 2. Tạo hồ sơ, đồng bộ; tạo trước, ghi journal sau (trong `create_profile_journaled`).
+        for user in &job.create_profiles {
+            let dir = tos_core::create_profile_journaled(
+                self.machine.profiles(),
+                &mut journal,
+                &user.sid,
+                short_name(&user.account),
+            )
+            .map_err(failed)?;
+            if let Some(u) = target.users.iter_mut().find(|u| u.sid == user.sid) {
+                u.profile_dir = Some(dir);
+            }
+        }
+        // 3. Lập kế hoạch lại với thư mục hồ sơ thật; hồ sơ đã tạo vẫn nằm trong journal.
+        let job = self.replan(&target)?;
+        if !job.can_start() {
+            *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+            return Err(invalid(job.error_titles()));
+        }
+        if !job.ready_to_apply() {
+            *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+            return Err(failed("Hồ sơ của tài khoản đích vẫn chưa có sau khi tạo."));
+        }
+        *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+        // 4. Nhận việc, chạy trên luồng riêng.
+        let manifest = self.manifest.clone().expect("đã kiểm ở replan");
+        let ctx = Ctx {
+            machine: self.machine.clone(),
+            emit: self.emit.clone(),
+            journal: self.journal.clone(),
+            reports: self.cfg.reports_dir(),
+        };
+        self.accepted = true;
+        self.spawn(move |ctrl| apply_job(ctx, &root, &id, manifest, job, ctrl));
+        Ok(Reply::Ok)
+    }
+
+    /// Journal của lần chuyển này (như `tos-cli`): còn lần dở của gói khác thì từ chối.
+    fn open_journal(&self, package_id: &str) -> Result<FileJournal, IpcError> {
+        if let Some(j) = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            return Ok(j);
+        }
+        let dir = self.cfg.journal_dir();
+        let j = FileJournal::resume_with(&dir, self.machine.fs()).map_err(failed)?;
+        let marker = dir.join(PACKAGE_MARKER);
+        if j.entries().is_empty() {
+            fs::write(&marker, package_id)
+                .map_err(|e| failed(format!("Ghi {}: {e}", marker.display())))?;
+            return Ok(j);
+        }
+        let open = fs::read_to_string(&marker).unwrap_or_default();
+        if open.trim() == package_id {
+            return Ok(j);
+        }
+        Err(invalid(format!(
+            "Máy này còn một lần chuyển chưa xong (gói {}); hoàn tác hoặc giữ kết quả lần đó trước.",
+            open.trim()
+        )))
+    }
+
+    fn spawn(&mut self, run: impl FnOnce(&Control) + Send + 'static) {
+        let ctrl = Arc::new(Control::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let (c, d) = (ctrl.clone(), done.clone());
+        let handle = std::thread::spawn(move || {
+            run(&c);
+            d.store(true, Ordering::Release);
+        });
+        self.job = Some(Running { ctrl, done, handle });
+    }
+
+    // ---- Hoàn tác, báo cáo -------------------------------------------------------------------
+
+    fn rollback(&mut self, package_id: &str) -> Result<Reply, IpcError> {
+        check_package_id(package_id).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+        let dir = self.cfg.journal_dir();
+        let open = fs::read_to_string(dir.join(PACKAGE_MARKER)).unwrap_or_default();
+        if open.trim() != package_id {
+            return Err(invalid(format!(
+                "Không có lần chuyển nào của gói {package_id} để hoàn tác."
+            )));
+        }
+        let journal = match self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            Some(j) => j,
+            None => FileJournal::resume_with(&dir, self.machine.fs()).map_err(failed)?,
+        };
+        let (machine, emit, id) = (
+            self.machine.clone(),
+            self.emit.clone(),
+            package_id.to_string(),
+        );
+        self.accepted = false;
+        self.spawn(move |_| {
+            let files = FileApplier::new(machine.fs());
+            let profiles = ProfileApplier::new(machine.profiles());
+            // TODO(C-2b, P2-5..P2-9): applier cài đặt và định tuyến bước phiên user (ADR 0007 mục 7).
+            let failures = journal
+                .rollback(&[&files as &dyn Applier, &profiles])
+                .unwrap_or_else(|e| vec![e.to_string()]);
+            if failures.is_empty() {
+                let _ = fs::remove_file(dir.join(PACKAGE_MARKER));
+            }
+            for message in failures {
+                emit(Event::Warning { message });
+            }
+            emit(Event::Finished { package_id: id });
+        });
+        Ok(Reply::Ok)
+    }
+
+    fn get_report(&self, package_id: &str) -> Result<Reply, IpcError> {
+        check_package_id(package_id).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+        let path = self.cfg.reports_dir().join(package_id).join("report.json");
+        let text = fs::read_to_string(&path)
+            .map_err(|_| failed(format!("Chưa có báo cáo của gói {package_id}.")))?;
+        let report: Report = serde_json::from_str(&text)
+            .map_err(|_| failed(format!("Báo cáo của gói {package_id} hỏng.")))?;
+        Ok(Reply::Report(Box::new(report)))
+    }
+
+    // ---- Việc phiên user (ADR 0007 mục 4) ----------------------------------------------------
+
+    /// Mở một việc phiên user và phát `Event::UserTask`. Dùng bởi phần định tuyến của C-2b.
+    pub fn open_user_task(&mut self, user: Sid, op: UserOp) -> u64 {
+        let task_id = self.next_task;
+        self.next_task += 1;
+        self.tasks.insert(
+            task_id,
+            UserTask {
+                user: user.clone(),
+                op: op.clone(),
+                backups: 0,
+            },
+        );
+        (self.emit)(Event::UserTask { task_id, user, op });
+        task_id
+    }
+
+    /// Task `UserOp::Apply` đang mở, kèm loại cài đặt của mục đang áp.
+    fn apply_task(&mut self, task_id: u64) -> Result<&mut UserTask, IpcError> {
+        match self.tasks.get_mut(&task_id) {
+            Some(t) if matches!(t.op, UserOp::Apply { .. }) => Ok(t),
+            _ => Err(invalid(format!(
+                "Không có việc áp mục phiên user số {task_id} đang mở."
+            ))),
+        }
+    }
+
+    fn journal_record(&mut self, task_id: u64, entry: JournalEntry) -> Result<Reply, IpcError> {
+        // ADR 0007 mục 4, ADR 0009 mục 4: GUI chỉ được ghi bước `Setting` (không `ProfileCreated`).
+        let JournalAction::Setting { kind, .. } = &entry.action else {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "Giao diện chỉ được ghi bước cài đặt vào journal.",
+            ));
+        };
+        let kind = *kind;
+        let task = self.apply_task(task_id)?;
+        let UserOp::Apply { item, .. } = &task.op else {
+            unreachable!("apply_task chỉ trả task Apply")
+        };
+        let same_kind = matches!(&item.kind, ItemKind::Setting(s) if s.kind == kind);
+        if entry.user.as_ref() != Some(&task.user) || !same_kind {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "Bước journal không khớp user hoặc loại cài đặt của việc đang áp.",
+            ));
+        }
+        let mut guard = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+        let journal = guard
+            .as_mut()
+            .ok_or_else(|| invalid("Chưa mở journal của lần chuyển nào."))?;
+        journal.record(entry).map_err(failed)?;
+        Ok(Reply::Ok)
+    }
+
+    fn reserve_backup(&mut self, task_id: u64) -> Result<Reply, IpcError> {
+        let task = self.apply_task(task_id)?;
+        if task.backups >= MAX_BACKUPS_PER_TASK {
+            return Err(invalid(format!(
+                "Việc này đã giữ chỗ đủ {MAX_BACKUPS_PER_TASK} file sao lưu."
+            )));
+        }
+        // TODO(C-2b, W2-2): tạo file bằng `Journal::reserve_backup`, thêm ACE đọc+ghi cho SID của
+        // task (hàm DACL theo SID của làn W), niêm phong khi `journal_record` (ADR 0007 mục 5, 6).
+        // Chưa có thì không tạo file nào: trả đường dẫn user không ghi được là vô ích.
+        Err(failed(
+            "Bản agent này chưa giữ chỗ sao lưu cho việc phiên user được.",
+        ))
+    }
+
+    /// Đóng có trật tự khi GUI ngắt: dừng việc đang chạy, chờ luồng xong (journal đã flush từng
+    /// bước), dọn ghép đôi.
+    pub fn shutdown(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.ctrl.cancel.store(true, Ordering::Release);
+            job.ctrl.paused.store(false, Ordering::Release);
+            let _ = job.handle.join();
+        }
+        if self.pair != PairState::Idle {
+            let _ = self.unpair();
+        }
+    }
+
+    /// Test và vòng lặp chính: còn việc chạy không.
+    pub fn is_busy(&mut self) -> bool {
+        self.busy()
+    }
+}
+
+/// `id` của khung hỏng nếu đọc được (để GUI khớp lỗi với request), không thì 0.
+fn peek_id(line: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|i| i.as_u64()))
+        .unwrap_or(0)
+}
+
+fn bad_frame(id: u64, why: &str) -> Response {
+    Response::Err {
+        id,
+        error: err(
+            ErrorCode::BadRequest,
+            format!("Khung tin không hợp lệ: {why}."),
+        ),
+    }
+}
+
+struct Ctx {
+    machine: Arc<dyn Machine>,
+    emit: Emit,
+    journal: Arc<Mutex<Option<FileJournal>>>,
+    reports: PathBuf,
+}
+
+/// Áp gói trên luồng riêng. Kết thúc (kể cả khi dừng hay lỗi) bằng `Event::Finished`.
+fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl: &Control) {
+    let finish = |emit: &Emit| {
+        emit(Event::Finished {
+            package_id: id.to_string(),
+        })
+    };
+    let reader = FileSource::open(root, id)
+        .map_err(|e| e.to_string())
+        .and_then(|s| PackageReader::open(s).map_err(|e| e.to_string()));
+    let mut reader = match reader {
+        Ok((_, r)) => r,
+        Err(e) => {
+            (ctx.emit)(Event::Warning {
+                message: format!("Không đọc được gói: {e}"),
+            });
+            return finish(&ctx.emit);
+        }
+    };
+    let files = FileApplier::new(ctx.machine.fs());
+    let started = unix_now();
+    let t0 = Instant::now();
+    let total_items = job.items.len() as u64;
+    let mut done_bytes = 0u64;
+    let mut results = Vec::with_capacity(job.items.len());
+    let mut last = Instant::now();
+    for (n, item) in job.items.iter().enumerate() {
+        while ctrl.paused.load(Ordering::Acquire) && !ctrl.cancel.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if ctrl.cancel.load(Ordering::Acquire) {
+            (ctx.emit)(Event::Warning {
+                message: format!(
+                    "Đã dừng sau {n}/{total_items} mục; hoàn tác hoặc chạy lại để chép tiếp."
+                ),
+            });
+            break;
+        }
+        let r = {
+            let mut guard = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
+            match guard.as_mut() {
+                Some(journal) => apply_item(&files, &mut reader, item, &job, journal),
+                None => ItemResult {
+                    id: item.id,
+                    status: ItemStatus::Failed,
+                    message: Some("journal không còn mở".into()),
+                },
+            }
+        };
+        if let ItemKind::File(f) = &item.kind {
+            done_bytes = done_bytes.saturating_add(f.size);
+        }
+        results.push(r);
+        if last.elapsed() >= Duration::from_millis(500) || n + 1 == job.items.len() {
+            last = Instant::now();
+            let secs = t0.elapsed().as_secs().max(1);
+            (ctx.emit)(Event::Progress(Progress {
+                phase: Phase::Applying,
+                done_bytes,
+                total_bytes: job.total_bytes,
+                done_items: n as u64 + 1,
+                total_items,
+                current: None,
+                bytes_per_sec: done_bytes / secs,
+            }));
+        }
+    }
+    let report = Report {
+        package_id: id.to_string(),
+        started_unix: started,
+        finished_unix: unix_now(),
+        results,
+        manual_tasks: vec![],
+    };
+    if let Err(e) = tos_core::write_report(&ctx.reports.join(id), &report, &manifest) {
+        (ctx.emit)(Event::Warning {
+            message: format!("Không ghi được báo cáo: {e}"),
+        });
+    }
+    finish(&ctx.emit);
+}
+
+fn apply_item<S: tos_package::PackageSource>(
+    files: &FileApplier,
+    reader: &mut PackageReader<S>,
+    item: &Item,
+    job: &Job,
+    journal: &mut FileJournal,
+) -> ItemResult {
+    match &item.kind {
+        ItemKind::File(_) | ItemKind::Directory(_) => match reader.item_data(item.id) {
+            Some(mut data) => files.apply(item, Some(&mut data), &job.ctx, journal),
+            None => files.apply(item, None, &job.ctx, journal),
+        },
+        // TODO(C-2b, P2-5..P2-9): applier cài đặt/registry của agent và `Event::UserTask` cho mục
+        // phiên user (ADR 0007). Chưa có thì không sửa máy.
+        _ if item.context == RunContext::User => ItemResult {
+            id: item.id,
+            status: ItemStatus::Manual,
+            message: Some("làm tay: cài đặt của user (agent chưa chạy việc phiên user)".into()),
+        },
+        _ => ItemResult {
+            id: item.id,
+            status: ItemStatus::Failed,
+            message: Some("bản agent này chưa áp được loại mục này".into()),
+        },
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(windows)]
+pub mod real;
+
+#[cfg(test)]
+mod tests;
