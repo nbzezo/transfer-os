@@ -531,6 +531,15 @@ impl RegionalApplier {
         }
     }
 
+    /// Áp phần của user vào hive của SID đích thay cho HKCU của tiến trình (dùng trong tiến trình
+    /// admin: agent, `tos-cli`). User đang đăng nhập thấy thay đổi sau khi đăng nhập lại.
+    pub fn for_target_hives() -> Self {
+        Self {
+            reg: UserRegistry::target_hives(),
+            ..Self::new()
+        }
+    }
+
     fn ui_language_installed(&self, tag: &str) -> bool {
         is_lang_tag(tag)
             && self
@@ -583,7 +592,8 @@ impl RegionalApplier {
             }
         }
 
-        let root = &self.reg.session;
+        let root = self.reg.for_apply(target_user(item, ctx).as_ref())?;
+        let root = &*root;
         // Danh sách bàn phím phải khớp nguồn: value Preload thừa trên máy đích bị xóa.
         if wanted.iter().any(|e| e.key.eq_ignore_ascii_case(PRELOAD)) {
             let existing: Vec<String> = match root.open_subkey_with_flags(PRELOAD, KEY_READ) {
@@ -637,7 +647,7 @@ impl RegionalApplier {
             },
         })?;
         write_entries(root, &writes).ctx("ghi vùng và ngôn ngữ")?;
-        if self.notify {
+        if self.notify && !self.reg.to_target_hive {
             broadcast_setting_change("intl");
         }
         let done = "Đã áp vùng, định dạng, ngôn ngữ và bộ gõ từ máy cũ; một số thay đổi (ngôn ngữ, \
@@ -956,6 +966,7 @@ mod tests {
         fn applier(&self) -> RegionalApplier {
             RegionalApplier {
                 reg: UserRegistry {
+                    to_target_hive: false,
                     session: self.tk.key("session"),
                     hives: UserHives::Fake(
                         [(
