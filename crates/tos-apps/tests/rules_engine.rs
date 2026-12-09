@@ -101,7 +101,8 @@ fn unknown_field_is_rejected() {
 #[test]
 fn validate_rejects_each_new_constraint() {
     let long = "a".repeat(501);
-    let cases: Vec<(&str, Box<dyn Fn(&mut AppRule)>)> = vec![
+    type Edit = Box<dyn Fn(&mut AppRule)>;
+    let cases: Vec<(&str, Edit)> = vec![
         // stop_processes
         (
             "process without .exe",
