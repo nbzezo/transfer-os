@@ -31,6 +31,16 @@ Kế hoạch đầy đủ: `docs/KE-HOACH.md`. Đọc mục "Phase & task" để
 3. "Xong" = CI xanh + tiêu chí trong `docs/KE-HOACH.md` đạt bằng kiểm tra tự động. Báo cáo tự khai không được tính.
 4. Chỉ lead (phiên Claude chính) gộp vào `main`.
 
+## Báo cáo tiến độ (agent PM)
+
+Tiến độ dự án và các phiên nằm ở `docs/TIEN-DO.md`, chỉ agent **pm** (`.claude/agents/pm.md`) ghi file này.
+
+- **Phiên Claude**: khi mở PR và khi kết thúc phiên, gọi agent `pm` chế độ `bao-cao-phien` với: phiên, làn,
+  task ID, nhánh, PR, đã làm gì, kiểm tra đã chạy, còn lại, bị chặn, cần lead quyết gì.
+- **Codex / người**: ghi các mục trên vào mô tả PR; lead gọi `pm` thay.
+- **Lead**: gọi `pm` chế độ `tong-hop` trước khi giao việc mới hoặc gộp PR; commit `docs/TIEN-DO.md`
+  cùng lúc gộp. PM luôn ghi vào bản ở checkout chính nên các worktree không xung đột.
+
 ## Cấm
 
 - Nới hoặc xóa test cho qua; `#[allow(...)]` để né clippy mà không ghi lý do một dòng.
