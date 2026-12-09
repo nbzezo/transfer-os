@@ -6,11 +6,12 @@
     3. verify cùng thư mục, không ánh xạ -> phải PASS hết;
     4. giả lập chuyển sang hồ sơ khác tên (đổi tên thư mục, đổi đường dẫn trong registry/biến môi trường,
        tạo lại junction) -> verify với ánh xạ cũ -> mới phải PASS hết;
-    5. làm hỏng đúng 6 mục (xóa file, khóa file đang đọc, đổi thời gian sửa, thêm ACE của SID máy cũ,
-       gỡ ADS, sửa registry) -> verify phải thoát mã khác 0 và FAIL ĐÚNG 6 mục đó, mọi mục khác PASS
+    5. làm hỏng đúng 8 mục (xóa file, khóa file đang đọc, đổi thời gian sửa, thêm ACE của SID máy cũ,
+       file của user thành của Administrators, file của Administrators thành của user, gỡ ADS, sửa registry)
+       -> verify phải thoát mã khác 0 và FAIL ĐÚNG 8 mục đó, mọi mục khác PASS
        (lỗi IO ở một file không được làm dừng cả lượt).
   Ghi tạm HKCU\Software\TOSTest và biến TOS_TEST_* của người đang chạy, xóa lại khi xong.
-  KHÔNG chạy trên máy thật (ghi HKCU).
+  Cần quyền admin (seed đặt chủ sở hữu Administrators). KHÔNG chạy trên máy thật (ghi HKCU).
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\testlab\Test-Scripts.ps1
@@ -75,6 +76,11 @@ try {
     $exp = [IO.File]::ReadAllText($expPath) | ConvertFrom-Json
     if ($exp.schema -ne 2 -or -not $exp.sourceUserSid -or -not $exp.sourceMachineSid) { throw 'expected.json thiếu schema 2 / SID nguồn' }
     if (@($exp.files | Where-Object { -not $_.modifiedFt -or -not $_.createdFt }).Count) { throw 'expected.json thiếu thời gian file' }
+    # Giả "máy cũ" khác máy này: file do user hiện tại sở hữu được ghi là của user cũ giả.
+    $realSid = $exp.sourceUserSid
+    foreach ($f in @($exp.files)) { if ($f.owner -eq $realSid) { $f.owner = $FakeUserSid } }
+    if (@($exp.files | Where-Object { $_.owner -eq 'S-1-5-32-544' }).Count -eq 0) { throw 'seed không có file do Administrators sở hữu' }
+    if (@($exp.files | Where-Object { $_.owner -eq $FakeUserSid }).Count -eq 0) { throw 'seed không có file do user sở hữu' }
     $exp.sourceUserSid = $FakeUserSid
     $exp.sourceMachineSid = $FakeMachineSid
     [IO.File]::WriteAllText($expPath, ($exp | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
@@ -97,7 +103,7 @@ try {
     [Environment]::SetEnvironmentVariable('TOS_TEST_DIR', "$new\Documents\TOSTest", 'User')
     Assert-Verify $new $expPath @()
 
-    Write-Host "`n== 5. Làm hỏng 6 mục, verify lại (mong FAIL đúng 6 mục đó, mã khác 0) =="
+    Write-Host "`n== 5. Làm hỏng 8 mục, verify lại (mong FAIL đúng 8 mục đó, mã khác 0) =="
     Remove-Item -LiteralPath "$new\Documents\TOSTest\report.txt"
     # Khóa độc quyền: verify (tiến trình khác) gặp lỗi IO khi băm file này và phải đi tiếp.
     $lock = [IO.File]::Open("$new\Pictures\TOSTest\photo-001.bin", 'Open', 'Read', 'None')
@@ -107,6 +113,14 @@ try {
     $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule (
                 (New-Object Security.Principal.SecurityIdentifier $FakeUserSid), 'Read', 'Allow')))
     Set-Acl -LiteralPath $aclFile -AclObject $acl
+    # Chủ sở hữu sai: file của user thành của Administrators, file của Administrators thành của user.
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($o in @(@("$new\Documents\TOSTest\a\b\c\d\e\deep.txt", 'S-1-5-32-544'),
+            @("$new\Documents\TOSTest\admin-owned.txt", $me.Value))) {
+        $sec = New-Object Security.AccessControl.FileSecurity
+        $sec.SetOwner((New-Object Security.Principal.SecurityIdentifier $o[1]))
+        [IO.File]::SetAccessControl($o[0], $sec)
+    }
     Remove-Item -LiteralPath "$new\Documents\TOSTest\ads.txt" -Stream 'tos.meta'
     Set-ItemProperty -Path $RegKey -Name Count -Value 7 -Type DWord
     Assert-Verify $new $expPath @(
@@ -114,6 +128,8 @@ try {
         'file|Pictures\TOSTest\photo-001.bin',
         'time|Desktop\ghi-chu.txt',
         'acl|Documents\TOSTest\empty.txt',
+        'acl|Documents\TOSTest\a\b\c\d\e\deep.txt',
+        'acl|Documents\TOSTest\admin-owned.txt',
         'ads|Documents\TOSTest\ads.txt:tos.meta',
         'registry|HKCU:\Software\TOSTest\Count'
     )

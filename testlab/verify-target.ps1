@@ -7,7 +7,8 @@
   rồi kiểm tra:
     file      băm SHA-256 và thuộc tính chỉ đọc;
     time      thời gian tạo và sửa (expected.json schema 2);
-    acl       chủ sở hữu và ACE: có SID user đích, không còn SID của máy/user cũ (schema 2, T1-4);
+    acl       chủ sở hữu và ACE: có SID user đích, không còn SID của máy/user cũ; file của user cũ phải
+              thuộc user đích, file của Administrators/SYSTEM/TrustedInstaller giữ nguyên chủ (schema 2, T1-4);
     ads       băm từng alternate data stream;
     junction  vẫn là junction và trỏ đúng đích đã đổi đường dẫn;
     registry  giá trị dưới HKCU (đường dẫn cũ -> mới);
@@ -64,6 +65,9 @@ $checkAcl = [bool]$OldUserSid
 # Cùng máy (tự kiểm tra trên máy dev): SID máy cũ cũng là SID máy này, không coi là SID lạ.
 $sameMachine = $checkAcl -and $OldMachineSid -and $NewUserSid.AccountDomainSid -and
 ($NewUserSid.AccountDomainSid.Value -ieq $OldMachineSid)
+
+# Chủ sở hữu hệ thống, giống nhau trên mọi máy: Administrators, SYSTEM, TrustedInstaller.
+$KeepOwnerSids = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 
 # SID "còn của máy cũ": user cũ (khi khác user đích) hoặc bất kỳ tài khoản nào thuộc máy cũ.
 function Test-StaleSid([Security.Principal.SecurityIdentifier]$s) {
@@ -146,7 +150,17 @@ function Test-FileAcl($f, [string]$p) {
     $bad = @()
     if ($stale.Count) { $bad += "còn SID máy cũ: $($stale -join ', ')" }
     if (-not $hasNew) { $bad += "không có SID user đích $($NewUserSid.Value)" }
-    if ($bad.Count) { $bad += "chủ sở hữu $($owner.Value)" }
+    # Chủ sở hữu: file của user cũ phải thuộc user đích (Administrators/SYSTEM cũng sai);
+    # file vốn của Administrators/SYSTEM/TrustedInstaller phải giữ nguyên chủ đó.
+    $wantOwner = Get-Prop $f 'owner'
+    if ($wantOwner) {
+        if ($wantOwner -ieq $OldUserSid) {
+            if ($owner -ne $NewUserSid) { $bad += "chủ sở hữu phải là user đích $($NewUserSid.Value)" }
+        } elseif ($KeepOwnerSids -contains $wantOwner) {
+            if ($owner.Value -ine $wantOwner) { $bad += "chủ sở hữu phải giữ nguyên $wantOwner" }
+        }
+    }
+    if ($bad.Count) { $bad += "chủ sở hữu hiện là $($owner.Value)" }
     Add-Result 'acl' $f.path ($bad.Count -eq 0) ($bad -join '; ')
 }
 

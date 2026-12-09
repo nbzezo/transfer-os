@@ -34,6 +34,14 @@ if (-not $PSBoundParameters.ContainsKey('Root')) {
     }
 }
 
+# File mẫu do Administrators sở hữu (kiểm chủ sở hữu được giữ nguyên) chỉ đặt được khi có quyền admin.
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "Cần chạy quyền admin (PowerShell Direct bằng tài khoản admin, hoặc cửa sổ admin): seed đặt chủ sở hữu file."
+}
+$MeSid = $identity.User
+$AdminsSid = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+
 $Root =[IO.Path]::GetFullPath($Root).TrimEnd('\')
 if ($Root.StartsWith('\\')) { throw "Root phải là ổ đĩa cục bộ, không phải UNC: $Root" }
 if (-not $ExpectedPath) { $ExpectedPath = "$Root\Desktop\expected.json" }
@@ -84,12 +92,27 @@ function Initialize-Target([string]$p) {
 # Thời gian tạo/sửa cố định, cách xa "bây giờ": bản chuyển không giữ thời gian sẽ lộ ra ngay.
 $TimeBase = New-Object DateTime 2021, 3, 4, 5, 6, 7, ([DateTimeKind]::Utc)
 
-function Add-FileRecord([string]$rel, [switch]$ReadOnly) {
+# Chỉ đổi phần chủ sở hữu (FileSecurity mới chỉ ghi phần đã đặt), giữ nguyên DACL kế thừa.
+function Set-FileOwner([string]$p, [Security.Principal.SecurityIdentifier]$sid) {
+    $sec = New-Object Security.AccessControl.FileSecurity
+    $sec.SetOwner($sid)
+    [IO.File]::SetAccessControl($p, $sec)
+}
+
+function Get-FileOwner([string]$p) {
+    (New-Object Security.AccessControl.FileSecurity $p, ([Security.AccessControl.AccessControlSections]::Owner)).GetOwner(
+        [Security.Principal.SecurityIdentifier]).Value
+}
+
+# Chủ sở hữu: user đang chạy (mặc định; tiến trình admin không đặt thì Windows gán Administrators)
+# hoặc Administrators (-AdminOwned) như file do bộ cài/hệ thống tạo trong hồ sơ.
+function Add-FileRecord([string]$rel, [switch]$ReadOnly, [switch]$AdminOwned) {
     $p = Get-LongPath $rel
     # Đặt thời gian trước thuộc tính chỉ đọc (.NET mở file để ghi khi đặt thời gian).
     $modified = $TimeBase.AddMinutes($files.Count)
     [IO.File]::SetCreationTimeUtc($p, $modified.AddDays(-1))
     [IO.File]::SetLastWriteTimeUtc($p, $modified)
+    Set-FileOwner $p $(if ($AdminOwned) { $AdminsSid } else { $MeSid })
     if ($ReadOnly) { [IO.File]::SetAttributes($p, 'ReadOnly') }
     # Mọi giá trị đọc lại từ đĩa, không lấy từ thứ vừa ghi.
     [void]$files.Add([ordered]@{
@@ -99,18 +122,19 @@ function Add-FileRecord([string]$rel, [switch]$ReadOnly) {
             readOnly   = ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReadOnly) -ne 0
             createdFt  = [IO.File]::GetCreationTimeUtc($p).ToFileTimeUtc()
             modifiedFt = [IO.File]::GetLastWriteTimeUtc($p).ToFileTimeUtc()
+            owner      = Get-FileOwner $p
         })
 }
 
-function Write-SeedFile([string]$rel, [byte[]]$bytes, [switch]$ReadOnly) {
+function Write-SeedFile([string]$rel, [byte[]]$bytes, [switch]$ReadOnly, [switch]$AdminOwned) {
     $p = Get-LongPath $rel
     Initialize-Target $p
     [IO.File]::WriteAllBytes($p, $bytes)
-    Add-FileRecord $rel -ReadOnly:$ReadOnly
+    Add-FileRecord $rel -ReadOnly:$ReadOnly -AdminOwned:$AdminOwned
 }
 
-function Write-SeedText([string]$rel, [string]$text, [switch]$ReadOnly) {
-    Write-SeedFile $rel $utf8.GetBytes($text) -ReadOnly:$ReadOnly
+function Write-SeedText([string]$rel, [string]$text, [switch]$ReadOnly, [switch]$AdminOwned) {
+    Write-SeedFile $rel $utf8.GetBytes($text) -ReadOnly:$ReadOnly -AdminOwned:$AdminOwned
 }
 
 function Write-SeedStream([string]$rel, [string]$stream, [string]$text) {
@@ -147,6 +171,9 @@ Write-SeedText 'Downloads\Thư mục tải về\hướng dẫn sử dụng.txt' 
 $seg = 'thu-muc-rat-dai-de-vuot-gioi-han-MAX_PATH-' + ('x' * 58)
 $longRel = "Documents\TOSTest\long\$seg-1\$seg-2\$seg-3\tep-o-duong-dan-dai.txt"
 Write-SeedText $longRel 'Đường dẫn vượt 260 ký tự'
+
+# --- Chủ sở hữu là Administrators: máy đích phải giữ nguyên chủ này ---
+Write-SeedText 'Documents\TOSTest\admin-owned.txt' 'File do Administrators sở hữu' -AdminOwned
 
 # --- File chỉ đọc ---
 Write-SeedText 'Documents\TOSTest\readonly.txt' 'Không được sửa' -ReadOnly

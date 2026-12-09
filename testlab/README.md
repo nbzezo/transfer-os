@@ -9,10 +9,10 @@ cũ → mới), biến môi trường, thời gian tạo/sửa và ACL (SID user
 |---|---|---|
 | `New-Lab.ps1` | Host, PowerShell **admin** | Tạo switch + 2 VM Gen2 `TOS-SRC`, `TOS-DST`; lượt 2 (`-Checkpoint`) chụp checkpoint `clean` |
 | `Restore-Lab.ps1` | Host | Đưa 2 VM về `clean` và bật lại (khoảng 1 phút) |
-| `seed-source.ps1` | Trong `TOS-SRC`, user `olduser` | Sinh dữ liệu mẫu + `Desktop\expected.json` |
+| `seed-source.ps1` | Trong `TOS-SRC`, user `olduser`, **quyền admin** | Sinh dữ liệu mẫu + `Desktop\expected.json` |
 | `verify-target.ps1` | Trong `TOS-DST`, user đích | Đọc `expected.json`, in bảng PASS/FAIL, ghi `Desktop\verify-result.json`, thoát mã 1 nếu có FAIL. Một file lỗi IO chỉ làm FAIL dòng đó |
 | `Run-E2E.ps1` | Host, PowerShell **admin** | Một lệnh chạy T1-1..T1-5 (`docs/TON-DONG.md`) qua PowerShell Direct, in bảng ĐẠT/KHÔNG ĐẠT, thoát mã 1 nếu có bước hỏng |
-| `Test-Scripts.ps1` | VM bất kỳ hoặc CI (ghi HKCU: **không** chạy trên máy thật) | Tự kiểm tra các script (parse, seed → verify → giả lập đổi hồ sơ → làm hỏng 6 mục → phải FAIL đúng 6 mục đó) |
+| `Test-Scripts.ps1` | VM bất kỳ hoặc CI (ghi HKCU: **không** chạy trên máy thật) | Tự kiểm tra các script (parse, seed → verify → giả lập đổi hồ sơ → làm hỏng 8 mục → phải FAIL đúng 8 mục đó) |
 
 Mọi script chạy được trên Windows PowerShell 5.1 (có sẵn trong Win10/11) và phải lưu **UTF-8 có BOM**:
 không BOM thì 5.1 đọc theo ANSI và làm hỏng tên file tiếng Việt. `Test-Scripts.ps1` kiểm tra điều này.
@@ -109,6 +109,9 @@ Trong hồ sơ người dùng (`%USERPROFILE%`):
 - Tên tiếng Việt có dấu (`Documents\Tài liệu\Báo cáo tháng 12 – đặc biệt.txt`, …).
 - Một file có đường dẫn > 260 ký tự.
 - File chỉ đọc (`Documents\TOSTest\readonly.txt`): kiểm tra cả thuộc tính ReadOnly.
+- Chủ sở hữu: mọi file thuộc `olduser`, riêng `Documents\TOSTest\admin-owned.txt` thuộc Administrators
+  (như file do bộ cài tạo trong hồ sơ). Vì đặt chủ Administrators cần quyền admin, seed từ chối chạy khi
+  không có quyền admin; PowerShell Direct bằng tài khoản admin là đủ.
 - ADS: `ads.txt:tos.meta` và Mark-of-the-Web `setup-mau.bin:Zone.Identifier`.
 - File lớn `Downloads\big-2048MB.bin`, mỗi khối 1 MB khác nhau.
 - Junction vòng lặp `Documents\TOSTest\Application Data` → `Documents\TOSTest`. Bản chuyển đúng phải
@@ -141,9 +144,15 @@ Trong hồ sơ người dùng (`%USERPROFILE%`):
 (FILETIME UTC) đọc lại từ đĩa sau khi ghi; seed đặt thời gian cố định năm 2021 nên bản chuyển không giữ
 thời gian lộ ngay. Schema 2 thêm SID và thời gian; verify vẫn đọc được schema 1 (bỏ qua dòng time/acl).
 
-Kiểm ACL (dòng `acl`, T1-4): chủ sở hữu và mọi ACE của file đích phải có SID user đích (mặc định user
-chạy verify, đổi bằng `-TargetUserSid`) và không còn SID nào thuộc máy cũ (`sourceMachineSid`) hay của
-user cũ. Chạy trên cùng máy (tự kiểm tra) thì không coi SID máy này là SID lạ. Khi kiểm tra,
+Kiểm ACL (dòng `acl`, T1-4), theo `owner` của từng file trong expected.json:
+
+- chủ sở hữu và mọi ACE của file đích phải có SID user đích (mặc định user chạy verify, đổi bằng
+  `-TargetUserSid`) và không còn SID nào thuộc máy cũ (`sourceMachineSid`) hay của user cũ;
+- file ở máy cũ do user cũ sở hữu thì ở máy đích phải do **user đích** sở hữu: Administrators, SYSTEM hay
+  SID cũ đều FAIL;
+- file vốn do Administrators, SYSTEM hoặc TrustedInstaller sở hữu thì phải **giữ nguyên** chủ đó.
+
+Chạy trên cùng máy (tự kiểm tra) thì không coi SID máy này là SID lạ. Khi kiểm tra,
 `verify-target.ps1` thay tiền tố `sourceProfile` bằng hồ sơ đích (không phân biệt hoa thường, không khớp nhầm
 `C:\Users\olduser2`) trong các giá trị String, ExpandString, MultiString và biến môi trường.
 
@@ -153,7 +162,7 @@ user cũ. Chạy trên cùng máy (tự kiểm tra) thì không coi SID máy nà
 powershell -ExecutionPolicy Bypass -File .\testlab\Test-Scripts.ps1
 ```
 
-Ghi tạm `HKCU\Software\TOSTest` và `TOS_TEST_*` rồi xóa khi xong; dữ liệu ở `%TEMP%\tos-*user-*`. Vì ghi
+Cần quyền admin (seed đặt chủ sở hữu Administrators). Ghi tạm `HKCU\Software\TOSTest` và `TOS_TEST_*` rồi xóa khi xong; dữ liệu ở `%TEMP%\tos-*user-*`. Vì ghi
 HKCU nên chỉ chạy trong VM hoặc trên runner CI (job `testlab` trong `.github/workflows/ci.yml` chạy nó ở
 mọi PR). Trên máy dev chỉ kiểm cú pháp bằng `[System.Management.Automation.Language.Parser]::ParseFile`.
 
@@ -162,6 +171,9 @@ mọi PR). Trên máy dev chỉ kiểm cú pháp bằng `[System.Management.Auto
 - Wi-Fi, ứng dụng cài sẵn, file đang bị khóa (VSS): sẽ thêm khi các phase tương ứng có chức năng.
 
 ## Chạy E2E P1-12 bằng `tos-cli`
+
+> **Chưa chạy, gom vào lượt chạy VM sau.** Máy dev hiện không đủ tài nguyên chạy VM; `Run-E2E.ps1` và
+> `Test-Scripts.ps1` trong VM sẽ chạy cùng mọi việc cần VM/máy thật khác trong một lượt.
 
 **Một lệnh** (host, PowerShell admin, gốc repo, sau `cargo build --release -p tos-cli`):
 
