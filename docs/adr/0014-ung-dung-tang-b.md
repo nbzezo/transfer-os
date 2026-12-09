@@ -103,18 +103,28 @@ chúng phải dưới gốc `ProgramFiles`/`ProgramFilesX86` (mục 2.2), kể c
 
 Gốc `ProgramFiles` không chứng minh ACL: file chép sang mang SDDL và chủ sở hữu của máy nguồn (đã đổi SID), có thể cho
 `Users` ghi. Trước khi tạo phần chạy quyền cao đầu tiên của một app, applier (qua hàm của làn W, kết quả lõi lưu cho cả
-app trong lần chạy) kiểm **toàn bộ cây chương trình**: thư mục cài đích, mọi thư mục cha của nó tới gốc, và **mọi file,
-thư mục trong `app_files` dưới thư mục cài** (DLL phụ thuộc cùng thư mục/thư mục con mà exe có thể nạp). Mỗi đối tượng phải:
+app trong lần chạy) kiểm hai vùng, mở bằng handle không đi qua liên kết:
+
+**Cây chương trình** = thư mục cài đích và **mọi thư mục, file thật bên dưới** (duyệt cây trên máy đích, không chỉ
+`app_files`: thư mục con như `plugins\` có thể cho xóa/thay DLL bên trong). Mỗi đối tượng phải:
 - DACL không null;
 - chủ sở hữu thuộc tập tin cậy `SYSTEM`, `Administrators`, `TrustedInstaller` (chủ sở hữu có quyền ngầm đổi DACL);
 - không ACE cho phép nào cấp `FILE_WRITE_DATA`/`FILE_ADD_FILE`, `FILE_APPEND_DATA`/`FILE_ADD_SUBDIRECTORY`,
   `FILE_WRITE_ATTRIBUTES`, `FILE_WRITE_EA`, `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER` (hoặc `GENERIC_WRITE`/
   `GENERIC_ALL`) cho SID ngoài tập tin cậy (`CREATOR OWNER` chỉ kế thừa bỏ qua; ACE kế thừa xét như ACE thường).
+- Trần duyệt: 100 000 mục; vượt → coi như không đạt.
+
+**Tổ tiên** = các thư mục từ gốc `ProgramFiles`/`ProgramFilesX86` (tính cả gốc) tới cha của thư mục cài. Chỉ xét quyền làm
+**thay/đổi tên một thành phần đường dẫn**: DACL không null; chủ sở hữu thuộc tập tin cậy; không ACE cho SID ngoài tập tin
+cậy cấp `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_ALL`. Quyền tạo file/thư mục mới ở tổ tiên không
+xét (không thay được mã có sẵn). Thư mục phía trên gốc `ProgramFiles` (ví dụ `C:\`) không xét: ACL mặc định Windows 11 cho
+`Authenticated Users` tạo thư mục ở đó nhưng không thay được `Program Files`.
 
 Một đối tượng không đạt → mọi phần chạy quyền cao của app thành `Manual` ("quyền tệp chương trình cho phép người dùng
 thường sửa"); applier **không** tự sửa ACL hay chủ sở hữu. Phần không chạy quyền cao (shortcut, COM `scope = user`, task
 user `limited`) không cần kiểm này. Test (làn W): DACL null; chủ sở hữu là user thường; `Users` có quyền sửa trên một DLL con
-trong khi exe an toàn; thư mục cha cho `Users` tạo file.
+trong khi exe an toàn; thư mục con `plugins\` cho `Users` `FILE_DELETE_CHILD`; tổ tiên cho `Users` `DELETE`; ACL mặc định
+của `C:\` và `C:\Program Files` trên Windows 11 → đạt.
 
 **2.3 Chỉ tạo mới.** Thứ cùng tên đã có trên máy đích → `Skipped` ("máy mới đã có …"), không sửa, không ghi journal.
 Riêng đuôi file: mục 6.
@@ -578,3 +588,5 @@ và `Services`, ghi trong ADR 0013 (12).
 Lượt 3 nêu 3 điểm chặn, cùng về kiểm ACL (mục 2.2a), đã sửa: từ chối DACL null và chủ sở hữu ngoài tập tin cậy (1); task
 user `highest` tính là phần chạy quyền cao (2); kiểm cả cây chương trình gồm DLL phụ thuộc, không chỉ exe đăng ký (3).
 Codex xác nhận các cách sửa còn lại của lượt 2 không còn điểm chặn.
+Lượt 4 (chỉ mục 2.2a) nêu 2 điểm, đã sửa: duyệt thật cả cây dưới thư mục cài thay vì chỉ `app_files` (1); tổ tiên chỉ xét
+quyền thay/đổi tên thành phần đường dẫn, không xét trên gốc ổ (2).
