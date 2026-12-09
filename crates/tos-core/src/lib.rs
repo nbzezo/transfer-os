@@ -9,6 +9,8 @@ mod profile;
 mod report;
 mod rewrite;
 mod run;
+#[cfg(windows)]
+pub mod source;
 mod streams;
 #[cfg(windows)]
 pub mod win;
