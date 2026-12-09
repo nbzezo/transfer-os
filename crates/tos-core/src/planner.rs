@@ -173,6 +173,63 @@ impl Checks {
     }
 }
 
+/// Máy đích chỉ đổi được cách chuyển ứng dụng theo bảng ADR 0011 mục 1 (từ cách ghi trong gói).
+/// `Skip`, `ManualOnly` luôn được; `Reinstall` từ `CopyWhole` cần `winget_id`.
+fn strategy_allowed(rec: &AppRecord, want: AppStrategy) -> bool {
+    use AppStrategy::*;
+    match (rec.strategy, want) {
+        (_, Skip | ManualOnly) => true,
+        (CopyWhole, CopyWhole) | (Reinstall, Reinstall) => true,
+        (CopyWhole, Reinstall) => rec.winget_id.is_some(),
+        _ => false,
+    }
+}
+
+/// ADR 0011 mục 1: cách chuyển ngoài bảng → `PlanInvalid`; `CopyWhole` mà gói hoặc `selected`
+/// thiếu thành phần → `Warning` (không tự suy dữ liệu từ `install_dir`).
+fn app_choices(manifest: &Manifest, plan: &Plan, checks: &mut Checks) {
+    use CheckCode as C;
+    let apps: BTreeMap<_, _> = manifest.apps.iter().map(|a| (&a.id, a)).collect();
+    let in_package: BTreeSet<ItemId> = manifest.items.iter().map(|i| i.id).collect();
+    let selected: BTreeSet<ItemId> = plan
+        .selected
+        .iter()
+        .copied()
+        .filter(|id| in_package.contains(id))
+        .collect();
+    for c in &plan.apps {
+        let Some(rec) = apps.get(&c.app) else {
+            continue; // đã báo ở "không có trong gói"
+        };
+        if !strategy_allowed(rec, c.strategy) {
+            checks.error(
+                C::PlanInvalid,
+                format!("Ứng dụng {} không có dữ liệu cho cách chuyển này", rec.name),
+                "Máy mới chỉ giữ cách chuyển máy cũ đã chọn, đổi sang cài tay hoặc bỏ qua. \
+                 Chọn lại rồi kiểm tra lại.",
+            );
+            continue;
+        }
+        if c.strategy == AppStrategy::CopyWhole {
+            let missing = rec
+                .components
+                .iter()
+                .filter(|id| !selected.contains(id))
+                .count();
+            if missing > 0 {
+                checks.warn(
+                    C::Wholesale,
+                    format!(
+                        "Ứng dụng {} thiếu {missing} thành phần; có thể không chạy",
+                        rec.name
+                    ),
+                    "Tích lại các thành phần của ứng dụng, hoặc chọn cài lại/cài tay.",
+                );
+            }
+        }
+    }
+}
+
 /// Như [`plan_with`] không đọc file đích: bản sao lưu khi ghi đè tính bằng kích thước file mới,
 /// không có `locked_files`.
 pub fn plan(manifest: &Manifest, plan: &Plan, target: &TargetMachine, bytes_per_sec: u64) -> Job {
@@ -233,6 +290,7 @@ pub fn plan_with(
             format!("{}. Chọn lại rồi kiểm tra lại.", detail.join("; ")),
         );
     }
+    app_choices(manifest, plan, &mut checks);
 
     let mut ctx = ApplyContext {
         roots: BTreeMap::from([
@@ -1295,12 +1353,90 @@ mod tests {
         }
     }
 
+    /// Máy cũ chọn chép nguyên khối: gói ghi `CopyWhole` (`Manifest::narrowed`).
+    fn whole(mut a: AppRecord) -> AppRecord {
+        a.strategy = AppStrategy::CopyWhole;
+        a
+    }
+
+    /// ADR 0011 mục 1: ma trận cách chuyển máy đích được chọn theo cách ghi trong gói; ngoài bảng
+    /// → `PlanInvalid`. `CopyWhole` thiếu thành phần (ngoài gói hoặc bỏ chọn) → `Warning`.
+    #[test]
+    fn app_strategy_matrix_and_missing_components() {
+        use AppStrategy::*;
+        let (mut m, mut p, t) = fixture();
+        for (n, (pkg, want, winget, ok)) in [
+            (CopyWhole, CopyWhole, false, true),
+            (CopyWhole, Reinstall, true, true),
+            (CopyWhole, Reinstall, false, false),
+            (CopyWhole, ManualOnly, false, true),
+            (CopyWhole, Skip, false, true),
+            (Reinstall, Reinstall, true, true),
+            (Reinstall, CopyWhole, true, false),
+            (Reinstall, ManualOnly, true, true),
+            (Reinstall, Skip, true, true),
+            (ManualOnly, ManualOnly, false, true),
+            (ManualOnly, Skip, false, true),
+            (ManualOnly, CopyWhole, false, false),
+            (ManualOnly, Reinstall, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a = app(1, "Zalo", Tier::Yellow);
+            a.strategy = pkg;
+            a.winget_id = winget.then(|| "Zalo.Zalo".into());
+            m.apps = vec![a];
+            p.apps = vec![AppChoice {
+                app: AppId(1),
+                strategy: want,
+            }];
+            let job = plan(&m, &p, &t, 1);
+            let bad = has(
+                &blockers(&job),
+                CheckCode::PlanInvalid,
+                "Ứng dụng Zalo không có dữ liệu cho cách chuyển này",
+            );
+            assert_eq!(bad, !ok, "ca {n}: {pkg:?} → {want:?}");
+        }
+
+        // Thành phần: 1 đã chọn, 5 có trong gói nhưng bỏ chọn, 99 không có trong gói.
+        let mut a = whole(app(1, "Zalo", Tier::Yellow));
+        a.components = vec![ItemId(1), ItemId(5), ItemId(99)];
+        m.apps = vec![a];
+        p.apps = vec![AppChoice {
+            app: AppId(1),
+            strategy: CopyWhole,
+        }];
+        let job = plan(&m, &p, &t, 1);
+        assert!(job.can_start());
+        let c = all(&job);
+        assert!(
+            c.iter().any(|x| x.0 == CheckCode::Wholesale
+                && x.1 == CheckSeverity::Warning
+                && x.2
+                    .starts_with("Ứng dụng Zalo thiếu 2 thành phần; có thể không chạy")),
+            "{c:?}"
+        );
+        p.selected.push(ItemId(5));
+        a = m.apps[0].clone();
+        a.components.pop();
+        m.apps = vec![a];
+        let c = all(&plan(&m, &p, &t, 1));
+        assert!(!c.iter().any(|x| x.2.contains("thiếu")), "{c:?}");
+        // Cài tay: không cảnh báo thiếu thành phần.
+        p.apps[0].strategy = ManualOnly;
+        p.selected.retain(|id| id.0 != 5);
+        let c = all(&plan(&m, &p, &t, 1));
+        assert!(!c.iter().any(|x| x.2.contains("thiếu")), "{c:?}");
+    }
+
     #[test]
     fn app_checks_license_wholesale_antivirus() {
         let (mut m, mut p, t) = fixture();
         m.apps = vec![
-            app(1, "Zalo", Tier::Yellow),
-            app(2, "Foxit Reader", Tier::Yellow),
+            whole(app(1, "Zalo", Tier::Yellow)),
+            whole(app(2, "Foxit Reader", Tier::Yellow)),
             app(3, "Kaspersky", Tier::Red),
             app(4, "VLC", Tier::Green),
             app(5, "Bỏ qua", Tier::Red),
@@ -1419,8 +1555,8 @@ mod tests {
         f.size = 120 * GB - 1_000_000;
         t.free_bytes.insert('C', 80 * GB + GB / 2);
         m.apps = vec![
-            app(1, "Zalo", Tier::Yellow),
-            app(2, "Foxit Reader", Tier::Yellow),
+            whole(app(1, "Zalo", Tier::Yellow)),
+            whole(app(2, "Foxit Reader", Tier::Yellow)),
         ];
         p.apps = vec![
             AppChoice {

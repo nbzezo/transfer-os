@@ -34,7 +34,9 @@ mod win {
     use tos_agent::real::{NetPairing, WinMachine};
     use tos_agent::{Agent, Config, deliver_to, pairing_channel};
     use tos_ipc::Frame;
-    use tos_win::pipe::{DEFAULT_MAX_FRAME, FrameReader, Peer, PipeServer, write_frame};
+    use tos_win::pipe::{
+        AGENT_TO_GUI_MAX_FRAME, FrameReader, GUI_TO_AGENT_MAX_FRAME, Peer, PipeServer, write_frame,
+    };
 
     struct Args {
         pipe: String,
@@ -98,7 +100,8 @@ mod win {
                     return;
                 };
                 let _g = writer.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(e) = write_frame(&*pipe, &bytes, DEFAULT_MAX_FRAME) {
+                // ADR 0011 mục 4: manifest, báo cáo lớn đi được trong một khung.
+                if let Err(e) = write_frame(&*pipe, &bytes, AGENT_TO_GUI_MAX_FRAME) {
                     tracing::warn!(error = %e, "ghi pipe lỗi");
                 }
             }
@@ -111,17 +114,31 @@ mod win {
         let cfg = Config { data_dir, elevated };
         // Kết quả ghép đôi đi từ luồng mạng qua kênh vào agent (luồng mạng không chờ khóa agent).
         let (deliver, inbox) = pairing_channel();
-        let pairing = NetPairing::new(deliver, cfg.incoming_dir());
-        let agent = Agent::new(cfg, Arc::new(WinMachine::new()), Box::new(pairing), emit);
+        let machine = Arc::new(WinMachine::new());
+        let mut pairing = NetPairing::new(deliver, cfg.incoming_dir());
+        // `info` gửi máy nguồn khi ghép đôi/nối lại: chỗ trống lúc đó (ADR 0011 mục 3).
+        let (m, journal) = (machine.clone(), cfg.journal_dir());
+        pairing.set_info(move || match tos_agent::target_info(m.as_ref(), &journal) {
+            Ok(t) => serde_json::to_vec(&t).unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!(error = %e.message, "không dựng được info máy đích");
+                b"{}".to_vec()
+            }
+        });
+        let agent = Agent::new(cfg, machine, Box::new(pairing), emit);
         let agent = Arc::new(Mutex::new(agent));
         deliver_to(agent.clone(), inbox);
         let lock = || agent.lock().unwrap_or_else(|p| p.into_inner());
-        let mut reader = FrameReader::new(&*pipe, DEFAULT_MAX_FRAME);
+        // ADR 0011 mục 4: `set_plan` với nhiều mục cần khung lớn; một khung đang đọc mỗi kết nối.
+        let mut reader = FrameReader::new(&*pipe, GUI_TO_AGENT_MAX_FRAME);
         loop {
             match reader.read_frame() {
                 Ok(Some(bytes)) => {
-                    let reply = lock().handle_frame(&bytes);
+                    let mut agent = lock();
+                    let reply = agent.handle_frame(&bytes);
                     send(&reply);
+                    // Sự kiện phải tới sau lời trả lời (`import_from` → `PackageReady`).
+                    agent.after_reply();
                 }
                 Ok(None) => break,
                 Err(e) => {

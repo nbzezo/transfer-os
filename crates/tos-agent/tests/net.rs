@@ -40,12 +40,18 @@ fn lab() -> Lab {
     let mut pairing = NetPairing::new(deliver, cfg.incoming_dir());
     pairing.addr = "127.0.0.1:0".parse().unwrap();
     pairing.expose = false;
+    // Như `main.rs`: `info` = chỗ trống máy này (ADR 0011 mục 3).
+    let machine = Arc::new(WinMachine::new());
+    let (m, journal) = (machine.clone(), cfg.journal_dir());
+    pairing.set_info(move || {
+        serde_json::to_vec(&tos_agent::target_info(m.as_ref(), &journal).unwrap()).unwrap()
+    });
     let listening = pairing.listening();
     let (tx, events) = mpsc::channel();
     let tx = Mutex::new(tx);
     let agent = Agent::new(
         cfg,
-        Arc::new(WinMachine::new()),
+        machine,
         Box::new(pairing),
         Arc::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
@@ -70,8 +76,16 @@ fn lab() -> Lab {
 }
 
 fn call(l: &Lab, call: Call) -> Result<(), tos_ipc::IpcError> {
-    match l.agent.lock().unwrap().handle(Request { id: 1, call }) {
-        Response::Ok { .. } => Ok(()),
+    reply(l, call).map(|_| ())
+}
+
+/// Như vòng lặp pipe: trả lời rồi phát sự kiện hoãn.
+fn reply(l: &Lab, call: Call) -> Result<tos_ipc::Reply, tos_ipc::IpcError> {
+    let mut agent = l.agent.lock().unwrap();
+    let r = agent.handle(Request { id: 1, call });
+    agent.after_reply();
+    match r {
+        Response::Ok { result, .. } => Ok(result),
         Response::Err { error, .. } => Err(error),
     }
 }
@@ -136,22 +150,27 @@ impl ItemData for NoData {
     }
 }
 
-/// Máy cũ ở luồng riêng: kết nối, so mã bằng `agree`, gửi gói nếu ghép được.
+/// Máy cũ ở luồng riêng: ghép đôi (so mã bằng `agree`), mở gói, gửi gói nếu ghép được. Trả
+/// `info` máy nhận gửi khi ghép đôi.
 fn send(
     addr: SocketAddr,
     total: u64,
     agree: bool,
-) -> std::thread::JoinHandle<Result<(), io::Error>> {
+) -> std::thread::JoinHandle<Result<Vec<u8>, io::Error>> {
     std::thread::spawn(move || {
         let mut s = NetSender::new()?;
-        s.total_bytes = Some(total);
-        let mut sink = s.connect(addr, PKG, &mut |_| agree)?;
+        let link = s.pair(addr, &mut |_| agree)?;
+        let info = link.target_info().to_vec();
+        let mut sink = link.open(PKG, total)?;
         tos_package::write_package(&manifest(), |_| Ok(NoData), &mut sink)
             .map_err(io::Error::other)?;
-        Ok(())
+        Ok(info)
     })
 }
 
+/// ADR 0011 mục 2–3: máy nguồn nhận `info` (chỗ trống máy này) khi ghép đôi; máy này phát tiến độ
+/// nhận theo byte gốc rồi đúng một `PackageReady`; `get_manifest` trả manifest gói; việc đã được
+/// nhận nên `cancel_pair` bị từ chối.
 #[test]
 fn pairs_receives_package_then_locks_cancel_pair() {
     let l = lab();
@@ -159,12 +178,44 @@ fn pairs_receives_package_then_locks_cancel_pair() {
     assert!(matches!(next(&l), Event::PairingCode { code } if code.len() == 6));
     call(&l, Call::ConfirmCode { matches: true }).unwrap();
     assert!(matches!(next(&l), Event::Paired { .. }));
-    sender.join().unwrap().unwrap();
-    let ev = next(&l);
+    let info = sender.join().unwrap().unwrap();
+    let info: tos_ipc::TargetInfo = serde_json::from_slice(&info).unwrap();
+    assert!(!info.drives.is_empty(), "{info:?}");
+
+    let mut progress = Vec::new();
+    let ready = loop {
+        match next(&l) {
+            Event::Progress(p) => {
+                assert_eq!(p.phase, Phase::Transferring);
+                assert!(p.done_bytes <= p.total_bytes, "{p:?}");
+                progress.push(p);
+            }
+            Event::PackageReady {
+                package_id,
+                source,
+                total_items,
+                total_bytes,
+            } => break (package_id, source.hostname, total_items, total_bytes),
+            ev => panic!("{ev:?}"),
+        }
+    };
+    assert_eq!(ready, (PKG.to_string(), "MAY-CU".to_string(), 1, 0));
+    assert!(progress.iter().all(|p| p.total_bytes == 1), "{progress:?}");
     assert!(
-        matches!(&ev, Event::Progress(p) if p.phase == Phase::Transferring && p.done_items == 1),
-        "{ev:?}"
+        l.events.recv_timeout(Duration::from_millis(300)).is_err(),
+        "chỉ một PackageReady"
     );
+    match reply(
+        &l,
+        Call::GetManifest {
+            package_id: PKG.into(),
+        },
+    )
+    .unwrap()
+    {
+        tos_ipc::Reply::Manifest(m) => assert_eq!(*m, manifest()),
+        r => panic!("{r:?}"),
+    }
     // Gói đã mở như `import_from`: việc đã được nhận.
     let e = call(&l, Call::CancelPair).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidState);

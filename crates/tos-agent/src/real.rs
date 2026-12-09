@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tos_core::win::{WinFs, WinProbe, WinProfiles};
 use tos_core::{DestProbe, FsOps, ProfileOps, TargetMachine};
@@ -95,7 +96,14 @@ pub struct NetPairing {
     pub expose: bool,
     listening: Arc<Mutex<Option<SocketAddr>>>,
     run: Option<Run>,
+    info: Option<Info>,
 }
+
+/// Dựng `info` (JSON `TargetInfo`) cho máy nguồn mỗi lần ghép đôi/nối lại.
+type Info = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+
+/// ADR 0011 mục 2: tiến độ phát tối đa 4 lần/giây.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 struct Run {
     generation: u64,
@@ -113,7 +121,13 @@ impl NetPairing {
             expose: true,
             listening: Arc::default(),
             run: None,
+            info: None,
         }
+    }
+
+    /// `info` gửi máy nguồn (ADR 0011 mục 3). Không đặt thì gửi `{}`.
+    pub fn set_info(&mut self, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) {
+        self.info = Some(Arc::new(f));
     }
 
     /// Địa chỉ đang nghe của lần ghép đôi gần nhất (test kết nối vào cổng 0).
@@ -166,6 +180,25 @@ impl Pairing for NetPairing {
         rx.set_space_check(move |total| {
             let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
             space_check(total, free)
+        });
+        if let Some(info) = self.info.clone() {
+            rx.set_info(move || info());
+        }
+        // Tiến độ nhận theo byte gốc, giãn nhịp; lần cuối (đủ byte) luôn phát.
+        let (deliver, mut last) = (self.deliver.clone(), None::<Instant>);
+        rx.on_progress(move |done, total| {
+            let now = Instant::now();
+            if done < total && last.is_some_and(|t| now - t < PROGRESS_EVERY) {
+                return;
+            }
+            last = Some(now);
+            deliver(
+                generation,
+                PairingEvent::Progress {
+                    done_bytes: done,
+                    total_bytes: total,
+                },
+            );
         });
         let paired = Arc::new(AtomicBool::new(false));
         // R-P1-17: phiên đứt mà máy này vẫn chờ kết nối khác.

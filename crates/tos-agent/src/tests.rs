@@ -278,8 +278,11 @@ fn lab() -> Lab {
     lab_with(true)
 }
 
+/// Như vòng lặp pipe: trả lời rồi mới phát sự kiện hoãn (`after_reply`).
 fn send(agent: &mut Agent, call: Call) -> Response {
-    agent.handle(Request { id: 1, call })
+    let r = agent.handle(Request { id: 1, call });
+    agent.after_reply();
+    r
 }
 
 fn ok(agent: &mut Agent, call: Call) -> Reply {
@@ -313,6 +316,11 @@ fn write_test_package(root: &Path) -> PathBuf {
 
 /// Như [`write_test_package`], thêm `extra` (id từ 3).
 fn write_test_package_with(root: &Path, extra: Vec<Item>) -> PathBuf {
+    write_package_as(root, PKG, extra)
+}
+
+/// Gói thử mang mã `id`, trong `<root>\usb\<id>`.
+fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
     let p = || PathRoot::Profile(Sid(OLD.into()));
     let item = |id, kind| Item {
         id: ItemId(id),
@@ -323,7 +331,7 @@ fn write_test_package_with(root: &Path, extra: Vec<Item>) -> PathBuf {
     };
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
-        package_id: PKG.into(),
+        package_id: id.into(),
         created_unix: 0,
         source: machine_info(19045),
         users: vec![UserProfile {
@@ -361,9 +369,9 @@ fn write_test_package_with(root: &Path, extra: Vec<Item>) -> PathBuf {
         apps: vec![],
     };
     let usb = root.join("usb");
-    let mut sink = FileSink::create(&usb, PKG).unwrap();
+    let mut sink = FileSink::create(&usb, id).unwrap();
     write_package(&manifest, |_| Ok(Mem(CONTENT.to_vec())), &mut sink).unwrap();
-    usb.join(PKG)
+    usb.join(id)
 }
 
 fn test_plan(account: &str) -> Plan {
@@ -1257,4 +1265,143 @@ fn settings_go_through_applier_table_and_roll_back() {
         *l.machine.settings.lock().unwrap(),
         [applied, "undo hosts".to_string()]
     );
+}
+
+// ---- Máy đích theo vai (ADR 0011 mục 1–2) ----------------------------------------------------
+
+fn import(l: &mut Lab, dir: &Path) -> Response {
+    send(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+        },
+    )
+}
+
+fn manifest_of(l: &mut Lab, id: &str) -> Result<Manifest, IpcError> {
+    match send(
+        &mut l.agent,
+        Call::GetManifest {
+            package_id: id.into(),
+        },
+    ) {
+        Response::Ok {
+            result: Reply::Manifest(m),
+            ..
+        } => Ok(*m),
+        Response::Ok { result, .. } => panic!("{result:?}"),
+        Response::Err { error, .. } => Err(error),
+    }
+}
+
+/// `import_from` trả `Ok` rồi mới `PackageReady` (sự kiện hoãn tới sau lời trả lời), một lần mỗi gói;
+/// `get_manifest` theo đúng mã; `import_from` lần hai thay gói; gói hỏng giữ gói cũ.
+#[test]
+fn import_from_emits_package_ready_and_replaces_package() {
+    let mut l = lab();
+    assert_eq!(
+        manifest_of(&mut l, PKG).unwrap_err().code,
+        ErrorCode::InvalidState
+    );
+    let a = write_test_package(&l.root);
+    let r = l.agent.handle(Request {
+        id: 7,
+        call: Call::ImportFrom {
+            dir: a.to_string_lossy().into_owned(),
+        },
+    });
+    assert!(matches!(r, Response::Ok { id: 7, .. }), "{r:?}");
+    assert!(l.events.try_recv().is_err(), "chưa phát trước lời trả lời");
+    l.agent.after_reply();
+    match l.events.try_recv().unwrap() {
+        Event::PackageReady {
+            package_id,
+            source,
+            total_items,
+            total_bytes,
+        } => {
+            assert_eq!(package_id, PKG);
+            assert_eq!(source, machine_info(19045));
+            assert_eq!(total_items, 2);
+            assert_eq!(total_bytes, CONTENT.len() as u64);
+        }
+        e => panic!("{e:?}"),
+    }
+    assert!(l.events.try_recv().is_err(), "đúng một PackageReady");
+    assert_eq!(manifest_of(&mut l, PKG).unwrap().package_id, PKG);
+    let e = manifest_of(&mut l, "goi-khac").unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+
+    // Gói thứ hai thay gói đang mở (chưa `start`).
+    let b = write_package_as(&l.root, "goi-hai", vec![]);
+    import(&mut l, &b);
+    assert!(
+        matches!(l.events.try_recv().unwrap(), Event::PackageReady { package_id, .. } if package_id == "goi-hai")
+    );
+    assert_eq!(
+        manifest_of(&mut l, PKG).unwrap_err().code,
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        manifest_of(&mut l, "goi-hai").unwrap().package_id,
+        "goi-hai"
+    );
+
+    // Gói thiếu khối: lỗi, không phát gì, gói đang mở giữ nguyên.
+    let c = write_package_as(&l.root, "goi-hong", vec![]);
+    for e in fs::read_dir(c.join("chunks")).unwrap() {
+        fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let r = import(&mut l, &c);
+    assert!(
+        matches!(&r, Response::Err { error, .. } if error.message.contains("chưa đủ hoặc hỏng")),
+        "{r:?}"
+    );
+    assert!(l.events.try_recv().is_err());
+    assert_eq!(
+        manifest_of(&mut l, "goi-hai").unwrap().package_id,
+        "goi-hai"
+    );
+}
+
+/// `set_plan` của máy đích: cần gói đã mở, gọi lại được nhiều lần trước `start`; sau `start` (đang
+/// hoặc đã áp) → `InvalidState`, `start` lần hai cũng vậy; `import_from` gói mới mở lại được.
+#[test]
+fn target_set_plan_follows_package_stage() {
+    let mut l = lab();
+    let e = fails(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: test_plan(r"MAYMOI\an"),
+        },
+    );
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    load(&mut l, r"MAYMOI\an");
+    for account in [r"MAYMOI\khac", r"MAYMOI\an"] {
+        ok(
+            &mut l.agent,
+            Call::SetPlan {
+                plan: test_plan(account),
+            },
+        );
+    }
+    ok(&mut l.agent, Call::Start);
+    until_finished(&mut l);
+    let e = fails(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: test_plan(r"MAYMOI\an"),
+        },
+    );
+    assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+    assert_eq!(
+        fails(&mut l.agent, Call::Start).code,
+        ErrorCode::InvalidState
+    );
+    // Gói mới (sau khi áp xong) mở lại được và nhận lựa chọn mới.
+    let b = write_package_as(&l.root, "goi-hai", vec![]);
+    assert!(matches!(import(&mut l, &b), Response::Ok { .. }));
+    let mut plan = test_plan(r"MAYMOI\an");
+    plan.package_id = "goi-hai".into();
+    ok(&mut l.agent, Call::SetPlan { plan });
 }

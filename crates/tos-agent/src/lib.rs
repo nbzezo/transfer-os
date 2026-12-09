@@ -28,6 +28,7 @@ use tos_model::{
     Manifest, ModelError, Plan, Report, RunContext, Sid,
 };
 use tos_package::PackageReader;
+use tos_transport::FileSink;
 use tos_transport::file::{FileSource, check_package_id};
 
 /// Tốc độ ghi ước lượng khi áp từ ổ rời (như `tos-cli`).
@@ -77,6 +78,11 @@ pub enum PairingEvent {
     /// Đã nhận đủ gói vào `dir` (`<incoming>\<mã gói>`): agent mở gói như `import_from`.
     Received {
         dir: PathBuf,
+    },
+    /// Tiến độ nhận theo byte dữ liệu gốc (ADR 0011 mục 2); phía mạng đã giãn nhịp (≤ 4 lần/giây).
+    Progress {
+        done_bytes: u64,
+        total_bytes: u64,
     },
 }
 
@@ -157,6 +163,18 @@ impl Config {
     }
 }
 
+/// Trạng thái gói của máy đích (ADR 0011 mục 1). Khóa `set_plan`/`start`; `accepted` chỉ khóa
+/// `cancel_pair`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Chưa có gói mở.
+    Empty,
+    /// Gói đã mở (`PackageReady`), chưa `start`: `set_plan` gọi lại được nhiều lần.
+    Opened,
+    /// `start` đã trả `Ok` (đang áp hoặc đã áp): `set_plan`, `start` → `InvalidState`.
+    Applying,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PairState {
     Idle,
@@ -198,6 +216,9 @@ pub struct Agent {
     generation: u64,
     /// Đã trả `Ok` cho `start`/`export_to`/`import_from`: không còn `cancel_pair` được.
     accepted: bool,
+    stage: Stage,
+    /// Sự kiện phát sau khi lời trả lời đã ghi ra pipe ([`Agent::after_reply`]).
+    deferred: Vec<Event>,
     job: Option<Running>,
     journal: Arc<Mutex<Option<FileJournal>>>,
     tasks: BTreeMap<u64, UserTask>,
@@ -220,6 +241,7 @@ pub fn allowed_while_busy(call: &Call) -> bool {
             | Call::UserTaskDone { .. }
             | Call::TargetInfo
             | Call::GetReport { .. }
+            | Call::GetManifest { .. }
     )
 }
 
@@ -271,6 +293,8 @@ impl Agent {
             pair: PairState::Idle,
             generation: 0,
             accepted: false,
+            stage: Stage::Empty,
+            deferred: Vec::new(),
             job: None,
             journal: Arc::new(Mutex::new(None)),
             tasks: BTreeMap::new(),
@@ -290,6 +314,14 @@ impl Agent {
             Ok(Frame::Request(req)) => Frame::Response(self.handle(req)),
             Ok(_) => Frame::Response(bad_frame(peek_id(line), "agent chỉ nhận khung request")),
             Err(e) => Frame::Response(bad_frame(peek_id(line), &e.to_string())),
+        }
+    }
+
+    /// Phát các sự kiện phải tới GUI **sau** lời trả lời của request vừa xử lý (ADR 0011 mục 2:
+    /// `import_from` trả `Ok` rồi mới `PackageReady`). Vòng lặp pipe gọi sau khi ghi lời trả lời.
+    pub fn after_reply(&mut self) {
+        for ev in std::mem::take(&mut self.deferred) {
+            (self.emit)(ev);
         }
     }
 
@@ -343,19 +375,28 @@ impl Agent {
             Call::Pair { role, peer } => self.pair(role, peer.as_deref()),
             Call::ConfirmCode { matches } => self.confirm_code(matches),
             Call::CancelPair => self.cancel_pair(),
-            Call::SetPlan { plan } => {
-                if self.manifest.is_none() {
-                    return Err(invalid("Chưa có gói dữ liệu; nhận hoặc nhập gói trước."));
+            Call::SetPlan { plan } => match self.stage {
+                // Máy đích: chỉ ánh xạ và bỏ bớt; mục/ứng dụng lạ, cách chuyển ngoài bảng là
+                // `PlanInvalid` của planner ở `preflight`/`start` (ADR 0011 mục 1).
+                Stage::Opened => {
+                    self.plan = Some(plan);
+                    Ok(Reply::Ok)
                 }
-                self.plan = Some(plan);
-                Ok(Reply::Ok)
-            }
+                Stage::Applying => Err(invalid(
+                    "Đã bắt đầu áp gói này; không đổi lựa chọn được nữa.",
+                )),
+                Stage::Empty => Err(invalid("Chưa có gói dữ liệu; nhận hoặc nhập gói trước.")),
+            },
             Call::Preflight => {
                 let job = self.plan_now()?;
                 Ok(Reply::Preflight(Box::new(job.preflight())))
             }
             Call::TargetInfo => self.target_info(),
-            Call::ImportFrom { dir } => self.import_from(Path::new(&dir)),
+            Call::ImportFrom { dir } => {
+                let ready = self.import_from(Path::new(&dir))?;
+                self.deferred.push(ready);
+                Ok(Reply::Ok)
+            }
             Call::Start => self.start(),
             Call::Pause | Call::Resume | Call::Cancel => {
                 let Some(job) = &self.job else {
@@ -385,8 +426,7 @@ impl Agent {
             Call::Scan { .. } | Call::ExportTo { .. } => Err(failed(
                 "Bản agent này chưa quét/xuất gói được; dùng tos-cli trên máy cũ.",
             )),
-            // Ngoài làn, sửa cơ học: làn C cài theo ADR 0011 mục 2.
-            Call::GetManifest { .. } => Err(failed("Bản agent này chưa có get_manifest.")),
+            Call::GetManifest { package_id } => self.get_manifest(&package_id),
         }
     }
 
@@ -469,21 +509,26 @@ impl Agent {
                     reason: UnpairReason::ConnectionLost,
                 }
             }
+            // Gói đã nằm trên máy này (phía mạng đã kiểm trước khi trả `done`); GUI đi tiếp bằng
+            // `get_manifest`/`set_plan`/`preflight`/`start`.
             PairingEvent::Received { dir } => match self.import_from(&dir) {
-                // Gói đã nằm trên máy này; GUI đi tiếp bằng `set_plan`/`preflight`/`start`.
-                Ok(_) => Event::Progress(Progress {
-                    phase: Phase::Transferring,
-                    done_bytes: 0,
-                    total_bytes: 0,
-                    done_items: self.manifest.as_ref().map_or(0, |m| m.items.len() as u64),
-                    total_items: self.manifest.as_ref().map_or(0, |m| m.items.len() as u64),
-                    current: None,
-                    bytes_per_sec: 0,
-                }),
+                Ok(ready) => ready,
                 Err(e) => Event::Warning {
                     message: format!("Đã nhận gói nhưng không mở được: {}", e.message),
                 },
             },
+            PairingEvent::Progress {
+                done_bytes,
+                total_bytes,
+            } => Event::Progress(Progress {
+                phase: Phase::Transferring,
+                done_bytes: done_bytes.min(total_bytes),
+                total_bytes,
+                done_items: 0,
+                total_items: 0,
+                current: None,
+                bytes_per_sec: 0,
+            }),
         };
         (self.emit)(event);
         true
@@ -491,7 +536,10 @@ impl Agent {
 
     // ---- Máy đích: gói, kiểm tra trước, bắt đầu ------------------------------------------------
 
-    fn import_from(&mut self, dir: &Path) -> Result<Reply, IpcError> {
+    /// Mở gói ở `dir` (ổ rời hoặc `incoming`): kiểm như khi nhận qua mạng (ADR 0011 mục 2: manifest
+    /// và index hợp lệ, đúng mã, đủ khối đúng băm), **lưu** gói đang mở rồi trả `PackageReady` để
+    /// phát. Đang có gói mở mà chưa `start` → thay gói. Lỗi → giữ nguyên gói đang mở.
+    fn import_from(&mut self, dir: &Path) -> Result<Event, IpcError> {
         let id = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -502,6 +550,11 @@ impl Agent {
             .parent()
             .ok_or_else(|| err(ErrorCode::BadRequest, "Thư mục gói không hợp lệ."))?;
         let source = FileSource::open(root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+        // Thư mục gói đã có (kiểm ở trên): `create` chỉ đọc `received.jsonl` để kiểm khối.
+        FileSink::create(root, &id)
+            .map_err(|e| failed(format!("Mở gói: {e}")))?
+            .verify()
+            .map_err(|e| failed(format!("Gói {id} chưa đủ hoặc hỏng: {e}")))?;
         let (manifest, _) =
             PackageReader::open(source).map_err(|e| failed(format!("Đọc gói: {e}")))?;
         if manifest.package_id != id {
@@ -509,11 +562,33 @@ impl Agent {
                 "Gói {id} mang mã khác trong manifest; gói hỏng hoặc bị sửa."
             )));
         }
+        let ready = Event::PackageReady {
+            package_id: id.clone(),
+            source: manifest.source.clone(),
+            total_items: manifest.items.len() as u64,
+            total_bytes: package_bytes(&manifest),
+        };
+        // ADR 0008: chỉ log mã gói, số mục, số byte.
+        tracing::info!(package = %id, items = manifest.items.len(), "package opened");
         self.package = Some((root.to_path_buf(), id));
         self.manifest = Some(manifest);
         self.plan = None;
         self.accepted = true;
-        Ok(Reply::Ok)
+        self.stage = Stage::Opened;
+        Ok(ready)
+    }
+
+    /// Manifest gói đang mở nếu đúng mã (ADR 0011 mục 2). Không sửa máy.
+    fn get_manifest(&self, package_id: &str) -> Result<Reply, IpcError> {
+        match (&self.package, &self.manifest) {
+            (Some((_, id)), Some(m)) if id == package_id => {
+                Ok(Reply::Manifest(Box::new(m.clone())))
+            }
+            (Some(_), _) => Err(invalid(format!(
+                "Gói {package_id} không phải gói đang mở trên máy này."
+            ))),
+            _ => Err(invalid("Chưa có gói nào được mở trên máy này.")),
+        }
     }
 
     fn target(&self, plan: &Plan) -> Result<TargetMachine, IpcError> {
@@ -559,27 +634,14 @@ impl Agent {
     }
 
     fn target_info(&self) -> Result<Reply, IpcError> {
-        let drives = self.machine.drives().map_err(failed)?;
-        let t = self
-            .machine
-            .target(&[], &self.cfg.journal_dir())
-            .map_err(failed)?;
-        let letter = |what: &str, path: &str| {
-            drive_of(path)
-                .ok_or_else(|| failed(format!("Không xác định được ổ của {what} ({path}).")))
-        };
-        Ok(Reply::TargetInfo(TargetInfo {
-            drives,
-            program_files_drive: letter("Program Files", &t.program_files)?,
-            program_files_x86_drive: letter("Program Files (x86)", &t.program_files_x86)?,
-            program_data_drive: letter("ProgramData", &t.program_data)?,
-            profiles_drive: letter("thư mục hồ sơ", &t.profiles_dir)?,
-            journal_drive: t.journal_drive.to_ascii_uppercase(),
-        }))
+        target_info(self.machine.as_ref(), &self.cfg.journal_dir()).map(Reply::TargetInfo)
     }
 
     /// `start` (ADR 0009 mục 1): kiểm tra lại, tạo hồ sơ, lập kế hoạch lại, rồi nhận việc.
     fn start(&mut self) -> Result<Reply, IpcError> {
+        if self.stage == Stage::Applying {
+            return Err(invalid("Gói này đã được áp; nhập gói mới để chuyển tiếp."));
+        }
         let Some((root, id)) = self.package.clone() else {
             return Err(invalid("Chưa có gói (nhập gói trước)."));
         };
@@ -627,6 +689,7 @@ impl Agent {
             reports: self.cfg.reports_dir(),
         };
         self.accepted = true;
+        self.stage = Stage::Applying;
         self.spawn(move |ctrl| apply_job(ctx, &root, &id, manifest, job, ctrl));
         Ok(Reply::Ok)
     }
@@ -817,6 +880,42 @@ impl Agent {
     pub fn is_busy(&mut self) -> bool {
         self.busy()
     }
+}
+
+/// Chỗ trống và ổ của từng gốc logic của máy này (ADR 0009 mục 3). Cũng là `info` máy đích gửi
+/// cho máy nguồn khi ghép đôi (ADR 0011 mục 3).
+pub fn target_info(machine: &dyn Machine, journal_dir: &Path) -> Result<TargetInfo, IpcError> {
+    let drives = machine.drives().map_err(failed)?;
+    let t = machine.target(&[], journal_dir).map_err(failed)?;
+    let letter = |what: &str, path: &str| {
+        drive_of(path).ok_or_else(|| failed(format!("Không xác định được ổ của {what} ({path}).")))
+    };
+    Ok(TargetInfo {
+        drives,
+        program_files_drive: letter("Program Files", &t.program_files)?,
+        program_files_x86_drive: letter("Program Files (x86)", &t.program_files_x86)?,
+        program_data_drive: letter("ProgramData", &t.program_data)?,
+        profiles_drive: letter("thư mục hồ sơ", &t.profiles_dir)?,
+        journal_drive: t.journal_drive.to_ascii_uppercase(),
+    })
+}
+
+/// Tổng byte dữ liệu gốc theo manifest: file + luồng ADS + luồng cài đặt (ADR 0011 mục 2).
+pub fn package_bytes(m: &Manifest) -> u64 {
+    m.items
+        .iter()
+        .map(|i| match &i.kind {
+            ItemKind::File(f) => f
+                .alt_streams
+                .iter()
+                .fold(f.size, |n, s| n.saturating_add(s.size)),
+            ItemKind::Setting(s) => s
+                .streams
+                .iter()
+                .fold(0u64, |n, st| n.saturating_add(st.size)),
+            _ => 0,
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// `id` của khung hỏng nếu đọc được (để GUI khớp lỗi với request), không thì 0.
