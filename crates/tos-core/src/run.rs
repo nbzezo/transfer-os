@@ -27,6 +27,18 @@ pub fn init_file_log(path: &Path) -> Result<(), ModelError> {
         .map_err(|e| ModelError::Other(format!("không mở được nhật ký: {e}")))
 }
 
+/// Ghi log `tracing` ra màn hình (stderr), mức WARN trở lên hoặc theo `RUST_LOG`. Dùng trên máy cũ,
+/// nơi không được ghi gì lên ổ của máy (`scan`, `send`).
+pub fn init_screen_log() -> Result<(), ModelError> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init()
+        .map_err(|e| ModelError::Other(format!("không mở được nhật ký: {e}")))
+}
+
 /// Giữ máy không ngủ. tos-win: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`;
 /// trạng thái này gắn với luồng gọi nên `block` và `release` phải chạy trên cùng một luồng.
 pub trait SleepBlocker {

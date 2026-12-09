@@ -23,11 +23,14 @@ use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SERVICE_NOT_ACTIVE, HAND
 use windows::Win32::NetworkManagement::WiFi::{
     WLAN_API_VERSION_2_0, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
     WLAN_PROFILE_GET_PLAINTEXT_KEY, WLAN_PROFILE_GROUP_POLICY, WLAN_PROFILE_INFO,
-    WLAN_PROFILE_INFO_LIST, WlanCloseHandle, WlanDeleteProfile, WlanEnumInterfaces, WlanFreeMemory,
-    WlanGetProfile, WlanGetProfileList, WlanOpenHandle, WlanSetProfile,
+    WLAN_PROFILE_INFO_LIST,
 };
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
+use crate::wlan::{
+    WlanCloseHandle, WlanDeleteProfile, WlanEnumInterfaces, WlanFreeMemory, WlanGetProfile,
+    WlanGetProfileList, WlanOpenHandle, WlanSetProfile,
+};
 use crate::{Ctx, Result, WinError};
 
 /// `Collector::name()`/`Applier::name()`: snake_case của `SettingKind::WifiProfile`.

@@ -126,7 +126,7 @@ pub fn list_profiles() -> Result<Vec<ProfileInfo>> {
 }
 
 /// Bỏ SID hệ thống (`S-1-5-18`...) và khóa hồng `S-…-1001.bak`.
-fn is_user_sid(sid: &str) -> bool {
+pub(crate) fn is_user_sid(sid: &str) -> bool {
     (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-"))
         && sid.bytes().skip(2).all(|b| b.is_ascii_digit() || b == b'-')
 }
@@ -457,11 +457,16 @@ fn copy_raw(src: &Path, dest: &Path) -> Result<()> {
 
 /// SID của user chạy tiến trình này.
 pub fn current_user_sid() -> Result<String> {
+    use windows::Win32::Security::TOKEN_QUERY;
+    token_user_sid(&crate::privilege::process_token(TOKEN_QUERY)?)
+}
+
+/// SID user của một token mở với `TOKEN_QUERY`.
+pub(crate) fn token_user_sid(token: &std::os::windows::io::OwnedHandle) -> Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
 
-    let token = crate::privilege::process_token(TOKEN_QUERY)?;
     let mut buf = vec![0u64; 64];
     let mut len = 0;
     // SAFETY: 8-byte aligned buffer of the size passed; handle is open.
