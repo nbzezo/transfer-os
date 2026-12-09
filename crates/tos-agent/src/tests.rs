@@ -75,13 +75,19 @@ impl Applier for FakeHosts {
     fn apply(
         &self,
         item: &Item,
-        _: Option<&mut dyn ItemData>,
+        data: Option<&mut dyn ItemData>,
         _: &tos_model::ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
         let ItemKind::Setting(s) = &item.kind else {
             unreachable!()
         };
+        // Mục có luồng: đọc hết luồng `file` từ gói (ADR 0010 mục 5).
+        let read = data.map(|d| {
+            let mut v = Vec::new();
+            d.stream(Some("file")).unwrap().read_to_end(&mut v).unwrap();
+            v.len()
+        });
         journal
             .record(JournalEntry {
                 owner: "hosts".into(),
@@ -93,7 +99,11 @@ impl Applier for FakeHosts {
                 },
             })
             .unwrap();
-        self.0.lock().unwrap().push(format!("apply {}", s.name));
+        let note = read.map_or(String::new(), |n| format!(" ({n} byte)"));
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("apply {}{note}", s.name));
         ItemResult {
             id: item.id,
             status: ItemStatus::Done,
@@ -225,6 +235,7 @@ fn lab_with(profile_exists: bool) -> Lab {
         journal_drive: drive,
         profiles_dir: users.to_string_lossy().into_owned(),
         onedrive_folders: BTreeMap::new(),
+        setting_space: BTreeMap::new(),
     };
     let machine = Arc::new(FakeMachine {
         target: Mutex::new(target),
@@ -1181,7 +1192,17 @@ fn settings_go_through_applier_table_and_roll_back() {
     let dir = write_test_package_with(
         &l.root,
         vec![
-            setting(3, RunContext::Admin, SettingKind::Hosts, "hosts"),
+            {
+                let mut s = setting(3, RunContext::Admin, SettingKind::Hosts, "hosts");
+                if let ItemKind::Setting(st) = &mut s.kind {
+                    st.streams.push(tos_model::SettingStream {
+                        name: "file".into(),
+                        size: CONTENT.len() as u64,
+                        source: LogicalPath::new(PathRoot::Drive('C'), "hosts").unwrap(),
+                    });
+                }
+                s
+            },
             setting(4, RunContext::User, SettingKind::Hosts, "proxy-user"),
             setting(5, RunContext::Admin, SettingKind::PowerPlan, "Balanced"),
         ],
@@ -1215,7 +1236,11 @@ fn settings_go_through_applier_table_and_roll_back() {
     assert_eq!(status(3), ItemStatus::Done, "{r:?}");
     assert_eq!(status(4), ItemStatus::Manual, "{r:?}");
     assert_eq!(status(5), ItemStatus::Failed, "{r:?}");
-    assert_eq!(*l.machine.settings.lock().unwrap(), ["apply hosts"]);
+    let applied = format!("apply hosts ({} byte)", CONTENT.len());
+    assert_eq!(
+        *l.machine.settings.lock().unwrap(),
+        std::slice::from_ref(&applied)
+    );
 
     ok(
         &mut l.agent,
@@ -1230,6 +1255,6 @@ fn settings_go_through_applier_table_and_roll_back() {
     );
     assert_eq!(
         *l.machine.settings.lock().unwrap(),
-        ["apply hosts", "undo hosts"]
+        [applied, "undo hosts".to_string()]
     );
 }

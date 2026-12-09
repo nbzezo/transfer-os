@@ -72,6 +72,15 @@ impl Machine for WinMachine {
     fn settings(&self) -> Vec<Box<dyn tos_model::Applier>> {
         tos_core::win::setting_appliers()
     }
+
+    fn fill_setting_space(
+        &self,
+        target: &mut TargetMachine,
+        manifest: &tos_model::Manifest,
+        plan: &tos_model::Plan,
+    ) {
+        tos_core::win::fill_setting_space(target, manifest, plan);
+    }
 }
 
 /// Ghép đôi qua mạng cho máy đích (làn T, ADR 0004, ADR 0009 mục 2): nghe cổng, mở tường lửa,

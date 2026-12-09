@@ -1,8 +1,10 @@
 //! Cài đặt Phase 2 trong `tos-cli` (R-P2-8, R-P2-11).
 //!
 //! - Máy cũ thu mọi loại đã có (Wi-Fi, biến môi trường, cấu hình lập trình, vùng/múi giờ, gói
-//!   điện năng, hosts, proxy) vào manifest, kể cả mục của user: GUI (P3-6) sẽ áp chúng trong phiên
-//!   user. Font và cá nhân hóa chưa nối: làn W đang chuyển hai loại này sang luồng (ADR 0010).
+//!   điện năng, hosts, proxy, font, cá nhân hóa, máy in, ổ mạng, VPN, Credential, chứng chỉ) vào
+//!   manifest, kể cả mục của user: GUI (P3-6) sẽ áp chúng trong phiên user. Loại chỉ đọc được
+//!   trong phiên (máy in mạng, ổ mạng, Credential, chứng chỉ) chỉ thu của user đang chạy tos-cli.
+//!   Nội dung file (font, hình nền, VPN) đi bằng luồng trong gói, đọc từ bản chụp (ADR 0010).
 //! - Máy mới: `tos-cli` chỉ là **một tiến trình admin**, không có phiên của user đích. Mục
 //!   `RunContext::Admin` đi qua applier theo `Applier::name()`, ghi journal trước khi sửa máy. Mục
 //!   `RunContext::User` không gọi applier, không ghi journal: thành `ItemStatus::Manual` và một
@@ -13,15 +15,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tos_model::{
-    Applier, ApplyContext, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal,
-    JournalEntry, ManualTask, ModelError, PathRoot, RunContext, SettingKind, Sid,
+    Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
+    Journal, JournalEntry, ManualTask, ModelError, PathRoot, RunContext, SettingKind, Sid,
 };
+use tos_win::settings::certificate::CertificateCollector;
+use tos_win::settings::credential::CredentialCollector;
 use tos_win::settings::devconfig::DevConfigCollector;
+use tos_win::settings::drive::DriveCollector;
 use tos_win::settings::env::EnvCollector;
+use tos_win::settings::font::FontCollector;
 use tos_win::settings::hosts::HostsCollector;
+use tos_win::settings::personalization::PersonalizationCollector;
 use tos_win::settings::power::PowerCollector;
+use tos_win::settings::printer::PrinterCollector;
 use tos_win::settings::proxy::ProxyCollector;
 use tos_win::settings::regional::RegionalCollector;
+use tos_win::settings::vpn::VpnCollector;
 use tos_win::settings::wifi::WifiCollector;
 
 use crate::Env;
@@ -30,22 +39,34 @@ pub type SharedCollector = Arc<dyn Collector + Send + Sync>;
 pub type SharedApplier = Arc<dyn Applier + Send + Sync>;
 
 /// Collector chạy trên máy cũ (máy thật) hoặc của test (`TestMachine::collectors`).
-pub(crate) fn collectors(env: &Env) -> Vec<SharedCollector> {
+pub(crate) fn collectors(env: &Env) -> Vec<Box<dyn Collector>> {
     match &env.test {
-        Some(t) => t.collectors.clone(),
+        Some(t) => t
+            .collectors
+            .iter()
+            .map(|c| Box::new(SharedC(c.clone())) as Box<dyn Collector>)
+            .collect(),
         // Mục của user vẫn thu vào gói (GUI áp sau); tos-cli biến chúng thành việc làm tay.
-        // TODO(C-3, ADR 0010): FontCollector, PersonalizationCollector khi luồng cài đặt có.
         None => vec![
-            Arc::new(WifiCollector),
-            Arc::new(EnvCollector::system()),
-            Arc::new(EnvCollector::users()),
-            Arc::new(DevConfigCollector),
-            Arc::new(RegionalCollector::system()),
-            Arc::new(RegionalCollector::users()),
-            Arc::new(PowerCollector),
-            Arc::new(HostsCollector::new()),
-            Arc::new(ProxyCollector::system()),
-            Arc::new(ProxyCollector::users()),
+            Box::new(WifiCollector),
+            Box::new(EnvCollector::system()),
+            Box::new(EnvCollector::users()),
+            Box::new(DevConfigCollector),
+            Box::new(RegionalCollector::system()),
+            Box::new(RegionalCollector::users()),
+            Box::new(PowerCollector),
+            Box::new(HostsCollector::new()),
+            Box::new(ProxyCollector::system()),
+            Box::new(ProxyCollector::users()),
+            Box::new(FontCollector::system()),
+            Box::new(FontCollector::users()),
+            Box::new(PersonalizationCollector),
+            Box::new(PrinterCollector::local()),
+            Box::new(PrinterCollector::connections()),
+            Box::new(DriveCollector::new()),
+            Box::new(VpnCollector),
+            Box::new(CredentialCollector),
+            Box::new(CertificateCollector),
         ],
     }
 }
@@ -78,11 +99,19 @@ pub(crate) fn group_of(collector: &str, context: RunContext) -> String {
         "power_plan" => "Gói điện năng",
         "hosts" => "File hosts",
         "proxy" => "Proxy",
+        "font" => "Phông chữ",
+        "personalization" => "Cá nhân hóa",
+        "printer" if context == RunContext::Admin => "Máy in cài trên máy",
+        "printer" => "Máy in mạng",
+        "mapped_drive" => "Ổ mạng",
+        "vpn" => "VPN",
+        "credential" => "Thông tin đăng nhập đã lưu",
+        "certificate" => "Chứng chỉ cá nhân",
         other => other,
     };
     match (collector, context) {
-        ("env_var" | "proxy", RunContext::Admin) => format!("{base} (máy)"),
-        ("env_var" | "proxy", RunContext::User) => format!("{base} (user)"),
+        ("env_var" | "proxy" | "font", RunContext::Admin) => format!("{base} (máy)"),
+        ("env_var" | "proxy" | "font", RunContext::User) => format!("{base} (user)"),
         _ => base.to_string(),
     }
 }
@@ -233,6 +262,23 @@ pub(crate) fn manual_tasks(
 /// `Arc<dyn Applier>` của test dùng như `Box<dyn Applier>`.
 struct Shared(SharedApplier);
 
+/// Collector của test dùng chung giữa các lệnh.
+struct SharedC(SharedCollector);
+
+impl Collector for SharedC {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn context(&self) -> RunContext {
+        self.0.context()
+    }
+
+    fn collect(&self, users: &[tos_model::UserProfile]) -> Result<Vec<Collected>, ModelError> {
+        self.0.collect(users)
+    }
+}
+
 impl Applier for Shared {
     fn name(&self) -> &'static str {
         self.0.name()
@@ -260,7 +306,7 @@ impl Applier for Shared {
 #[cfg(test)]
 mod tests {
     /// R-P2-9: mỗi loại cài đặt máy cũ thu đều có applier cùng tên trên máy mới (hoàn tác tra
-    /// theo tên); cấu hình lập trình là file, đi qua `FileApplier`. Font và cá nhân hóa chờ làn W.
+    /// theo tên); cấu hình lập trình là file, đi qua `FileApplier`.
     #[test]
     fn real_appliers_cover_every_collected_setting() {
         let env = crate::Env::real(Box::new(|_| false));
@@ -276,11 +322,20 @@ mod tests {
                 "thiếu applier cho {name}"
             );
         }
-        for kind in ["regional", "power_plan", "hosts", "proxy"] {
+        for kind in [
+            "regional",
+            "power_plan",
+            "hosts",
+            "proxy",
+            "font",
+            "personalization",
+            "printer",
+            "mapped_drive",
+            "vpn",
+            "credential",
+            "certificate",
+        ] {
             assert!(collected.contains(&kind), "chưa thu {kind}");
-        }
-        for later in ["font", "personalization"] {
-            assert!(!collected.contains(&later) && !appliers.contains(&later));
         }
     }
 

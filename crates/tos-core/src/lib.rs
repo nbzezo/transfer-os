@@ -16,7 +16,7 @@ pub use applier::{FILE_APPLIER, FileApplier, FsOps, Meta, SETTABLE_ATTRIBUTES};
 pub use journal::FileJournal;
 pub use planner::{
     DestProbe, Job, LOW_SPACE_MARGIN, MIN_BUILD, NEW_PROFILE_BYTES, TargetMachine, TargetUser,
-    fmt_bytes, plan, plan_with, protected_drives,
+    fmt_bytes, plan, plan_with, protected_drives, target_sid_of,
 };
 pub use profile::{
     PROFILE_APPLIER, ProfileApplier, ProfileCreated, ProfileOps, create_profile_journaled,

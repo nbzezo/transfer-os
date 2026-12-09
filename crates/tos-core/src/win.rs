@@ -177,6 +177,7 @@ pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMach
         journal_drive,
         profiles_dir: profiles_dir.to_string_lossy().into_owned(),
         onedrive_folders,
+        setting_space: BTreeMap::new(),
     })
 }
 
@@ -239,11 +240,16 @@ pub fn current_user() -> Result<(Sid, String), ModelError> {
     Ok((sid, dir))
 }
 
-/// Applier cài đặt của máy thật (R-P2-9), dùng chung cho `tos-cli` và agent: áp mục
-/// `RunContext::Admin` theo `can_apply`, hoàn tác theo `name()` (các tên khác nhau). Font và cá
-/// nhân hóa chưa có: làn W đang chuyển hai loại này sang luồng (ADR 0010).
+/// Applier cài đặt của máy thật (R-P2-9, ADR 0010/0012), dùng chung cho `tos-cli` và agent: áp
+/// mục theo `can_apply`, hoàn tác theo `name()` (các tên khác nhau). Applier phiên user (font của
+/// user, hình nền, máy in, ổ mạng, VPN, Credential, chứng chỉ) tự kiểm phiên đúng user đích
+/// (`common::require_session_user`); nơi gọi vẫn không đưa mục `RunContext::User` cho chúng khi
+/// không chạy trong phiên đó (R-P2-11).
 pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
-    use tos_win::settings::{env, hosts, power, proxy, regional, wifi};
+    use tos_win::settings::{
+        certificate, credential, drive, env, font, hosts, personalization, power, printer, proxy,
+        regional, vpn, wifi,
+    };
     vec![
         Box::new(wifi::WifiApplier),
         Box::new(env::EnvApplier::new()),
@@ -251,7 +257,40 @@ pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
         Box::new(power::PowerApplier::new()),
         Box::new(hosts::HostsApplier::new()),
         Box::new(proxy::ProxyApplier::new()),
+        Box::new(font::FontApplier::new()),
+        Box::new(personalization::PersonalizationApplier::new()),
+        Box::new(printer::PrinterApplier::new()),
+        Box::new(drive::DriveApplier::new()),
+        Box::new(vpn::VpnApplier::new()),
+        Box::new(credential::CredentialApplier::new()),
+        Box::new(certificate::CertificateApplier::new()),
     ]
+}
+
+/// Điền `target.setting_space` cho các mục cài đặt có luồng đã chọn (ADR 0010 mục 5), trước
+/// khi lập kế hoạch. Mục chưa ánh xạ được user thì bỏ (planner báo thiếu ánh xạ và cảnh báo chỗ).
+pub fn fill_setting_space(
+    target: &mut TargetMachine,
+    manifest: &tos_model::Manifest,
+    plan: &tos_model::Plan,
+) {
+    use tos_model::ItemKind;
+    let mut out = BTreeMap::new();
+    for item in &manifest.items {
+        let ItemKind::Setting(s) = &item.kind else {
+            continue;
+        };
+        if s.streams.is_empty() || !plan.selected.contains(&item.id) {
+            continue;
+        }
+        let Some(sid) = crate::planner::target_sid_of(item, plan, target) else {
+            continue;
+        };
+        let space =
+            tos_win::settings::space::setting_space(item, sid.as_ref()).map_err(|e| e.to_string());
+        out.insert(item.id, space);
+    }
+    target.setting_space = out;
 }
 
 #[cfg(test)]

@@ -282,6 +282,10 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         apps: vec![],
         on_conflict: opts.on_conflict,
     };
+    if env.test.is_none() {
+        // ADR 0010 mục 5: chỗ của font, hình nền, VPN theo thư mục thật của loại.
+        tos_core::win::fill_setting_space(&mut target, &manifest, &plan);
+    }
     let mut job = tos_core::plan_with(
         &manifest,
         &plan,
@@ -369,7 +373,11 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
             settings::manual_result(item)
         } else if let ItemKind::Setting(_) = &item.kind {
             match setting_appliers.iter().find(|a| a.can_apply(&item.kind)) {
-                Some(a) => a.apply(item, None, &job.ctx, &mut journal),
+                // Mục có luồng (font, hình nền, VPN): dữ liệu đọc từ gói (ADR 0010 mục 5).
+                Some(a) => match reader.item_data(item.id) {
+                    Some(mut data) => a.apply(item, Some(&mut data), &job.ctx, &mut journal),
+                    None => a.apply(item, None, &job.ctx, &mut journal),
+                },
                 None => ItemResult {
                     id: item.id,
                     status: ItemStatus::Failed,
@@ -658,6 +666,7 @@ pub fn test_target(users: Vec<tos_core::TargetUser>, drive: char) -> TargetMachi
         journal_drive: drive,
         profiles_dir: format!(r"{drive}:\Users"),
         onedrive_folders: Default::default(),
+        setting_space: Default::default(),
     }
 }
 

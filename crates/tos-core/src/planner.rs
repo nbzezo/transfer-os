@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use tos_model::{
     AppChoice, AppRecord, AppStrategy, ApplyContext, Arch, Check, CheckCode, CheckSeverity,
-    ConflictPolicy, Item, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Preflight, Sid, Tier,
-    UserProfile,
+    ConflictPolicy, Item, ItemId, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Preflight,
+    RunContext, Sid, Tier, UserProfile,
 };
 
 /// Bản dựng thấp nhất được hỗ trợ: Windows 10 22H2.
@@ -37,6 +37,27 @@ pub struct TargetMachine {
     /// Known Folder của user đích có nằm trong OneDrive; `Err` = không dò được. Thiếu SID = chưa
     /// dò (không sinh kiểm tra).
     pub onedrive_folders: BTreeMap<Sid, Result<bool, String>>,
+    /// Chỗ mục cài đặt có luồng sẽ chiếm trên máy đích (ADR 0010 mục 5): `(ổ, byte)` theo thư
+    /// mục thật của loại. `Err` hoặc thiếu mục → planner cộng cỡ luồng vào ổ hệ thống và cảnh báo.
+    pub setting_space: BTreeMap<ItemId, Result<Vec<(char, u64)>, String>>,
+}
+
+/// SID đích của mục theo `plan.user_map`: `Some(None)` = mục của máy; `None` = chưa ánh xạ được
+/// (planner tự báo thiếu ánh xạ).
+pub fn target_sid_of(item: &Item, plan: &Plan, target: &TargetMachine) -> Option<Option<Sid>> {
+    let Some(owner) = &item.owner else {
+        return Some(None);
+    };
+    let account = plan
+        .user_map
+        .iter()
+        .find(|m| &m.source == owner)
+        .map(|m| m.target_account.as_str())?;
+    target
+        .users
+        .iter()
+        .find(|u| same_account(&u.account, account))
+        .map(|u| Some(u.sid.clone()))
 }
 
 /// Dò ổ cần bảo vệ trong `letters`: ổ `%SystemDrive%` và ổ có `Windows`, `Users`,
@@ -220,6 +241,8 @@ pub fn plan_with(
             (PathRoot::ProgramData, target.program_data.clone()),
         ]),
         on_conflict: plan.on_conflict,
+        // ADR 0010 mục 2: applier chỉ đọc base64 cũ trong payload khi gói bản 1.
+        manifest_version: manifest.schema_version,
         ..Default::default()
     };
     // Gốc hồ sơ sắp tạo: chỉ để tính chỗ trống, không vào `ctx`.
@@ -318,6 +341,9 @@ pub fn plan_with(
     let mut overflow = false;
     let mut files = 0u64;
     let mut unsized_files = 0u64;
+    // Mục cài đặt có luồng mà không ước lượng được chỗ (ADR 0010 mục 5).
+    let mut unsized_settings = 0u64;
+    let system_drive = drive_letter(&target.program_files).unwrap_or('C');
     // File đích sẽ bị ghi đè (đang có): kiểm tiến trình giữ file (`locked_files`).
     let mut overwritten: Vec<PathBuf> = Vec::new();
     let mut bad_drives: BTreeSet<char> = BTreeSet::new();
@@ -345,6 +371,33 @@ pub fn plan_with(
         let (path, size) = match &item.kind {
             ItemKind::File(f) => (&f.path, f.size),
             ItemKind::Directory(d) => (&d.path, 0),
+            ItemKind::Setting(s) if !s.streams.is_empty() => {
+                let size = s
+                    .streams
+                    .iter()
+                    .try_fold(0u64, |t, st| t.checked_add(st.size));
+                let Some(size) = size else {
+                    total_bytes = None; // tràn số: báo `plan_invalid` như file
+                    continue;
+                };
+                match target.setting_space.get(&item.id) {
+                    Some(Ok(parts)) => {
+                        for (d, n) in parts {
+                            add(&mut need, d.to_ascii_uppercase(), *n);
+                        }
+                    }
+                    _ => {
+                        unsized_settings += 1;
+                        add(&mut need, system_drive, size);
+                    }
+                }
+                if item.context == RunContext::User {
+                    // Phiên user nhận luồng qua file staging của agent (ADR 0010 mục 6).
+                    add(&mut need, target.journal_drive.to_ascii_uppercase(), size);
+                }
+                total_bytes = total_bytes.and_then(|t| t.checked_add(size));
+                continue;
+            }
             _ => continue,
         };
         files += u64::from(matches!(item.kind, ItemKind::File(_)));
@@ -447,6 +500,13 @@ pub fn plan_with(
                 fmt_bytes(free)
             )),
         }
+    }
+    if unsized_settings > 0 {
+        checks.warn(
+            C::LowSpace,
+            format!("Không kiểm tra được chỗ cho {unsized_settings} cài đặt"),
+            format!("Đã ước lượng bằng cỡ dữ liệu đi kèm, tính vào ổ {system_drive}:."),
+        );
     }
     if unsized_files > 0 {
         checks.warn(
@@ -887,6 +947,7 @@ mod tests {
             journal_drive: 'C',
             profiles_dir: r"C:\Users".into(),
             onedrive_folders: BTreeMap::new(),
+            setting_space: BTreeMap::new(),
         };
         (manifest, plan, target)
     }
@@ -1014,6 +1075,72 @@ mod tests {
     }
 
     /// Hồ sơ sắp tạo: mục của user đó và 256 MiB mỗi hồ sơ tính vào ổ `ProfilesDirectory`.
+    fn setting(id: u64, context: RunContext, size: u64) -> Item {
+        Item {
+            id: ItemId(id),
+            group: "Cài đặt".into(),
+            context,
+            owner: (context == RunContext::User).then(|| Sid(OLD.into())),
+            kind: ItemKind::Setting(tos_model::SettingItem {
+                kind: tos_model::SettingKind::Font,
+                name: format!("mục {id}"),
+                payload: serde_json::json!({"stream": "file"}),
+                streams: vec![tos_model::SettingStream {
+                    name: "file".into(),
+                    size,
+                    source: LogicalPath::new(PathRoot::Drive('C'), r"Windows\Fonts\a.ttf").unwrap(),
+                }],
+            }),
+        }
+    }
+
+    /// ADR 0010 mục 5: chỗ của luồng cài đặt theo `setting_space`; thiếu/lỗi → ổ hệ thống và
+    /// cảnh báo; mục phiên user cộng thêm file staging vào ổ journal. `manifest_version` vào ctx.
+    #[test]
+    fn setting_streams_space_staging_and_version() {
+        let (mut m, mut p, mut t) = fixture();
+        m.items.push(setting(6, RunContext::Admin, 1_500));
+        m.items.push(setting(7, RunContext::User, 2_000));
+        p.selected.extend([ItemId(6), ItemId(7)]);
+        assert_eq!(target_sid_of(&m.items[5], &p, &t), Some(None));
+        assert_eq!(
+            target_sid_of(&m.items[6], &p, &t),
+            Some(Some(Sid(NEW.into())))
+        );
+        t.setting_space.insert(ItemId(6), Ok(vec![('d', 1_500)]));
+        t.free_bytes.insert('D', 1_000_000 + 1_500 - 1);
+        let b = blockers(&plan(&m, &p, &t, 1));
+        assert!(has(&b, CheckCode::LowSpace, "Ổ D:"), "{b:?}");
+
+        // Ổ C: file 3 MB + mục 7 không ước lượng được (2 000, ổ hệ thống) + staging (2 000).
+        t.free_bytes.insert('D', u64::MAX / 4);
+        t.free_bytes.insert('C', 3_000_000 + 4_000 - 1);
+        let b = blockers(&plan(&m, &p, &t, 1));
+        assert!(has(&b, CheckCode::LowSpace, "Ổ C:"), "{b:?}");
+        t.free_bytes
+            .insert('C', 3_000_000 + 4_000 + LOW_SPACE_MARGIN);
+        let job = plan(&m, &p, &t, 1);
+        assert!(job.can_start(), "{:?}", job.checks);
+        assert!(
+            all(&job).iter().any(|c| c.0 == CheckCode::LowSpace
+                && c.1 == CheckSeverity::Warning
+                && c.2.contains("Không kiểm tra được chỗ cho 1 cài đặt")),
+            "{:?}",
+            job.checks
+        );
+        assert_eq!(job.total_bytes, 4_000_000 + 3_500);
+        assert_eq!(job.ctx.manifest_version, SCHEMA_VERSION);
+
+        // `Err` của `setting_space` cũng tính vào ổ hệ thống.
+        t.setting_space
+            .insert(ItemId(7), Err("không dò được".into()));
+        assert!(
+            all(&plan(&m, &p, &t, 1))
+                .iter()
+                .any(|c| c.2.contains("Không kiểm tra được chỗ cho 1 cài đặt"))
+        );
+    }
+
     #[test]
     fn profile_create_space_counts_on_profiles_drive() {
         let (m, p, mut t) = fixture();
