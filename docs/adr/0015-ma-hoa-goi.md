@@ -1,6 +1,6 @@
 # ADR 0015 — Mã hóa gói lưu trên đĩa (P6-2)
 
-Trạng thái: đề xuất · 2026-12-10 · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-package/src/{crypt,write,read,lib}.rs`,
+Trạng thái: đã duyệt · 2026-12-10 · lead chính · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-package/src/{crypt,write,read,lib}.rs`,
 sau đó `crates/tos-transport/src/{lib,file}.rs`, `crates/tos-ipc/src/lib.rs`, `crates/tos-cli`, `crates/tos-agent`, `apps/gui`
 
 ## Bối cảnh
@@ -54,8 +54,11 @@ Ràng buộc từ mã hiện có:
   Salt không bí mật; chỉ cần khác nhau giữa các gói, mà `package_id` là 128 bit ngẫu nhiên. Suy salt từ mã gói (thay
   vì sinh ngẫu nhiên rồi cất) để lần chạy lại — `export` tiếp gói dở, `send --resume` — ra cùng khóa và cùng blob mà
   không phải đọc lại gì từ đích (`PackageSink` không có `get`). Đổi mật khẩu khi chạy lại = khóa khác = mọi khối gửi
-  lại (đúng, chỉ chậm). Làn C: `new_package_id` phải lấy từ nguồn ngẫu nhiên của hệ điều hành (`getrandom`/
-  `RandomState` như hiện tại đã đủ: khóa SipHash lấy từ OS), không được tất định theo thời gian.
+  lại (đúng, chỉ chậm). **Làn C (bắt buộc, trước khi xuất gói mã hóa):** `new_package_id` (`tos-cli/src/lib.rs`)
+  đổi sang 16 byte từ `getrandom` (nguồn ngẫu nhiên mật mã của hệ điều hành), in hex 32 ký tự. Mã hiện tại băm thời
+  gian và pid bằng SipHash với khóa `RandomState` (lấy từ OS một lần mỗi luồng rồi chỉ tăng dần): không phải nguồn
+  ngẫu nhiên mật mã, mà salt chỉ an toàn khi mã gói thật sự ngẫu nhiên. Agent (`tos-agent`) sinh mã gói cũng theo
+  quy tắc này.
 - **Khóa con** từ khóa gốc `K` bằng `blake3::derive_key(ngữ cảnh, K)`:
   - `k_enc` — ngữ cảnh `"transfer-os package blob key v1"`: khóa BLAKE3 keyed để suy khóa AES riêng mỗi blob (mục 4).
   - `k_siv` — `"transfer-os package siv key v1"`: khóa BLAKE3 keyed để tính SIV từ nội dung blob (mục 4).
@@ -111,8 +114,11 @@ Chọn:
 Tính chất:
 
 - Cùng (tên, bản rõ, tham số, khóa) → cùng `siv` → cùng blob → `has` bỏ qua khi chạy lại.
-- Mỗi khóa AES chỉ mã hóa đúng một bản rõ (cặp (khóa, nonce) lặp lại chỉ khi `siv` trùng, tức va chạm 256 bit của
-  BLAKE3 keyed — bỏ qua được bất kể chạy lại bao nhiêu lần). Không cần đếm giới hạn tích lũy.
+- Mỗi khóa AES chỉ mã hóa đúng một bản rõ: cặp (khóa, nonce) chỉ lặp khi hai blob khác nhau ra cùng `k_blob` 256
+  bit (va chạm của BLAKE3 keyed, xác suất ≈ N²/2²⁵⁷ với N blob dưới cùng khóa gốc). Giả định: BLAKE3 keyed là PRF,
+  AES-256 là PRP; độ chống giả mạo mỗi blob theo thẻ GCM 128 bit. **Ngân sách**: tối đa 2³² blob cho mỗi cặp (mật khẩu,
+  mã gói) qua mọi lần chạy lại — vượt xa thực tế (≤ 10⁶ khối mỗi lần chạy, vài lần chạy lại), khi đó xác suất va chạm
+  khóa < 2⁻¹⁹⁰. Không cần đếm ở mã; ghi để người sửa sau không dùng dựng này cho việc mã hóa không giới hạn.
 - Chỉ lộ "hai blob cùng tên có cùng nội dung hay không" — điều đường truyền vốn đã thấy qua băm.
 - Bên đọc lấy `siv` từ header, suy `k_blob`, giải mã + kiểm thẻ; không tính lại `siv` (sửa `siv` → khóa khác → thẻ sai).
 - Đây **không** phải AES-GCM-SIV (RFC 8452). Phương án đó (crate `aes-gcm-siv`) cũng đạt yêu cầu; chọn dựng trên vì
@@ -160,14 +166,17 @@ Tính chất:
     manifest đúng `package_id`, mọi khối index nhắc tới có mặt đúng cỡ/băm. Trả `Completeness::Verified`. Hợp đồng
     `done` của ADR 0011 mục 2 với gói rõ **không yếu đi**.
   - **Gói mã hóa** → index đọc được và qua phần index của `validate` (mã khối, cỡ, băm hex, đoạn nằm trong khối),
-    `index.package_id` khớp `package_id` (tên thư mục), mọi khối có mặt đúng cỡ/băm và có header `TOSENC01` giống
-    header manifest, manifest có header hợp lệ với salt suy từ `package_id`. Trả `Completeness::ReceivedUnverified`:
-    **đủ blob, chưa xác thực**. Với gói mã hóa, `done` của ADR 0011 chỉ có nghĩa này; máy đích chỉ phát
+    `index.package_id` khớp `package_id` (tên thư mục), mọi khối có mặt đúng cỡ/băm và có header `TOSENC01` có
+    **magic, tham số, salt, `check`** giống header manifest (không so `raw_len`, SIV: chúng khác nhau giữa các blob;
+    `raw_len` của khối phải bằng `raw_size` của index, của manifest bằng 0), manifest có header hợp lệ với salt suy
+    từ `package_id`. Trả `Completeness::ReceivedUnverified`:
+    **đủ blob, chưa xác thực**. Cả hai nhánh **băm lại byte thật** của từng khối đọc qua `source` (không tin
+    `received.jsonl`/`has`, vốn chỉ so băm ghi trong nhật ký và cỡ file): sửa một byte giữ nguyên cỡ phải bị bắt. Với gói mã hóa, `done` của ADR 0011 chỉ có nghĩa này; máy đích chỉ phát
     `PackageReady` (và mở màn Chọn) **sau** `unlock` thành công.
 - `is_encrypted_blob(data) -> bool` (magic) để làn C biết thư mục gói dở đang ở chế độ nào (mục 7).
 - `blob_raw_len(name, data) -> u64`: cỡ gốc cho tiến độ, đọc từ header `TOSENC01` hoặc từ khung zstd. `raw_len_of`
   của `tos-transport` gọi hàm này.
-- Thứ tự kiểm khi đọc một khối: cỡ + băm theo index → header (magic, tham số, salt, `check` giống manifest) → giải mã
+- Thứ tự kiểm khi đọc một khối: cỡ + băm theo index → header (magic, tham số, salt, `check` giống manifest; không so `raw_len`, SIV) → giải mã
   GCM (thẻ sai → `InvalidPackage("khối n sai thẻ xác thực")`) → giải nén giới hạn `raw_size` như cũ → header `raw_len`
   phải bằng `raw_size` của index.
 - Thư viện mới (ghi rõ trong PR vì sửa `Cargo.toml`/`Cargo.lock`): `aes-gcm` 0.10 (feature `zeroize`, không cần
@@ -179,14 +188,21 @@ Tính chất:
 - **CLI** (`tos-cli`): `export --to <thư mục>` hỏi mật khẩu hai lần, không hiện chữ (crate `rpassword`); không bao giờ
   nhận mật khẩu qua đối số dòng lệnh (lộ trong danh sách tiến trình và lịch sử shell). Chạy không người (P6-5):
   `--password-file <file>` (bỏ đúng một `\n`/`\r\n` cuối) hoặc biến môi trường `TOS_PACKAGE_PASSWORD`; file cấu hình IT
-  chỉ trỏ tới file mật khẩu, không chứa mật khẩu. `import --from` tự gọi `encryption`, hỏi mật khẩu nếu cần, tối đa 3
+  chỉ trỏ tới file mật khẩu, không chứa mật khẩu. Đọc `TOS_PACKAGE_PASSWORD` xong phải `std::env::remove_var` **ngay**,
+  trước khi sinh bất kỳ tiến trình con nào (winget, các bước ứng dụng của P4-6/P5-4…), để mật khẩu không truyền sang
+  môi trường tiến trình con. Ưu tiên `--password-file` với file có DACL chỉ cho người chạy; tài liệu IT (P6-7) ghi rõ
+  điều này và cách đặt DACL. `import --from` tự gọi `encryption`, hỏi mật khẩu nếu cần, tối đa 3
   lần sai. `--no-encrypt` để tắt (và hiện cảnh báo ADR 0008 mục 5). `import` mở bằng `open_encrypted` khi có mật khẩu,
   bằng `open` khi người dùng đã chọn nhập gói không mã hóa (máy hỏi rõ "Gói này KHÔNG mã hóa, vẫn nhập?").
 - **Tiếp tục gói dở và blob thừa** (`export`): chỉ tiếp gói dở khi **cùng chế độ** — khối đã có trong thư mục được
   kiểm bằng `is_encrypted_blob`; khác chế độ (rõ ↔ mã hóa) thì không dùng lại thư mục đó mà tạo `package_id` mới và báo
-  người dùng xóa thư mục cũ. Sau khi ghi xong manifest, `export` xóa mọi blob/`*.tmp` trong thư mục gói **không có
-  trong index** (khối thừa của lần trước khi dữ liệu nhỏ đi, có thể là bản rõ hoặc mã bằng mật khẩu cũ). Làn T thêm
-  `FileSink::prune(&PackageIndex)` (xóa file và dòng `received.jsonl` tương ứng); làn C gọi.
+  người dùng xóa thư mục cũ. Khối thừa của lần trước (dữ liệu nhỏ đi; có thể là bản rõ hoặc mã bằng mật khẩu cũ) được
+  dọn **trước khi** manifest được ghi: trait `PackageSink` thêm phương thức mặc định
+  `fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> { Ok(()) }`; writer (cả `write_package` lẫn
+  `write_package_encrypted`) gọi nó **sau** `put(index.json)` và **trước** `put(manifest.json)`; lỗi `prune` = lỗi ghi
+  gói (chưa có manifest, chạy lại sẽ tiếp). `FileSink::prune` (làn T) chỉ xóa `chunks/*.zst` **không được index tham
+  chiếu** và mọi `*.tmp`, rồi bỏ dòng tương ứng khỏi `received.jsonl`; **không bao giờ** xóa `manifest.json`,
+  `index.json`, `received.jsonl`, `tos-export.log` hay file ngoài thư mục gói. `NetSink` giữ mặc định (không làm gì).
 - **IPC** (`tos-ipc`, đổi hợp đồng): `ExportTo { dir, password: Option<Secret> }` (None = không mã hóa, GUI chỉ gửi
   None khi người dùng đã chọn rõ), `ImportFrom { dir, password: Option<Secret> }`; thêm `ErrorCode::PasswordRequired`
   và `ErrorCode::WrongPassword` để GUI hỏi lại. `Event::PackageReady` thêm `encrypted: bool`. `Secret` là kiểu mới
@@ -206,8 +222,8 @@ Tính chất:
 
 | Làn | Việc |
 |---|---|
-| M (`tos-package`) | P6-2a: `crypt.rs`, writer/reader mã hóa, `check_complete`, `blob_raw_len`, test (mục Kiểm tra). Không đổi `tos-model`, schema. Không phải chờ thứ tự hợp đồng; rebase khi `Cargo.lock` xung đột. |
-| T (`tos-transport`) | `raw_len_of` gọi `blob_raw_len`; `FileSink::verify` dùng `check_complete` (gói rõ giữ nguyên mức kiểm); `FileSink::prune`; chờ đồng bộ P6-3 dùng index như cũ (index vẫn rõ). Sau P6-2a và sau P6-3. |
+| M (`tos-package`) | P6-2a: `crypt.rs`, writer/reader mã hóa, `check_complete`, `blob_raw_len`, `PackageSink::prune` mặc định + writer gọi trước manifest, test (mục Kiểm tra). Không đổi `tos-model`, schema. Không phải chờ thứ tự hợp đồng; rebase khi `Cargo.lock` xung đột. |
+| T (`tos-transport`) | `raw_len_of` gọi `blob_raw_len`; `FileSink::verify` dùng `check_complete` (gói rõ giữ nguyên mức kiểm, băm byte thật); `FileSink::prune` (ghi đè phương thức mặc định của trait); chờ đồng bộ P6-3 dùng index như cũ (index vẫn rõ). Sau P6-2a và sau P6-3. |
 | M (`tos-ipc`, schema) | P6-2b: các trường/mã lỗi mục 7, sau PR hợp đồng của 0013, 0014. |
 | C (`tos-cli`, `tos-agent`) | P6-2c: hỏi/đọc mật khẩu, `--no-encrypt`, `--password-file`, `TOS_PACKAGE_PASSWORD`; agent nối IPC. Sau P6-2b và sau khi C-4 (#69) gộp. |
 | U (`apps/gui`) | P6-2d: ô mật khẩu (hai lần) ở màn xuất, hỏi mật khẩu khi nhập, nhãn mã hóa, chuỗi `vi.json`. Sau P6-2b. |
@@ -216,7 +232,8 @@ Tính chất:
 
 - Gói cũ (không mã hóa) đọc như trước. Gói mã hóa đưa cho bản cũ: manifest không phải JSON → "manifest.json hỏng: sai
   cú pháp JSON" (không đoán sai nội dung). Chưa phát hành bản nào nên không cần đường chuyển đổi.
-- `SCHEMA_VERSION`, `PackageIndex`, schema, `is_valid_blob_name`, trait `PackageSink`/`PackageSource` không đổi.
+- `SCHEMA_VERSION`, `PackageIndex`, schema, `is_valid_blob_name`, `PackageSource` không đổi. `PackageSink` chỉ thêm
+  `prune` có thân mặc định: mọi implementation cũ vẫn biên dịch.
 
 ## Kiểm tra (tiêu chí xong của P6-2a)
 
@@ -243,7 +260,11 @@ Mật khẩu test là chuỗi giả rõ ràng (`test-password`), sinh tạm; tes
 10. Khóa suy cho mã gói A đưa vào writer với manifest mã gói B → bị từ chối.
 11. `check_complete`: gói rõ — giữ nguyên các ca của `FileSink::verify` hiện tại (manifest `{}`, đường dẫn cấm, sai mã
     gói → lỗi); gói mã hóa không khóa → `ReceivedUnverified`; phát hiện thiếu khối, khối sai băm, manifest thiếu, header
-    khối khác header manifest, `index.package_id` khác tên thư mục.
+    khối khác header manifest (magic/tham số/salt/`check`), `index.package_id` khác tên thư mục; gói mã hóa hợp lệ
+    (manifest `raw_len` 0, khối `raw_len` ≠ 0, SIV khác nhau) **không** bị từ chối; sửa một byte khối giữ nguyên cỡ và
+    giữ nguyên `received.jsonl` → bị bắt.
+14. Writer gọi `prune` đúng một lần, sau `index.json` và trước `manifest.json` (sink giả ghi thứ tự); `prune` lỗi →
+    không ghi manifest.
 12. `blob_raw_len` đúng cho khối rõ và khối mã hóa; `is_encrypted_blob` đúng.
 13. Thông báo lỗi không chứa nội dung manifest/payload (ADR 0008).
 
@@ -282,3 +303,11 @@ Codex (`codex exec -s read-only`, 2026-12-10) phản biện bản nháp đầu; 
 7. Mật khẩu IPC là `String` lộ qua `Debug` → mục 7: kiểu `Secret`, test `Debug` của `Request`.
 8. Khóa không gắn mã gói → mục 2, 6: `PackageKey` nhớ `package_id`, writer từ chối lệch; `unlock` kiểm salt theo index.
 9. Test tất định khẳng định sai khi đổi cỡ → Kiểm tra mục 7 tách hai ca.
+
+Lần 2 (cùng ngày): **không còn lỗi mức cao**; 5 ý nhỏ đã sửa: (1) mục 4 nêu giả định và ngân sách 2³² blob thay cho
+"không giới hạn"; (2) so header giữa các blob chỉ magic/tham số/salt/`check`; (3) `prune` chỉ xóa khối không được tham
+chiếu và `*.tmp`; (4) `prune` chạy trước khi ghi manifest (phương thức mặc định của `PackageSink`); (5) `check_complete`
+băm byte thật, không tin nhật ký.
+
+Lead chính thêm (điều kiện duyệt): `new_package_id` từ `getrandom` (mục 2); `remove_var(TOS_PACKAGE_PASSWORD)` trước khi
+sinh tiến trình con, ưu tiên `--password-file` có DACL (mục 7).
