@@ -19,7 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use tos_model::{Applier, Journal, JournalEntry, ModelError};
+use tos_model::{Applier, Journal, JournalAction, JournalEntry, ModelError};
 
 use crate::applier::FsOps;
 
@@ -181,8 +181,9 @@ impl FileJournal {
     }
 
     /// Mở lại lần chuyển đang dở (để làm tiếp hoặc hoàn tác); chưa có thì tạo rỗng.
-    /// Dòng cuối bị cụt do mất điện (thiếu `\n`, không đọc được, hoặc toàn byte 0) bị cắt bỏ;
-    /// dòng hỏng ở giữa file là lỗi vì không thể là ghi dở.
+    /// Dòng cuối bị cụt do mất điện (thiếu `\n`, không phải JSON, hoặc toàn byte 0) bị cắt bỏ;
+    /// dòng hỏng ở giữa file là lỗi vì không thể là ghi dở. Dòng là một đối tượng JSON đầy đủ
+    /// mà không giải mã được (bước do bản mới hơn ghi) luôn là lỗi, kể cả ở cuối (ADR 0009 mục 4).
     /// Trên Windows khóa thư mục bằng `WinFs` (xem [`Self::resume_with`]); nơi khác không có ACL.
     pub fn resume(dir: &Path) -> Result<Self, ModelError> {
         #[cfg(windows)]
@@ -228,6 +229,17 @@ impl FileJournal {
             let line = &rest[..nl];
             match serde_json::from_slice::<JournalEntry>(line) {
                 Ok(entry) => entries.push(entry),
+                Err(e) if is_json_object(line) => {
+                    // Không cắt: cắt là mất lặng lẽ một bước cần hoàn tác.
+                    return Err(ModelError::Other(format!(
+                        "Journal có bước bản này không hiểu, có thể do bản Transfer OS mới hơn \
+                         ghi; dùng bản mới hơn để hoàn tác ({}, dòng {}, cột {}, lỗi {:?})",
+                        path.display(),
+                        entries.len() + 1,
+                        e.column(),
+                        e.classify()
+                    )));
+                }
                 Err(_) if rest[nl + 1..].iter().all(|&b| b == 0 || b == b'\n') => break,
                 Err(e) => {
                     // Không nối `{e}`: thông báo của serde trích nguyên văn dữ liệu (ADR 0008 mục 2).
@@ -273,19 +285,30 @@ impl FileJournal {
     /// trả danh sách lỗi (tiếng Việt). Có lỗi thì journal giữ nguyên để chạy lại (mỗi
     /// `Applier::undo` lặp lại được; mất điện giữa chừng cũng chạy lại từ đầu). Không lỗi thì
     /// journal được lưu trữ là "rolled-back" và không bao giờ bị hoàn tác lần nữa.
+    ///
+    /// Bước `ProfileCreated` chạy **sau cùng** và **chỉ khi** các bước khác không lỗi: xóa hồ sơ
+    /// khi còn bước chưa hoàn tác là xóa luôn thứ đang nằm trong đó (ADR 0009 mục 4).
     pub fn rollback(self, appliers: &[&dyn Applier]) -> Result<Vec<String>, ModelError> {
         let mut failures = Vec::new();
-        for (i, entry) in self.entries.iter().enumerate().rev() {
-            let Some(applier) = appliers.iter().find(|a| a.name() == entry.owner) else {
-                failures.push(format!(
-                    "bước {i}: không có bộ áp dụng \"{}\" để hoàn tác",
-                    entry.owner
-                ));
-                continue;
-            };
-            if let Err(e) = applier.undo(entry) {
-                tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
-                failures.push(format!("bước {i}: {e}"));
+        let is_profile =
+            |e: &JournalEntry| matches!(e.action, JournalAction::ProfileCreated { .. });
+        let steps = self.entries.iter().enumerate().rev();
+        let (profiles, others): (Vec<_>, Vec<_>) = steps.partition(|(_, e)| is_profile(e));
+        for (i, entry) in others {
+            undo_step(appliers, i, entry, &mut failures);
+        }
+        if failures.is_empty() {
+            for (i, entry) in profiles {
+                undo_step(appliers, i, entry, &mut failures);
+            }
+        } else {
+            for (i, entry) in profiles {
+                if let JournalAction::ProfileCreated { sid, path, .. } = &entry.action {
+                    failures.push(format!(
+                        "bước {i}: Giữ hồ sơ của {} ({path}) vì còn bước chưa hoàn tác",
+                        sid.0
+                    ));
+                }
             }
         }
         if failures.is_empty() {
@@ -325,6 +348,33 @@ impl FileJournal {
         self.file.write_all(line)?;
         self.file.sync_data()
     }
+}
+
+fn undo_step(
+    appliers: &[&dyn Applier],
+    i: usize,
+    entry: &JournalEntry,
+    failures: &mut Vec<String>,
+) {
+    let Some(applier) = appliers.iter().find(|a| a.name() == entry.owner) else {
+        failures.push(format!(
+            "bước {i}: không có bộ áp dụng \"{}\" để hoàn tác",
+            entry.owner
+        ));
+        return;
+    };
+    if let Err(e) = applier.undo(entry) {
+        tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
+        failures.push(format!("bước {i}: {e}"));
+    }
+}
+
+/// Dòng là một đối tượng JSON đầy đủ (không phải ghi dở).
+fn is_json_object(line: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<serde_json::Value>(line),
+        Ok(serde_json::Value::Object(_))
+    )
 }
 
 impl Journal for FileJournal {
@@ -457,6 +507,36 @@ mod tests {
             let j = FileJournal::resume(dir.path()).unwrap();
             assert_eq!(j.entries(), &[entry("rec", "a"), entry("rec", "b")]);
         }
+    }
+
+    /// ADR 0009 mục 4: dòng cuối đầy đủ mang bước lạ (bản mới hơn ghi) là lỗi, không cắt.
+    #[test]
+    fn unknown_step_at_tail_is_an_error_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
+        j.record(entry("rec", "a")).unwrap();
+        drop(j);
+        let path = dir.path().join(JOURNAL_FILE);
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(br#"{"owner":"moi","user":null,"action":{"type":"tuong_lai","x":1}}"#)
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        let len = fs::metadata(&path).unwrap().len();
+        let err = FileJournal::resume(dir.path()).err().unwrap().to_string();
+        assert!(err.contains("bản Transfer OS mới hơn"), "{err}");
+        assert_eq!(fs::metadata(&path).unwrap().len(), len, "không được cắt");
+        // Cùng dòng đó mà thiếu xuống dòng (ghi dở) thì vẫn được cắt như cũ.
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        assert_eq!(
+            FileJournal::resume(dir.path()).unwrap().entries(),
+            &[entry("rec", "a")]
+        );
     }
 
     #[test]
@@ -698,6 +778,75 @@ mod tests {
         assert_eq!(j.entries().len(), 4);
         j.rollback(&[&rec]).unwrap();
         assert_eq!(*rec.undone.borrow(), ["c", "b", "a"]);
+    }
+
+    /// ADR 0009 mục 4: `ProfileCreated` hoàn tác sau cùng, và chỉ khi các bước khác không lỗi.
+    #[test]
+    fn profile_step_runs_last_and_only_without_failures() {
+        use crate::profile::{ProfileApplier, fake::FakeProfiles};
+        let sid = tos_model::Sid("S-1-5-21-1-2-3-1002".into());
+        let profile_entry = JournalEntry {
+            owner: "profile".into(),
+            user: Some(sid.clone()),
+            action: JournalAction::ProfileCreated {
+                sid: sid.clone(),
+                path: r"C:\Users\lan".into(),
+                dir_id: format!("{:016x}-{:032x}", 1, 2),
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
+        j.record(profile_entry.clone()).unwrap();
+        j.record(entry("rec", "a")).unwrap();
+        j.record(entry("rec", "b")).unwrap();
+        drop(j);
+
+        let profiles = FakeProfiles::default();
+        let pa = ProfileApplier::new(&profiles);
+        let rec = Recorder {
+            undone: RefCell::new(vec![]),
+            fail: vec!["a"],
+        };
+        let failures = FileJournal::resume(dir.path())
+            .unwrap()
+            .rollback(&[&rec, &pa])
+            .unwrap();
+        assert!(
+            profiles.deleted.borrow().is_empty(),
+            "còn lỗi thì giữ hồ sơ"
+        );
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(failures[1].contains("Giữ hồ sơ của S-1-5-21-1-2-3-1002"));
+        assert_eq!(FileJournal::resume(dir.path()).unwrap().entries().len(), 3);
+
+        let rec = Recorder {
+            undone: RefCell::new(vec![]),
+            fail: vec![],
+        };
+        let failures = FileJournal::resume(dir.path())
+            .unwrap()
+            .rollback(&[&rec, &pa])
+            .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(*rec.undone.borrow(), ["b", "a"]);
+        assert_eq!(*profiles.deleted.borrow(), [sid.0.as_str()]);
+        assert!(
+            FileJournal::resume(dir.path())
+                .unwrap()
+                .entries()
+                .is_empty()
+        );
+
+        // Xóa hồ sơ lỗi: journal giữ nguyên để chạy lại.
+        let mut j = FileJournal::resume(dir.path()).unwrap();
+        j.record(profile_entry).unwrap();
+        let broken = FakeProfiles {
+            fail_delete: true,
+            ..Default::default()
+        };
+        let failures = j.rollback(&[&ProfileApplier::new(&broken)]).unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(FileJournal::resume(dir.path()).unwrap().entries().len(), 1);
     }
 
     #[test]
