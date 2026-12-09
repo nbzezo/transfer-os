@@ -113,14 +113,70 @@ pub struct WallpaperFile {
 /// ```
 /// - `values`: giá trị trước khi ghi của mọi value bị ghi (kể cả `WallPaper`); `value = null` =
 ///   chưa có, hoàn tác = xóa.
-/// - `created_file`: file hình nền do applier tạo (hoàn tác = xóa); `null` = không tạo file.
+/// - `created_file`: file hình nền do applier tạo; hoàn tác chỉ xóa khi độ dài và băm còn khớp
+///   (file đổi hoặc của người khác thì giữ). `null` = không tạo file.
+/// - `transcoded`: bản sao `TranscodedWallpaper` (ảnh Windows dùng để vẽ nền, bị
+///   `SystemParametersInfo` ghi đè) trước khi áp; hoàn tác chép đè lại. `null` = lúc áp chưa có.
+///   Value `TranscodedImageCache*` cũ nằm trong `values`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PersonalizationUndo {
     pub values: Vec<RegEntry>,
-    pub created_file: Option<String>,
+    pub created_file: Option<CreatedFile>,
+    pub transcoded: Option<TranscodedBackup>,
 }
 
-/// Tên file đơn giản: không rỗng, không thư mục, không `..`, không ký tự cấm của Windows.
+/// File do applier tạo: `{ "path": "...", "len": 9, "blake3": "<64 hex>" }`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CreatedFile {
+    pub path: String,
+    pub len: u64,
+    pub blake3: String,
+}
+
+/// `{ "path": "...\\Themes\\TranscodedWallpaper", "backup": "<file sao lưu cạnh journal>" }`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TranscodedBackup {
+    pub path: String,
+    pub backup: String,
+}
+
+const TRANSCODED: &str = "TranscodedWallpaper";
+const TRANSCODED_CACHE: &str = "TranscodedImageCache";
+/// Trần độ dài dữ liệu một value trong payload; `AccentPalette` (8 màu × 4 byte) riêng.
+const MAX_VALUE: usize = 4 * 1024;
+const MAX_ACCENT_PALETTE: usize = 64;
+
+fn max_len(name: &str) -> usize {
+    if name.eq_ignore_ascii_case("AccentPalette") {
+        MAX_ACCENT_PALETTE
+    } else {
+        MAX_VALUE
+    }
+}
+
+fn is_transcoded_cache(key: &str, name: &str) -> bool {
+    key.eq_ignore_ascii_case(DESKTOP)
+        && name
+            .get(..TRANSCODED_CACHE.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(TRANSCODED_CACHE))
+}
+
+/// Tên thiết bị DOS (`CON`, `NUL`, `COM1`...): phần trước dấu chấm đầu tiên, bỏ khoảng trắng
+/// cuối, không phân biệt hoa thường. Mở `NUL.jpg` là mở thiết bị, không phải file.
+fn is_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Tên file đơn giản: không rỗng, không thư mục, không `..`, không ký tự cấm, không tên thiết bị.
 pub(crate) fn is_simple_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
@@ -130,6 +186,7 @@ pub(crate) fn is_simple_file_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        && !is_device_name(name)
 }
 
 // ---- collector ----
@@ -314,11 +371,61 @@ fn create_file(path: &Path, data: &[u8]) -> io::Result<()> {
     f.sync_all()
 }
 
-fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+fn blake3_hex(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+/// Xóa file applier đã tạo, chỉ khi nội dung còn đúng như lúc tạo (độ dài + băm). Không còn →
+/// thôi; khác → giữ (có thể là file người khác tạo cùng tên giữa lúc chọn tên và lúc ghi).
+fn remove_created(f: &CreatedFile) -> io::Result<()> {
+    let path = Path::new(&f.path);
+    let data = match fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if data.len() as u64 != f.len || !blake3_hex(&data).eq_ignore_ascii_case(&f.blake3) {
+        return Ok(());
+    }
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Chép `from` đè `to` rồi flush xuống đĩa.
+fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
+/// Giá trị hiện tại của `TranscodedImageCache*` dưới `Control Panel\Desktop` (luôn gồm
+/// `TranscodedImageCache`, `null` nếu chưa có: Windows sẽ tạo khi đổi hình nền).
+fn transcoded_cache_values(root: &winreg::RegKey) -> io::Result<Vec<RegEntry>> {
+    let mut names = vec![TRANSCODED_CACHE.to_string()];
+    match root.open_subkey_with_flags(DESKTOP, winreg::enums::KEY_READ) {
+        Ok(k) => {
+            for r in k.enum_values() {
+                let (n, _) = r?;
+                if is_transcoded_cache(DESKTOP, &n)
+                    && !names.iter().any(|m| m.eq_ignore_ascii_case(&n))
+                {
+                    names.push(n);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let probe: Vec<RegEntry> = names
+        .into_iter()
+        .map(|name| RegEntry {
+            key: DESKTOP.into(),
+            name,
+            value: None,
+        })
+        .collect();
+    snapshot(root, &probe)
 }
 
 /// Đặt hình nền cho phiên đang chạy (Explorer vẽ lại ngay). Lỗi bỏ qua: registry đã ghi.
@@ -339,8 +446,9 @@ fn set_desktop_wallpaper(path: &Path) {
 /// Áp hình nền, màu, chế độ tối. Chạy trong phiên user đích.
 pub struct PersonalizationApplier {
     reg: UserRegistry,
-    /// Thư mục chứa file hình nền chép sang; `None` = phiên không có `%APPDATA%`.
-    wallpaper_dir: Option<PathBuf>,
+    /// `%APPDATA%\Microsoft\Windows\Themes` của phiên: chứa `TranscodedWallpaper`; file hình nền
+    /// chép sang nằm trong `TransferOS\`. `None` = phiên không có `%APPDATA%`.
+    themes_dir: Option<PathBuf>,
     notify: bool,
 }
 
@@ -354,8 +462,8 @@ impl PersonalizationApplier {
     pub fn new() -> Self {
         Self {
             reg: UserRegistry::machine(),
-            wallpaper_dir: std::env::var_os("APPDATA")
-                .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Themes\TransferOS")),
+            themes_dir: std::env::var_os("APPDATA")
+                .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Themes")),
             notify: true,
         }
     }
@@ -377,9 +485,9 @@ impl PersonalizationApplier {
             .values
             .into_iter()
             .filter(|e| {
-                e.value
-                    .as_ref()
-                    .is_some_and(|v| is_allowed(&e.key, &e.name, v.vtype))
+                e.value.as_ref().is_some_and(|v| {
+                    is_allowed(&e.key, &e.name, v.vtype) && v.is_well_formed(max_len(&e.name))
+                })
             })
             .collect();
         let root = &self.reg.session;
@@ -395,7 +503,8 @@ impl PersonalizationApplier {
                     "tên file hình nền trong gói không hợp lệ".into(),
                 ));
             }
-            match &w.data {
+            let fits = |d: &&Blob| d.0.len() as u64 <= MAX_WALLPAPER;
+            match w.data.as_ref().filter(fits) {
                 None => {
                     manual = Some(format!(
                         "Hình nền trên máy cũ ({}) lớn hơn {} MiB nên không đi kèm gói: hãy chép \
@@ -422,10 +531,11 @@ impl PersonalizationApplier {
                         .and_then(|p| fs::read(p).ok())
                         .is_some_and(|b| b == data.0);
                     if !same {
-                        let dir = self.wallpaper_dir.as_deref().ok_or_else(|| {
+                        let themes = self.themes_dir.as_deref().ok_or_else(|| {
                             WinError::Invalid("phiên này không có thư mục APPDATA".into())
                         })?;
-                        let (path, create) = wallpaper_target(dir, &w.file_name, &data.0)
+                        let dir = themes.join("TransferOS");
+                        let (path, create) = wallpaper_target(&dir, &w.file_name, &data.0)
                             .ctx("chọn chỗ lưu hình nền")?;
                         writes.push(RegEntry {
                             key: DESKTOP.into(),
@@ -447,13 +557,34 @@ impl PersonalizationApplier {
                 ),
             });
         }
-        let previous = snapshot(root, &writes).ctx("đọc cài đặt cá nhân hóa hiện tại")?;
+        let mut previous = snapshot(root, &writes).ctx("đọc cài đặt cá nhân hóa hiện tại")?;
+        // Đổi hình nền thì Windows ghi đè ảnh đã chuyển mã và value TranscodedImageCache*: giữ bản
+        // cũ (sao lưu cạnh journal + flush) trước khi ghi journal để hoàn tác trả lại được.
+        let mut transcoded = None;
+        if new_wallpaper.is_some() {
+            previous.extend(transcoded_cache_values(root).ctx("đọc TranscodedImageCache")?);
+            if let Some(themes) = &self.themes_dir {
+                let path = themes.join(TRANSCODED);
+                if path.is_file() {
+                    let backup = journal.reserve_backup()?;
+                    copy_synced(&path, &backup).ctx("sao lưu TranscodedWallpaper")?;
+                    transcoded = Some(TranscodedBackup {
+                        path: path.to_string_lossy().into_owned(),
+                        backup: backup.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+        }
         let undo = PersonalizationUndo {
             values: previous,
-            created_file: new_wallpaper
-                .as_ref()
-                .filter(|(_, create, _)| *create)
-                .map(|(p, _, _)| p.to_string_lossy().into_owned()),
+            created_file: new_wallpaper.as_ref().filter(|(_, create, _)| *create).map(
+                |(p, _, data)| CreatedFile {
+                    path: p.to_string_lossy().into_owned(),
+                    len: data.len() as u64,
+                    blake3: blake3_hex(data),
+                },
+            ),
+            transcoded,
         };
         journal.record(JournalEntry {
             owner: NAME.into(),
@@ -509,12 +640,19 @@ impl Applier for PersonalizationApplier {
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let (_, undo) = undo_of(entry, SettingKind::Personalization)?;
         let undo: PersonalizationUndo = decode(undo, "hoàn tác hình nền và màu")?;
-        if undo.values.iter().any(|e| {
-            !(e.key.eq_ignore_ascii_case(DESKTOP) && e.name.eq_ignore_ascii_case(WALLPAPER_VALUE))
-                && !ALLOWED.iter().any(|&(k, n, _)| {
-                    k.eq_ignore_ascii_case(&e.key) && n.eq_ignore_ascii_case(&e.name)
-                })
-        }) {
+        let bad_transcoded = undo.transcoded.as_ref().is_some_and(|t| {
+            Path::new(&t.path).file_name().and_then(|n| n.to_str()) != Some(TRANSCODED)
+        });
+        if bad_transcoded
+            || undo.values.iter().any(|e| {
+                !(e.key.eq_ignore_ascii_case(DESKTOP)
+                    && e.name.eq_ignore_ascii_case(WALLPAPER_VALUE))
+                    && !is_transcoded_cache(&e.key, &e.name)
+                    && !ALLOWED.iter().any(|&(k, n, _)| {
+                        k.eq_ignore_ascii_case(&e.key) && n.eq_ignore_ascii_case(&e.name)
+                    })
+            })
+        {
             return Err(ModelError::Other(
                 "bản ghi hoàn tác hình nền chứa value không thuộc cài đặt cá nhân hóa".into(),
             ));
@@ -523,8 +661,12 @@ impl Applier for PersonalizationApplier {
             let root = self.reg.for_undo(entry)?;
             write_entries(&root, &undo.values).ctx("hoàn tác cài đặt cá nhân hóa")?;
         }
-        if let Some(path) = &undo.created_file {
-            remove_file_if_exists(Path::new(path)).ctx("xóa file hình nền đã chép")?;
+        if let Some(t) = &undo.transcoded {
+            copy_synced(Path::new(&t.backup), Path::new(&t.path))
+                .ctx("trả lại TranscodedWallpaper")?;
+        }
+        if let Some(f) = &undo.created_file {
+            remove_created(f).ctx("xóa file hình nền đã chép")?;
         }
         Ok(())
     }
@@ -664,7 +806,7 @@ mod tests {
                         .into(),
                     ),
                 },
-                wallpaper_dir: Some(self.dir.0.join("wall")),
+                themes_dir: Some(self.dir.0.clone()),
                 notify: false,
             }
         }
@@ -732,8 +874,8 @@ mod tests {
         write_raw(&d, WALLPAPER_VALUE, &RawValue::sz(r"C:\old.jpg")).unwrap();
         write_raw(&d, "WallpaperStyle", &RawValue::sz("10")).unwrap();
         // File khác nội dung đã có cùng tên: phải đặt tên mới.
-        fs::create_dir_all(fx.dir.0.join("wall")).unwrap();
-        fs::write(fx.dir.0.join(r"wall\beach.jpg"), b"other").unwrap();
+        fs::create_dir_all(fx.dir.0.join("TransferOS")).unwrap();
+        fs::write(fx.dir.0.join(r"TransferOS\beach.jpg"), b"other").unwrap();
         let before = dump(&root);
 
         let payload = encode(&PersonalizationPayload {
@@ -755,7 +897,7 @@ mod tests {
         let mut journal = RecJournal::new(|| dump(&snap_root));
         let r = applier.apply(&item(payload.clone()), None, &ctx(), &mut journal);
         assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
-        let new_file = fx.dir.0.join(r"wall\beach (2).jpg");
+        let new_file = fx.dir.0.join(r"TransferOS\beach (2).jpg");
         assert_eq!(fs::read(&new_file).unwrap(), b"fake-jpeg");
         assert_eq!(
             dump(&root),
@@ -791,7 +933,7 @@ mod tests {
             assert_eq!(dump(&root), before);
             assert!(!new_file.exists());
             assert_eq!(
-                fs::read(fx.dir.0.join(r"wall\beach.jpg")).unwrap(),
+                fs::read(fx.dir.0.join(r"TransferOS\beach.jpg")).unwrap(),
                 b"other"
             );
         }
@@ -884,6 +1026,7 @@ mod tests {
                         value: None,
                     }],
                     created_file: None,
+                    transcoded: None,
                 })
                 .unwrap(),
             },
@@ -898,6 +1041,194 @@ mod tests {
         applier
             .undo(&mk(Some(Sid(TARGET.into())), DESKTOP, WALLPAPER_VALUE))
             .unwrap();
+    }
+
+    fn wallpaper_payload(values: Vec<RegEntry>, data: &[u8]) -> serde_json::Value {
+        encode(&PersonalizationPayload {
+            values,
+            wallpaper: Some(WallpaperFile {
+                file_name: "beach.jpg".into(),
+                data: Some(Blob(data.to_vec())),
+            }),
+        })
+        .unwrap()
+    }
+
+    /// Đổi hình nền thì Windows ghi đè `TranscodedWallpaper` và `TranscodedImageCache`: hoàn tác
+    /// trả lại bản cũ từ file sao lưu cạnh journal.
+    #[test]
+    fn undo_restores_transcoded_wallpaper_and_cache_value() {
+        let fx = Fixture::new("pers-transcoded");
+        let applier = fx.applier();
+        let root = fx.session();
+        let transcoded = fx.dir.0.join(TRANSCODED);
+        fs::write(&transcoded, b"old-transcoded").unwrap();
+        let (d, _) = root.create_subkey(DESKTOP).unwrap();
+        let cache = RawValue {
+            vtype: REG_BINARY,
+            data: Blob(vec![9; 16]),
+        };
+        write_raw(&d, TRANSCODED_CACHE, &cache).unwrap();
+        write_raw(&d, "TranscodedImageCache_001", &cache).unwrap();
+
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &item(wallpaper_payload(vec![], b"new-jpeg")),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let (e, _) = journal.entries[0].clone();
+        let undo: PersonalizationUndo = decode(e.action_undo(), "x").unwrap();
+        let t = undo.transcoded.as_ref().unwrap();
+        assert_eq!(fs::read(&t.backup).unwrap(), b"old-transcoded");
+
+        // Giả lập SystemParametersInfo: ghi đè ảnh chuyển mã và value cache.
+        fs::write(&transcoded, b"new-transcoded").unwrap();
+        write_raw(&d, TRANSCODED_CACHE, &RawValue::dword(1)).unwrap();
+        write_raw(&d, "TranscodedImageCache_001", &RawValue::dword(2)).unwrap();
+
+        for _ in 0..2 {
+            applier.undo(&e).unwrap();
+            assert_eq!(fs::read(&transcoded).unwrap(), b"old-transcoded");
+            assert_eq!(read_raw(&d, TRANSCODED_CACHE).unwrap(), Some(cache.clone()));
+            assert_eq!(
+                read_raw(&d, "TranscodedImageCache_001").unwrap(),
+                Some(cache.clone())
+            );
+        }
+    }
+
+    /// File hình nền bị thay giữa lúc áp và lúc hoàn tác (hoặc là file người khác tạo cùng tên):
+    /// hoàn tác không xóa.
+    #[test]
+    fn undo_keeps_created_file_whose_content_changed() {
+        let fx = Fixture::new("pers-toctou");
+        let applier = fx.applier();
+        let mut journal = RecJournal::new(String::new);
+        let r = applier.apply(
+            &item(wallpaper_payload(vec![], b"new-jpeg")),
+            None,
+            &ctx(),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let (e, _) = journal.entries[0].clone();
+        let file = fx.dir.0.join(r"TransferOS\beach.jpg");
+        let undo: PersonalizationUndo = decode(e.action_undo(), "x").unwrap();
+        let created = undo.created_file.unwrap();
+        assert_eq!(created.len, 8);
+        assert_eq!(
+            created.blake3,
+            blake3::hash(b"new-jpeg").to_hex().to_string()
+        );
+        fs::write(&file, b"someone-else").unwrap();
+        applier.undo(&e).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"someone-else");
+        // Cùng độ dài, khác nội dung: vẫn giữ.
+        fs::write(&file, b"NEW-JPEG").unwrap();
+        applier.undo(&e).unwrap();
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn oversized_wallpaper_data_in_payload_is_manual() {
+        let fx = Fixture::new("pers-bigdata");
+        let big = vec![0u8; MAX_WALLPAPER as usize + 1];
+        let payload = wallpaper_payload(
+            vec![entry(PERSONALIZE, "AppsUseLightTheme", RawValue::dword(0))],
+            &big,
+        );
+        let mut journal = RecJournal::new(String::new);
+        let r = fx
+            .applier()
+            .apply(&item(payload), None, &ctx(), &mut journal);
+        assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+        assert!(
+            !fx.dir.0.join("TransferOS").exists(),
+            "không được chép file quá trần"
+        );
+        assert_eq!(journal.entries.len(), 1, "value vẫn được áp");
+    }
+
+    #[test]
+    fn rejects_device_file_names() {
+        for bad in [
+            "CON",
+            "nul.jpg",
+            "Aux.tar.gz",
+            "com1.png",
+            "LPT9",
+            "prn .jpg",
+            "CoM3.x",
+        ] {
+            assert!(!is_simple_file_name(bad), "{bad:?}");
+        }
+        for ok in [
+            "console.jpg",
+            "com0.png",
+            "COM10.png",
+            "lpt.jpg",
+            "nul_x.jpg",
+            "a.con",
+        ] {
+            assert!(is_simple_file_name(ok), "{ok:?}");
+        }
+    }
+
+    /// Value sai dạng (DWORD thiếu byte, chuỗi không kết thúc NUL, AccentPalette quá 64 byte)
+    /// bị bỏ như value ngoài danh sách; value đúng vẫn ghi.
+    #[test]
+    fn drops_malformed_values() {
+        let fx = Fixture::new("pers-malformed");
+        let raw = |vtype, data: &[u8]| RawValue {
+            vtype,
+            data: Blob(data.to_vec()),
+        };
+        let payload = encode(&PersonalizationPayload {
+            values: vec![
+                entry(PERSONALIZE, "AppsUseLightTheme", raw(REG_DWORD, &[0, 0, 0])),
+                entry(DESKTOP, "WallpaperStyle", raw(REG_SZ, b"1\0")),
+                entry(ACCENT, "AccentPalette", raw(REG_BINARY, &[1; 65])),
+                entry(COLORS, "Background", RawValue::sz(&"9".repeat(3000))),
+                entry(DWM, "AccentColor", RawValue::dword(7)),
+            ],
+            wallpaper: None,
+        })
+        .unwrap();
+        let mut journal = RecJournal::new(String::new);
+        let r = fx
+            .applier()
+            .apply(&item(payload), None, &ctx(), &mut journal);
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        let root = fx.session();
+        assert_eq!(
+            read_raw(&root.open_subkey(DWM).unwrap(), "AccentColor").unwrap(),
+            Some(RawValue::dword(7))
+        );
+        for (k, n) in [
+            (PERSONALIZE, "AppsUseLightTheme"),
+            (DESKTOP, "WallpaperStyle"),
+            (ACCENT, "AccentPalette"),
+            (COLORS, "Background"),
+        ] {
+            let v = root
+                .open_subkey(k)
+                .ok()
+                .and_then(|k| read_raw(&k, n).unwrap());
+            assert_eq!(v, None, "{k}\\{n}");
+        }
+    }
+
+    trait UndoOf {
+        fn action_undo(&self) -> &serde_json::Value;
+    }
+
+    impl UndoOf for JournalEntry {
+        fn action_undo(&self) -> &serde_json::Value {
+            undo_of(self, SettingKind::Personalization).unwrap().1
+        }
     }
 
     #[test]
