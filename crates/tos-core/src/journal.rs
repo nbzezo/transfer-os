@@ -10,12 +10,18 @@
 //!
 //! Tạo/đổi tên file journal và file sao lưu đều flush thư mục chứa nó (`FlushFileBuffers` trên
 //! handle thư mục, qua tos-win) để mục thư mục còn nguyên khi mất điện.
+//!
+//! Journal chứa bản gốc có thể là bí mật (khóa Wi-Fi cũ trong `undo`), nên mỗi lần mở, thư mục
+//! journal và `backup/` được khóa chỉ cho Administrators + SYSTEM (`FsOps::protect_dir`, ADR 0007
+//! mục 5, ADR 0008 mục 6) **trước khi** tạo hay đọc file nào trong đó. Khóa lỗi thì không mở.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use tos_model::{Applier, Journal, JournalEntry, ModelError};
+
+use crate::applier::FsOps;
 
 const JOURNAL_FILE: &str = "journal.jsonl";
 const BACKUP_DIR: &str = "backup";
@@ -52,8 +58,17 @@ pub struct FileJournal {
 impl FileJournal {
     /// Bắt đầu một lần chuyển mới. Còn journal của lần trước chưa xong thì từ chối:
     /// ghi tiếp vào đó sẽ làm lần hoàn tác sau chạy lại cả các bước cũ.
+    /// Trên Windows khóa thư mục bằng `WinFs` (xem [`Self::start_with`]).
     pub fn start(dir: &Path) -> Result<Self, ModelError> {
-        let j = Self::resume(dir)?;
+        Self::start_checked(Self::resume(dir)?, dir)
+    }
+
+    /// Như [`Self::start`], khóa thư mục bằng `ops.protect_dir`.
+    pub fn start_with(dir: &Path, ops: &dyn FsOps) -> Result<Self, ModelError> {
+        Self::start_checked(Self::resume_with(dir, ops)?, dir)
+    }
+
+    fn start_checked(j: Self, dir: &Path) -> Result<Self, ModelError> {
         if !j.entries.is_empty() {
             return Err(ModelError::Other(format!(
                 "còn một lần chuyển chưa xong ({} bước) trong {}; hãy tiếp tục hoặc hoàn tác lần đó trước",
@@ -67,9 +82,30 @@ impl FileJournal {
     /// Mở lại lần chuyển đang dở (để làm tiếp hoặc hoàn tác); chưa có thì tạo rỗng.
     /// Dòng cuối bị cụt do mất điện (thiếu `\n`, không đọc được, hoặc toàn byte 0) bị cắt bỏ;
     /// dòng hỏng ở giữa file là lỗi vì không thể là ghi dở.
+    /// Trên Windows khóa thư mục bằng `WinFs` (xem [`Self::resume_with`]); nơi khác không có ACL.
     pub fn resume(dir: &Path) -> Result<Self, ModelError> {
+        #[cfg(windows)]
+        return Self::resume_with(dir, &crate::win::WinFs);
+        #[cfg(not(windows))]
+        Self::open(dir, &|_| Ok(()))
+    }
+
+    /// Như [`Self::resume`], khóa thư mục journal rồi `backup/` bằng `ops.protect_dir` trước khi
+    /// tạo/đọc file nào trong đó. Khóa lỗi thì trả lỗi, không mở journal.
+    pub fn resume_with(dir: &Path, ops: &dyn FsOps) -> Result<Self, ModelError> {
+        Self::open(dir, &|d| ops.protect_dir(d))
+    }
+
+    fn open(
+        dir: &Path,
+        protect: &dyn Fn(&Path) -> Result<(), ModelError>,
+    ) -> Result<Self, ModelError> {
+        fs::create_dir_all(dir).map_err(io_at(dir))?;
+        protect(dir)?;
         let backup = dir.join(BACKUP_DIR);
         fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+        // Thường đã kế thừa từ `dir`; khóa lại phòng `backup/` có sẵn với DACL riêng.
+        protect(&backup)?;
         let path = dir.join(JOURNAL_FILE);
         let mut file = OpenOptions::new()
             .read(true)
@@ -91,9 +127,13 @@ impl FileJournal {
                 Ok(entry) => entries.push(entry),
                 Err(_) if rest[nl + 1..].iter().all(|&b| b == 0 || b == b'\n') => break,
                 Err(e) => {
+                    // Không nối `{e}`: thông báo của serde trích nguyên văn dữ liệu (ADR 0008 mục 2).
                     return Err(ModelError::Other(format!(
-                        "journal {} hỏng ở byte {good_len}: {e}; không hoàn tác tự động được",
-                        path.display()
+                        "journal {} hỏng ở dòng {}, cột {} (lỗi {:?}); không hoàn tác tự động được",
+                        path.display(),
+                        entries.len() + 1,
+                        e.column(),
+                        e.classify()
                     )));
                 }
             }
@@ -333,6 +373,83 @@ mod tests {
             bad,
             "không được cắt khi hỏng ở giữa"
         );
+    }
+
+    /// ADR 0008 mục 2: lỗi đọc journal không trích nội dung dòng (có thể là `undo` chứa bí mật).
+    #[test]
+    fn corrupt_line_error_does_not_quote_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::resume(dir.path()).unwrap();
+        j.record(entry("rec", "a")).unwrap();
+        drop(j);
+        let path = dir.path().join(JOURNAL_FILE);
+        let good = fs::read(&path).unwrap();
+        // Biến thể lạ: thông báo gốc của serde là "unknown variant `test-password`...".
+        for (bad_line, category) in [
+            (
+                &br#"{"owner":"rec","user":null,"action":{"type":"test-password"}}"#[..],
+                "Data",
+            ),
+            (
+                br#"{"owner":"rec","user":null,"action":{"type":"file_created","path":"test-password"},}"#,
+                "Syntax",
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad.extend_from_slice(bad_line);
+            bad.push(b'\n');
+            bad.extend_from_slice(&good);
+            fs::write(&path, &bad).unwrap();
+            let err = FileJournal::resume(dir.path()).err().unwrap().to_string();
+            assert!(!err.contains("test-password"), "{err}");
+            assert!(err.contains("dòng 2, cột"), "{err}");
+            assert!(err.contains(category), "{err}");
+        }
+    }
+
+    /// Thư mục journal rồi `backup/` được khóa trước khi tạo file nào trong đó; khóa lỗi thì
+    /// không mở (không âm thầm chạy tiếp với thư mục hở).
+    #[test]
+    fn protects_dirs_before_any_file_and_fails_closed() {
+        use crate::applier::fake::FakeOps;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("journal");
+        let backup = dir.join(BACKUP_DIR);
+        let ops = FakeOps::default();
+        let mut j = FileJournal::start_with(&dir, &ops).unwrap();
+        assert_eq!(*ops.protected.borrow(), [dir.clone(), backup.clone()]);
+        j.record(entry("rec", "a")).unwrap();
+        drop(j);
+        // Mở lại (resume) cũng khóa lại.
+        ops.protected.borrow_mut().clear();
+        assert_eq!(
+            FileJournal::resume_with(&dir, &ops)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+        assert_eq!(*ops.protected.borrow(), [dir.clone(), backup.clone()]);
+
+        // Khóa thư mục journal lỗi: chưa tạo `backup/` hay `journal.jsonl`.
+        let fresh = root.path().join("moi");
+        let ops = FakeOps::default();
+        ops.fail_protect.borrow_mut().push(fresh.clone());
+        let err = FileJournal::start_with(&fresh, &ops).err().unwrap();
+        assert!(err.to_string().contains("DACL"), "{err}");
+        assert!(!fresh.join(BACKUP_DIR).exists());
+        assert!(!fresh.join(JOURNAL_FILE).exists());
+
+        // Khóa `backup/` lỗi: chưa tạo `journal.jsonl`; journal cũ cũng không mở được.
+        let ops = FakeOps::default();
+        ops.fail_protect.borrow_mut().push(fresh.join(BACKUP_DIR));
+        assert!(FileJournal::resume_with(&fresh, &ops).is_err());
+        assert!(!fresh.join(JOURNAL_FILE).exists());
+        let ops = FakeOps::default();
+        ops.fail_protect.borrow_mut().push(backup);
+        assert!(FileJournal::resume_with(&dir, &ops).is_err());
+        assert!(FileJournal::start_with(&dir, &ops).is_err());
     }
 
     #[test]
