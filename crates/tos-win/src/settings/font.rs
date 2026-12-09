@@ -3,22 +3,26 @@
 //! Windows 10 1809).
 //!
 //! - Thu: mỗi value đăng ký font một mục; font của máy chỉ lấy file **không** do TrustedInstaller
-//!   sở hữu (font đi kèm Windows có sẵn trên máy mới). Nội dung file đi trong payload (base64,
-//!   tối đa `MAX_FONT_BYTES`); quá lớn hoặc không đọc được → `data: null`, máy mới cài tay.
-//! - Áp: đã có value cùng tên → bỏ qua, **không bao giờ ghi đè font có sẵn**. Chép file (trùng tên
-//!   khác nội dung → tên mới `<tên>_2.<đuôi>`; trùng nội dung → dùng lại), đăng ký value, nạp font
-//!   cho phiên (`AddFontResourceW` + `WM_FONTCHANGE`).
+//!   sở hữu (font đi kèm Windows có sẵn trên máy mới). Nội dung file đi bằng luồng `"file"` trong
+//!   gói (ADR 0010, `SettingItem.streams`), payload chỉ có tên file; quá `MAX_FONT_BYTES` hoặc
+//!   không có đường dẫn logic → không khai luồng, máy mới cài tay.
+//! - Áp (ADR 0010 mục 5): đã có value cùng tên → bỏ qua, **không bao giờ ghi đè font có sẵn**.
+//!   Đưa luồng ra file tạm của journal (agent) hoặc băm một lượt (phiên user), đếm byte thực theo
+//!   trần; chọn tên đích không đọc cả file ứng viên (trùng tên khác nội dung → `<tên>_2.<đuôi>`;
+//!   trùng nội dung → dùng lại); ghi journal; chép; đăng ký value, nạp font cho phiên
+//!   (`AddFontResourceW` + `WM_FONTCHANGE`). Gói bản 1: đọc base64 cũ trong payload (`data`).
 //! - Hoàn tác: gỡ nạp, xóa value nếu vẫn trỏ tới file đã đăng ký, xóa file nếu do mình tạo. Chỉ
 //!   xóa đúng cái đã thêm. Font của user: value trong hive của SID đích (`JournalEntry::user`).
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
-    Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, UserProfile,
+    Journal, JournalAction, JournalEntry, LogicalPath, ModelError, PathRoot, RunContext,
+    SettingKind, SettingStream, Sid, UserProfile,
 };
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, LPARAM, WPARAM,
@@ -37,8 +41,10 @@ use super::common::{
     Blob, RawValue, UserRegistry, collected, decode, delete_value, encode, read_raw, setting_of,
     target_user, to_result, undo_of, write_raw,
 };
+use super::space::{drive_of, user_folder_drive, windows_drive};
+use super::stream::{self, DataSource, Digest, StageOutcome, data_source, stage};
 use crate::Ctx;
-use crate::profile::{UserHive, known_folders};
+use crate::profile::{UserHive, known_folders, to_logical};
 
 /// `Collector::name()`, `Applier::name()`, `JournalEntry::owner`: snake_case của `SettingKind::Font`.
 pub const NAME: &str = "font";
@@ -49,20 +55,32 @@ const MACHINE_FONTS_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\F
 const USER_FONTS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
 /// Chủ sở hữu file font đi kèm Windows.
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-/// Trần kích thước một file font trong payload.
+/// Trần kích thước một file font (kiểm lúc thu theo metadata, lúc áp theo byte thực đọc).
 pub const MAX_FONT_BYTES: u64 = 64 << 20;
+/// Tên luồng chứa nội dung file font trong `SettingItem.streams`.
+pub const STREAM: &str = "file";
 const EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc", "fon", "fnt"];
 
 /// Payload của `SettingItem` loại `Font`; `SettingItem::name` = tên value đăng ký
 /// (ví dụ `"Roboto Bold (TrueType)"`). Font của máy: `owner = None`; của user: `owner = SID nguồn`.
 ///
+/// Manifest bản 2 (ADR 0010):
+///
 /// ```json
-/// { "file_name": "Roboto-Bold.ttf", "data": "<base64 nội dung file>" }
+/// { "file_name": "Roboto-Bold.ttf", "stream": "file" }
 /// ```
-/// - `data`: `null` = file quá `MAX_FONT_BYTES` hoặc không đọc được → applier trả `Manual`.
+/// kèm `SettingItem.streams = [{ "name": "file", "size": 167404, "source": <LogicalPath của file
+/// trên máy nguồn> }]`.
+/// - `stream`: tên luồng chứa nội dung. Luồng không có trong `streams` (quá `MAX_FONT_BYTES` lúc
+///   thu, không có đường dẫn logic, lõi bỏ luồng) → applier trả `Manual`.
+/// - `data`: chỉ có trong gói bản 1 (base64 nội dung file); applier chỉ đọc khi
+///   `ctx.manifest_version == 1`, bản khác có trường này → `Failed`. Collector không ghi.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FontPayload {
     pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Blob>,
 }
 
@@ -191,18 +209,19 @@ impl Collector for FontCollector {
                 .collect::<io::Result<Vec<_>>>()
                 .ctx("đọc danh sách font của máy")?;
             let fonts_dir = windows_dir().join("Fonts");
-            for (name, payload) in fonts_from(values, &fonts_dir, &is_system_font, MAX_FONT_BYTES) {
-                out.push(collected(None, SettingKind::Font, name, &payload)?);
+            for font in fonts_from(
+                values,
+                &fonts_dir,
+                &is_system_font,
+                &drive_logical,
+                MAX_FONT_BYTES,
+            ) {
+                out.push(font.into_collected(None)?);
             }
         } else {
             for user in users {
-                for (name, payload) in user_fonts(user)? {
-                    out.push(collected(
-                        Some(user.sid.clone()),
-                        SettingKind::Font,
-                        name,
-                        &payload,
-                    )?);
+                for font in user_fonts(user)? {
+                    out.push(font.into_collected(Some(user.sid.clone()))?);
                 }
             }
         }
@@ -210,7 +229,34 @@ impl Collector for FontCollector {
     }
 }
 
-fn user_fonts(user: &UserProfile) -> crate::Result<Vec<(String, FontPayload)>> {
+/// Một font tìm thấy trên máy nguồn: tên value, payload, luồng (nếu khai được).
+#[derive(Debug, PartialEq)]
+struct Found {
+    name: String,
+    payload: FontPayload,
+    stream: Option<SettingStream>,
+}
+
+impl Found {
+    fn into_collected(self, owner: Option<Sid>) -> Result<Collected, ModelError> {
+        let mut c = collected(owner, SettingKind::Font, self.name, &self.payload)?;
+        if let ItemKind::Setting(s) = &mut c.kind {
+            s.streams.extend(self.stream);
+        }
+        Ok(c)
+    }
+}
+
+/// `X:\a\b` → `Drive('X')` + `a\b`; không phải đường dẫn ổ có chữ → `None`.
+fn drive_logical(path: &Path) -> Option<LogicalPath> {
+    let letter = drive_of(path)?;
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let rel = s.get(2..)?.trim_start_matches('\\');
+    LogicalPath::new(PathRoot::Drive(letter), rel).ok()
+}
+
+fn user_fonts(user: &UserProfile) -> crate::Result<Vec<Found>> {
     let hive = UserHive::open(user)?;
     let values = hive
         .values(USER_FONTS_KEY)
@@ -221,7 +267,13 @@ fn user_fonts(user: &UserProfile) -> crate::Result<Vec<(String, FontPayload)>> {
         .map(|f| f.path)
         .unwrap_or_else(|| format!(r"{}\AppData\Local", user.profile_dir));
     let dir = Path::new(&local).join(r"Microsoft\Windows\Fonts");
-    Ok(fonts_from(values, &dir, &|_| false, MAX_FONT_BYTES))
+    Ok(fonts_from(
+        values,
+        &dir,
+        &|_| false,
+        &|p| to_logical(&p.display().to_string(), user),
+        MAX_FONT_BYTES,
+    ))
 }
 
 /// File font do TrustedInstaller sở hữu (đi kèm Windows). Không đọc được chủ → coi là font hệ
@@ -234,12 +286,16 @@ fn is_system_font(path: &Path) -> bool {
 
 /// Từ các value đăng ký `(tên, dữ liệu)` ra mục font: data chuỗi là tên file trong `base_dir` hoặc
 /// đường dẫn đầy đủ; bỏ value không phải chuỗi, đuôi lạ, file không còn, `is_system(path)`.
+/// Không đọc nội dung file: khai luồng `STREAM` (kích thước theo metadata, nguồn = `source(path)`);
+/// quá `max_bytes`, không đọc được metadata hoặc không có đường dẫn logic → không khai luồng
+/// (payload vẫn nhắc `STREAM` → máy đích `Manual`).
 fn fonts_from(
     values: Vec<(String, RegValue<'_>)>,
     base_dir: &Path,
     is_system: &dyn Fn(&Path) -> bool,
+    source: &dyn Fn(&Path) -> Option<LogicalPath>,
     max_bytes: u64,
-) -> Vec<(String, FontPayload)> {
+) -> Vec<Found> {
     let mut out = Vec::new();
     for (name, raw) in values {
         let Some(data) = (RawValue {
@@ -268,12 +324,26 @@ fn fonts_from(
         if is_system(&path) {
             continue;
         }
-        let data = fs::metadata(&path)
+        let stream = fs::metadata(&path)
             .ok()
-            .filter(|m| m.len() <= max_bytes)
-            .and_then(|_| fs::read(&path).ok())
-            .map(Blob);
-        out.push((name, FontPayload { file_name, data }));
+            .map(|m| m.len())
+            .filter(|&size| size <= max_bytes)
+            .and_then(|size| {
+                Some(SettingStream {
+                    name: STREAM.into(),
+                    size,
+                    source: source(&path)?,
+                })
+            });
+        out.push(Found {
+            name,
+            payload: FontPayload {
+                file_name,
+                stream: Some(STREAM.into()),
+                data: None,
+            },
+            stream,
+        });
     }
     out
 }
@@ -333,6 +403,7 @@ impl FontApplier {
     fn apply_inner(
         &self,
         item: &Item,
+        mut data: Option<&mut dyn ItemData>,
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> Result<(ItemStatus, String), ModelError> {
@@ -345,6 +416,14 @@ impl FontApplier {
         if !valid_file_name(&p.file_name) {
             return Err(ModelError::Other(format!(
                 "tên file của font \"{name}\" không hợp lệ"
+            )));
+        }
+        let inline = p.data.as_ref().map(|b| b.0.as_slice());
+        // Bản ≠ 1 có base64 cũ → lỗi định dạng (ADR 0010 mục 7), trước mọi kiểm khác.
+        let src = data_source(s, p.stream.as_deref(), inline, ctx)?;
+        if matches!(src, DataSource::Inline(b) if b.is_empty()) {
+            return Err(ModelError::Other(format!(
+                "dữ liệu font \"{name}\" trong gói rỗng"
             )));
         }
         let machine = item.owner.is_none();
@@ -360,11 +439,6 @@ impl FontApplier {
             })?;
             (&self.user.session, &self.user_key, dir)
         };
-        if p.data.as_ref().is_some_and(|d| d.0.is_empty()) {
-            return Err(ModelError::Other(format!(
-                "dữ liệu font \"{name}\" trong gói rỗng"
-            )));
-        }
         // Chỉ đọc trước khi ghi journal: chưa tạo khóa nào.
         let existing = match root.open_subkey_with_flags(key_path, KEY_READ) {
             Ok(k) => read_raw(&k, name).ctx("đọc danh sách font")?,
@@ -381,23 +455,25 @@ impl FontApplier {
                 format!("máy mới đã có font \"{name}\", giữ nguyên"),
             ));
         }
-        let manual = || -> Result<(ItemStatus, String), ModelError> {
-            Ok((
-                ItemStatus::Manual,
-                format!(
-                    "Font \"{name}\" quá lớn hoặc không đọc được trên máy cũ: hãy chép file {} \
-                     sang máy mới rồi bấm chuột phải, chọn Install.",
-                    p.file_name
-                ),
-            ))
+        // Bước 1 (ADR 0010 mục 5): đưa dữ liệu ra chỗ an toàn, đếm byte thực theo trần. Chưa ghi
+        // journal, chưa sửa máy: file tạm (nếu có) nằm trong thư mục journal.
+        let in_agent = item.context == RunContext::Admin;
+        let staged = match stage(src, reborrow(&mut data), journal, in_agent, self.max_bytes)? {
+            StageOutcome::Ready(staged) => staged,
+            StageOutcome::TooLarge | StageOutcome::Missing => {
+                return Ok((
+                    ItemStatus::Manual,
+                    format!(
+                        "Font \"{name}\" quá lớn hoặc không đọc được trên máy cũ: hãy chép file {} \
+                         sang máy mới rồi bấm chuột phải, chọn Install.",
+                        p.file_name
+                    ),
+                ));
+            }
         };
-        let Some(data) = &p.data else {
-            return manual();
-        };
-        if data.0.len() as u64 > self.max_bytes {
-            return manual();
-        }
-        let (dest, create) = choose_dest(&dir, &p.file_name, &data.0)?;
+        let digest = staged.digest();
+        // Bước 2: chọn đích, không đọc cả file ứng viên.
+        let (dest, create) = choose_dest(&dir, &p.file_name, digest)?;
         // Font máy trong thư mục Fonts đăng ký bằng tên file, như Windows tự làm.
         let registered = if machine && dest.parent() == Some(dir.as_path()) {
             dest.file_name()
@@ -412,11 +488,12 @@ impl FontApplier {
             registry_name: name.clone(),
             created_file: create.then(|| CreatedFile {
                 path: dest.display().to_string(),
-                size: data.0.len() as u64,
-                blake3: blake3::hash(&data.0).to_hex().to_string(),
+                size: digest.len,
+                blake3: digest.blake3.clone(),
             }),
             registered_path: dest.display().to_string(),
         };
+        // Bước 3.
         journal.record(JournalEntry {
             owner: NAME.into(),
             user: target_user(item, ctx),
@@ -426,10 +503,24 @@ impl FontApplier {
                 undo: encode(&undo)?,
             },
         })?;
+        // Bước 4.
         if create {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).ctx(format!("tạo thư mục {}", parent.display()))?;
+            }
             // `create_new`: tên vừa bị người khác chiếm thì lỗi, không ghi đè (undo không xóa file
             // đó vì nội dung không khớp băm).
-            write_new(&dest, &data.0).ctx(format!("chép font {}", dest.display()))?;
+            let mut file =
+                fs::File::create_new(&dest).ctx(format!("chép font {}", dest.display()))?;
+            let written = staged
+                .write_to(reborrow(&mut data), &mut file)
+                .and_then(|()| file.sync_all().map_err(ModelError::Io));
+            if let Err(e) = written {
+                drop(file);
+                // File vừa tạo, chưa đăng ký: xóa (undo cũng không xóa vì băm không khớp).
+                let _ = fs::remove_file(&dest);
+                return Err(e);
+            }
         }
         let key = root
             .create_subkey_with_flags(key_path, KEY_READ | KEY_WRITE)
@@ -441,9 +532,15 @@ impl FontApplier {
     }
 }
 
+/// Mượn lại `data` cho một lần gọi (`Option` không tự rút ngắn thời gian sống của `dyn`).
+fn reborrow<'s>(data: &'s mut Option<&mut dyn ItemData>) -> Option<&'s mut dyn ItemData> {
+    data.as_mut().map(|d| &mut **d as &mut dyn ItemData)
+}
+
 /// File đích trong `dir`: `(đường dẫn, cần tạo)`. Tên trống → tạo; trùng nội dung → dùng lại;
-/// trùng tên khác nội dung → thử `<tên>_2.<đuôi>`, `_3`…
-fn choose_dest(dir: &Path, file_name: &str, data: &[u8]) -> Result<(PathBuf, bool), ModelError> {
+/// trùng tên khác nội dung → thử `<tên>_2.<đuôi>`, `_3`… So bằng `stream::file_matches`: khác độ
+/// dài thì không đọc, cùng độ dài thì băm bằng bộ đệm cố định.
+fn choose_dest(dir: &Path, file_name: &str, want: &Digest) -> Result<(PathBuf, bool), ModelError> {
     let p = Path::new(file_name);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -454,27 +551,16 @@ fn choose_dest(dir: &Path, file_name: &str, data: &[u8]) -> Result<(PathBuf, boo
             format!("{stem}_{n}.{ext}")
         };
         let path = dir.join(name);
-        match fs::read(&path) {
-            Ok(existing) if existing == data => return Ok((path, false)),
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((path, true)),
-            // Đang bị khóa/không đọc được: coi như khác, thử tên khác.
-            Err(_) => continue,
+        match stream::file_matches(&path, want) {
+            Ok(None) => return Ok((path, true)),
+            Ok(Some(true)) => return Ok((path, false)),
+            // Khác nội dung, hoặc đang bị khóa/không đọc được: coi như khác, thử tên khác.
+            Ok(Some(false)) | Err(_) => continue,
         }
     }
     Err(ModelError::Other(format!(
         "không tìm được tên file trống cho font {file_name}"
     )))
-}
-
-/// Tạo file mới (không ghi đè), ghi xong flush xuống đĩa.
-fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut f = fs::File::create_new(path)?;
-    f.write_all(data)?;
-    f.sync_all()
 }
 
 /// Nạp font cho phiên hiện tại và báo các cửa sổ; lỗi bỏ qua (font vẫn có hiệu lực sau đăng nhập lại).
@@ -531,11 +617,11 @@ impl Applier for FontApplier {
     fn apply(
         &self,
         item: &Item,
-        _data: Option<&mut dyn ItemData>,
+        data: Option<&mut dyn ItemData>,
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
-        to_result(item, self.apply_inner(item, ctx, journal))
+        to_result(item, self.apply_inner(item, data, ctx, journal))
     }
 
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
@@ -583,9 +669,14 @@ fn remove_created(
 ) -> Result<(), ModelError> {
     let path = Path::new(&created.path);
     let what = || format!("xóa font {}", created.path);
-    match file_matches(path, created) {
-        Ok(true) => {}
-        Ok(false) => return Ok(()),
+    let want = Digest {
+        len: created.size,
+        blake3: created.blake3.to_ascii_lowercase(),
+    };
+    // Khác độ dài → không đọc; cùng độ dài → băm bằng bộ đệm cố định.
+    match stream::file_matches(path, &want) {
+        Ok(Some(true)) => {}
+        Ok(Some(false) | None) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             let r: io::Result<()> = Err(e);
@@ -601,17 +692,6 @@ fn remove_created(
             Ok(r.ctx(what())?)
         }
     }
-}
-
-/// File có đúng độ dài và băm BLAKE3 đã lưu.
-fn file_matches(path: &Path, created: &CreatedFile) -> io::Result<bool> {
-    let mut f = fs::File::open(path)?;
-    if f.metadata()?.len() != created.size {
-        return Ok(false);
-    }
-    let mut h = blake3::Hasher::new();
-    io::copy(&mut f, &mut h)?;
-    Ok(h.finalize().to_hex().eq_ignore_ascii_case(&created.blake3))
 }
 
 /// Lỗi xóa vì file đang mở/đang nạp (font trong phiên user khác).
@@ -640,12 +720,27 @@ fn delete_on_reboot(path: &Path) -> io::Result<()> {
     .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
-/// Chỗ trên máy đích cho mục có luồng (ADR 0010 mục 5), gọi từ `space::setting_space`.
+/// Chỗ trên máy đích cho mục có luồng (ADR 0010 mục 5), gọi từ `space::setting_space`: font máy
+/// → ổ `%WINDIR%`; font user → ổ `%LOCALAPPDATA%` của user đích (`target_user`, thiếu → lỗi).
+/// Số byte = tổng `streams[].size`.
 pub(crate) fn space(
-    _item: &Item,
-    _target_user: Option<&tos_model::Sid>,
+    item: &Item,
+    target_user: Option<&Sid>,
 ) -> Result<Vec<(char, u64)>, ModelError> {
-    Err(ModelError::Other("chưa ước lượng được chỗ".into()))
+    let s = setting_of(item, SettingKind::Font)?;
+    let size = s
+        .streams
+        .iter()
+        .fold(0u64, |acc, st| acc.saturating_add(st.size));
+    let drive = if item.owner.is_none() {
+        windows_drive()?
+    } else {
+        let sid = target_user.ok_or_else(|| {
+            ModelError::Other(format!("font \"{}\": chưa biết user đích", s.name))
+        })?;
+        user_folder_drive(sid, "LocalAppData")?
+    };
+    Ok(vec![(drive, size)])
 }
 
 #[cfg(test)]
@@ -696,33 +791,80 @@ mod tests {
             ),
         ];
         let is_system = |p: &Path| p.file_name().is_some_and(|f| f == "arial.ttf");
-        let got = fonts_from(values, &fonts, &is_system, 16);
+        // Nguồn logic giả: Inter không có đường dẫn logic (như font user ngoài hồ sơ).
+        let source = |p: &Path| {
+            (!p.ends_with("Inter.ttc")).then(|| {
+                LogicalPath::new(
+                    PathRoot::Drive('C'),
+                    format!(r"Fonts\{}", p.file_name().unwrap().to_str().unwrap()),
+                )
+                .unwrap()
+            })
+        };
+        let got = fonts_from(values, &fonts, &is_system, &source, 16);
+        let found = |name: &str, file: &str, stream: Option<u64>| Found {
+            name: name.into(),
+            payload: FontPayload {
+                file_name: file.into(),
+                stream: Some(STREAM.into()),
+                data: None,
+            },
+            stream: stream.map(|size| SettingStream {
+                name: STREAM.into(),
+                size,
+                source: LogicalPath::new(PathRoot::Drive('C'), format!(r"Fonts\{file}")).unwrap(),
+            }),
+        };
         assert_eq!(
             got,
             vec![
-                (
-                    "Roboto Bold (TrueType)".to_string(),
-                    FontPayload {
-                        file_name: "Roboto-Bold.ttf".into(),
-                        data: Some(Blob(b"roboto".to_vec())),
-                    }
-                ),
-                (
-                    "Huge (OpenType)".to_string(),
-                    FontPayload {
-                        file_name: "huge.otf".into(),
-                        data: None,
-                    }
-                ),
-                (
-                    "Inter (TrueType)".to_string(),
-                    FontPayload {
-                        file_name: "Inter.ttc".into(),
-                        data: Some(Blob(b"inter".to_vec())),
-                    }
-                ),
+                found("Roboto Bold (TrueType)", "Roboto-Bold.ttf", Some(6)),
+                // Quá trần lúc thu: không khai luồng, payload vẫn nhắc luồng → máy đích Manual.
+                found("Huge (OpenType)", "huge.otf", None),
+                // Không có đường dẫn logic: như trên.
+                found("Inter (TrueType)", "Inter.ttc", None),
             ]
         );
+    }
+
+    /// Collector v2: payload chỉ có `file_name` + `stream`, không có `data`; `streams` đúng
+    /// kích thước/nguồn; payload nhỏ hơn trần 64 KiB.
+    #[test]
+    fn collected_v2_has_streams_not_data() {
+        let tmp = TempDir::new("tos-test-fontcol2").unwrap();
+        fs::write(tmp.0.join("Roboto-Bold.ttf"), vec![9u8; 1000]).unwrap();
+        let path = tmp.0.join("Roboto-Bold.ttf");
+        let values = vec![("Roboto Bold (TrueType)".to_string(), sz("Roboto-Bold.ttf"))];
+        let mut got = fonts_from(values, &tmp.0, &|_| false, &drive_logical, MAX_FONT_BYTES);
+        let c = got
+            .remove(0)
+            .into_collected(Some(Sid(SOURCE.into())))
+            .unwrap();
+        assert_eq!(c.owner, Some(Sid(SOURCE.into())));
+        let ItemKind::Setting(s) = &c.kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            s.payload,
+            serde_json::json!({ "file_name": "Roboto-Bold.ttf", "stream": "file" })
+        );
+        assert_eq!(s.streams.len(), 1);
+        assert_eq!(s.streams[0].name, "file");
+        assert_eq!(s.streams[0].size, 1000);
+        assert_eq!(Some(s.streams[0].source.clone()), drive_logical(&path));
+        assert!(serde_json::to_vec(&s.payload).unwrap().len() < tos_model::MAX_SETTING_PAYLOAD);
+
+        let l = drive_logical(Path::new(r"C:\Windows\Fonts\x.ttf")).unwrap();
+        assert_eq!(
+            (l.root, l.rel.as_str()),
+            (PathRoot::Drive('C'), r"Windows\Fonts\x.ttf")
+        );
+        let l = drive_logical(Path::new(r"\\?\d:\Fonts\y.otf")).unwrap();
+        assert_eq!(
+            (l.root, l.rel.as_str()),
+            (PathRoot::Drive('D'), r"Fonts\y.otf")
+        );
+        assert!(drive_logical(Path::new(r"\\server\share\z.ttf")).is_none());
     }
 
     /// Máy thật, chỉ đọc: font đi kèm Windows (TrustedInstaller) không bị thu.
@@ -865,6 +1007,7 @@ mod tests {
                 name: name.into(),
                 payload: serde_json::to_value(FontPayload {
                     file_name: file_name.into(),
+                    stream: None,
                     data: data.map(|d| Blob(d.to_vec())),
                 })
                 .unwrap(),
@@ -873,9 +1016,40 @@ mod tests {
         }
     }
 
+    /// Mục bản 2: payload nhắc luồng `stream`, `streams` khai `declared` (tên, size).
+    fn item_v2(
+        name: &str,
+        file_name: &str,
+        stream: &str,
+        declared: Option<(&str, u64)>,
+        owner: Option<&str>,
+    ) -> Item {
+        let mut it = item(name, file_name, None, owner);
+        let ItemKind::Setting(s) = &mut it.kind else {
+            unreachable!()
+        };
+        s.payload = serde_json::json!({ "file_name": file_name, "stream": stream });
+        s.streams = declared
+            .into_iter()
+            .map(|(n, size)| SettingStream {
+                name: n.into(),
+                size,
+                source: LogicalPath::new(PathRoot::Drive('C'), format!(r"Fonts\{file_name}"))
+                    .unwrap(),
+            })
+            .collect();
+        it
+    }
+
+    /// Gói bản 1 (base64 trong payload): các test cũ.
     fn ctx() -> ApplyContext {
+        ctx_v(1)
+    }
+
+    fn ctx_v(manifest_version: u32) -> ApplyContext {
         ApplyContext {
             sid_map: [(Sid(SOURCE.into()), Sid(TARGET.into()))].into(),
+            manifest_version,
             ..Default::default()
         }
     }
@@ -1051,6 +1225,7 @@ mod tests {
         assert_eq!(env.state(), before);
         let p = FontPayload {
             file_name: "a.ttf".into(),
+            stream: None,
             data: Some(Blob(b"test-secret".to_vec())),
         };
         assert!(!format!("{p:?}").contains("test-secret"));
@@ -1294,5 +1469,285 @@ mod tests {
         assert!(points_to(&RawValue::sz(r"c:\f\new.ttf"), reg));
         assert!(!points_to(&RawValue::sz("other.ttf"), reg));
         assert!(!points_to(&RawValue::dword(1), reg));
+    }
+
+    // ---- ADR 0010: luồng dữ liệu ----
+
+    use super::super::stream::BUF;
+    use super::super::stream::testing::MemData;
+
+    /// Áp từ luồng: trong agent (font máy, qua file tạm của journal, đọc luồng một lần) và trong
+    /// phiên user (font user, băm một lượt rồi đọc lại khi chép). Journal ghi trước khi sửa máy;
+    /// undo trả đúng trạng thái.
+    #[test]
+    fn applies_from_stream_in_agent_and_user_session() {
+        let env = Env::new("font-stream");
+        let a = env.applier();
+        let before = env.state();
+        let mut journal = RecJournal::new(|| env.state());
+        for (owner, file, bytes) in [
+            (None, "Agent.ttf", &b"agent font"[..]),
+            (Some(SOURCE), "User.otf", &b"user font!!"[..]),
+        ] {
+            let it = item_v2("F (TrueType)", file, "file", Some(("file", 1)), owner);
+            let mut data = MemData::with("file", bytes);
+            let r = a.apply(&it, Some(&mut data), &ctx_v(2), &mut journal);
+            assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+            let machine = owner.is_none();
+            let dir = if machine {
+                &env.machine_dir.0
+            } else {
+                &env.user_dir.0
+            };
+            assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
+            assert_eq!(data.opened["file"], if machine { 1 } else { 2 });
+            let created = undo_of_entry(&journal.entries.last().unwrap().0)
+                .created_file
+                .unwrap();
+            assert_eq!(
+                created.size,
+                bytes.len() as u64,
+                "đếm byte thực, không tin size"
+            );
+            assert_eq!(created.blake3, blake3::hash(bytes).to_hex().to_string());
+        }
+        assert_eq!(
+            env.value(true, "F (TrueType)").as_deref(),
+            Some("Agent.ttf")
+        );
+        assert_eq!(
+            env.value(false, "F (TrueType)"),
+            Some(env.user_dir.0.join("User.otf").display().to_string())
+        );
+        assert_eq!(journal.entries.len(), 2);
+        assert_eq!(journal.entries[0].1, before, "journal ghi trước khi chép");
+        assert_eq!(journal.entries[1].0.user, Some(Sid(TARGET.into())));
+        for _ in 0..2 {
+            for (e, _) in journal.entries.iter().rev() {
+                a.undo(e).unwrap();
+            }
+            assert_eq!(env.state(), before);
+        }
+    }
+
+    /// Base64 cũ chỉ đọc khi manifest bản 1; bản 2 và 0 (không rõ) → Failed, không journal.
+    #[test]
+    fn inline_base64_only_for_manifest_v1() {
+        let env = Env::new("font-v1");
+        let a = env.applier();
+        let before = env.state();
+        let mut journal = RecJournal::new(String::new);
+        for v in [0, 2] {
+            let r = a.apply(
+                &item("Old (TrueType)", "Old.ttf", Some(b"old"), None),
+                None,
+                &ctx_v(v),
+                &mut journal,
+            );
+            assert_eq!(r.status, ItemStatus::Failed, "bản {v}: {:?}", r.message);
+            assert!(r.message.unwrap().contains("không đúng định dạng"));
+        }
+        assert!(journal.entries.is_empty());
+        assert_eq!(env.state(), before);
+        let r = a.apply(
+            &item("Old (TrueType)", "Old.ttf", Some(b"old"), None),
+            None,
+            &ctx_v(1),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        assert_eq!(fs::read(env.machine_dir.0.join("Old.ttf")).unwrap(), b"old");
+    }
+
+    /// Payload nhắc luồng không có trong `streams` → Manual; luồng vượt trần (đếm byte thực,
+    /// `size` khai nhỏ hơn thật) → Manual. Không journal, không file, không khóa.
+    #[test]
+    fn missing_or_oversized_stream_is_manual() {
+        let env = Env::new("font-stream-manual");
+        let mut a = env.applier();
+        a.max_bytes = 8;
+        let mut journal = RecJournal::new(String::new);
+        let cases = [
+            // Luồng không khai (quá trần lúc thu / lõi bỏ luồng).
+            item_v2("A (TrueType)", "A.ttf", "file", None, None),
+            item_v2(
+                "B (TrueType)",
+                "B.ttf",
+                "file",
+                Some(("other", 3)),
+                Some(SOURCE),
+            ),
+            // Khai 1 byte, thật 9 byte > trần 8.
+            item_v2("C (TrueType)", "C.ttf", "file", Some(("file", 1)), None),
+            item_v2(
+                "D (TrueType)",
+                "D.ttf",
+                "file",
+                Some(("file", 1)),
+                Some(SOURCE),
+            ),
+        ];
+        for it in &cases {
+            let mut data = MemData::with("file", b"123456789");
+            let r = a.apply(it, Some(&mut data), &ctx_v(2), &mut journal);
+            assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+        }
+        assert!(journal.entries.is_empty());
+        assert!(!env.fonts_key_exists(true) && !env.fonts_key_exists(false));
+        assert!(env.files(true).is_empty() && env.files(false).is_empty());
+        // Luồng khai báo mà gói không có dữ liệu: Failed, không âm thầm Manual.
+        let r = a.apply(&cases[2], None, &ctx_v(2), &mut journal);
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        assert!(journal.entries.is_empty());
+    }
+
+    /// File ứng viên cùng tên lớn hơn nhiều: so độ dài từ metadata, không đọc nội dung. Chứng
+    /// minh bằng khóa độc quyền (không chia sẻ đọc): đọc sẽ lỗi, `file_matches` vẫn trả "khác".
+    #[test]
+    fn larger_candidate_is_not_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let env = Env::new("font-bigcand");
+        let a = env.applier();
+        let big = env.machine_dir.0.join("Big.ttf");
+        fs::write(&big, vec![1u8; 64 * BUF]).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&big)
+            .unwrap();
+        assert!(fs::read(&big).is_err(), "khóa độc quyền phải chặn đọc");
+        let want = Digest {
+            len: 3,
+            blake3: blake3::hash(b"big").to_hex().to_string(),
+        };
+        assert_eq!(stream::file_matches(&big, &want).unwrap(), Some(false));
+        assert_eq!(
+            choose_dest(&env.machine_dir.0, "Big.ttf", &want).unwrap(),
+            (env.machine_dir.0.join("Big_2.ttf"), true)
+        );
+        let mut journal = RecJournal::new(String::new);
+        let mut data = MemData::with("file", b"big");
+        let r = a.apply(
+            &item_v2("Big (TrueType)", "Big.ttf", "file", Some(("file", 3)), None),
+            Some(&mut data),
+            &ctx_v(2),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+        assert_eq!(
+            env.value(true, "Big (TrueType)").as_deref(),
+            Some("Big_2.ttf")
+        );
+        drop(lock);
+        assert_eq!(fs::metadata(&big).unwrap().len(), 64 * BUF as u64);
+    }
+
+    /// Mất điện giữa bước 1 (stage) và 3 (record): journal lỗi sau khi đã đưa luồng ra file tạm →
+    /// máy không đổi (file tạm nằm trong thư mục journal).
+    #[test]
+    fn failure_between_stage_and_record_changes_nothing() {
+        let env = Env::new("font-stage-fail");
+        let a = env.applier();
+        let before = env.state();
+        for owner in [None, Some(SOURCE)] {
+            let mut journal = RecJournal::new(String::new);
+            journal.fail = true;
+            let mut data = MemData::with("file", b"font");
+            let r = a.apply(
+                &item_v2("F (TrueType)", "F.ttf", "file", Some(("file", 4)), owner),
+                Some(&mut data),
+                &ctx_v(2),
+                &mut journal,
+            );
+            assert_eq!(r.status, ItemStatus::Failed);
+            assert_eq!(data.opened["file"], 1, "đã stage trước record");
+            assert_eq!(env.state(), before);
+        }
+    }
+
+    /// Luồng đọc lần đầu ra `first`, các lần sau ra `then` (đổi giữa lúc băm và lúc chép).
+    struct ChangingData {
+        first: &'static [u8],
+        then: &'static [u8],
+        opened: u32,
+    }
+
+    impl ItemData for ChangingData {
+        fn stream(&mut self, _: Option<&str>) -> Result<Box<dyn io::Read + '_>, ModelError> {
+            self.opened += 1;
+            Ok(Box::new(if self.opened == 1 {
+                self.first
+            } else {
+                self.then
+            }))
+        }
+    }
+
+    /// Mất điện/lỗi giữa bước 3 (record) và 4 (chép): `write_to` lỗi → xóa file vừa tạo, Failed;
+    /// undo thấy đích không có hoặc khác băm → không xóa gì của người khác.
+    #[test]
+    fn failure_between_record_and_copy_undoes_safely() {
+        let env = Env::new("font-copy-fail");
+        let a = env.applier();
+        let before = env.state();
+        let mut journal = RecJournal::new(String::new);
+        let mut data = ChangingData {
+            first: b"original",
+            then: b"changed!",
+            opened: 0,
+        };
+        let r = a.apply(
+            &item_v2(
+                "F (TrueType)",
+                "F.ttf",
+                "file",
+                Some(("file", 8)),
+                Some(SOURCE),
+            ),
+            Some(&mut data),
+            &ctx_v(2),
+            &mut journal,
+        );
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        assert_eq!(journal.entries.len(), 1, "journal đã ghi trước khi chép");
+        assert_eq!(env.state(), before, "file dở đã xóa, chưa đăng ký");
+        let entry = &journal.entries[0].0;
+        a.undo(entry).unwrap();
+        assert_eq!(env.state(), before);
+        // Người khác tạo file trùng tên sau đó: undo không xóa.
+        let dest = env.user_dir.0.join("F.ttf");
+        fs::write(&dest, b"changed!").unwrap();
+        a.undo(entry).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"changed!");
+    }
+
+    /// `space`: font máy → ổ Windows, font user cần user đích; số byte = tổng `streams[].size`.
+    #[test]
+    fn space_estimates_drive_and_size() {
+        let mut it = item_v2("F (TrueType)", "F.ttf", "file", Some(("file", 100)), None);
+        let ItemKind::Setting(s) = &mut it.kind else {
+            unreachable!()
+        };
+        let mut extra = s.streams[0].clone();
+        extra.name = "extra".into();
+        extra.size = 23;
+        s.streams.push(extra);
+        assert_eq!(
+            space(&it, None).unwrap(),
+            vec![(windows_drive().unwrap(), 123)]
+        );
+        let user = item_v2(
+            "F (TrueType)",
+            "F.ttf",
+            "file",
+            Some(("file", 5)),
+            Some(SOURCE),
+        );
+        assert!(space(&user, None).is_err(), "thiếu user đích");
+        // User đích chưa có hồ sơ → ổ chứa hồ sơ mới (chỉ đọc máy thật).
+        let (drive, size) = space(&user, Some(&Sid(TARGET.into()))).unwrap()[0];
+        assert!(drive.is_ascii_uppercase());
+        assert_eq!(size, 5);
     }
 }
