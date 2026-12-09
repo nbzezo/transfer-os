@@ -1,6 +1,6 @@
 # Luật làm việc cho agent (Claude, Codex, người)
 
-Dự án **Transfer OS**: chuyển máy Windows 11 cũ sang máy mới (dữ liệu, cài đặt, ứng dụng). Windows 10 bổ sung sau (P6-8).
+Dự án **Transfer OS**: chuyển máy Windows 11 cũ sang máy mới (dữ liệu, cài đặt, ứng dụng). Chỉ Windows 11; Windows 10 ngoài phạm vi, chỉ làm khi người dùng yêu cầu (P6-8).
 Kế hoạch đầy đủ: `docs/KE-HOACH.md`. Đọc mục "Phase & task" để biết task của mình.
 
 ## Làn (lane) — mỗi làn chỉ sửa thư mục của mình

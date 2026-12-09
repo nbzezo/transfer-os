@@ -10,7 +10,7 @@ Thư mục dự án hiện chỉ có `THIET-KE.md` (bản thiết kế v0.1), ch
 
 | Mục | Chọn | Lý do |
 |---|---|---|
-| Hệ điều hành | **Windows 11** (x64, ARM64 chỉ cảnh báo) trước; Windows 10 22H2 bổ sung sau (P6-8) | Chạy ổn định trên Win11 trước (quyết định 2026-12-08); Rust và WebView2 không hỗ trợ ổn Win7/8.1 |
+| Hệ điều hành | **Chỉ Windows 11** (x64, ARM64 chỉ cảnh báo). Windows 10 ngoài phạm vi, chỉ làm khi người dùng yêu cầu (P6-8) | Chỉ tập trung Win11 (quyết định 2026-12-08, xác nhận 2026-12-09: bỏ Win10, làm sau nếu cần); Rust và WebView2 không hỗ trợ ổn Win7/8.1 |
 | Lõi | Rust stable, workspace nhiều crate | Mỗi crate = 1 làn việc song song, không đụng file nhau |
 | API Windows | Hỗn hợp: crate Rust + công cụ dòng lệnh có sẵn của Windows; helper C# chỉ khi spike Rust thất bại | Làm ít mã nhất cho từng phần (mục "Chiến lược gọi API Windows") |
 | Giao diện | **Tauri 2** + React + TypeScript + Vite | React là thứ agent/người dễ viết nhất; Tauri cho exe nhỏ |
@@ -189,6 +189,7 @@ Song song: P3-3, P3-4, P3-5 cho 3 agent khác nhau (mỗi màn hình 1 thư mụ
 | P4-9 | Outlook: PST/OST qua VSS, chữ ký, hồ sơ | A | song song |
 | P4-10 | GUI: sheet chọn từng thư mục/khóa của app, nhãn màu, lý do | U | song song |
 | P4-11 | E2E: máy nguồn cài 15 app mẫu bằng script → chuyển → script kiểm tra app mở được và cài đặt còn | Q | cuối phase |
+| P4-12 | Việc sau của ADR 0002 (hoãn từ P1, quyết định 2026-12-09): đường dự phòng VSS qua WMI `Win32_ShadowCopy` khi COM lỗi (cần journal `ShadowID`); chép `NTUSER.DAT` của user khác từ bản chụp; báo tiến độ từng bước VSS lên GUI; cảnh báo file OneDrive đang chờ tải lên | W | song song |
 
 ### Phase 5 — Ứng dụng tầng B: chép nguyên khối (≈ 4 tuần)
 | ID | Task |
@@ -213,7 +214,7 @@ Song song: P5-2, P5-3, P5-4 độc lập.
 | P6-5 | CLI cho IT: file cấu hình, mẫu theo phòng ban, chạy không cần người, mã thoát chuẩn | ✔ |
 | P6-6 | Ký số exe (chứng chỉ code signing), đóng gói bản chạy thẳng từ USB (kiểm tra WebView2 có sẵn) | — |
 | P6-7 | Tài liệu người dùng + tài liệu IT; thử nghiệm thực tế 10 máy trong công ty; sửa lỗi | — |
-| P6-8 | **Hỗ trợ Windows 10 22H2**: VSS selftest, cửa sổ Acrylic, testlab nguồn Win10 (`New-Lab.ps1 -Win10Iso`), E2E Win10→Win11 | ✔ |
+| P6-8 | **Hỗ trợ Windows 10 22H2** (ngoài phạm vi, chỉ làm khi người dùng yêu cầu; quyết định 2026-12-09): VSS selftest, cửa sổ Acrylic, testlab nguồn Win10 (`New-Lab.ps1 -Win10Iso`), E2E Win10→Win11 | ✔ |
 
 **Tổng ước tính**: ~26 tuần nếu làm tuần tự với 1 người; với lead + 3–5 agent song song theo làn: **~14–16 tuần**. Ước tính thô, sẽ chỉnh sau Phase 0.
 

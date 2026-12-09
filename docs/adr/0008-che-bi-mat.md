@@ -1,6 +1,6 @@
 # ADR 0008 — Che bí mật trong `Debug`, log, thông báo lỗi và gói chưa mã hóa
 
-Trạng thái: đề xuất · 2026-12-09 · làn M (+ quy ước làn C, W, U) · mã: `crates/tos-model/src/manifest.rs`, `crates/tos-model/src/apply.rs`
+Trạng thái: đã duyệt · 2026-12-09 (người dùng duyệt qua phiên điều phối) · làn M (+ quy ước làn C, W, U) · mã: `crates/tos-model/src/manifest.rs`, `crates/tos-model/src/apply.rs`
 
 ## Bối cảnh
 
