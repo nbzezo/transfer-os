@@ -35,4 +35,6 @@ pub mod personalization;
 pub mod power;
 pub mod proxy;
 pub mod regional;
+pub mod space;
+pub(crate) mod stream;
 pub mod wifi;
