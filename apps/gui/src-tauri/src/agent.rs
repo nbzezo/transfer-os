@@ -3,7 +3,7 @@
 //! The first call starts `tos-agent.exe` (next to `tos.exe`) through UAC and opens its pipe; the link then lives
 //! until the agent goes away, and the next call starts a new agent (one more UAC prompt, ADR 0003 "Hệ quả").
 //! Responses go back to the caller waiting on that request id; events go to the webview as `ipc-event`, except
-//! `user_task`, which this process answers itself.
+//! `user_task`, which this process runs in the user's session and answers itself (`crate::user_task`).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use tos_ipc::{
     Call, ErrorCode, Event, Frame, IpcError, Reply, Request, Response, UserOp, UserTaskOutcome,
 };
-use tos_model::{JournalEntry, ModelError, Sid};
+use tos_model::{JournalEntry, ModelError, Sid, UserProfile};
+
+use crate::user_task::{self, Tables};
 
 /// Largest frame read from the agent: a manifest of tens of thousands of items (ADR 0011 mục 4). The agent is
 /// the trusted side (admin service).
@@ -123,27 +125,25 @@ impl Conn {
     }
 }
 
-/// `user_task` from the agent (ADR 0007): work that must run in this user's session.
-// shortcut: no user-session applier exists yet (P2-2/3/10/11/13), so every task is refused with a message the
-// agent puts in the report; route `op` to those appliers, with an `IpcJournal`, once they are written.
-pub fn user_task(conn: &Conn, task_id: u64, user: &Sid, op: &UserOp, me: Option<&str>) {
-    let message = if me != Some(user.0.as_str()) {
-        "Việc này phải chạy trong phiên của một tài khoản khác. Đăng nhập tài khoản đó, mở Transfer OS và chạy lại."
-    } else {
-        match op {
-            UserOp::Collect { .. } => {
-                "Bản Transfer OS này chưa thu được cài đặt này trong phiên người dùng."
-            }
-            UserOp::Apply { .. } => {
-                "Bản Transfer OS này chưa áp được cài đặt này trong phiên người dùng."
-            }
-            UserOp::Undo { .. } => {
-                "Bản Transfer OS này chưa hoàn tác được cài đặt này trong phiên người dùng."
-            }
+/// `user_task` from the agent (ADR 0007): work that must run in this user's session. Only for `me`, the user
+/// this GUI runs as; the journal of an apply goes back to the agent through `IpcJournal`. Answered with
+/// `user_task_done` once every staging file is closed.
+pub fn user_task(
+    conn: &Conn,
+    task_id: u64,
+    user: &Sid,
+    op: &UserOp,
+    me: Option<&UserProfile>,
+    tables: &Tables,
+) {
+    let outcome = match me {
+        Some(me) if me.sid.0.eq_ignore_ascii_case(&user.0) => {
+            let mut journal = IpcJournal { conn, task_id };
+            user_task::run(op, me, tables, &mut journal)
         }
-    };
-    let outcome = UserTaskOutcome::Failed {
-        message: message.into(),
+        _ => UserTaskOutcome::Failed {
+            message: "Việc này phải chạy trong phiên của một tài khoản khác. Đăng nhập tài khoản đó, mở Transfer OS và chạy lại.".into(),
+        },
     };
     if let Err(e) = conn.call(Call::UserTaskDone { task_id, outcome }) {
         eprintln!("tos: user_task_done lỗi: {:?}", e.code);
@@ -151,7 +151,6 @@ pub fn user_task(conn: &Conn, task_id: u64, user: &Sid, op: &UserOp, me: Option<
 }
 
 /// `tos_model::Journal` for appliers running in this process (ADR 0007 mục 9): the journal lives in the agent.
-#[allow(dead_code)] // used by the user-session appliers of P2-2/3/10/11/13 (not written yet); tested below
 pub struct IpcJournal<'a> {
     pub conn: &'a Conn,
     pub task_id: u64,
@@ -243,7 +242,7 @@ fn start(emit: impl Fn(&Event) + Send + 'static) -> Result<Arc<Conn>, IpcError> 
         launch_agent(&exe, &["--pipe", &name, "--client-pid", &pid], true).map_err(start_failed)?;
     let pipe = Arc::new(connect(&name, &agent, CONNECT_TIMEOUT).map_err(start_failed)?);
     let conn = Arc::new(Conn::new(Box::new(Writer(pipe.clone()))));
-    let me = tos_win::profile::current_user_sid().ok();
+    let me = user_task::me();
 
     let reader = conn.clone();
     std::thread::spawn(move || {
@@ -254,7 +253,8 @@ fn start(emit: impl Fn(&Event) + Send + 'static) -> Result<Arc<Conn>, IpcError> 
                     // Off the reader thread: answering is itself a call that waits for a response.
                     let (conn, me) = (reader.clone(), me.clone());
                     std::thread::spawn(move || {
-                        user_task(&conn, task_id, &user, &op, me.as_deref())
+                        let tables = user_task::tables();
+                        user_task(&conn, task_id, &user, &op, me.as_ref(), &tables)
                     });
                 }
                 Some(e) => emit(&e),
@@ -275,6 +275,7 @@ fn start(_emit: impl Fn(&Event) + Send + 'static) -> Result<Arc<Conn>, IpcError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_task::tests as ut;
     use tos_model::{Journal, JournalAction};
 
     /// Captures what the GUI writes; tests answer like the agent through `Conn::receive`.
@@ -368,25 +369,124 @@ mod tests {
     }
 
     #[test]
-    fn user_task_is_refused_with_a_message() {
+    fn user_task_of_another_account_is_refused_with_a_message() {
         let (conn, sent) = setup();
         let c = conn.clone();
         let op = UserOp::Collect {
             collector: "printer".into(),
         };
         let t = std::thread::spawn(move || {
-            user_task(&c, 7, &Sid("S-1-5-21-1".into()), &op, Some("S-1-5-21-2"))
+            let tables = ut::tables(&Arc::default());
+            user_task(
+                &c,
+                7,
+                &Sid("S-1-5-21-1".into()),
+                &op,
+                Some(&ut::me()),
+                &tables,
+            );
+            user_task(&c, 8, &Sid(ut::ME.into()), &op, None, &tables);
+        });
+        answer(&conn, &sent, 1, Ok(Reply::Ok));
+        answer(&conn, &sent, 2, Ok(Reply::Ok));
+        t.join().unwrap();
+        for (i, task) in [(0, 7), (1, 8)] {
+            let Call::UserTaskDone {
+                task_id,
+                outcome: UserTaskOutcome::Failed { message },
+            } = &requests(&sent)[i].call
+            else {
+                panic!("expected user_task_done");
+            };
+            assert_eq!(*task_id, task);
+            assert!(message.contains("tài khoản khác"), "other user's task");
+        }
+    }
+
+    /// An apply in this session: the journal steps go to the agent on the task, then the result.
+    #[test]
+    fn user_task_apply_journals_through_the_agent_then_answers() {
+        let (conn, sent) = setup();
+        let c = conn.clone();
+        let dir = ut::Dir::new();
+        let staged = dir.file("wallpaper", b"anh nen");
+        let op = UserOp::Apply {
+            item: Box::new(ut::item(
+                tos_model::SettingKind::Printer,
+                &[("wallpaper", 7)],
+            )),
+            data_file: None,
+            stream_files: vec![staged.clone()],
+        };
+        let seen = Arc::default();
+        let s = Arc::clone(&seen);
+        let t = std::thread::spawn(move || {
+            let tables = ut::tables(&s);
+            user_task(
+                &c,
+                5,
+                &Sid(ut::ME.to_lowercase()),
+                &op,
+                Some(&ut::me()),
+                &tables,
+            )
+        });
+        answer(
+            &conn,
+            &sent,
+            1,
+            Ok(Reply::BackupPath {
+                path: r"C:\j\backups\1".into(),
+            }),
+        );
+        answer(&conn, &sent, 2, Ok(Reply::Ok));
+        answer(&conn, &sent, 3, Ok(Reply::Ok));
+        t.join().unwrap();
+        let calls: Vec<_> = requests(&sent).into_iter().map(|r| r.call).collect();
+        assert!(matches!(calls[0], Call::ReserveBackup { task_id: 5 }));
+        let Call::JournalRecord { task_id: 5, entry } = &calls[1] else {
+            panic!("expected journal_record");
+        };
+        assert_eq!(entry.user, Some(Sid(ut::ME.into())));
+        assert!(matches!(
+            &calls[2],
+            Call::UserTaskDone {
+                task_id: 5,
+                outcome: UserTaskOutcome::Applied(r),
+            } if r.status == tos_model::ItemStatus::Done
+        ));
+        assert_eq!(seen.lock().unwrap().applied.len(), 1);
+        std::fs::remove_file(&staged.path).expect("closed before answering");
+    }
+
+    #[test]
+    fn user_task_undo_runs_in_the_session_and_answers_undone() {
+        let (conn, sent) = setup();
+        let c = conn.clone();
+        let op = UserOp::Undo {
+            entry: JournalEntry {
+                owner: "printer".into(),
+                user: Some(Sid(ut::ME.into())),
+                action: JournalAction::Setting {
+                    kind: tos_model::SettingKind::Printer,
+                    name: "HP".into(),
+                    undo: serde_json::json!({}),
+                },
+            },
+        };
+        let t = std::thread::spawn(move || {
+            let tables = ut::tables(&Arc::default());
+            user_task(&c, 9, &Sid(ut::ME.into()), &op, Some(&ut::me()), &tables)
         });
         answer(&conn, &sent, 1, Ok(Reply::Ok));
         t.join().unwrap();
-        let Call::UserTaskDone {
-            task_id: 7,
-            outcome: UserTaskOutcome::Failed { message },
-        } = &requests(&sent)[0].call
-        else {
-            panic!("expected user_task_done");
-        };
-        assert!(message.contains("tài khoản khác"), "other user's task");
+        assert!(matches!(
+            requests(&sent)[0].call,
+            Call::UserTaskDone {
+                task_id: 9,
+                outcome: UserTaskOutcome::Undone
+            }
+        ));
     }
 
     #[test]
