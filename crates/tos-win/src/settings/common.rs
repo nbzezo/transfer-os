@@ -224,8 +224,8 @@ impl RawValue {
                 4 => d.len() == 4,
                 11 => d.len() == 8,
                 3 => true,
-                1 | 2 => d.len() % 2 == 0 && units().last() == Some(&0),
-                7 => d.is_empty() || (d.len() % 2 == 0 && units().ends_with(&[0, 0])),
+                1 | 2 => d.len().is_multiple_of(2) && units().last() == Some(&0),
+                7 => d.is_empty() || (d.len().is_multiple_of(2) && units().ends_with(&[0, 0])),
                 _ => false,
             }
     }
