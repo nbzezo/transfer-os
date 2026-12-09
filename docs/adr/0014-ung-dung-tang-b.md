@@ -16,7 +16,7 @@ Menu/Desktop. Hợp đồng hiện tại:
 
 - `ItemKind` chỉ có `File`, `Directory`, `RegistryKey`, `Setting`; `SettingKind` có 13 loại, không loại nào cho các thành
   phần trên.
-- `AppRecord` (sau ADR 0013) có `blocks`, `arch`, `notes`, `stop_processes` nhưng không có exe chính để chạy thử, không
+- `AppRecord` (sau ADR 0013) có `blocks`, `arch`, `notes` nhưng không có exe chính để chạy thử, không
   có runtime cần cài trước.
 - `Report.apps` (ADR 0013) chưa có chỗ ghi kết quả chạy thử app (P5-6).
 - `ApplyContext` không cho applier biết app nào đang được áp, file nào của app đã chép xong, lần áp nào (để đánh dấu).
@@ -97,13 +97,24 @@ COM `scope = machine`) chỉ được trỏ vào file dưới gốc `ProgramFile
 dưới `ProgramData` hay hồ sơ user → `Manual`. Applier kiểm lại bằng handle mở từng cấp không đi qua liên kết (`nofollow`)
 rằng file tồn tại và không phải reparse point.
 
-**2.2a ACL của phần chạy quyền cao.** Gốc `ProgramFiles` không chứng minh ACL: file chép sang mang SDDL của máy nguồn
-(đã đổi SID), có thể cho `Users` ghi. Trước khi đăng ký thứ chạy bằng tài khoản máy (như trên), applier kiểm DACL thật
-trên máy đích của exe/DLL **và mọi thư mục cha tới gốc**: không ACE cho phép nào cấp `FILE_WRITE_DATA`,
-`FILE_APPEND_DATA`, `FILE_WRITE_ATTRIBUTES`/`EA`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` (hoặc quyền generic tương đương) cho
-SID ngoài `SYSTEM`, `Administrators`, `TrustedInstaller` (`CREATOR OWNER` chỉ kế thừa thì bỏ qua). Vi phạm → `Manual`
-("quyền tệp chương trình cho phép người dùng thường sửa"); applier **không** tự sửa ACL. Hàm kiểm ở làn W
-(`tos-win`), có test thư mục thường (không reparse) cho `Users` quyền sửa.
+**2.2a Phần chạy quyền cao và ACL của cả cây chương trình.** "Phần chạy quyền cao" = mọi service; task có principal
+`system`/`local_service`/`network_service`, **hoặc** `user` với `run_level = highest`; COM `scope = machine`. Exe/DLL của
+chúng phải dưới gốc `ProgramFiles`/`ProgramFilesX86` (mục 2.2), kể cả task user `highest`.
+
+Gốc `ProgramFiles` không chứng minh ACL: file chép sang mang SDDL và chủ sở hữu của máy nguồn (đã đổi SID), có thể cho
+`Users` ghi. Trước khi tạo phần chạy quyền cao đầu tiên của một app, applier (qua hàm của làn W, kết quả lõi lưu cho cả
+app trong lần chạy) kiểm **toàn bộ cây chương trình**: thư mục cài đích, mọi thư mục cha của nó tới gốc, và **mọi file,
+thư mục trong `app_files` dưới thư mục cài** (DLL phụ thuộc cùng thư mục/thư mục con mà exe có thể nạp). Mỗi đối tượng phải:
+- DACL không null;
+- chủ sở hữu thuộc tập tin cậy `SYSTEM`, `Administrators`, `TrustedInstaller` (chủ sở hữu có quyền ngầm đổi DACL);
+- không ACE cho phép nào cấp `FILE_WRITE_DATA`/`FILE_ADD_FILE`, `FILE_APPEND_DATA`/`FILE_ADD_SUBDIRECTORY`,
+  `FILE_WRITE_ATTRIBUTES`, `FILE_WRITE_EA`, `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER` (hoặc `GENERIC_WRITE`/
+  `GENERIC_ALL`) cho SID ngoài tập tin cậy (`CREATOR OWNER` chỉ kế thừa bỏ qua; ACE kế thừa xét như ACE thường).
+
+Một đối tượng không đạt → mọi phần chạy quyền cao của app thành `Manual` ("quyền tệp chương trình cho phép người dùng
+thường sửa"); applier **không** tự sửa ACL hay chủ sở hữu. Phần không chạy quyền cao (shortcut, COM `scope = user`, task
+user `limited`) không cần kiểm này. Test (làn W): DACL null; chủ sở hữu là user thường; `Users` có quyền sửa trên một DLL con
+trong khi exe an toàn; thư mục cha cho `Users` tạo file.
 
 **2.3 Chỉ tạo mới.** Thứ cùng tên đã có trên máy đích → `Skipped` ("máy mới đã có …"), không sửa, không ghi journal.
 Riêng đuôi file: mục 6.
@@ -382,7 +393,7 @@ liệt kê tên và lý do. Lúc chạy app bị chặn: `AppResult.outcome = Ma
   manifest. App `Reinstall` không mang 4 loại mới (trình cài tự tạo).
 - Thứ tự trên máy đích (lõi, làn C), sau pha `Installing` của ADR 0013 (gồm runtime, mục 9). Mỗi app `CopyWhole` không
   bị chặn, lần lượt:
-  1. đóng `stop_processes`;
+  1. đóng tiến trình của app trên máy đích theo ADR 0013 (nếu có);
   2. `Directory`/`File` của thư mục cài, rồi dữ liệu; `RegistryKey`;
   3. **cổng**: số `File` dưới `install_dir` có kết quả `Done` phải **bằng** `AppRecord.install_file_count` (mục 9), con số
      máy nguồn ghi trên manifest đầy đủ trước khi thu hẹp (ADR 0011 `narrowed()` bỏ mục không chọn nên máy đích không tự
@@ -418,11 +429,11 @@ pub install_file_count: u32,
 
 `tos-apps/src/runtime.rs` dò trên máy nguồn (DLL/manifest trong thư mục cài, `*.runtimeconfig.json`, Java đi kèm) theo
 bảng `rules/runtimes.json`. Máy đích cài runtime ở pha `Installing` của ADR 0013 như app `scope = Machine` (cùng kiểm có
-sẵn, `JournalAction::AppInstalled`, thử lại, thời gian chờ), trước mọi app, mỗi mã một lần. Kết quả ghi vào
+sẵn, journal hai bước `AppInstallStarted` → `AppInstalled`, thử lại, thời gian chờ), trước mọi app, mỗi mã một lần. Kết quả ghi vào
 `AppResult.message` của app cần nó; lỗi → app bị chặn (mục 7).
 
-**Chạy thử.** Trong **phiên user đích**, không bằng quyền admin của agent. User: app `InstallScope::User(sid)` → user đích
-ánh xạ từ `sid`; app `Machine` → user của phiên GUI đang nối với agent (SID lấy từ token đầu kia pipe, `access.rs`). User
+**Chạy thử.** Trong **phiên user đích**, không bằng quyền admin của agent. User: app `scope = Some(InstallScope::User(sid))` → user đích
+ánh xạ từ `sid`; app khác → user của phiên GUI đang nối với agent (SID lấy từ token đầu kia pipe, `access.rs`). User
 đó không có phiên → không chạy. Chỉ chạy khi `main_exe` nằm trong `app_files` (đã chép xong) và cổng bước 3 mở.
 
 `tos-ipc`:
@@ -437,12 +448,12 @@ pub enum UserOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<AppApplyContext>,
     },
-    // ... Collect, Undo, Install (ADR 0013) ...
+    // ... Collect, Undo, Winget (ADR 0013) ...
     /// Máy đích, sau khi áp xong app chép nguyên khối: chạy thử exe chính (ADR 0014 mục 9).
     LaunchCheck { app: AppId, exe: String, timeout_secs: u32 },
 }
 pub enum UserTaskOutcome {
-    // ... Ran (ADR 0013) ...
+    // ... biến thể hiện có và của ADR 0013 ...
     Launched(LaunchOutcome),
 }
 ```
@@ -563,3 +574,7 @@ trị thêm vào đuôi có sẵn, không marker (5); task đăng ký tắt rồ
 ngữ cảnh tầng B cho GUI (8); kiến trúc DLL đọc từ PE thật, so theo view (9); bảng quan hệ với quy tắc ghép mục của ADR
 0013 (10); tổng hợp `Manual` vào `CopiedPartly` (11); yêu cầu applier `RegistryKey` từ chối toàn bộ `Software\Classes`
 và `Services`, ghi trong ADR 0013 (12).
+
+Lượt 3 nêu 3 điểm chặn, cùng về kiểm ACL (mục 2.2a), đã sửa: từ chối DACL null và chủ sở hữu ngoài tập tin cậy (1); task
+user `highest` tính là phần chạy quyền cao (2); kiểm cả cây chương trình gồm DLL phụ thuộc, không chỉ exe đăng ký (3).
+Codex xác nhận các cách sửa còn lại của lượt 2 không còn điểm chặn.
