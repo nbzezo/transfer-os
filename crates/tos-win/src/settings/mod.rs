@@ -31,6 +31,7 @@
 pub mod cloud;
 pub(crate) mod common;
 pub mod devconfig;
+pub mod drive;
 pub mod env;
 pub mod font;
 pub(crate) mod hive;
