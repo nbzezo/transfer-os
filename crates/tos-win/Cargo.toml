@@ -9,6 +9,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Đọc XML hồ sơ Wi-Fi (R-P2-4): chỉ đọc, không phụ thuộc gì, mặc định từ chối DTD.
+roxmltree = "0.21.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"

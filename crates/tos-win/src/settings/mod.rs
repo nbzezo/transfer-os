@@ -22,4 +22,5 @@
 pub mod cloud;
 pub mod devconfig;
 pub mod env;
+pub(crate) mod hive;
 pub mod wifi;

@@ -127,26 +127,35 @@ impl std::fmt::Debug for ProfileInfo {
 }
 
 impl ProfileInfo {
+    /// Đọc bằng parser XML thật (`roxmltree`): hiểu thực thể, CDATA, comment, tiền tố namespace,
+    /// thuộc tính; từ chối DTD. Tìm phần tử theo vị trí trong lược đồ WLANProfile, so tên cục bộ
+    /// (bỏ namespace). XML hỏng, gốc không phải `WLANProfile`, thiếu `name`/`authentication` → `None`.
     pub(crate) fn parse(xml: &str) -> Option<Self> {
-        let text = |scope: &str, tag| tag_text(scope, tag).map(unescape);
-        let ssid_cfg = tag_text(xml, "SSIDConfig").unwrap_or("");
-        let shared = tag_text(xml, "sharedKey");
+        let doc = roxmltree::Document::parse(xml).ok()?;
+        let root = doc.root_element();
+        if root.tag_name().name() != "WLANProfile" {
+            return None;
+        }
+        let ssid = child(root, "SSIDConfig").and_then(|c| child(c, "SSID"));
+        let security = child(root, "MSM").and_then(|m| child(m, "security"));
+        let auth = security.and_then(|s| child(s, "authEncryption"));
+        let shared = security.and_then(|s| child(s, "sharedKey"));
+        let at =
+            |parent: Option<roxmltree::Node>, tag| parent.and_then(|p| child(p, tag)).map(text);
+        let is_true = |v: Option<String>| v.is_some_and(|v| v.eq_ignore_ascii_case("true"));
         Some(Self {
-            // `<name>` là phần tử đầu tiên của WLANProfile (xs:sequence), trước SSIDConfig.
-            name: text(xml, "name")?,
-            ssid: text(ssid_cfg, "hex")
+            name: at(Some(root), "name")?,
+            ssid: at(ssid, "hex")
                 .map(|h| h.to_ascii_uppercase())
-                .or_else(|| text(ssid_cfg, "name")),
-            connection_type: text(xml, "connectionType"),
-            connection_mode: text(xml, "connectionMode"),
-            authentication: text(xml, "authentication")?,
-            encryption: text(xml, "encryption"),
-            one_x: tag_text(xml, "useOneX").is_some_and(|v| v.eq_ignore_ascii_case("true")),
-            key_type: shared.and_then(|s| text(s, "keyType")),
-            key_protected: shared
-                .and_then(|s| tag_text(s, "protected"))
-                .is_some_and(|v| v.eq_ignore_ascii_case("true")),
-            key_material: shared.and_then(|s| text(s, "keyMaterial")),
+                .or_else(|| at(ssid, "name")),
+            connection_type: at(Some(root), "connectionType"),
+            connection_mode: at(Some(root), "connectionMode"),
+            authentication: at(auth, "authentication")?,
+            encryption: at(auth, "encryption"),
+            one_x: is_true(at(auth, "useOneX")),
+            key_type: at(shared, "keyType"),
+            key_protected: is_true(at(shared, "protected")),
+            key_material: at(shared, "keyMaterial"),
         })
     }
 
@@ -159,54 +168,21 @@ impl ProfileInfo {
     }
 }
 
-/// Nội dung (đã trim) của phần tử `<tag>…</tag>` đầu tiên trong `xml`.
-// shortcut: không phải parser XML (không hiểu CDATA, comment, tiền tố namespace, thẻ có thuộc
-// tính); đủ cho XML do wlanapi sinh ra. Đổi sang crate XML khi workspace đã có sẵn một crate.
-fn tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = start + xml[start..].find(&close)?;
-    Some(xml[start..end].trim())
+/// Phần tử con trực tiếp đầu tiên có tên cục bộ `tag` (bỏ qua namespace).
+fn child<'a, 'i>(parent: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
+    parent
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == tag)
 }
 
-/// Giải 5 thực thể XML có sẵn và tham chiếu số `&#N;`/`&#xN;`; thực thể lạ giữ nguyên.
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let decoded = rest.find(';').and_then(|end| {
-            let c = match &rest[1..end] {
-                "lt" => '<',
-                "gt" => '>',
-                "amp" => '&',
-                "quot" => '"',
-                "apos" => '\'',
-                e => {
-                    let n = match e.strip_prefix("#x").or_else(|| e.strip_prefix("#X")) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                        None => e.strip_prefix('#')?.parse().ok()?,
-                    };
-                    char::from_u32(n)?
-                }
-            };
-            Some((c, end + 1))
-        });
-        match decoded {
-            Some((c, len)) => {
-                out.push(c);
-                rest = &rest[len..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// Chữ của phần tử (gộp các đoạn chữ/CDATA con trực tiếp, bỏ comment), đã trim.
+fn text(node: roxmltree::Node) -> String {
+    node.children()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Giữ mục đầu tiên của mỗi tên hồ sơ (gộp trùng tên giữa các card), giữ thứ tự.
@@ -285,7 +261,7 @@ fn plan_undo(
 }
 
 fn to_collected(xml: String) -> Option<Collected> {
-    let name = unescape(tag_text(&xml, "name")?);
+    let name = ProfileInfo::parse(&xml)?.name;
     let payload = serde_json::to_value(WifiPayload::from_xml(xml)).ok()?;
     Some(Collected {
         owner: None,
@@ -807,8 +783,69 @@ mod tests {
         assert!(plan_undo(&serde_json::json!({ "interfaces": [{ "guid": "bad" }] })).is_err());
     }
 
+    /// R-P2-4: những dạng XML hợp lệ mà bản đọc chuỗi cũ hiểu sai.
     #[test]
-    fn unescape_entities() {
-        assert_eq!(unescape("a&amp;b&lt;&#39;&#x41;&bogus;"), "a&b<'A&bogus;");
+    fn parses_real_xml_forms() {
+        // Tiền tố namespace, CDATA, comment trong chữ, thực thể số, thuộc tính trên thẻ.
+        let xml = r#"<?xml version="1.0"?>
+<w:WLANProfile xmlns:w="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <!-- <name>Fake</name> -->
+  <w:name lang="vi">Nh&#224; &#x41;n</w:name>
+  <w:SSIDConfig><w:SSID><w:name>Nha An</w:name></w:SSID></w:SSIDConfig>
+  <w:MSM><w:security>
+    <w:authEncryption>
+      <w:authentication>WPA3SAE</w:authentication>
+      <w:encryption>AES</w:encryption>
+      <w:useOneX>false</w:useOneX>
+    </w:authEncryption>
+    <w:sharedKey>
+      <w:keyType>passPhrase</w:keyType>
+      <w:protected>false</w:protected>
+      <w:keyMaterial><![CDATA[test-<pass>]]><!-- x -->word</w:keyMaterial>
+    </w:sharedKey>
+  </w:security></w:MSM>
+</w:WLANProfile>"#;
+        let info = parse(xml);
+        assert_eq!(info.name, "Nhà An");
+        assert_eq!(info.ssid.as_deref(), Some("Nha An"));
+        assert_eq!(info.authentication, "WPA3SAE");
+        assert_eq!(info.key_material.as_deref(), Some("test-<pass>word"));
+        assert!(info.has_plain_key());
+        let ItemKind::Setting(s) = to_collected(xml.into()).unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(s.name, "Nhà An");
+    }
+
+    /// `<name>` trong cấu hình EAP (802.1X) không được nhầm thành tên hồ sơ hay SSID.
+    #[test]
+    fn reads_fields_by_schema_position() {
+        // EAP có `<name>` đứng trước mọi thứ (bản đọc chuỗi cũ lấy cái đầu tiên); SSID chỉ có hex.
+        let xml = r#"<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+<MSM><security>
+  <OneX><EAPConfig><name>eap-inner</name></EAPConfig></OneX>
+  <authEncryption><authentication>WPA2</authentication><useOneX>true</useOneX></authEncryption>
+</security></MSM>
+<SSIDConfig><SSID><hex>636f7270</hex></SSID></SSIDConfig>
+<name>Corp</name>
+</WLANProfile>"#;
+        let info = parse(xml);
+        assert_eq!(info.name, "Corp");
+        assert_eq!(info.ssid.as_deref(), Some("636F7270"));
+        assert!(info.one_x);
+        // XML hỏng (thẻ không đóng) → None, không đoán.
+        assert!(ProfileInfo::parse(&xml.replace("</MSM>", "")).is_none());
+    }
+
+    #[test]
+    fn rejects_dtd_and_foreign_root() {
+        let dtd = r#"<?xml version="1.0"?><!DOCTYPE WLANProfile [<!ENTITY k "test-password">]>
+<WLANProfile><name>&k;</name><MSM><security><authEncryption>
+<authentication>open</authentication></authEncryption></security></MSM></WLANProfile>"#;
+        assert!(ProfileInfo::parse(dtd).is_none());
+        assert!(ProfileInfo::parse("<Other><name>x</name></Other>").is_none());
+        assert!(ProfileInfo::parse("not xml").is_none());
+        // Thiếu authentication: không đủ để quyết định.
+        assert!(ProfileInfo::parse("<WLANProfile><name>x</name></WLANProfile>").is_none());
     }
 }
