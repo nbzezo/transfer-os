@@ -9,6 +9,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 tos-model = { path = "../tos-model" }
 # Cùng bản 0.62 với spike P0-4 (ADR 0002).
@@ -16,6 +18,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_WinSock",
     "Win32_Security",
@@ -26,10 +29,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Ioctl",
-    "Win32_System_Power",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # #[interface] sinh mã gọi `windows_core::...` nên phải khai báo trực tiếp.
 windows-core = "0.62"

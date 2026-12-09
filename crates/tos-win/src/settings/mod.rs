@@ -1,0 +1,25 @@
+//! Cài đặt hệ thống (Phase 2): mỗi loại một file, một cặp `Collector`/`Applier`.
+//!
+//! Quy ước chung cho mọi loại:
+//! - `Collector::name()` và `Applier::name()` trả đúng snake_case của `SettingKind`
+//!   (`"env_var"`, `"wifi_profile"`...); `JournalEntry::owner` dùng cùng tên đó.
+//! - Mỗi cài đặt là một `SettingItem { kind, name, payload }`. `payload` là struct serde riêng
+//!   của loại, ghi tài liệu (dạng JSON mẫu) trong doc comment của struct.
+//! - Manifest đến từ máy khác là dữ liệu không tin cậy: applier đọc payload bằng
+//!   `serde_json::from_value` (hỏng → `Failed`, không panic) và kiểm lại bộ lọc của collector.
+//! - Mục của máy: `owner = None`, collector `RunContext::Admin`. Mục của user: `owner = SID nguồn`,
+//!   collector `RunContext::User`, applier chạy trong phiên user đích và ghi HKCU của phiên đó.
+//!   `JournalEntry::user` = SID đích (`ctx.sid_map[owner]`, không có thì chính owner).
+//! - Collector/applier là hàm thư viện, không giả định chạy trong agent: mọi lần ghi journal đi
+//!   qua `&mut dyn Journal` được truyền vào (GUI cài Journal chuyển tiếp qua IPC).
+//! - Thứ tự: đọc trạng thái hiện tại → `JournalAction::Setting { kind, name, undo }` → mới sửa máy.
+//!   `undo` là struct serde riêng đủ để trả lại trạng thái cũ, kể cả "chưa có".
+//!   `undo()` lặp lại được (đặt lại giá trị cũ / xóa nếu trước đó chưa có).
+//! - Máy đích đã giống hệt → `Skipped`. `ItemResult::message` tiếng Việt.
+//! - Nơi đọc/ghi registry nhận khóa gốc làm tham số để test dùng
+//!   `HKCU\Software\TransferOS-test\<tên duy nhất>` (xóa khi xong); test không đụng cài đặt thật.
+
+pub mod cloud;
+pub mod devconfig;
+pub mod env;
+pub mod wifi;

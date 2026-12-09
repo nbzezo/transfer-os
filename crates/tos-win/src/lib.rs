@@ -5,6 +5,7 @@
 //! - [`backup`], [`privilege`], [`vss`]: đọc/ghi giữ metadata, đặc quyền, bản chụp VSS (P1-3).
 //! - [`system`] (thông tin máy, chống ngủ), [`disk`] (ổ, bus USB), [`net`] (card mạng),
 //!   [`firewall`] (luật tạm cho cổng nhận): phần nối cho `tos-cli` (P1-11).
+//! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
@@ -16,6 +17,7 @@ pub mod firewall;
 pub mod net;
 pub mod privilege;
 pub mod profile;
+pub mod settings;
 pub mod system;
 pub mod vss;
 pub mod walk;
