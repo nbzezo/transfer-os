@@ -171,10 +171,13 @@ fn declared_setting_stream_without_segments_fails_on_read() {
 
 #[test]
 fn writer_only_writes_current_schema_version() {
-    let (mut m, data) = package_with_setting(vec![]);
-    m.schema_version = 1;
-    let err = write(&m, &data, &mut Mem::default(), 256).unwrap_err();
-    assert!(err.to_string().contains("bản 2"), "{err}");
+    // Writer chỉ ghi bản hiện tại (3 từ ADR 0013): bản 1 và 2 đều bị từ chối.
+    for v in [1, 2] {
+        let (mut m, data) = package_with_setting(vec![]);
+        m.schema_version = v;
+        let err = write(&m, &data, &mut Mem::default(), 256).unwrap_err();
+        assert!(err.to_string().contains("bản 3"), "{err}");
+    }
 }
 
 /// Gói bản 1 do bản cũ ghi: nội dung font nằm trong payload dạng base64 (> 64 KiB), không có luồng.
