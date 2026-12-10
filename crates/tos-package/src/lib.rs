@@ -12,11 +12,16 @@ use tos_model::{
     SettingStream,
 };
 
+mod crypt;
 mod read;
 mod write;
 
+pub use crypt::{
+    Completeness, Encryption, KdfParams, MIN_PASSWORD_CHARS, PackageKey, Password, PasswordError,
+    UnlockError, blob_raw_len, check_complete, encryption, is_encrypted_blob, unlock,
+};
 pub use read::{ItemReader, PackageReader};
-pub use write::write_package;
+pub use write::{write_package, write_package_encrypted};
 
 /// Phía gửi ghi blob vào đây (thư mục trên ổ rời, hoặc kết nối mạng tới máy đích).
 /// Hợp đồng ADR 0001 §5; implementation ở `tos-transport` (dùng lại qua `tos_transport::PackageSink`).
@@ -29,6 +34,16 @@ pub trait PackageSink {
     fn has(&mut self, name: &str, blake3: &str) -> io::Result<bool>;
     /// Báo đã gửi đủ.
     fn finish(&mut self) -> io::Result<()>;
+    /// Dọn blob thừa của lần ghi trước mà `keep` không tham chiếu (ADR 0015 mục 7). Writer gọi
+    /// đúng một lần, sau `put(index.json)` và trước `put(manifest.json)`. Mặc định: `Unsupported`
+    /// (không im lặng thành công) — gói mã hóa coi đó là lỗi ghi, gói rõ bỏ qua.
+    fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        let _ = keep;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "chỗ lưu gói không dọn được khối cũ còn sót từ lần ghi trước",
+        ))
+    }
 }
 
 /// Phía nhận/áp đọc blob từ đây.
@@ -44,6 +59,13 @@ pub const INDEX: &str = "index.json";
 pub const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
 /// Số khối lớn nhất còn đặt tên được bằng 6 chữ số.
 pub const MAX_CHUNK: u32 = 999_999;
+/// Cỡ tối đa của `index.json`, `manifest.json` (bằng khung pipe lớn của ADR 0011 mục 4); kiểm
+/// ngay sau khi đọc, trước khi parse/giải mã (ADR 0015 mục 2).
+pub const MAX_METADATA_BLOB: usize = 256 * 1024 * 1024;
+/// Số đoạn tối đa trong index.
+pub const MAX_SEGMENTS: usize = 1 << 24;
+/// Độ dài tối đa (byte) của tên luồng ADS / luồng cài đặt.
+pub const MAX_STREAM_NAME: usize = 255;
 
 /// Tên blob của khối thứ `n`: `chunks/000001.zst`.
 pub fn chunk_name(n: u32) -> String {
@@ -102,6 +124,7 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
     if index.package_id != manifest.package_id {
         return bad("index không thuộc gói này".into());
     }
+    index_limits(index)?;
     // Bản ghi ứng dụng (ADR 0013 mục 1).
     manifest.check_apps()?;
 
@@ -133,6 +156,9 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
                 }
                 streams.insert((item.id, None), f.size);
                 for s in &f.alt_streams {
+                    if s.name.len() > MAX_STREAM_NAME {
+                        return bad(format!("tên luồng ADS quá dài ở {:?}", item.id));
+                    }
                     if s.name.is_empty() || s.name.chars().any(|c| c < ' ' || "\\/:".contains(c)) {
                         return bad(format!("tên luồng ADS không hợp lệ: {:?}", s.name));
                     }
@@ -174,16 +200,7 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
         }
     }
 
-    // Khối: số không trùng, kích thước trong giới hạn.
-    let mut chunks = BTreeMap::new();
-    for c in &index.chunks {
-        if c.n > MAX_CHUNK || c.raw_size > CHUNK_SIZE || !is_hex64(&c.blake3) {
-            return bad(format!("khối {} không hợp lệ", c.n));
-        }
-        if chunks.insert(c.n, c.raw_size).is_some() {
-            return bad(format!("trùng khối {}", c.n));
-        }
-    }
+    let chunks = chunk_sizes(index)?;
 
     // Đoạn: nằm trong khối, thuộc luồng có thật, nối liền từ 0 đến đúng kích thước luồng.
     let mut covered: BTreeMap<StreamKey, Vec<(u64, u64)>> = BTreeMap::new();
@@ -216,6 +233,81 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
         }
         if next != streams[&key] {
             return bad(format!("thiếu dữ liệu: {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Khối: số không trùng, kích thước trong giới hạn. Trả số khối → `raw_size`.
+fn chunk_sizes(index: &PackageIndex) -> Result<BTreeMap<u32, u64>, ModelError> {
+    let bad = |why: String| Err(ModelError::InvalidPackage(why));
+    let mut chunks = BTreeMap::new();
+    for c in &index.chunks {
+        if c.n > MAX_CHUNK || c.raw_size > CHUNK_SIZE || !is_hex64(&c.blake3) {
+            return bad(format!("khối {} không hợp lệ", c.n));
+        }
+        if chunks.insert(c.n, c.raw_size).is_some() {
+            return bad(format!("trùng khối {}", c.n));
+        }
+    }
+    Ok(chunks)
+}
+
+/// Trần của index (ADR 0015 mục 2): mã gói như tên thư mục gói, số đoạn, độ dài tên luồng.
+fn index_limits(index: &PackageIndex) -> Result<(), ModelError> {
+    index_limits_with(index, MAX_SEGMENTS)
+}
+
+pub(crate) fn index_limits_with(
+    index: &PackageIndex,
+    max_segments: usize,
+) -> Result<(), ModelError> {
+    let bad = |why: &str| Err(ModelError::InvalidPackage(why.into()));
+    if !valid_package_id(&index.package_id) {
+        return bad("mã gói không hợp lệ");
+    }
+    if index.segments.len() > max_segments {
+        return bad("index có quá nhiều đoạn");
+    }
+    let long = |s: &Segment| s.stream.as_ref().is_some_and(|n| n.len() > MAX_STREAM_NAME);
+    if index.segments.iter().any(long) {
+        return bad("tên luồng trong index quá dài");
+    }
+    Ok(())
+}
+
+/// Cùng quy tắc với `tos_transport::check_package_id` (mã gói là tên thư mục trên đĩa):
+/// 1–64 ký tự `[A-Za-z0-9_-]`, không phải tên thiết bị Windows.
+fn valid_package_id(id: &str) -> bool {
+    let up = id.to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str())
+        || (up.len() == 4
+            && (up.starts_with("COM") || up.starts_with("LPT"))
+            && up.as_bytes()[3].is_ascii_digit());
+    (1..=64).contains(&id.len())
+        && !device
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Phần của `validate` chỉ cần index: mã khối, cỡ, băm hex, đoạn nằm trong khối. Dùng khi chưa
+/// có manifest để đối chiếu (gói mã hóa chưa mở khóa, ADR 0015 mục 6).
+pub(crate) fn validate_index(index: &PackageIndex) -> Result<(), ModelError> {
+    index_limits(index)?;
+    let chunks = chunk_sizes(index)?;
+    for s in &index.segments {
+        let Some(&raw) = chunks.get(&s.chunk) else {
+            return Err(ModelError::InvalidPackage(format!(
+                "đoạn trỏ tới khối không có: {}",
+                s.chunk
+            )));
+        };
+        if !s.offset.checked_add(s.len).is_some_and(|end| end <= raw) {
+            return Err(ModelError::InvalidPackage(format!(
+                "đoạn vượt giới hạn khối {}",
+                s.chunk
+            )));
         }
     }
     Ok(())
