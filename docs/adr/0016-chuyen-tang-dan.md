@@ -140,19 +140,35 @@ khẩu sai báo một lỗi chung như ADR 0015.
 
 - Máy nguồn chọn "Gửi trước (chưa bàn giao)": gói ghi `presync = true`. Máy đích nhận như gói thường, giữ thư mục gói,
   **không** mở bước chọn/áp: GUI hiện "Đã nhận bản gửi trước từ <máy>, chờ ngày bàn giao". Vẫn có nút "Áp bản này"
-  (hỏi xác nhận) cho trường hợp không có ngày bàn giao (máy cũ hỏng).
-- Gói thường (không `presync`) chưa áp cũng làm gói nền được. Gói **đang áp hoặc đã áp** không làm gói nền được: máy
+  (hỏi xác nhận) cho trường hợp không có ngày bàn giao (máy cũ hỏng). Gói **mã hóa** chưa mở khóa (nhận qua mạng):
+  máy đích chưa biết tên máy nguồn hay gói có phải gửi trước không, GUI chỉ hiện màn nhận gói mã hóa chung ("Đã nhận
+  gói (đã mã hóa)"); tên máy và màn chờ gửi trước chỉ hiện sau khi `Unlock` xác thực (mở sớm là tùy chọn, ADR 0015
+  mục 7).
+- Đường ổ rời/đám mây: gói thường (không `presync`) chưa áp cũng làm gói nền được. Đường mạng: máy nguồn bắt buộc
+  `presync = true` sau khi tự giải mã manifest (mục 6). Gói **đang áp hoặc đã áp** không làm gói nền được: máy
   đích từ chối gói tăng dần với lỗi `BaseAlreadyApplied` ("Gói gửi trước đã được áp; hoàn tác lần áp đó rồi nhận
   lại"), vì áp chồng sẽ đụng các hạn chế ở mục Bối cảnh.
 - Trạng thái áp không suy từ sự có mặt của `reports\<mã>\` (báo cáo được ghi cả cho lần áp lỗi, và còn lại sau hoàn
   tác). Agent và CLI đích ghi trạng thái bền cho từng gói đã nhận, `state.json`:
-  `{ source_hostname, received_unix, presync, apply: "none" | "applying" | "applied" | "rolled_back" }`, đổi sang
-  `applying` khi `start` mở journal cho gói đó, `applied` khi xong, `rolled_back` khi hoàn tác thành công. Làm gói nền
-  được khi `none` hoặc `rolled_back`.
+  `{ via: "network" | "drive", received_unix, encrypted, base: Option<mã>, apply: "none" | "applying" | "applied" |
+  "rolled_back", opened: Option<{ manifest_blake3, index_blake3, source_hostname, created_unix, presync }> }` (sửa
+  2026-12-11, P6-1b: gói mã hóa không lộ manifest trước khi mở khóa, nên `source_hostname`/`presync` không ghi được
+  lúc nhận). `apply` đổi sang `applying` khi `start` mở journal cho gói đó, `applied` khi xong, `rolled_back` khi hoàn
+  tác thành công. Làm gói nền được khi `none` hoặc `rolled_back`.
+  - `base`: mã gói nền theo `open.base` lúc nhận (chưa xác thực; `Unlock` đòi `manifest.base` khớp hai chiều).
+  - `opened`: ghi khi đọc được manifest đã xác thực — lúc nhận với gói rõ, lúc `Unlock` thành công với gói mã hóa
+    (ADR 0015 mục 7). Băm là băm byte `manifest.json`/`index.json` đã xác thực; băm trên ổ khác thì coi như chưa có
+    `opened`. `opened` **chỉ để hiển thị** (`ListReceived`, tên máy trong danh sách gói nền), không dùng để chọn gói
+    nền (mục 6). Nhận lại cùng mã không đặt lại `apply`; gói đang áp/đã áp hoặc đang là nền của lần nhận dở thì không
+    nhận đè.
+  - Mở khóa sớm ở máy đích là **tùy chọn** (lead chính, 2026-12-11): nhận xong gói mã hóa, GUI hiện "Đã nhận gói (đã mã
+    hóa)" (`Event::PackageLocked`), không bắt hỏi mật khẩu ngày gửi trước; người dùng mở bằng `Unlock` khi muốn xem
+    hoặc áp. Ngày bàn giao, máy đích nhập mật khẩu **một lần** cho gói tăng dần (`unlock_with_base` mở cả gói nền).
   - Nằm dưới thư mục dữ liệu của agent (`%ProgramData%\TransferOS\packages\<mã>\state.json`, không trong thư mục gói),
     DACL như journal: chỉ Administrators + SYSTEM (ADR 0007, 0008). Ghi bền: file tạm cùng thư mục, flush, đổi tên đè.
-    Không chứa gì ngoài các trường trên.
-  - Đọc hỏng hoặc thiếu → **coi như có thể đã áp** (không làm gói nền được), không đoán `none`. Ngoại lệ duy nhất: gói
+    Không chứa gì ngoài các trường trên: không mật khẩu, khóa hay thứ gì dẫn xuất từ mật khẩu.
+  - Đọc hỏng hoặc thiếu → coi như không có `state.json` (không panic) và **coi như có thể đã áp** (không làm gói nền
+    được, không có trong `ListReceived`, `Unlock` từ chối), không đoán `none`. Ngoại lệ duy nhất: gói
     **nhập từ ổ rời** (chưa từng có `state.json` trên máy này) **và** marker `journal\package.txt` không chỉ gói đó →
     chưa áp trên máy này.
 - Sau khi áp xong gói tăng dần (không lỗi), máy đích dọn cả thư mục gói tăng dần và gói nền như hôm nay dọn gói đã áp.
@@ -175,10 +191,23 @@ từ nơi gói nền đang nằm:
     (ADR 0008) nằm trên máy đích nhiều ngày, mà `Fetch` mở cho bất kỳ máy nào được xác nhận mã; với gói mã hóa máy lạ
     chỉ thấy bản mã. Gói `presync` không mã hóa không vào danh sách `Info`, `Fetch` nó → `Nack`; máy nguồn báo "Bản gửi
     trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ."
-  - Chỉ khi đã ghép bằng mã, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói gửi trước dùng được**: gói đủ,
-    `presync`, **mã hóa**, `state.json` là `none`/`rolled_back` (mục 5): `{package_id, created_unix, source_hostname}`.
-    `source_hostname` lấy từ `state.json` (ghi lúc nhận, theo manifest), chỉ để người dùng nhận ra, không phải để
-    phân quyền.
+  - Chỉ khi đã ghép bằng mã, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói có thể làm nền** (phương án B,
+    lead chính duyệt 2026-12-11; máy đích không cần mở khóa trước): theo `state.json` (mục 5) gói `via = network`,
+    **mã hóa**, `base = None` (không tăng dần), gói đủ, `apply` là `none`/`rolled_back`; tối đa 64 gói, mới nhận trước.
+    Máy đích chưa mở khóa thì không biết `presync`: máy nguồn kiểm (gạch dưới). Mỗi gói
+    `{package_id, created_unix, source_hostname}`: có `opened` thì lấy từ đó; chưa mở thì `created_unix =
+    received_unix`, `source_hostname = ""` (GUI máy nguồn hiện tên từ manifest nó tự giải mã). Chỉ để người dùng nhận
+    ra, không phải để phân quyền. Cùng một hàm điều kiện cho danh sách, `Fetch` và `Open { base }`, kiểm lại ở từng lần.
+  - **Máy nguồn chỉ dùng gói làm nền khi** `manifest.json` + `index.json` lấy bằng `Fetch` giải mã và xác thực được
+    bằng **đúng mật khẩu của lần `Start` này** (`BaseInput::open_encrypted`), và manifest có `presync = true`,
+    `base = None`, `package_id` trùng mã trong danh sách. Thiếu một điều kiện → máy nguồn phát `Warning` câu cố định
+    "Không dùng được bản gửi trước trên máy mới làm nền (khác mật khẩu, hoặc không phải bản gửi trước); gửi bản đầy
+    đủ." rồi gửi gói đầy đủ (`Open` không `base`); không thử mật khẩu khác, không hỏi lại (gói nền và gói tăng dần
+    cùng mật khẩu, máy đích nhập một lần). Lần thử này không tính vào bộ đếm sai của máy đích (ADR 0015 mục 7), và
+    không thông điệp mạng nào cho biết lý do (sai mật khẩu hay không phải gói gửi trước).
+  - Băm trong `BaseRef` (mục 2) máy nguồn tính trên **byte `Fetch` trả về**, tức byte đúng như lưu trên ổ máy đích
+    (`manifest.json` là bản mã, `index.json` rõ). Máy đích đọc lại đúng các byte đó từ `incoming\<mã nền>` khi
+    `BaseInput::open_encrypted`/`unlock_with_base` (ngày bàn giao), nên băm khớp khi gói nền không đổi; khác → `BaseMismatch`.
   - Sau `Info`, máy nhận chờ `Fetch` **hoặc** `Open` (trước đây chỉ `Open`). `Fetch { package_id, name }` (S→R,
     `name` ∈ {`manifest.json`, `index.json`}) chỉ hợp lệ cho gói có trong danh sách vừa gửi; máy nhận trả `Put` +
     `Seal` như chiều gửi (byte đúng như lưu, gói mã hóa vẫn là bản mã, trần `MAX_METADATA_BLOB`), hoặc `Nack` có lý
@@ -190,7 +219,10 @@ từ nơi gói nền đang nằm:
   - `Open` thêm `base: Option<String>`; máy nhận không có gói nền đủ, gói nền không có trong danh sách của kết nối
     này, hoặc gói nền đã áp → `Reject` có lý do. Sai phiên bản (3 với 4) dừng ở `hello` như ADR 0011.
   - Rủi ro còn lại: một máy khác được người ở máy đích xác nhận mã 6 số đọc được **bản mã** manifest và index (rõ) của
-    gói gửi trước; không có mật khẩu thì không lộ nội dung manifest.
+    gói gửi trước; không có mật khẩu thì không lộ nội dung manifest. Từ phương án B danh sách gồm cả gói mã hóa không
+    phải gửi trước (máy đích không phân biệt được khi chưa mở): máy đó cũng đọc được bản mã manifest và index rõ của
+    các gói ấy (index lộ cấu trúc, cỡ, ADS theo ADR 0015 mục 5), và thử mật khẩu offline trên bản mã đã lấy (chỉ Argon2
+    làm chậm).
   - Log của `Fetch` và `base_candidates` (cả hai máy) chỉ ghi `package_id` và số byte; không ghi tên máy nguồn, nội dung
     manifest hay index (ADR 0008, 0013 mục 9).
   - Gói gửi trước và gói tăng dần mã hóa đi qua mạng (sửa 2026-12-10, lead chính duyệt): mật khẩu nhận ở `Start`
@@ -212,6 +244,10 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
   không đổi ý ADR); `ImportFrom { dir, base_dir: Option<String> }` (mặc định tìm gói nền cùng thư mục cha theo mã);
   `Event::PackageReady` thêm `base: Option<String>`, `presync: bool`; `TargetInfo` thêm danh sách gói nền dùng được
   (mục 6). `ErrorCode` thêm `BaseMissing`, `BaseMismatch`, `BaseAlreadyApplied`. Tạo lại `docs/schema/`.
+  Máy đích (sửa 2026-12-11, P6-1b; ADR 0015 mục 7): `Call::Unlock { package_id, password }` mở gói mã hóa đã nhận qua
+  mạng; `Event::PackageLocked { package_id }` khi nhận xong gói mã hóa; `Call::ListReceived` → `Reply::Received`
+  (tối đa 64 `ReceivedPackage { package_id, received_unix, encrypted, incremental, apply, opened }`, chỉ qua pipe)
+  để GUI hiện lại gói đã nhận sau khi khởi động lại.
 - `tos-cli` (ADR 0017): `export --base <thư mục>` / `--presync`, `send --base <mã>` / `--presync`, `receive` nhận
   gói tăng dần khi có gói nền; cấu hình TOML thêm `[transfer] presync`, `base` (ADR 0017 cập nhật mục cấu hình khi
   cài). Mã thoát: thiếu/không khớp gói nền → 9 (gói hỏng/thiếu), gói nền đã áp → 2.
@@ -281,6 +317,12 @@ callback mới nhận ngữ cảnh kết nối (danh sách rỗng), nên agent c
 - P6-1b/c (không thuộc P6-1a, ghi ở đây để làn T, C nhận): `Info` không liệt kê gói `presync` rõ; `Fetch` gói rõ →
   `Nack`; `Fetch` khi kết nối chưa ghép bằng mã → `Nack`; `state.json` hỏng/thiếu với gói nhận qua mạng → không làm gói
   nền được; `state.json` ghi bằng đổi tên (không còn file tạm sau khi ghi); log `Fetch` không chứa tên máy.
+- P6-1b (phương án B, lead chính duyệt 2026-12-11), qua agent thật: gói gửi trước mã hóa **chưa từng mở** ở máy đích →
+  ngày bàn giao máy nguồn `Fetch`, giải mã bằng mật khẩu của `Start`, gửi tăng dần → máy đích `Unlock` một lần → áp
+  thành công. Máy nguồn: mật khẩu khác, manifest không `presync`, có `base`, hoặc mã không khớp danh sách → `Warning`
+  câu cố định rồi gửi bản đầy đủ, bộ đếm sai của máy đích không đổi; danh sách gồm gói mã hóa chưa mở với
+  `source_hostname` rỗng, không gồm gói tăng dần, gói rõ, gói đang áp/đã áp, tối đa 64; `state.json` hỏng → coi như
+  không có, không panic; `state.json` không chứa mật khẩu thử (test tìm chuỗi).
 
 ## Hệ quả
 
@@ -329,3 +371,9 @@ Lead chính duyệt (2026-12-10), kèm quyết định đã ghi vào các mục 
 - Mục 5: `state.json` dưới thư mục dữ liệu agent, DACL như journal, ghi bền, đọc hỏng/thiếu = có thể đã áp (trừ đúng ca
   gói nhập từ ổ rời).
 - Mục 6: log `Fetch`/`base_candidates` chỉ ghi mã gói và số byte.
+
+Lead chính duyệt hợp đồng `Unlock` (2026-12-11, P6-1b), phương án B: gói nền qua mạng không cần máy đích mở khóa trước;
+máy nguồn kiểm `presync`/`base`/mã gói sau khi tự giải mã bằng mật khẩu của `Start` (mục 6); `ListReceived` chỉ qua
+pipe, tên máy nguồn chỉ khi gói đã mở; bộ đếm sai trong RAM, giới hạn ghi ở ADR 0015 mục 8; `state.json` không lưu thứ
+dẫn xuất từ mật khẩu, đọc hỏng → coi như không có. Codex phản biện đề xuất (11 ý, đã sửa cả 11; ADR 0015 mục Phản biện
+lần 4).

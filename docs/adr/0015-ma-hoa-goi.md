@@ -248,6 +248,19 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
   `Debug`/`Display`, zeroize, không log, khung chứa nó không được log). Chỉ máy nguồn dùng để mã hóa; máy đích nhận
   `Start` có `password` → `BadRequest`. Test: không thông điệp nào của `tos-transport` mang `Secret` (kiểm bằng kiểu
   hoặc test). GUI bật mã hóa mặc định cho "Gửi trước" trên mọi đường (ADR 0016 mục 6).
+- **Mở gói mã hóa nhận qua mạng** (sửa 2026-12-11, P6-1b): nhận xong gói mã hóa, agent ghi `state.json` (ADR 0016
+  mục 5) rồi phát `Event::PackageLocked { package_id }` (thay cảnh báo "chưa mở được" của P6-2b). GUI hiện màn nhận
+  gói mã hóa chung, **không** bắt hỏi mật khẩu ngay (mở sớm là tùy chọn, ADR 0016 mục 5); khi người dùng chọn mở hoặc
+  áp thì hỏi mật khẩu và gọi `Call::Unlock { package_id, password: Option<Secret> }` (`None` chỉ để mở lại gói rõ đã
+  nhận; gói mã hóa mà `None` → `PasswordRequired`). Agent chỉ tra `package_id` trong `state.json` (gói nhận qua
+  mạng) và `incoming\`, không nhận đường dẫn, từ chối thư mục gói là reparse point; dùng chung bộ đếm sai 3 lần với
+  `ImportFrom` theo mã gói viết thường; kết quả như `ImportFrom` (`Reply::Ok` rồi `PackageReady`). Thứ tự: vai/đang
+  áp → mã gói, bộ đếm → `state.json` → gói nền (nếu tăng dần) → gói đủ → `unlock`/`unlock_with_base` (một mật khẩu
+  cho cả hai) → `manifest.base` khớp `state.json.base` hai chiều, `check_complete_with_base` → ghi `state.json` bền →
+  thay gói, manifest và hai khóa đang mở cùng lúc; lỗi giữ nguyên gói đang mở. `state.json` ghi gói mã hóa mà trên
+  ổ là gói rõ cùng mã → từ chối (không hạ âm thầm). Lỗi chỉ mang câu cố định và mã gói, không mang metadata giải mã.
+  `Call::ListReceived` (chỉ qua pipe, không vào `TargetInfo` vì `TargetInfo` cũng gửi tới máy nguồn) liệt kê các
+  gói đã nhận để GUI mở lại sau khi khởi động lại: khóa chỉ sống trong RAM của tiến trình agent.
 - **Cảnh báo ADR 0008 mục 5** được thay bằng: (a) gói mã hóa → không cảnh báo "chưa mã hóa"; hiện một lần lúc đặt mật
   khẩu: "Không có cách lấy lại mật khẩu. Quên mật khẩu = không mở được gói."; (b) gói không mã hóa (chọn tắt, hoặc nhận
   qua mạng) → cảnh báo cũ giữ nguyên. Máy đích hiện rõ "Gói đã mã hóa" / "Gói KHÔNG mã hóa" ở màn nhập (mục 1: mã hóa
@@ -262,6 +275,10 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
   mới (ADR 0011), và bản cũ cũng do chính người dùng tạo.
 - **Đổi mật khẩu không thu hồi bản cũ**: bản sao gói cũ (trên ổ khác, trên mây, thùng rác) vẫn mở được bằng mật khẩu
   cũ. Muốn đổi khóa thì xuất lại với **mã gói mới** và xóa bản cũ.
+- **Giới hạn 3 lần sai chỉ trong một phiên agent** (sửa 2026-12-11, P6-1b): bộ đếm của `ImportFrom`/`Unlock` nằm trong
+  RAM của tiến trình agent (mỗi kết nối pipe một tiến trình), theo mã gói: mở lại Transfer OS là đếm lại; nhiều gói
+  tăng dần trên cùng một gói nền thì mỗi gói có hạn mức riêng dù cùng thử mật khẩu gói nền. Chỉ làm chậm việc đoán
+  qua pipe; không chống dò offline (chỉ Argon2 làm chậm).
 
 ## Ảnh hưởng
 
@@ -377,3 +394,11 @@ Lần 3 (phiên điều phối P1–P3 theo yêu cầu người dùng: Codex ch�
 (mục 2); (4) liệt kê rõ phạm vi rò rỉ của index rõ (mục 5); (5) chính sách `require_encrypted` từ cấu hình tin cậy
 (mục 6); (6) ghi rõ không bảo vệ tính mới (mục 8); (7) `prune` mặc định `Unsupported`, đổi mật khẩu không thu hồi bản
 cũ (mục 7, 8); (8) tiêu chí P6-2c về khối hỏng giữa lúc áp, ngắt rồi tiếp, hoàn tác không cần gói.
+
+Lần 4 (P6-1b, `Unlock`, Codex chỉ đọc, 2026-12-11): 11 ý, đã sửa cả 11 (mục 7, 8; ADR 0016 mục 5, 7). Chính: liệt kê
+gói để mở lại bằng lệnh chỉ qua pipe, không qua `TargetInfo`; `state.json` ràng băm manifest/index đã xác thực;
+`manifest.base` khớp `state.json.base` hai chiều và băm lại khối nền mượn trước `PackageReady`; không hạ từ mã hóa
+xuống gói rõ; thứ tự kiểm và điểm thành công; giới hạn bộ đếm ghi ở mục 8. Lần 5 (PR hợp đồng, phương án B của lead chính): 4 ý, đã sửa cả 4 — bỏ
+câu "gói thường làm nền được" khỏi đường mạng (ADR 0016 mục 5); GUI không bắt hỏi mật khẩu khi nhận (`PackageLocked`
+chỉ hiện màn nhận gói mã hóa chung); `Unlock.password` thành `Option` để mở lại gói rõ đã nhận theo mã; test danh sách
+gói nền chưa mở (tên máy rỗng) và `ReceivedPackage` thiếu `opened`.
