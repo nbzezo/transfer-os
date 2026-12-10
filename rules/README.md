@@ -24,6 +24,16 @@
 - `registry`: bắt đầu bằng `HKCU\` (mỗi user nguồn một khóa) hoặc `HKLM\`. `HKLM\SOFTWARE\WOW6432Node\X` là khóa `SOFTWARE\X`
   ở nhánh 32-bit. `*` trong khóa là tên khóa thật (`Classes\*`).
 - `sensitive: true`: chứa bí mật (khóa SSH, token), mặc định không tích.
+- Mỗi quy tắc thuộc đúng một nhóm trong bảng `GROUPS` của `crates/tos-apps/tests/repo_rules_secrets.rs`; thêm quy
+  tắc mới phải thêm dòng vào bảng, đổi nhóm phải ghi lý do trong mô tả PR:
+  - **A** (bí mật mang đi được, của người dùng: khóa SSH, `.aws`, `.kube`, `.npmrc`, phiên FileZilla/WinSCP/PuTTY):
+    `sensitive: true`, chỉ đúng file cần.
+  - **B** (phiên, token đăng nhập lại được qua máy chủ: Slack, Teams, Dropbox, VPN...): không chép phiên, token,
+    cookie, bộ đệm; chỉ file cụ thể chắc chắn không có bí mật, không chắc thì `files` rỗng và hướng dẫn trong `post`.
+    Thư mục hay khóa registry phải nằm trong danh sách duyệt `SAFE_DIRS`/`SAFE_KEYS` kèm lý do.
+  - **C** (bí mật gắn máy hoặc kho mật khẩu của app: SSMS, Thunderbird, KeePass khóa tài khoản Windows): không chép,
+    `post` hướng dẫn cách chính thức (xuất/nhập).
+  - Còn lại: quy tắc thường.
 - `stop_processes`: tên file exe (không đường dẫn) phải đóng trên máy đích trước khi chép cài đặt (trình cài hay tự mở app),
   ví dụ `["Zalo.exe"]`. Mỗi tên 1–64 ký tự, đuôi `.exe`, không `\ / : * ? " < > |`, không trùng; tối đa 8 tên.
   Không được là tiến trình hệ thống (`explorer.exe`, `svchost.exe`... xem `tos_apps::rules::SYSTEM_PROCESSES`).
@@ -60,4 +70,4 @@ nhập bỏ `Microsoft\Credentials\`, `Microsoft\Protect\` (`DPAPI_BOUND`) nên 
 
 Không quy tắc nào được chạm dữ liệu đăng nhập Outlook/Office/Windows (hồ sơ Outlook, `Common\Identity`, `Licensing`,
 Credentials, Protect, Vault, TokenBroker, IdentityCache, OneAuth, `.ost`, token Azure CLI, hồ sơ Teams/Skype): xem
-`crates/tos-apps/tests/repo_rules_secrets.rs`. Bộ lọc của script nhập: `python -m unittest rules/tools/test_import_win11migrator.py`.
+`crates/tos-apps/tests/repo_rules_secrets.rs`. Bộ lọc của script nhập: `python -m unittest rules/tools/test_import_win11migrator.py` (CI chạy).
