@@ -1,4 +1,5 @@
 // Walks the wizard on the mock backend the way a user would, calling `visit` on every screen and sheet.
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, type Page } from "@playwright/test";
 
@@ -15,6 +16,7 @@ export const STOPS = [
   "dang-nhan",
   "chon",
   "chon-sheet",
+  "xuat-sheet",
   "dang-gui",
   "gui-xong",
   "kiem-tra",
@@ -47,6 +49,20 @@ export async function pick(page: Page, name: string) {
  */
 export async function screen(page: Page, title: string, timeout?: number) {
   await expect(page.locator("#panel-title")).toHaveText(title, { timeout });
+}
+
+/** A package password made for this run (never a fixed value in the tests). */
+export const newPassword = () => `tos-${randomBytes(9).toString("base64url")}`;
+
+/** Old machine, drive: the export sheet is open; give it a password (twice) and write the package. */
+export async function exportEncrypted(page: Page, password = newPassword(), visit?: () => Promise<void>) {
+  const sheet = page.getByRole("dialog", { name: vi.export.title });
+  await expect(sheet).toBeVisible();
+  await sheet.getByLabel(vi.export.password, { exact: true }).fill(password);
+  await sheet.getByLabel(vi.export.passwordAgain).fill(password);
+  await visit?.();
+  await sheet.getByRole("button", { name: vi.select.export, exact: true }).click();
+  return password;
 }
 
 /** Old or new machine: what the walk does after Chào mừng (ADR 0011 mục 3). */
@@ -97,6 +113,7 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
   await button(page, next).click();
+  if (path === "drive-export") await exportEncrypted(page, undefined, () => visit("xuat-sheet"));
 
   if (isOld(path)) {
     await expect(page).toHaveURL(/#\/dang-gui$/);

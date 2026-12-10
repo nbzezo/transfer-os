@@ -18,6 +18,7 @@ import {
   IpcFailure,
   type AppRecord,
   type AppStrategy,
+  type Call,
   type ConflictPolicy,
   type Item,
   type ItemId,
@@ -26,14 +27,14 @@ import {
   type Sid,
   type TargetInfo,
 } from "../../ipc";
-import { formatBytes, formatNumber, t } from "../../i18n";
+import { formatBytes, formatDate, formatNumber, t } from "../../i18n";
 import { go, step } from "../../nav";
-import { PackageWarning, PACKAGE_WARNING } from "../../ui/PackageWarning";
+import { failureText } from "../../ui/failure";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
 import { Tag } from "../../ui/Tag";
-import { driveDir, machineLink, machineRole, writesPackage } from "../chao-mung/role";
-import { packageManifest } from "../dang-nhan/package";
+import { driveDir, machineLink, machineRole } from "../chao-mung/role";
+import { packageManifest, packageReady } from "../dang-nhan/package";
 import { scan, scanned } from "../quet/scan";
 import {
   accountName,
@@ -49,6 +50,7 @@ import {
   withIds,
   type Group,
 } from "./model";
+import { ExportSheet } from "./ExportSheet";
 import { VirtualList } from "./VirtualList";
 import "./style.css";
 
@@ -119,6 +121,9 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
   const [openApp, setOpenApp] = useState<AppRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  // New machine: what `package_ready` said (null after a reload, then the labels are left out).
+  const [ready] = useState(packageReady);
 
   const data = useMemo(() => {
     const owned = new Map<Sid, ItemId[]>();
@@ -369,6 +374,12 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       setSection("users");
       return;
     }
+    // The drive's package kind and password are asked first (ADR 0015 mục 7, ADR 0016 mục 5).
+    if (role === "source" && link === "drive") {
+      setError(null);
+      setExporting(true);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -377,15 +388,36 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
         step("chon", 1);
         return;
       }
-      // The old machine packs exactly this choice and sends it, or writes it to the drive (ADR 0011 mục 1, 3).
-      await call(link === "drive" ? { method: "export_to", params: { dir: driveDir() } } : { method: "start" });
+      // The old machine packs exactly this choice and sends it (ADR 0011 mục 1, 3). Sending an encrypted, pre-sync
+      // or hand-over package over the network waits for the agent's `unlock` (P6-1b): a full package, no options.
+      await call({ method: "start", params: null });
       go("dang-gui");
     } catch (e) {
       if (!(e instanceof IpcFailure)) throw e;
-      setError(e.message);
+      setError(failureText(e, e.message));
       setBusy(false);
     }
   }
+
+  /** Old machine, drive: this choice, then the package written as the sheet says. */
+  async function exportTo(c: Extract<Call, { method: "export_to" }>) {
+    try {
+      await call({
+        method: "set_plan",
+        params: { plan: buildPlan(m, role, { selected, strategies, targets, onConflict }) },
+      });
+      await call(c);
+      go("dang-gui");
+      return null;
+    } catch (e) {
+      if (!(e instanceof IpcFailure)) throw e;
+      return failureText(e, e.message);
+    }
+  }
+
+  const base = role === "target" && ready?.base;
+  const baseDate = base && target?.base_candidates?.find((b) => b.package_id === base)?.created_unix;
+  const heldBase = role === "source" && link === "network" ? target?.base_candidates?.[0] : undefined;
 
   return (
     <>
@@ -414,6 +446,17 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
           <span className="faint">{t("select.to")}</span>{" "}
           {role === "target" ? t("select.thisPc") : link === "drive" ? t("select.drive") : t("select.newPc")}
         </div>
+        {role === "target" && ready && (
+          <p className="sidebar__package" data-encrypted={ready.encrypted === true}>
+            <strong>{t(ready.encrypted ? "package.encrypted" : "package.plain")}</strong>
+            <span>{t(ready.encrypted ? "package.encryptedHint" : "package.plainHint")}</span>
+            {base && (
+              <span>
+                {baseDate ? t("package.handover", { date: formatDate(baseDate) }) : t("package.handoverNoDate")}
+              </span>
+            )}
+          </p>
+        )}
         {role === "target" && (
           <label className="sidebar__conflict">
             <span className="faint">{t("select.conflict")}</span>
@@ -467,7 +510,6 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
             <button
               className="btn btn--primary"
               disabled={busy || (selected.size === 0 && counts.apps === 0)}
-              aria-describedby={role === "source" && writesPackage(role, link) ? PACKAGE_WARNING : undefined}
               onClick={next}
             >
               {role === "target" ? t("common.continue") : link === "drive" ? t("select.export") : t("select.send")}
@@ -475,7 +517,11 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
           </>
         }
       >
-        {role === "source" && writesPackage(role, link) && <PackageWarning link={link} />}
+        {heldBase && (
+          <p className="select__base muted" role="note">
+            {t("select.baseCandidates", { name: heldBase.source_hostname, date: formatDate(heldBase.created_unix) })}
+          </p>
+        )}
         <div className="select__toolbar">
           <label className="select__search">
             <Search size={16} aria-hidden="true" />
@@ -498,6 +544,10 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
           </VirtualList>
         )}
       </Panel>
+
+      {role === "source" && link === "drive" && (
+        <ExportSheet open={exporting} dir={driveDir()} onClose={() => setExporting(false)} onExport={exportTo} />
+      )}
 
       <Sheet open={openApp !== null} onClose={() => setOpenApp(null)} label={openApp?.name ?? ""}>
         {openApp && (

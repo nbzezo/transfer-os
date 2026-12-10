@@ -5,7 +5,8 @@ import { call, IpcFailure, useIpcEvent, type Call, type Progress } from "../../i
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { machineLink } from "../chao-mung/role";
-import { onPackage, packageManifest, packageReady } from "../dang-nhan/package";
+import { onPackage, packageManifest, packageReady, waitsForHandover } from "../dang-nhan/package";
+import { PresyncWait } from "../dang-nhan/PresyncWait";
 import { forgetScan } from "../quet/scan";
 import { setUiState } from "../../uiState.ts";
 import "./style.css";
@@ -18,7 +19,17 @@ import "./style.css";
 type Mode = "send" | "receive" | "apply";
 
 export const Send = () => <Transfer mode="send" />;
-export const Receive = () => <Transfer mode="receive" />;
+/** New machine: waits for the package, then goes to Chọn; a pre-sync package waits for the hand-over first. */
+export function Receive() {
+  const [held, setHeld] = useState(waitsForHandover);
+  useEffect(() => {
+    const opened = () => (waitsForHandover() ? setHeld(true) : go("chon"));
+    // The package may have come before this screen (drive import, or a quick send).
+    if (packageReady()) opened();
+    return onPackage(opened);
+  }, []);
+  return held ? <PresyncWait /> : <Transfer mode="receive" />;
+}
 export const Apply = () => <Transfer mode="apply" />;
 
 function Transfer({ mode }: { mode: Mode }) {
@@ -31,11 +42,6 @@ function Transfer({ mode }: { mode: Mode }) {
   const [link] = useState(machineLink);
 
   useEffect(() => {
-    if (mode === "receive") {
-      // The package may have come before this screen (drive import, or a quick send).
-      if (packageReady()) go("chon");
-      return onPackage(() => go("chon"));
-    }
     if (mode === "apply") {
       // Also after a reload: the page asks the agent for the open package again (ADR 0011 mục 2).
       let live = true;

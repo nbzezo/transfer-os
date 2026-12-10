@@ -7,9 +7,9 @@ import "./PackageWarning.css";
 export const PACKAGE_WARNING = "package-warning-detail";
 
 /**
- * ADR 0008 §5: the package is not encrypted yet (P6-2). Shown wherever this machine is about to write it to disk,
- * never closable, never blocking: Chọn on the old machine before writing to the drive, Kiểm tra trước on the new
- * machine that received it over the network.
+ * ADR 0008 §5, ADR 0015 mục 7: this machine is about to write a package in the clear. Never closable, never
+ * blocking: the export sheet on the old machine when its user unticked encryption, Kiểm tra trước on the new
+ * machine that received it over the network (in the clear until P6-1b).
  */
 export function PackageWarning({ link }: { link: Link }) {
   return (

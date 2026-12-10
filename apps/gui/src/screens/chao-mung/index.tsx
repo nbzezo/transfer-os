@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../../i18n";
 import { call, expect, IpcFailure, PROTOCOL } from "../../ipc";
 import { go, step } from "../../nav";
+import { failureText as agentText } from "../../ui/failure";
 import { Panel } from "../../ui/Panel";
 import { setDriveDir, setMachineLink, setMachineRole } from "./role";
 import "./style.css";
@@ -17,8 +18,8 @@ const ROLES = [
 
 /** Text for a failed call: our own wording for a version mismatch, the agent's Vietnamese message otherwise. */
 function failureText(e: unknown) {
-  if (e instanceof IpcFailure) return e.code === "protocol_mismatch" ? t("welcome.protocolMismatch") : e.message;
-  return t("welcome.agentError");
+  if (e instanceof IpcFailure && e.code === "protocol_mismatch") return t("welcome.protocolMismatch");
+  return agentText(e, t("welcome.agentError"));
 }
 
 export function Welcome() {
@@ -28,6 +29,13 @@ export function Welcome() {
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Drive import of an encrypted package (ADR 0015 mục 7): `password_required` asks for the password, a wrong one
+  // may be typed again, and after the agent's third `wrong_password` (`invalid_state`) nothing more is tried. The
+  // password is kept only until the call that uses it.
+  const [askPassword, setAskPassword] = useState(false);
+  const [password, setPassword] = useState("");
+  const [locked, setLocked] = useState(false);
+  const importing = role === "drive" && job === "import";
 
   useEffect(() => {
     let live = true;
@@ -59,14 +67,28 @@ export function Welcome() {
       return;
     }
     setBusy(true);
+    const typed = password;
+    setPassword("");
     try {
-      expect(await call({ method: "import_from", params: { dir: dir.trim() } }), "ok");
+      const params = { dir: dir.trim(), ...(askPassword && { password: typed }) };
+      expect(await call({ method: "import_from", params }), "ok");
       setMachineRole("target");
       go("dang-nhan"); // opens the package, then `package_ready`
     } catch (e) {
-      setError(failureText(e));
+      if (e instanceof IpcFailure && e.code === "password_required") setAskPassword(true);
+      else if (e instanceof IpcFailure && e.code === "invalid_state" && askPassword) setLocked(true);
+      setError(e instanceof IpcFailure && e.code === "password_required" ? null : failureText(e));
       setBusy(false);
     }
+  }
+
+  /** Another folder may hold another package: ask again only if that one is encrypted too. */
+  function changeDir(value: string) {
+    setDir(value);
+    setAskPassword(false);
+    setPassword("");
+    setLocked(false);
+    setError(null);
   }
 
   return (
@@ -90,10 +112,12 @@ export function Welcome() {
           </p>
           <button
             className="btn btn--primary"
-            disabled={!ready || busy || (role === "drive" && !dir.trim())}
+            disabled={
+              !ready || busy || (role === "drive" && !dir.trim()) || (importing && askPassword && (locked || !password))
+            }
             onClick={next}
           >
-            {t("common.continue")}
+            {importing && askPassword ? t("import.open") : t("common.continue")}
           </button>
         </>
       }
@@ -136,7 +160,7 @@ export function Welcome() {
               id="drive-dir"
               className="input mono"
               value={dir}
-              onChange={(e) => setDir(e.target.value)}
+              onChange={(e) => changeDir(e.target.value)}
               placeholder={t("welcome.driveDirPlaceholder")}
             />
             {isTauri() && (
@@ -145,7 +169,7 @@ export function Welcome() {
                 type="button"
                 onClick={async () => {
                   const picked = await open({ directory: true, title: t("welcome.driveDir") });
-                  if (typeof picked === "string") setDir(picked);
+                  if (typeof picked === "string") changeDir(picked);
                 }}
               >
                 <FolderOpen size={16} aria-hidden="true" />
@@ -153,6 +177,29 @@ export function Welcome() {
               </button>
             )}
           </div>
+          {importing && askPassword && (
+            <>
+              <label htmlFor="import-password" className="welcome__drive-label">
+                {t("import.password")}
+              </label>
+              <input
+                id="import-password"
+                className="input"
+                type="password"
+                autoComplete="off"
+                value={password}
+                disabled={locked}
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && password && !busy && !locked) void next();
+                }}
+                aria-describedby="import-password-hint"
+              />
+              <p id="import-password-hint" className="faint">
+                {t("import.passwordPrompt")}
+              </p>
+            </>
+          )}
         </fieldset>
       )}
 

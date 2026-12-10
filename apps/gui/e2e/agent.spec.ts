@@ -2,7 +2,17 @@
 // and the package going from the old machine to the new one (`package_ready`, `get_manifest`, `package_sent`).
 // The real agent (UAC launch, pipe, user tasks) needs an elevated Windows session: gom vào lượt VM (README).
 import { expect, test, type Page } from "@playwright/test";
-import { appButton, button, mock, newMachineChoosing, oldMachineChoosing, pick, screen, vi } from "./walk";
+import {
+  appButton,
+  button,
+  exportEncrypted,
+  mock,
+  newMachineChoosing,
+  oldMachineChoosing,
+  pick,
+  screen,
+  vi,
+} from "./walk";
 
 const GIB = 1024 ** 3;
 
@@ -163,11 +173,10 @@ test("old machine not paired yet: no free space shown, and the agent's refusal t
   await expect(page).toHaveURL(/#\/chon$/);
 });
 
-test("old machine writing to a drive: export after choosing, with the package warning", async ({ page }) => {
+test("old machine writing to a drive: export after choosing, encrypted by default", async ({ page }) => {
   await oldMachineChoosing(page, "drive");
-  await expect(page.getByRole("note")).toContainText(vi.preflight.packageWarning.drive);
-  await expect(button(page, vi.select.export)).toHaveAttribute("aria-describedby", "package-warning-detail");
   await button(page, vi.select.export).click();
+  await exportEncrypted(page);
   await screen(page, vi.send.drive.done, 30_000);
   await expect(page.getByText(vi.send.drive.next)).toBeVisible();
 });

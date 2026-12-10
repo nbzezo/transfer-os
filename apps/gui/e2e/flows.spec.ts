@@ -1,5 +1,7 @@
 // The four ways through the wizard by role (ADR 0011 mục 3), and the unencrypted package warning (ADR 0008 §5):
-// shown exactly when this machine is about to write the package to disk.
+// shown exactly when this machine is about to write a package in the clear. The drive's package is encrypted by
+// default now (ADR 0015 mục 7), so the walk sees the warning only on the new machine receiving over the network;
+// unticking encryption on the drive is in package.spec.ts.
 import { expect, test } from "@playwright/test";
 import { vi, walk, type Path, type Stop } from "./walk";
 
@@ -7,7 +9,7 @@ import { vi, walk, type Path, type Stop } from "./walk";
 const CASES: { path: Path; warnsOn: Stop | null }[] = [
   { path: "old", warnsOn: null }, // sends over the network, writes nothing
   { path: "new", warnsOn: "kiem-tra" }, // receives over the network into a package on disk
-  { path: "drive-export", warnsOn: "chon" }, // writes the package to the drive after choosing
+  { path: "drive-export", warnsOn: null }, // writes an encrypted package to the drive after choosing
   { path: "drive-import", warnsOn: null }, // only reads a package already on the drive
 ];
 
@@ -15,7 +17,7 @@ for (const { path, warnsOn } of CASES) {
   test(`${path}: whole flow, package warning ${warnsOn ? `on ${warnsOn}` : "hidden"}`, async ({ page }) => {
     const seen: Stop[] = [];
     await walk(page, path, async (stop) => {
-      if (stop !== "chon" && stop !== "kiem-tra") return;
+      if (stop !== "chon" && stop !== "kiem-tra" && stop !== "xuat-sheet") return;
       seen.push(stop);
       const warning = page.getByRole("note").filter({ hasText: vi.preflight.packageWarning.title });
       await expect(warning, stop).toHaveCount(stop === warnsOn ? 1 : 0);

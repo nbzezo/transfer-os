@@ -29,3 +29,8 @@ export function formatBytes(bytes: number): string {
 }
 
 export const formatSpeed = (bytesPerSec: number) => `${formatBytes(bytesPerSec)}/s`;
+
+const date = new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" });
+
+/** Day of a Unix time in seconds, as "11/12/2026" (`Manifest::created_unix`, `BaseCandidate::created_unix`). */
+export const formatDate = (unixSecs: number) => date.format(new Date(unixSecs * 1000));

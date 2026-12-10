@@ -12,6 +12,8 @@ type Ready = Extract<Event, { event: "package_ready" }>["data"];
 
 let ready: Ready | null = null;
 let manifest: Promise<Manifest> | null = null;
+/** The user chose "Áp bản này" for the pre-sync package that is open (ADR 0016 mục 5). */
+let presyncApplied = false;
 const listeners = new Set<() => void>();
 
 onEvent((e) => {
@@ -19,6 +21,7 @@ onEvent((e) => {
   // A new package replaces the one before (another drive import before start, ADR 0011 mục 2).
   ready = e.data;
   manifest = null;
+  presyncApplied = false;
   setUiState({ package: e.data.package_id });
   listeners.forEach((l) => l());
 });
@@ -28,6 +31,18 @@ export const packageId = () => ready?.package_id ?? uiState().package ?? null;
 
 /** Summary from `package_ready`; `null` before it, and after a reload. */
 export const packageReady = () => ready;
+
+/**
+ * A pre-sync package came (ADR 0016 mục 5): this machine keeps it and waits for the hand-over, so Đang nhận shows
+ * the waiting screen instead of going on to Chọn, until the user applies it anyway. Page memory only: after a
+ * reload `package_ready` is gone and the flow goes on as for any open package.
+ */
+export const waitsForHandover = () => ready?.presync === true && !presyncApplied;
+
+/** Apply the pre-sync package after all (no hand-over day, e.g. the old machine broke). */
+export function applyPresync() {
+  presyncApplied = true;
+}
 
 /** Call `l` when a package is announced. */
 export function onPackage(l: () => void) {
