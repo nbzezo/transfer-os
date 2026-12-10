@@ -2,21 +2,35 @@
   "name": "Google Chrome",
   "category": "Browser",
   "display_match": [
-    "*Google Chrome*",
-    "*Chrome*"
+    "Google Chrome"
   ],
   "always": false,
   "winget_id": "Google.Chrome",
   "files": [
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Bookmarks",
-    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Preferences"
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Preferences",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\History",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\History-journal",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\History-wal",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Favicons",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Favicons-journal",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Favicons-wal",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Top Sites",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Top Sites-journal",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Top Sites-wal"
   ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Google\\Chrome"
-  ],
+  "registry": [],
   "sensitive": false,
-  "notes": [
-    "Không chép mật khẩu/cookie: mã hóa gắn với máy cũ. Hướng dẫn người dùng bật đồng bộ tài khoản trình duyệt (xem P4-8)."
+  "stop_processes": [
+    "chrome.exe"
   ],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền: chúng được mã hóa gắn với máy cũ.",
+    "Chỉ chép hồ sơ chính (dấu trang, lịch sử, cài đặt); tiện ích và hồ sơ phụ có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật đồng bộ tài khoản Google trong Chrome trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Chrome, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
 }

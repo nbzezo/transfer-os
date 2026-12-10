@@ -2,17 +2,35 @@
   "name": "Opera",
   "category": "Browser",
   "display_match": [
-    "*Opera*"
+    "Opera Stable *"
   ],
   "always": false,
   "winget_id": "Opera.Opera",
   "files": [
-    "%APPDATA%\\Opera Software\\"
+    "%APPDATA%\\Opera Software\\Opera Stable\\Bookmarks",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Preferences",
+    "%APPDATA%\\Opera Software\\Opera Stable\\History",
+    "%APPDATA%\\Opera Software\\Opera Stable\\History-journal",
+    "%APPDATA%\\Opera Software\\Opera Stable\\History-wal",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Favicons",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Favicons-journal",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Favicons-wal",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Top Sites",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Top Sites-journal",
+    "%APPDATA%\\Opera Software\\Opera Stable\\Top Sites-wal"
   ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Opera Software"
-  ],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "stop_processes": [
+    "opera.exe"
+  ],
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền: chúng được mã hóa gắn với máy cũ.",
+    "Chỉ chép hồ sơ chính (dấu trang, lịch sử, cài đặt); tiện ích và hồ sơ phụ có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật đồng bộ tài khoản Opera trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Opera, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
 }
