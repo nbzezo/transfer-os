@@ -467,6 +467,15 @@ fn within(path: &[String], dir: &[String]) -> bool {
     path.len() >= dir.len() && path[..dir.len()] == *dir
 }
 
+/// Kết luận "trỏ vào" cho một đường dẫn đã chuẩn hóa (Lead-P5): đường dẫn UNC (`\\máy\…`,
+/// `\\?\UNC\…`, `\\.\UNC\…`) luôn coi như trỏ vào, vì một chia sẻ có thể là chính ổ máy
+/// này (`\\localhost\C$\…`, `\\127.0.0.1\c$\…`, tên máy, địa chỉ khác của máy) mà không
+/// chứng minh được là không. Trừ khi thư mục cài cũng là UNC cùng `\\máy\chia-sẻ`: khi đó so
+/// theo thành phần. Còn lại: [`within`].
+fn hits(path: &[String], dir: &[String]) -> bool {
+    (path[0].starts_with(r"\\") && path[0] != dir[0]) || within(path, dir)
+}
+
 /// Đường dẫn tuyệt đối dựng lại từ các thành phần đã chuẩn hóa.
 fn joined(comps: &[String]) -> String {
     let mut s = comps[0].clone();
@@ -492,14 +501,15 @@ fn path_like_arg(t: &str) -> bool {
         || has_env_ref(t)
 }
 
-/// Một đối số trỏ vào `dir`: đối số cần xét (xem [`path_like_arg`]) mà không chuẩn hóa được, hoặc
-/// chuẩn hóa ra nằm trong `dir`.
+/// Một đối số trỏ vào `dir`: đối số cần xét (xem [`path_like_arg`]) mà không chuẩn hóa được, là
+/// UNC, hoặc chuẩn hóa ra nằm trong `dir` (xem [`hits`]).
 fn arg_points_into(t: &str, dir: &[String], env: Lookup<'_>, long: Lookup<'_>) -> bool {
-    path_like_arg(t) && normalize_path_with(t, env, long).is_none_or(|c| within(&c, dir))
+    path_like_arg(t) && normalize_path_with(t, env, long).is_none_or(|c| hits(&c, dir))
 }
 
 /// Một đường dẫn đơn (không tách: `C:\Other App\tool.exe` là một đường dẫn) trỏ vào (nằm dưới
-/// hoặc bằng) `install_dir`. Không chuẩn hóa được `path` hay `install_dir` → `true`.
+/// hoặc bằng) `install_dir`. Không chuẩn hóa được `path` hay `install_dir`, hoặc `path` là UNC
+/// (xem [`hits`]) → `true`.
 pub fn points_into_path(path: &str, install_dir: &str) -> bool {
     points_into_path_with(path, install_dir, &env_lookup, &long_path_name)
 }
@@ -514,7 +524,7 @@ pub fn points_into_path_with(
     let Some(dir) = normalize_path_with(install_dir, env, long) else {
         return true;
     };
-    normalize_path_with(path, env, long).is_none_or(|c| within(&c, &dir))
+    normalize_path_with(path, env, long).is_none_or(|c| hits(&c, &dir))
 }
 
 /// Chuỗi đối số (task `Arguments`) có một đối số trỏ vào `install_dir`: tách theo
@@ -560,7 +570,7 @@ fn prepare_command(raw: &str, env: Lookup<'_>) -> String {
 /// - không chuẩn hóa được `install_dir`, không tách được dòng lệnh ([`split_command_line`]) hay
 ///   không chuẩn hóa được exe;
 /// - exe, hoặc với dòng lệnh không ngoặc: một tiền tố tới dấu cách/tab mà `CreateProcess` sẽ thử,
-///   nằm trong `install_dir`;
+///   nằm trong `install_dir` hoặc là UNC (xem [`hits`]);
 /// - một đối số trỏ vào (xem [`points_into_args`]).
 pub fn points_into_command(cmdline: &str, install_dir: &str) -> bool {
     points_into_command_with(cmdline, install_dir, &env_lookup, &long_path_name)
@@ -580,10 +590,10 @@ pub fn points_into_command_with(
     let Some(tokens) = split_command_line(&cmd) else {
         return true;
     };
-    let inside = |p: &str| normalize_path_with(p, env, long).is_some_and(|c| within(&c, &dir));
+    let inside = |p: &str| normalize_path_with(p, env, long).is_some_and(|c| hits(&c, &dir));
     match normalize_path_with(&tokens[0], env, long) {
         None => return true,
-        Some(c) if within(&c, &dir) => return true,
+        Some(c) if hits(&c, &dir) => return true,
         Some(_) => {}
     }
     if !cmd.starts_with('"') {
@@ -1871,9 +1881,10 @@ mod tests {
         // 8.3: phần có thật mở rộng; phần chưa có giữ sau phần cha đã mở rộng.
         assert!(into(r"C:\PROGRA~1\Acme\a.exe"));
         assert!(into(r"C:\PROGRA~1\ACME\chua-co\b.exe"));
-        // `\\?\`, `\\?\UNC\`.
+        // `\\?\`, `\\?\UNC\`. Bản cũ: UNC khác ổ → `false`. Lead-P5 siết: UNC có thể là chính
+        // máy này (`\\localhost\C$`), không chứng minh được là không → coi như trỏ vào.
         assert!(into(r"\\?\C:\Program Files\Acme\a.exe"));
-        assert!(!into(r"\\?\UNC\srv\share\Acme\a.exe"));
+        assert!(into(r"\\?\UNC\srv\share\Acme\a.exe"));
         // `%ProgramFiles%`.
         assert!(into(r"%ProgramFiles%\Acme\a.exe"));
         // So theo thành phần: `Acme` không chứa `Acme2`.
@@ -1930,6 +1941,31 @@ mod tests {
             &lookup,
             &no_long
         ));
+        // UNC (Lead-P5): thư mục cài cục bộ → mọi đường dẫn UNC coi như trỏ vào, kể cả khi trông
+        // như ở chỗ khác, vì chia sẻ có thể là chính ổ máy này (loopback, admin share).
+        for p in [
+            r"\\localhost\c$\App\x.exe",
+            r"\\localhost\C$\Other\x.exe",
+            r"\\127.0.0.1\c$\App\x.exe",
+            r"\\?\UNC\localhost\c$\App\x.exe",
+            r"\\?\UNC\127.0.0.1\c$\Other\x.exe",
+            r"\\.\UNC\srv\share\x.exe",
+            r"\\srv\share\Other\x.exe",
+            "//srv/share/x.exe",
+        ] {
+            assert!(path(p), "{p}");
+            assert!(cmd(&format!("\"{p}\" -k")), "{p}");
+            assert!(cmd(&format!(r#""C:\Tools\x.exe" {p}"#)), "{p}");
+            assert!(args(&format!("/q {p}")), "{p}");
+            assert!(args(&format!(r#"--conf "{p}""#)), "{p}");
+        }
+        // Đối số UNC trong dòng lệnh không ngoặc; UNC khác máy hay khác chia sẻ với thư mục cài UNC.
+        assert!(cmd(r"C:\Tools\x.exe \\localhost\c$\Other\a.conf"));
+        for p in [r"\\other\share\App\x", r"\\srv\other\App\x"] {
+            assert!(points_into_path_with(p, unc, &lookup, &no_long), "{p}");
+        }
+        // Thư mục cài UNC: đường dẫn cục bộ vẫn so theo thành phần.
+        assert!(!points_into_path_with(r"C:\App\x", unc, &lookup, &no_long));
         assert!(path(r"\\?\GLOBALROOT\Device\HarddiskVolume3\Other\x.exe"));
         assert!(path(r"\\.\pipe\x"));
         assert!(path(
