@@ -11,6 +11,7 @@
 //! - [`locks`]: tiến trình đang giữ file (Restart Manager, ADR 0009).
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 //! - [`access`]: token user ở đầu kia pipe, kiểm quyền đọc thay user (ADR 0010 mục 4).
+//! - [`regkey`]: thu/áp/hoàn tác khóa registry của ứng dụng (P4-3 phần W).
 //! - [`staging`]: file tạm cho mục cài đặt phiên user, tạo/xóa bằng handle (ADR 0010 mục 6).
 //! - [`onedrive`]: file OneDrive chưa tải lên, để cảnh báo trước khi chuyển (P4-12).
 
@@ -30,6 +31,7 @@ pub mod onedrive;
 pub mod pipe;
 pub mod privilege;
 pub mod profile;
+pub mod regkey;
 pub mod settings;
 pub mod staging;
 pub mod system;

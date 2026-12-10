@@ -33,7 +33,8 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   `globalThis.__tosMock` (chỉ có ở chế độ dev): `emit`, `setFree`, `hold`/`deliver` (giữ rồi giao gói), `plan`.
 - **Gom vào lượt VM** (cần Windows có UAC và `tos-agent.exe`, không chạy trên máy dev/CI): bấm "Có"/"Không" ở UAC lần
   gọi đầu; agent tắt giữa chừng thì lần gọi sau mở UAC lại; hộp chọn thư mục ổ rời; Preflight/TargetInfo/CancelPair
-  với agent thật; `user_task` được trả `failed` kèm lý do (chưa có bộ áp phiên người dùng P2-2/3/10/11/13). ADR 0011
+  với agent thật; `user_task` thật trong phiên user (Collect/Apply/Undo cho máy in, ổ mạng, VPN, Credential, PFX,
+  font, hình nền; test `real_collect_in_this_session` đang `#[ignore]`). ADR 0011
   với hai máy thật (làn C nối ở C-4): ghép đôi trước rồi quét/chọn, chỗ trống máy đích ở máy nguồn, `package_ready`,
   `get_manifest` manifest lớn hơn 64 KiB qua cầu Tauri, `package_sent`, nối lại khi đứt.
 - Lỗi để lại trace trong `test-results/` (không đưa vào git): `npx playwright show-trace <đường dẫn>/trace.zip`.
@@ -66,3 +67,10 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   chuyển → Hoàn tất. Ổ rời bỏ bước Kết nối; máy cũ ghi gói (`export_to`) sau khi chọn.
 - Manifest chỉ nằm trong bộ nhớ trang (`src/screens/quet/scan.ts`, `src/screens/dang-nhan/package.ts`), không ghi ra
   storage hay file (ADR 0008, ADR 0011 mục 5); `sessionStorage` chỉ giữ vai, đường đi, thư mục ổ và mã gói.
+- Việc phiên user (`Event::UserTask`, ADR 0007, ADR 0010 mục 6; `src-tauri/src/user_task.rs`): GUI tự chạy, không
+  gửi lên webview. Collect chạy collector phiên user cùng tên, chỉ cho tài khoản đang mở GUI và chỉ gửi lại mục của tài
+  khoản đó. Apply chọn applier trong bảng dùng chung với agent (`tos_core::win::setting_appliers`), đọc dữ liệu đi kèm
+  từ file staging của agent (mỗi file mở một lần, chỉ đọc, đóng trước khi trả lời), ghi journal về agent qua
+  `IpcJournal`. Undo theo applier đã ghi bước đó. Task của SID khác với tài khoản đang mở GUI thì trả `failed` kèm
+  hướng dẫn đăng nhập đúng tài khoản; agent cũng không gửi mục của user khác mà để thành việc làm tay. Không ghi log
+  nội dung mục hay lỗi của applier/collector (ADR 0008).
