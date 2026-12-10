@@ -1,0 +1,19 @@
+{
+  "name": "HTKK",
+  "category": "Business",
+  "display_match": [
+    "*HTKK*"
+  ],
+  "always": false,
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "Tờ khai HTKK nằm trong thư mục cài đặt của HTKK, không trong hồ sơ người dùng."
+  ],
+  "post": [
+    "Trên máy cũ: mở HTKK, chọn Công cụ → Sao lưu dữ liệu và giữ file tạo ra.",
+    "Trên máy mới: cài HTKK bản mới nhất từ trang thuế điện tử chính thức, rồi Công cụ → Phục hồi dữ liệu."
+  ],
+  "source": "tos"
+}

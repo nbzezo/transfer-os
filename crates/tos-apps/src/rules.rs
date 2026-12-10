@@ -108,8 +108,10 @@ impl AppRule {
                 return Err(format!("mẫu display_match không hợp lệ: {m:?}"));
             }
         }
-        if self.files.is_empty() && self.registry.is_empty() {
-            return Err("không có files lẫn registry".into());
+        // Quy tắc chỉ hướng dẫn (dữ liệu nằm trong token, CSDL của app...): không chép gì, chỉ báo
+        // việc làm tay. Khi đó bắt buộc có `post`, để quy tắc không bao giờ rỗng nghĩa.
+        if self.files.is_empty() && self.registry.is_empty() && self.post.is_empty() {
+            return Err("không có files, registry lẫn post".into());
         }
         let files = self
             .files
