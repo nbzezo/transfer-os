@@ -1,6 +1,6 @@
 //! Khứ hồi writer → reader qua sink/source trong bộ nhớ.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 
 use proptest::prelude::*;
@@ -9,6 +9,8 @@ use tos_model::*;
 use crate::write::{compressor, write_with};
 use crate::*;
 
+#[path = "crypt_tests.rs"]
+mod crypt_tests;
 #[path = "narrow_tests.rs"]
 mod narrow_tests;
 #[path = "setting_tests.rs"]
@@ -41,6 +43,13 @@ impl PackageSink for Mem {
     }
     fn finish(&mut self) -> io::Result<()> {
         self.finished = true;
+        Ok(())
+    }
+    /// Xóa khối index không nhắc tới, như `FileSink::prune` (ADR 0015 mục 7).
+    fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        let keep: BTreeSet<String> = keep.chunks.iter().map(|c| chunk_name(c.n)).collect();
+        self.blobs
+            .retain(|name, _| !name.starts_with("chunks/") || keep.contains(name));
         Ok(())
     }
 }
