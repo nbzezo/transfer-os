@@ -1299,6 +1299,27 @@ pub fn sddl_secure(sddl: &str) -> bool {
     desc.is_some_and(|d| judge_acl(&d, Scope::Tree, &TRUSTED_SIDS) == AclRule::Pass)
 }
 
+/// Thư mục tạm cho test, ở **dạng thường**: `%TEMP%` của máy CI là tên 8.3
+/// (`C:\Users\RUNNER~1\…`), mà W0 mặc định chặn tên có `~`. Đổi sang tên dài bằng
+/// `GetLongPathNameW` (chỉ trong test; đường quyết định không tra tên dài).
+#[cfg(test)]
+pub(crate) fn normal_temp_dir(prefix: &str) -> crate::TempDir {
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    let mut t = crate::TempDir::new(prefix).unwrap();
+    let w = HSTRING::from(t.0.as_os_str());
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: `buf` is a live, writable slice; the path is a NUL-terminated HSTRING.
+    let len = unsafe { GetLongPathNameW(&w, Some(&mut buf)) } as usize;
+    assert!(len > 0 && len < buf.len(), "GetLongPathNameW");
+    t.0 = PathBuf::from(String::from_utf16(&buf[..len]).unwrap());
+    assert!(
+        normalize_path(t.0.to_str().unwrap()).is_some(),
+        "thư mục tạm không ở dạng thường: {}",
+        t.0.display()
+    );
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1954,7 +1975,7 @@ mod tests {
 
     #[test]
     fn check_role_by_kind() {
-        let tmp = TempDir::new("tos-test-guard-role").unwrap();
+        let tmp = normal_temp_dir("tos-test-guard-role");
         let app = tmp.0.join("App");
         let other = tmp.0.join("Other");
         fs::create_dir_all(app.join("data")).unwrap();
@@ -2368,7 +2389,7 @@ mod tests {
 
     impl AclTree {
         fn new() -> Self {
-            let tmp = TempDir::new("tos-test-guard-acl").unwrap();
+            let tmp = normal_temp_dir("tos-test-guard-acl");
             let me = crate::profile::current_user_sid().unwrap();
             let pf = tmp.0.join("PF");
             fs::create_dir(&pf).unwrap();
@@ -2558,7 +2579,7 @@ mod tests {
     /// dạng thường → `OutsideInstall` (bản cũ: mở đúng `Sp ` và đạt).
     #[test]
     fn check_role_opens_the_exact_object() {
-        let tmp = TempDir::new("tos-test-guard-exact").unwrap();
+        let tmp = normal_temp_dir("tos-test-guard-exact");
         let root = tmp.0.to_str().unwrap().to_string();
         let x64 = pe(0x80, b"PE\0\0\x64\x86");
         let dotted = "i\u{307}App";

@@ -2829,7 +2829,7 @@ mod tests {
     }
 
     fn target() -> Target {
-        let tmp = TempDir::new("tos-service").unwrap();
+        let tmp = crate::settings::guard::normal_temp_dir("tos-service");
         let (pf, pd) = (tmp.0.join("PF"), tmp.0.join("PD"));
         let mut files = BTreeSet::new();
         for root in [&pf, &pd] {
