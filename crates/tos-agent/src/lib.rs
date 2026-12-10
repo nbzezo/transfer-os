@@ -334,6 +334,8 @@ pub struct Agent {
     /// Máy nguồn đã ghép đôi: `TargetInfo` máy đích gửi (ADR 0011 mục 3).
     peer_info: Option<TargetInfo>,
     respond: Option<Respond>,
+    /// Máy nguồn đang gửi qua mạng: tạm dừng/dừng của việc gửi (luồng mạng kiểm giữa hai khối).
+    send_ctrl: Option<Arc<Control>>,
     #[cfg(windows)]
     source: Option<source::Source>,
     /// Kết quả `user_task_done` cho phần định tuyến việc phiên user (C-2b).
@@ -419,6 +421,7 @@ impl Agent {
             role: None,
             peer_info: None,
             respond: None,
+            send_ctrl: None,
             #[cfg(windows)]
             source: None,
             task_results: BTreeMap::new(),
@@ -614,11 +617,13 @@ impl Agent {
         };
         let prep = src.take_for_send()?;
         let id = prep.manifest.package_id.clone();
-        let order = source::send_order(prep, self.emit.clone());
+        let ctrl = Arc::new(Control::default());
+        let order = source::send_order(prep, self.emit.clone(), ctrl.clone());
         if let Err(e) = self.pairing.send(self.generation, order) {
             lock(&src.state).stage = source::Stage::Done;
             return Err(failed(e));
         }
+        self.send_ctrl = Some(ctrl);
         tracing::info!(package = %id, "sending package");
         Ok(Reply::Ok)
     }
@@ -641,8 +646,23 @@ impl Agent {
         Err(invalid("Chưa quét máy này."))
     }
 
+    /// Hủy ghép đôi/kết nối. Máy nguồn đang gửi: gỡ tạm dừng và báo dừng trước, để luồng mạng
+    /// đang chờ giữa hai khối thoát ra được (`Pairing::cancel` chờ luồng đó kết thúc).
+    fn cancel_pairing(&mut self, generation: u64) -> Result<(), String> {
+        self.stop_send();
+        self.pairing.cancel(generation)
+    }
+
+    fn stop_send(&mut self) {
+        if let Some(c) = self.send_ctrl.take() {
+            c.cancel.store(true, Ordering::Release);
+            c.paused.store(false, Ordering::Release);
+        }
+    }
+
     /// Kết cục gửi của máy nguồn: lần quét này xong (quét lại để gửi lại).
     fn source_done(&mut self) {
+        self.stop_send();
         #[cfg(windows)]
         if let Some(src) = &self.source {
             lock(&src.state).stage = source::Stage::Done;
@@ -716,12 +736,21 @@ impl Agent {
             Call::Start => self.start(),
             // Gửi qua mạng chạy ở phía mạng (không phải việc của agent): dừng = hủy kết nối.
             Call::Cancel if self.job.is_none() && self.source_sending() => {
-                let _ = self.pairing.cancel(self.generation);
+                let _ = self.cancel_pairing(self.generation);
                 self.pair = PairState::Idle;
                 self.source_done();
                 (self.emit)(Event::Warning {
                     message: "Đã dừng gửi gói; quét lại để gửi lại.".into(),
                 });
+                Ok(Reply::Ok)
+            }
+            // Gửi qua mạng: tạm dừng giữa hai khối; máy nhận chờ khối kế tiếp tới `idle` (30 phút),
+            // quá thì đứt và nối lại khi tiếp tục.
+            Call::Pause | Call::Resume if self.job.is_none() && self.source_sending() => {
+                if let Some(c) = &self.send_ctrl {
+                    c.paused
+                        .store(matches!(call, Call::Pause), Ordering::Release);
+                }
                 Ok(Reply::Ok)
             }
             Call::Pause | Call::Resume | Call::Cancel => {
@@ -770,7 +799,7 @@ impl Agent {
             return Err(invalid("Đang chuyển dữ liệu; không ghép đôi lại được."));
         }
         if self.pair != PairState::Idle {
-            self.pairing.cancel(self.generation).map_err(failed)?;
+            self.cancel_pairing(self.generation).map_err(failed)?;
             self.pair = PairState::Idle;
         }
         self.generation += 1;
@@ -807,7 +836,7 @@ impl Agent {
     }
 
     fn unpair(&mut self) -> Result<(), IpcError> {
-        self.pairing.cancel(self.generation).map_err(failed)?;
+        self.cancel_pairing(self.generation).map_err(failed)?;
         self.pair = PairState::Idle;
         Ok(())
     }
@@ -829,7 +858,7 @@ impl Agent {
                     // Gói đã nhận xong (việc đã được nhận): kết nối cũ không còn liên quan.
                     return false;
                 }
-                let _ = self.pairing.cancel(generation);
+                let _ = self.cancel_pairing(generation);
                 self.pair = PairState::Idle;
                 if self.source_sending() {
                     // Máy đích hủy giữa lúc gửi: lần quét này xong, quét lại để gửi lại.
@@ -864,7 +893,7 @@ impl Agent {
             PairingEvent::SendFailed(why) => {
                 self.source_done();
                 (self.emit)(Event::Warning { message: why });
-                let _ = self.pairing.cancel(generation);
+                let _ = self.cancel_pairing(generation);
                 self.pair = PairState::Idle;
                 Event::Unpaired {
                     reason: UnpairReason::ConnectionLost,
@@ -872,7 +901,7 @@ impl Agent {
             }
             PairingEvent::Failed(why) => {
                 (self.emit)(Event::Warning { message: why });
-                let _ = self.pairing.cancel(generation);
+                let _ = self.cancel_pairing(generation);
                 self.pair = PairState::Idle;
                 Event::Unpaired {
                     reason: UnpairReason::ConnectionLost,
