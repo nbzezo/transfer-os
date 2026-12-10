@@ -8,6 +8,7 @@ Cập nhật lần cuối: 2026-12-10 15:00 (PM, bao-cao-phien Lead-P5/#103 mở
 
 ## Tổng quan
 
+- **Cập nhật Lead-P5 (sau tạm dừng):** #78 P5-2 ĐÃ GỘP (832c0aa) → P5 3 Xong/0 Review/4 Chặn (43%), tổng **48/70 (68,6%)** theo pm của Lead-P5; W0 `guard.rs` đã giao agent (nhánh `lane/w-p5-w0-guard`, PR draft, đặc tả qua 2 lượt Codex). Các dòng tổng dưới chưa tính lại cho #94..#115.
 - **47/70 task Xong (67,1%)** (2026-12-10 17:31: P5-3 #84 đã gộp 52a8856, gh xác nhận; #103 đã gộp be1e67b theo Lead-P5, không thuộc task Pn-m); 2 Review (P5-2 #78 draft, P6-6 #94); 2 Xong một phần (P4-3: còn nối `tos-core` registry; P6-2: còn P6-2b, P6-2c); 2 Đang làm (P6-3, P6-5: worktree mới `claude/...`, chưa PR); 4 Chặn (P5-1, P5-5, P5-6, P5-7); 12 Chờ (P1-12, P4-4..P4-11, P6-1, P6-4, P6-7); 1 ngoài phạm vi (P6-8). P2 14/14, P3 7/7 Xong.
 - Phase hiện tại: **P4 (3/12 Xong, 1 một phần) song song P5, P6**; P1 còn P1-12 (hoãn tới lượt VM).
 - [17:31] #84 và #103 đã gộp (xem Nhật ký); #78 còn draft. PR mở (cũ, trước 17:31; 3 PR task Pn-m; thêm #102 W-5, không thuộc task Pn-m, chưa xác nhận CI vì gh không kết nối lúc 14:41; #81, #76, #73 đã gộp): #94 (P6-6 chuẩn bị; `rust`, `gui` chưa có kết quả), #84 (P5-3; CI xanh, đang sửa theo ADR 0014 đã duyệt), #78 (P5-2 draft; CI xanh, cần sửa). ADR 0013 #76 gộp b918df6, ADR 0014 #73 gộp e5aea14 (2026-12-10 06:09Z, gh xác nhận; CI `changes`/`ci-ok` xanh, rust/gui bỏ qua vì chỉ tài liệu). Đợt 0 Phase 5 (ADR 0014) = Xong. `origin/main` = cb1880f (#81, P5-4).
@@ -90,7 +91,7 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | P2 | 14 | 14 | 0 | 0 | 0 | 100% |
 | P3 | 7 | 7 | 0 | 0 | 0 | 100% |
 | P4 | 12 | 3 | 0 | 0 | 9 (8 Chờ + 1 Xong một phần: P4-3) | 25% |
-| P5 | 7 | 2 | 1 | 0 | 4 | 29% |
+| P5 | 7 | 3 | 0 | 0 | 4 | 43% |
 | P6 | 8 | 0 | 1 | 2 | 5 (1 Xong một phần: P6-2; 3 Chờ; 1 ngoài phạm vi: P6-8) | 0% |
 | **Tổng** | **70** | **47** | **2** | **2** | **19** | **67,1%** |
 
@@ -154,7 +155,7 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | P4-11 | E2E 15 app mẫu | Q | Chờ | — | Cuối phase |
 | P4-12 | Việc sau ADR 0002 | W | Xong | #79 (gộp 2026-12-10 00:52 UTC, WMI tắt mặc định, NTUSER.DAT từ bản chụp) · #92 (C-6: tiến độ VSS lên GUI, cảnh báo OneDrive) | Còn chờ người dùng quyết: bật WMI dự phòng hay không (ADR 0013 mục 7, #76); journal ShadowID chờ ADR 0013 |
 | P5-1 | Thu thập toàn bộ app | A | Chặn | — | Chờ P4-1, P4-3 và hợp đồng ADR 0014 (#73) |
-| P5-2 | Service của app | W | Review (draft, chặn sửa) | #78 (draft, MERGEABLE, CI xanh) | Viết theo ADR 0014 bản cũ → CHƯA gộp, phải sửa theo bản mới (token đối số, tạo disabled + activate, đã giống/xung đột, undo image_path/UndoBlocked). Hoãn: harness không tạo được worktree agent. Worktree `agent-afb09d416c4b3c973` giữ nguyên |
+| P5-2 | Service của app | W | Xong (lớp API) | #78 (gộp squash 832c0aa) | Rebase lên 12dbb5f, 4 lệnh qua (824 test), CI xanh. Nối `SettingKind::Service` là việc W1; test VM `creates_and_deletes_real_service` chờ máy thật. Worktree `agent-afb09d416c4b3c973` dọn được (không xóa nhánh) |
 | P5-3 | Scheduled task của app | W | Xong (phần lớp API) | #84 (gộp squash 52a8856, 2026-12-10 10:28Z, gh xác nhận) | `tos-win/settings/task.rs`; chưa nối SettingKind (W1 sau W0 `guard.rs`); hàm "trỏ vào thư mục cài" tạm, W0 phải thay. Chờ thử máy thật (gom lượt VM): real_task_register, user khác SID, s4u, máy không tiếng Anh, task còn chạy khi hoàn tác, tên 8.3 |
 | P5-4 | Phát hiện runtime cần | A | Xong | #81 (gộp squash cb1880f, 2026-12-10 05:21Z; CI rust/gui/changes/ci-ok xanh trên head a66a6f2 theo Lead-P5) | `tos-apps/src/runtime.rs` + `rules/runtimes.json`. Nối còn lại: `AppRecord.runtimes` (PR M ADR 0014), cài trên máy đích qua `install.rs` P4-6 có kiểm `is_trusted`; chờ thử máy thật. Worktree `agent-ad0200eb0efc0f9d3` đã cargo clean, giữ nguyên |
 | P5-5 | Chặn trường hợp không an toàn | A | Chặn | — | Chờ P4-5/P4-6, C-4 và ADR 0014 |
