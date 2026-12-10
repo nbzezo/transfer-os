@@ -14,6 +14,7 @@
 //! | [`install`] | P4-6 cài trên máy đích |
 //! | [`browser`] | P4-8 trình duyệt |
 //! | [`outlook`] | P4-9 Outlook |
+//! | [`runtime`] | P5-4 runtime app tầng B cần |
 //!
 //! Quy tắc từng app (P4-7) là file `rules/apps/<slug>.json` và test `tests/rule_<slug>.rs`, không sửa mã ở đây.
 
@@ -23,6 +24,7 @@ pub mod heuristic;
 pub mod install;
 pub mod outlook;
 pub mod rules;
+pub mod runtime;
 pub mod scan;
 pub mod winget;
 
