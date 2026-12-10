@@ -1,19 +1,25 @@
-//! Service Win32 của app tầng B (P5-2, ADR 0014 mục 2–3, **bản nháp**).
+//! Service Win32 của app tầng B (P5-2, ADR 0014 mục 2–3, bản đã duyệt 4e15f6f).
 //!
-//! Lớp API Windows với kiểu nội bộ: `SettingKind::Service` và các trường mới của `ApplyContext`
-//! (`run_id`, `app_files`) chưa có trong `tos-model`, nên ở đây chưa có cặp `Collector`/`Applier`.
-//! Wrapper `Applier` (đọc `SettingItem.payload` bằng `common::decode`, ghi
-//! `JournalAction::Setting { kind: service, name, undo }` qua `Journal`) sẽ nối khi PR cài ADR 0014
-//! vào `tos-model` gộp; lõi áp đã nhận closure `record` thay cho journal.
+//! Lớp API Windows với kiểu nội bộ: `SettingKind::Service`, các trường mới của `ApplyContext`
+//! (`run_id`, `app_files`, `install_dir`, `phase`) và `ModelError::UndoBlocked` chưa có trong
+//! `tos-model`, nên ở đây chưa có cặp `Collector`/`Applier`. Wrapper `Applier` (đọc
+//! `SettingItem.payload` bằng `common::decode`, ghi `JournalAction::Setting { kind: service, name,
+//! undo }` qua `Journal`, đổi [`ServiceUndoError::Blocked`] sang `ModelError::UndoBlocked`) sẽ nối
+//! khi PR cài ADR 0014 vào `tos-model` gộp; lõi áp đã nhận closure `record` thay cho journal.
 //!
 //! - Thu (máy nguồn, chỉ đọc): [`collect_services`] mở SCM bằng `SC_MANAGER_ENUMERATE_SERVICE`,
 //!   service bằng `SERVICE_QUERY_CONFIG`, khóa `Parameters` bằng `KEY_READ`. Không bao giờ thu
 //!   driver; chỉ thu service có exe (tách từ ImagePath) nằm trong một thư mục cài của app và đổi
-//!   được sang `LogicalPath` theo bảng gốc của máy nguồn. [`kernel_drivers_in`] cho P5-5.
-//! - Áp (máy đích, admin): [`apply_service`] theo thứ tự ADR mục 3; dấu sở hữu
-//!   `TransferOS:<run_id>` ghi vào giá trị [`MARKER_VALUE`] của khóa service. **Không khởi
-//!   động** service.
-//! - Hoàn tác: [`undo_service`] chỉ gỡ service còn mang đúng dấu.
+//!   được sang `LogicalPath` theo bảng gốc của máy nguồn; đối số tách theo `CommandLineToArgvW`
+//!   thành [`ArgToken`]. [`kernel_drivers_in`] cho P5-5.
+//! - Áp (máy đích, admin), hai pha (ADR mục 2.10): [`apply_service`] (pha `Create`) tạo service ở
+//!   trạng thái **tắt** và ghi dấu sở hữu `TransferOS:<run_id>` vào giá trị [`MARKER_VALUE`] của
+//!   khóa service; [`activate_service`] (pha `Activate`) đặt kiểu khởi động thật. **Không khởi
+//!   động** service ở pha nào. Service cùng tên có sẵn luôn là xung đột (`Manual`, ADR mục 2.3).
+//! - Hoàn tác: [`undo_service`] chỉ gỡ service còn mang đúng dấu; không chứng minh được thì trả
+//!   [`ServiceUndoError::Blocked`] giữ thư mục cài (ADR mục 2.4).
+//! - Phụ thuộc giữa các service (thứ tự, chu trình, thiếu) và nhóm `+…` do lõi xử lý (ADR mục
+//!   2.10); applier không kiểm.
 //! - SCM đi qua trait [`Scm`] để test logic bằng bản giả; bản thật là [`Win32Scm`].
 //! - Log chỉ tên service (ADR 0008): không log đối số, giá trị `Parameters`.
 
@@ -29,22 +35,25 @@ use tos_model::{
     RegValue,
 };
 use windows::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
     ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, WIN32_ERROR,
 };
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_TYPE, EnumServicesStatusExW, OpenSCManagerW,
-    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW,
-    QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
-    SC_MANAGER_CREATE_SERVICE, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START,
-    SERVICE_CHANGE_CONFIG, SERVICE_CONFIG, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
-    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
-    SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
-    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_DRIVER, SERVICE_ERROR,
-    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
-    SERVICE_SID_INFO, SERVICE_START_TYPE, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_WIN32, SERVICE_WIN32_OWN_PROCESS, SERVICE_WIN32_SHARE_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_TYPE,
+    EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+    QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_MANAGER_ENUMERATE_SERVICE,
+    SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_STOP,
+    SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED,
+    SERVICE_DRIVER, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_SID_INFO, SERVICE_START_TYPE, SERVICE_STATE_ALL,
+    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_WIN32_SHARE_PROCESS,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use winreg::RegKey;
@@ -83,15 +92,18 @@ const REG_LINK: u32 = 6;
 /// ```json
 /// {"name":"AcmeSync","display_name":"Acme Sync Service","description":"Đồng bộ dữ liệu Acme",
 ///  "service_type":"own_process","start":"auto_delayed","error_control":"normal",
-///  "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},"args":"-service",
+///  "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},
+///  "args":[{"type":"text","value":"-service"}],
 ///  "load_order_group":null,"dependencies":["Tcpip"],
 ///  "account":{"kind":"local_system"},"sid_type":"unrestricted","required_privileges":[],
 ///  "parameters":[{"name":"Port","data":{"type":"dword","value":8080}}],"parameters_truncated":false}
 /// ```
 ///
 /// - `name`: tên khóa dưới `Services` (không phải tên hiển thị), cũng là `SettingItem.name`.
-/// - `exe`: exe (host) của service theo gốc máy nguồn; `args`: phần còn lại của ImagePath,
-///   giữ nguyên. Applier tự dựng lệnh `"<exe>" <args>`.
+/// - `exe`: exe (host) của service theo gốc máy nguồn; `args`: đối số sau exe, tách theo
+///   `CommandLineToArgvW` thành [`ArgToken`] (ADR mục 2.1). Applier tự dựng dòng lệnh bằng
+///   [`build_command_line`].
+/// - `dependencies`: tên service; `+…` là nhóm. Lõi sắp thứ tự và kiểm (ADR mục 2.10).
 /// - `parameters`: giá trị trực tiếp của `Services\<name>\Parameters`; có khóa con hoặc giá trị
 ///   không chép được → `parameters_truncated: true`.
 ///
@@ -106,7 +118,7 @@ pub struct ServicePayload {
     pub start: StartType,
     pub error_control: ErrorControl,
     pub exe: LogicalPath,
-    pub args: String,
+    pub args: Vec<ArgToken>,
     pub load_order_group: Option<String>,
     pub dependencies: Vec<String>,
     pub account: ServiceAccount,
@@ -124,7 +136,7 @@ impl fmt::Debug for ServicePayload {
             .field("service_type", &self.service_type)
             .field("start", &self.start)
             .field("exe", &self.exe)
-            .field("args", &format_args!("<ẩn>"))
+            .field("args", &format_args!("<ẩn, {} token>", self.args.len()))
             .field("account", &self.account.kind)
             .field(
                 "parameters",
@@ -192,14 +204,69 @@ pub enum AccountKind {
     User,
 }
 
-/// `undo` của `JournalAction::Setting { kind: service, … }`:
-/// `{"name":"AcmeSync","marker":"TransferOS:<run_id>"}`. Hoàn tác chỉ gỡ khi giá trị
-/// [`MARKER_VALUE`] của service còn đúng bằng `marker`. Không có trường bí mật.
+/// Một token đối số (ADR 0014 mục 2.1): `{"type":"text","value":"-service"}` hoặc
+/// `{"type":"path","path":{"root":…,"rel":…}}`. `Debug` không in giá trị (có thể chứa token bí mật).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArgToken {
+    /// Chữ giữ nguyên (không được trông như đường dẫn, xem [`looks_like_path`]).
+    Text { value: String },
+    /// Đường dẫn tuyệt đối của máy nguồn đã đổi sang `LogicalPath`; applier giải bằng
+    /// `ApplyContext::resolve`.
+    Path { path: LogicalPath },
+}
+
+impl fmt::Debug for ArgToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text { .. } => f.write_str("Text(<ẩn>)"),
+            Self::Path { path } => write!(f, "Path({:?}, <ẩn>)", path.root),
+        }
+    }
+}
+
+/// `undo` của service do applier tạo (`JournalAction::Setting { kind: service, … }`):
+/// `{"name":"AcmeSync","marker":"TransferOS:<run_id>","install_dir":"c:\\program files\\acme"}`.
+/// Hoàn tác chỉ gỡ khi giá trị [`MARKER_VALUE`] của service còn đúng bằng `marker`; `install_dir`
+/// (đã chuẩn hóa) để biết service còn trỏ vào thư mục cài không và giữ nó khi bị chặn. Không có
+/// trường bí mật.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceUndo {
     pub name: String,
     pub marker: String,
+    pub install_dir: String,
+}
+
+/// Bản ghi bảo vệ khi gặp xung đột lúc áp (ADR 0014 mục 2.3): `{"guard":"AcmeSync",
+/// "install_dir":"…"}`. Không nhận sở hữu; hoàn tác không bao giờ xóa gì, chỉ chặn việc gỡ thư mục
+/// cài khi service có sẵn còn trỏ vào đó.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceGuard {
+    pub guard: String,
+    pub install_dir: String,
+}
+
+/// Một bản ghi journal của service: sở hữu ([`ServiceUndo`]) hoặc bảo vệ ([`ServiceGuard`]),
+/// phân biệt theo trường (`name`/`guard`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ServiceRecord {
+    Owned(ServiceUndo),
+    Guard(ServiceGuard),
+}
+
+/// Lỗi hoàn tác service.
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceUndoError {
+    /// Không gỡ được vì service còn sống (hoặc không chứng minh được gì) đang dùng `keep` (thư mục
+    /// cài). Sẽ đổi sang `ModelError::UndoBlocked { reason, keep: vec![keep] }` khi PR M gộp.
+    #[error("{reason}")]
+    Blocked { reason: String, keep: PathBuf },
+    /// Bản ghi hoàn tác hỏng (không gọi SCM).
+    #[error(transparent)]
+    Invalid(#[from] ModelError),
 }
 
 /// Kết quả áp một service (sẽ thành `ItemResult` trong wrapper `Applier`).
@@ -259,8 +326,14 @@ impl ServicePayload {
         if self.exe.rel.is_empty() || self.exe.validate().is_err() {
             return bad("đường dẫn chương trình");
         }
-        if !no_control(&self.args) {
-            return bad("đối số");
+        for a in &self.args {
+            let ok = match a {
+                ArgToken::Text { value } => no_control(value),
+                ArgToken::Path { path } => !path.rel.is_empty() && path.validate().is_ok(),
+            };
+            if !ok {
+                return bad("đối số");
+            }
         }
         if self
             .load_order_group
@@ -310,6 +383,18 @@ fn payload_size(p: &ServicePayload) -> usize {
     serde_json::to_vec(p).map_or(usize::MAX, |b| b.len())
 }
 
+/// Thư mục cài trong bản ghi/môi trường áp: tuyệt đối cục bộ `X:\…` (ADR 0014 mục 2.2).
+fn check_install_dir(name: &str, dir: &str) -> Result<(), ModelError> {
+    let d = dir.trim_end_matches('\\');
+    if is_local_absolute(d) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "service {name}: thư mục cài của ứng dụng không hợp lệ"
+        )))
+    }
+}
+
 impl ServiceUndo {
     pub fn validate(&self) -> Result<(), ModelError> {
         check_service_name(&self.name)?;
@@ -319,7 +404,24 @@ impl ServiceUndo {
                 self.name
             )));
         }
-        Ok(())
+        check_install_dir(&self.name, &self.install_dir)
+    }
+}
+
+impl ServiceGuard {
+    pub fn validate(&self) -> Result<(), ModelError> {
+        check_service_name(&self.guard)?;
+        check_install_dir(&self.guard, &self.install_dir)
+    }
+}
+
+impl ServiceRecord {
+    /// Tên service của bản ghi.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Owned(u) => &u.name,
+            Self::Guard(g) => &g.guard,
+        }
     }
 }
 
@@ -494,7 +596,9 @@ fn service_type_of(raw: u32) -> Option<ServiceType> {
 }
 
 /// `(exe, args)` của service Win32 nếu là service của app: không phải driver/user service, exe
-/// tuyệt đối cục bộ nằm trong một `install_dirs`. `args` đã bỏ khoảng trắng đầu.
+/// tuyệt đối cục bộ nằm trong một `install_dirs`. Exe tách bằng [`split_image_path`] (SCM chạy
+/// được cả ImagePath cũ không ngoặc có dấu cách); `args` (đã bỏ khoảng trắng đầu) tách tiếp bằng
+/// [`split_args`].
 pub(crate) fn app_command(
     service_type: u32,
     binary_path: &str,
@@ -533,6 +637,336 @@ pub(crate) fn driver_file(
 
 fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dòng lệnh: tách theo `CommandLineToArgvW`, dựng ngược lại (ADR 0014 mục 2.1)
+// ---------------------------------------------------------------------------------------------
+
+/// Token **trông như đường dẫn** (ADR 0014 mục 2.1): chứa `:\`, `:/` hoặc `%`, hay bắt đầu bằng
+/// `\\` hoặc `//`.
+pub fn looks_like_path(s: &str) -> bool {
+    s.contains(":\\")
+        || s.contains(":/")
+        || s.contains('%')
+        || s.starts_with("\\\\")
+        || s.starts_with("//")
+}
+
+fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// Tách phần đối số (sau tên chương trình) theo quy tắc `CommandLineToArgvW`: cách nhau bởi dấu
+/// cách/tab ngoài ngoặc kép; 2n dấu `\` trước `"` → n dấu `\` và `"` bật/tắt ngoặc; 2n+1 dấu `\`
+/// trước `"` → n dấu `\` và `"` thường; `\` không đứng trước `"` giữ nguyên; trong ngoặc, `""` →
+/// một `"` và hết ngoặc (bảng "Parsing C command-line arguments" của Microsoft).
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    loop {
+        while chars.next_if(|c| is_blank(*c)).is_some() {}
+        if chars.peek().is_none() {
+            return out;
+        }
+        let mut cur = String::new();
+        let mut quoted = false;
+        while let Some(&c) = chars.peek() {
+            if is_blank(c) && !quoted {
+                break;
+            }
+            chars.next();
+            match c {
+                '\\' => {
+                    let mut n = 1;
+                    while chars.next_if_eq(&'\\').is_some() {
+                        n += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        cur.extend(std::iter::repeat_n('\\', n / 2));
+                        if n % 2 == 1 {
+                            chars.next();
+                            cur.push('"');
+                        }
+                    } else {
+                        cur.extend(std::iter::repeat_n('\\', n));
+                    }
+                }
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cur.push('"');
+                    quoted = false;
+                }
+                '"' => quoted = !quoted,
+                c => cur.push(c),
+            }
+        }
+        out.push(cur);
+    }
+}
+
+/// Tách cả dòng lệnh theo `CommandLineToArgvW`: phần tử đầu là tên chương trình (trong ngoặc kép
+/// thì tới dấu `"` kế tiếp, không xử lý `\`; không ngoặc thì tới dấu cách/tab đầu tiên), sau đó là
+/// [`split_args`]. `None` khi không tách chắc chắn được: rỗng, có NUL, ngoặc của tên chương trình
+/// không đóng hoặc dính liền ký tự sau.
+pub fn split_command_line(cmd: &str) -> Option<Vec<String>> {
+    let s = cmd.trim_start_matches(is_blank);
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let (exe, rest) = match s.strip_prefix('"') {
+        Some(inner) => {
+            let end = inner.find('"')?;
+            let rest = &inner[end + 1..];
+            if rest.chars().next().is_some_and(|c| !is_blank(c)) {
+                return None;
+            }
+            (&inner[..end], rest)
+        }
+        None => {
+            let end = s.find(is_blank).unwrap_or(s.len());
+            (&s[..end], &s[end..])
+        }
+    };
+    let mut out = vec![exe.to_string()];
+    out.extend(split_args(rest));
+    Some(out)
+}
+
+/// Thêm một token vào dòng lệnh sao cho [`split_args`] tách lại ra đúng nó (ADR 0014 mục 2.1):
+/// rỗng → `""`; không có dấu cách, tab, `"` → giữ nguyên; còn lại bọc `"…"`, n dấu `\` trước `"`
+/// thành 2n+1 dấu `\` rồi `"`, n dấu `\` cuối token thành 2n, `\` khác giữ nguyên.
+fn push_arg(out: &mut String, t: &str) {
+    if t.is_empty() {
+        out.push_str("\"\"");
+        return;
+    }
+    if !t.contains([' ', '\t', '"']) {
+        out.push_str(t);
+        return;
+    }
+    out.push('"');
+    let mut slashes = 0;
+    for c in t.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', 2 * slashes + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            c => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', 2 * slashes));
+    out.push('"');
+}
+
+/// Dòng lệnh của service: exe luôn trong ngoặc kép (đường dẫn Windows không chứa `"`), rồi từng
+/// token theo [`push_arg`].
+pub fn build_command_line(exe: &Path, tokens: &[String]) -> String {
+    let mut s = format!("\"{}\"", exe.display());
+    for t in tokens {
+        s.push(' ');
+        push_arg(&mut s, t);
+    }
+    s
+}
+
+/// Đối số của máy nguồn → token (ADR 0014 mục 2.1): đường dẫn tuyệt đối đổi được sang
+/// `LogicalPath` → `Path`; trông như đường dẫn mà không đổi được → `None` (không thu service);
+/// còn lại → `Text`.
+pub(crate) fn arg_tokens(
+    args: &str,
+    source_roots: &[(PathRoot, PathBuf)],
+) -> Option<Vec<ArgToken>> {
+    split_args(args)
+        .into_iter()
+        .map(|t| {
+            if let Some(path) = to_logical(&t, source_roots) {
+                Some(ArgToken::Path { path })
+            } else if looks_like_path(&t) {
+                None
+            } else {
+                Some(ArgToken::Text { value: t })
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phép "trỏ vào thư mục cài" (ADR 0014 mục 2.4). Tạm ở đây; thay bằng hàm chung của
+// `settings/guard.rs` ở W0.
+// ---------------------------------------------------------------------------------------------
+
+/// Tên dài của đường dẫn có thật (`GetLongPathNameW`); `None` nếu không có hoặc lỗi.
+fn long_path_name(path: &str) -> Option<String> {
+    let w = HSTRING::from(path);
+    // SAFETY: no buffer: the call only reports the needed size (in UTF-16 units, with NUL).
+    let needed = unsafe { GetLongPathNameW(&w, None) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `buf` is a live, writable slice of the reported size.
+    let len = unsafe { GetLongPathNameW(&w, Some(&mut buf)) } as usize;
+    (len > 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Mở rộng tên ngắn 8.3 bằng `long`: thử cả đường dẫn, không có thì thử cha gần nhất có thật rồi
+/// nối phần còn lại. Không phần nào có thật → giữ nguyên.
+fn expand_long(prefix: &str, parts: &[String], long: &dyn Fn(&str) -> Option<String>) -> String {
+    for keep in (0..=parts.len()).rev() {
+        let head = if keep == 0 {
+            format!("{prefix}\\")
+        } else {
+            format!("{prefix}\\{}", parts[..keep].join("\\"))
+        };
+        if let Some(l) = long(&head) {
+            let mut out = l.trim_end_matches('\\').to_string();
+            for p in &parts[keep..] {
+                out.push('\\');
+                out.push_str(p);
+            }
+            return out;
+        }
+    }
+    format!("{prefix}\\{}", parts.join("\\"))
+}
+
+/// Dạng so sánh của một đường dẫn: giải biến môi trường, bỏ `\\?\`/`\??\`, `/` → `\`, gộp `.`/`..`
+/// và thành phần rỗng, bỏ dấu chấm/cách cuối thành phần, mở rộng 8.3, chữ thường; trả các thành
+/// phần (phần tử đầu là `x:` hoặc `\\máy\chia-sẻ`). `None` khi không chuẩn hóa được: còn `%`,
+/// không tuyệt đối, `..` vượt gốc.
+fn canonical_parts(
+    path: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    long: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    let s = expand_env(path.trim(), lookup);
+    if s.contains('%') || s.contains('\0') {
+        return None;
+    }
+    let s = s.replace('/', "\\");
+    let s = if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{r}")
+    } else if let Some(r) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\??\")) {
+        r.to_string()
+    } else {
+        s
+    };
+    let b = s.as_bytes();
+    let (prefix, rest) = if b.len() >= 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\" {
+        (s[..2].to_string(), &s[3..])
+    } else {
+        let unc = s.strip_prefix(r"\\")?;
+        let mut it = unc.splitn(3, '\\');
+        let (server, share) = (it.next()?, it.next()?);
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        (format!(r"\\{server}\{share}"), it.next().unwrap_or(""))
+    };
+    let mut clean: Vec<String> = Vec::new();
+    for p in rest.split('\\') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                clean.pop()?;
+            }
+            _ => {
+                let t = p.trim_end_matches(['.', ' ']);
+                if t.is_empty() {
+                    return None;
+                }
+                clean.push(t.to_string());
+            }
+        }
+    }
+    let full = expand_long(&prefix, &clean, long).to_lowercase();
+    let (head, tail) = match full.strip_prefix(r"\\") {
+        Some(unc) => {
+            let mut it = unc.splitn(3, '\\');
+            let (server, share) = (it.next()?, it.next()?);
+            (format!(r"\\{server}\{share}"), it.next().unwrap_or(""))
+        }
+        None => (full.get(..2)?.to_string(), full.get(2..)?),
+    };
+    let mut out = vec![head];
+    out.extend(
+        tail.split('\\')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+    );
+    Some(out)
+}
+
+/// `path` nằm trong hoặc bằng `dir` (cả hai đã qua [`canonical_parts`]).
+fn within(path: &[String], dir: &[String]) -> bool {
+    path.len() >= dir.len() && path.iter().zip(dir).all(|(a, b)| a == b)
+}
+
+/// Phép "trỏ vào thư mục cài" của ImagePath (ADR 0014 mục 2.4; **thay bằng hàm chung của
+/// `guard.rs` ở W0**). `true` khi:
+/// - không chuẩn hóa được `install_dir`, không tách được ImagePath ([`split_command_line`]) hay
+///   không chuẩn hóa được exe — không bao giờ kết luận "của bên khác" khi chưa chứng minh được;
+/// - exe (phần tử đầu, hoặc với ImagePath không ngoặc: mọi tiền tố tới dấu cách mà
+///   `CreateProcess` sẽ thử) nằm trong `install_dir`;
+/// - một đối số chứa đường dẫn tuyệt đối (từ `X:\`, `X:/`, `\\`) nằm trong `install_dir`.
+///
+/// So theo thành phần, không phân biệt hoa thường, sau khi giải biến môi trường, bỏ `\\?\`, mở
+/// rộng tên 8.3 ([`canonical_parts`]): `C:\App` không chứa `C:\App2`.
+fn points_into_with(
+    image_path: &str,
+    install_dir: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    long: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(dir) = canonical_parts(install_dir, lookup, long) else {
+        return true;
+    };
+    let cmd = normalize_image_path(image_path, lookup);
+    let Some(tokens) = split_command_line(&cmd) else {
+        return true;
+    };
+    let inside = |p: &str| canonical_parts(p, lookup, long).is_some_and(|c| within(&c, &dir));
+    match canonical_parts(&tokens[0], lookup, long) {
+        None => return true,
+        Some(c) if within(&c, &dir) => return true,
+        Some(_) => {}
+    }
+    let s = cmd.trim_start_matches(is_blank);
+    if !s.starts_with('"') {
+        let prefixes = s
+            .char_indices()
+            .filter(|(_, c)| is_blank(*c))
+            .map(|(i, _)| &s[..i])
+            .chain([s]);
+        for p in prefixes {
+            if inside(p) {
+                return true;
+            }
+        }
+    }
+    tokens[1..].iter().any(|t| {
+        t.char_indices().any(|(i, _)| {
+            let tail = &t[i..];
+            let b = tail.as_bytes();
+            let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            let start = (drive && (b[2] == b'\\' || b[2] == b'/'))
+                || (i == 0 && (tail.starts_with(r"\\") || tail.starts_with("//")));
+            start && inside(tail)
+        })
+    })
+}
+
+/// [`points_into_with`] với biến môi trường và `GetLongPathNameW` của máy đang chạy.
+fn points_into(image_path: &str, install_dir: &str) -> bool {
+    points_into_with(image_path, install_dir, &env_lookup, &long_path_name)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -590,7 +1024,8 @@ pub(crate) enum Converted {
     /// Payload hoàn chỉnh vượt `MAX_SETTING_PAYLOAD` (ADR 0014 mục 2.6).
     TooLarge,
     /// Không thu: driver, user service, exe ngoài thư mục cài hoặc không đổi được sang
-    /// `LogicalPath`, kiểu khởi động `boot`/`system`, giá trị lạ, payload không hợp lệ.
+    /// `LogicalPath`, đối số trông như đường dẫn mà không đổi được, kiểu khởi động
+    /// `boot`/`system`, giá trị lạ, payload không hợp lệ.
     Skip,
 }
 
@@ -609,6 +1044,10 @@ pub(crate) fn to_payload(
     };
     let Some(exe) = to_logical(&exe, source_roots) else {
         tracing::debug!(service = %raw.name, "service exe outside source roots, skipped");
+        return Converted::Skip;
+    };
+    let Some(args) = arg_tokens(&args, source_roots) else {
+        tracing::debug!(service = %raw.name, "service argument path not transferable, skipped");
         return Converted::Skip;
     };
     let start = match SERVICE_START_TYPE(raw.start_type) {
@@ -853,20 +1292,59 @@ pub enum CreateOutcome {
     AlreadyExists,
 }
 
-/// Trạng thái service khi hoàn tác.
+/// Service khi kiểm (hoàn tác, pha `Activate`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServiceState {
-    /// Không có, hoặc đã đánh dấu xóa.
+pub enum Probe {
+    /// `OpenServiceW` trả `ERROR_SERVICE_DOES_NOT_EXIST`.
     Absent,
-    /// Có; `marker` = giá trị [`MARKER_VALUE`] (`None` = không có).
-    Present { marker: Option<String> },
+    /// Có; `marker` = giá trị [`MARKER_VALUE`] (`None` = không có), `image_path` = ImagePath thô.
+    Present {
+        marker: Option<String>,
+        image_path: String,
+    },
+}
+
+/// Kết quả mở lại service (`SERVICE_QUERY_STATUS`) sau `DeleteService`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recheck {
+    /// `ERROR_SERVICE_DOES_NOT_EXIST`: đã gỡ hẳn.
+    Absent,
+    /// Mở được, `STOPPED`: SCM gỡ hẳn khi handle cuối đóng.
+    Stopped,
+    /// Mở được, trạng thái khác `STOPPED`.
+    NotStopped,
+}
+
+/// Lỗi một lời gọi API khi hoàn tác/kiểm: thao tác (tiếng Việt, ví dụ "mở được") và mã lỗi
+/// (HRESULT). Không mang dữ liệu khác.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScmError {
+    pub action: &'static str,
+    pub code: u32,
+}
+
+impl ScmError {
+    fn win(action: &'static str, e: &windows::core::Error) -> Self {
+        Self {
+            action,
+            code: e.code().0 as u32,
+        }
+    }
+
+    fn io(action: &'static str, e: &io::Error) -> Self {
+        let code = e
+            .raw_os_error()
+            .map_or(0x8000_4005, |c| WIN32_ERROR(c as u32).to_hresult().0 as u32);
+        Self { action, code }
+    }
 }
 
 /// Truy cập Service Control Manager của máy đích (bản thật [`Win32Scm`], test dùng bản giả).
 pub trait Scm {
-    /// `OpenServiceW(name)` thấy service (kể cả khi không đủ quyền đọc).
+    /// `OpenServiceW(name)` thấy service (kể cả khi không đủ quyền đọc hay đã đánh dấu xóa).
     fn exists(&self, name: &str) -> Result<bool, ModelError>;
-    /// `CreateServiceW` theo payload với dòng lệnh `command`; không khởi động.
+    /// `CreateServiceW` theo payload với dòng lệnh `command`, **luôn** `SERVICE_DISABLED` (ADR
+    /// mục 2.10, xem [`create_flags`]); không khởi động.
     fn create(&self, p: &ServicePayload, command: &str) -> Result<CreateOutcome, ModelError>;
     /// Ghi dấu sở hữu [`MARKER_VALUE`] vào khóa service.
     fn set_marker(&self, name: &str, marker: &str) -> Result<(), ModelError>;
@@ -874,12 +1352,44 @@ pub trait Scm {
     fn configure(&self, p: &ServicePayload) -> Result<(), ModelError>;
     /// Ghi `Services\<name>\Parameters` (rỗng → không làm gì).
     fn write_parameters(&self, name: &str, values: &[RegValue]) -> Result<(), ModelError>;
-    /// Trạng thái và dấu sở hữu (hoàn tác).
-    fn state(&self, name: &str) -> Result<ServiceState, ModelError>;
-    /// Đang chạy/đang dừng → STOP, chờ `STOPPED` tối đa `timeout`. `true` = đã dừng.
-    fn stop(&self, name: &str, timeout: Duration) -> Result<bool, ModelError>;
-    /// `DeleteService` rồi đóng handle; đã không còn hoặc đã đánh dấu xóa → `Ok`.
-    fn delete(&self, name: &str) -> Result<(), ModelError>;
+    /// `ChangeServiceConfigW(dwStartType)` (pha `Activate`); không khởi động.
+    fn set_start(&self, name: &str, start: StartType) -> Result<(), ModelError>;
+    /// Mở theo tên (`SERVICE_QUERY_CONFIG`), đọc ImagePath và dấu sở hữu.
+    fn probe(&self, name: &str) -> Result<Probe, ScmError>;
+    /// Đang chạy/đang dừng → STOP, chờ `STOPPED` tối đa `timeout`. `true` = đã dừng (hoặc đã không
+    /// còn); `false` = còn chạy (kể cả khi service phụ thuộc đang chạy).
+    fn stop(&self, name: &str, timeout: Duration) -> Result<bool, ScmError>;
+    /// `DeleteService` rồi đóng handle. Không còn, hoặc đã đánh dấu xóa → `Ok` (bước
+    /// [`Scm::recheck`] quyết định).
+    fn delete(&self, name: &str) -> Result<(), ScmError>;
+    /// Mở lại bằng `SERVICE_QUERY_STATUS` sau `delete`. `ERROR_SERVICE_MARKED_FOR_DELETE` và lỗi
+    /// khác → `Err` (không có handle để xác minh).
+    fn recheck(&self, name: &str) -> Result<Recheck, ScmError>;
+}
+
+/// Loại, kiểu khởi động, mức lỗi cho `CreateServiceW`: kiểu khởi động **luôn**
+/// `SERVICE_DISABLED` bất kể `p.start` (pha `Create`, ADR 0014 mục 2.10).
+pub fn create_flags(p: &ServicePayload) -> (ENUM_SERVICE_TYPE, SERVICE_START_TYPE, SERVICE_ERROR) {
+    let service_type = match p.service_type {
+        ServiceType::OwnProcess => SERVICE_WIN32_OWN_PROCESS,
+        ServiceType::ShareProcess => SERVICE_WIN32_SHARE_PROCESS,
+    };
+    let error = SERVICE_ERROR(match p.error_control {
+        ErrorControl::Ignore => 0,
+        ErrorControl::Normal => 1,
+        ErrorControl::Severe => 2,
+        ErrorControl::Critical => 3,
+    });
+    (service_type, SERVICE_DISABLED, error)
+}
+
+/// Kiểu khởi động thật cho pha `Activate`; `None` với `disabled` (bỏ qua).
+fn start_flag(start: StartType) -> Option<SERVICE_START_TYPE> {
+    match start {
+        StartType::Auto | StartType::AutoDelayed => Some(SERVICE_AUTO_START),
+        StartType::Demand => Some(SERVICE_DEMAND_START),
+        StartType::Disabled => None,
+    }
 }
 
 /// SCM thật của máy đang chạy (cần quyền admin cho việc ghi).
@@ -895,11 +1405,19 @@ impl Drop for ScHandle {
     }
 }
 
-fn open_manager(access: u32) -> crate::Result<ScHandle> {
+fn open_manager_raw(access: u32) -> windows::core::Result<ScHandle> {
     // SAFETY: null machine/database names select the local active database.
-    unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
-        .map(ScHandle)
-        .ctx("mở Service Control Manager")
+    unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }.map(ScHandle)
+}
+
+fn open_manager(access: u32) -> crate::Result<ScHandle> {
+    open_manager_raw(access).ctx("mở Service Control Manager")
+}
+
+/// SCM cho các bước kiểm khi hoàn tác.
+fn connect() -> Result<ScHandle, ScmError> {
+    open_manager_raw(SC_MANAGER_CONNECT)
+        .map_err(|e| ScmError::win("kết nối được tới trình quản lý dịch vụ để kiểm", &e))
 }
 
 fn open_service(scm: &ScHandle, name: &str, access: u32) -> windows::core::Result<ScHandle> {
@@ -913,10 +1431,6 @@ fn is_err(e: &windows::core::Error, code: WIN32_ERROR) -> bool {
 
 fn api_err(e: windows::core::Error, what: String) -> ModelError {
     crate::WinError::Api { what, source: e }.into()
-}
-
-fn io_err(e: io::Error, what: String) -> ModelError {
-    crate::WinError::Io { what, source: e }.into()
 }
 
 /// Bộ đệm căn 8 byte cho các struct SCM (có con trỏ).
@@ -1289,21 +1803,7 @@ impl Scm for Win32Scm {
 
     fn create(&self, p: &ServicePayload, command: &str) -> Result<CreateOutcome, ModelError> {
         let scm = open_manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
-        let service_type = match p.service_type {
-            ServiceType::OwnProcess => SERVICE_WIN32_OWN_PROCESS,
-            ServiceType::ShareProcess => SERVICE_WIN32_SHARE_PROCESS,
-        };
-        let start = match p.start {
-            StartType::Auto | StartType::AutoDelayed => SERVICE_AUTO_START,
-            StartType::Demand => SERVICE_DEMAND_START,
-            StartType::Disabled => SERVICE_DISABLED,
-        };
-        let error = SERVICE_ERROR(match p.error_control {
-            ErrorControl::Ignore => 0,
-            ErrorControl::Normal => 1,
-            ErrorControl::Severe => 2,
-            ErrorControl::Critical => 3,
-        });
+        let (service_type, start, error) = create_flags(p);
         let group = p
             .load_order_group
             .as_deref()
@@ -1405,60 +1905,83 @@ impl Scm for Win32Scm {
         write_values(&key, values)
     }
 
-    fn state(&self, name: &str) -> Result<ServiceState, ModelError> {
-        let scm = open_manager(SC_MANAGER_CONNECT)?;
-        match open_service(&scm, name, SERVICE_QUERY_STATUS) {
-            Ok(_) => {}
-            Err(e)
-                if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST)
-                    || is_err(&e, ERROR_SERVICE_MARKED_FOR_DELETE) =>
-            {
-                return Ok(ServiceState::Absent);
-            }
-            Err(e) => return Err(api_err(e, format!("mở service {name}"))),
-        }
-        let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(service_key(name), KEY_READ)
-        {
-            Ok(k) => k,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ServiceState::Absent),
-            Err(e) => return Err(io_err(e, format!("mở khóa registry của service {name}"))),
+    fn set_start(&self, name: &str, start: StartType) -> Result<(), ModelError> {
+        let Some(start) = start_flag(start) else {
+            return Ok(());
         };
-        // Service đã `DeleteService` nhưng còn handle mở: SCM đặt `DeleteFlag`.
-        if key.get_value::<u32, _>("DeleteFlag").is_ok_and(|f| f != 0) {
-            return Ok(ServiceState::Absent);
+        let scm = open_manager(SC_MANAGER_CONNECT)?;
+        let h = open_service(&scm, name, SERVICE_CHANGE_CONFIG)
+            .map_err(|e| api_err(e, format!("mở service {name}")))?;
+        // SAFETY: live handle with SERVICE_CHANGE_CONFIG; SERVICE_NO_CHANGE keeps type and error
+        // control; null strings and tag id keep every other field.
+        unsafe {
+            ChangeServiceConfigW(
+                h.0,
+                ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                start,
+                SERVICE_ERROR(SERVICE_NO_CHANGE),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
         }
-        Ok(ServiceState::Present {
-            marker: key.get_value::<String, _>(MARKER_VALUE).ok(),
-        })
+        .map_err(|e| api_err(e, format!("bật service {name}")))
     }
 
-    fn stop(&self, name: &str, timeout: Duration) -> Result<bool, ModelError> {
-        let scm = open_manager(SC_MANAGER_CONNECT)?;
+    fn probe(&self, name: &str) -> Result<Probe, ScmError> {
+        let scm = connect()?;
+        let h = match open_service(&scm, name, SERVICE_QUERY_CONFIG) {
+            Ok(h) => h,
+            Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(Probe::Absent),
+            Err(e) => return Err(ScmError::win("mở được", &e)),
+        };
+        let image_path = query_config(&h)
+            .map_err(|e| ScmError::win("đọc được cấu hình của", &e))?
+            .binary_path;
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(service_key(name), KEY_READ)
+            .map_err(|e| ScmError::io("đọc được dấu sở hữu của", &e))?;
+        let marker = match key.get_value::<String, _>(MARKER_VALUE) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ScmError::io("đọc được dấu sở hữu của", &e)),
+        };
+        Ok(Probe::Present { marker, image_path })
+    }
+
+    fn stop(&self, name: &str, timeout: Duration) -> Result<bool, ScmError> {
+        let scm = connect()?;
         let h = match open_service(&scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS) {
             Ok(h) => h,
             Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(true),
-            Err(e) => return Err(api_err(e, format!("mở service {name}"))),
+            Err(e) => return Err(ScmError::win("mở được", &e)),
+        };
+        let query = |status: &mut SERVICE_STATUS| {
+            // SAFETY: live handle with SERVICE_QUERY_STATUS; `status` is a live out-pointer.
+            unsafe { QueryServiceStatus(h.0, status) }
+                .map_err(|e| ScmError::win("đọc được trạng thái của", &e))
         };
         let mut status = SERVICE_STATUS::default();
-        // SAFETY: live handle with SERVICE_QUERY_STATUS; `status` is a local out-pointer.
-        unsafe { QueryServiceStatus(h.0, &mut status) }
-            .ctx(format!("đọc trạng thái service {name}"))?;
+        query(&mut status)?;
         if status.dwCurrentState == SERVICE_STOPPED {
             return Ok(true);
         }
         // SAFETY: live handle with SERVICE_STOP; `status` is a local out-pointer.
-        if let Err(e) = unsafe { ControlService(h.0, SERVICE_CONTROL_STOP, &mut status) }
-            && is_err(&e, ERROR_SERVICE_NOT_ACTIVE)
-        {
-            return Ok(true);
+        match unsafe { ControlService(h.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Ok(()) => {}
+            Err(e) if is_err(&e, ERROR_SERVICE_NOT_ACTIVE) => return Ok(true),
+            Err(e) if is_err(&e, ERROR_DEPENDENT_SERVICES_RUNNING) => return Ok(false),
+            // Đang khởi động/đang dừng: chờ trạng thái thật.
+            Err(e) if is_err(&e, ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => {}
+            Err(e) => return Err(ScmError::win("dừng được", &e)),
         }
-        // Lỗi khác (đang dừng sẵn, service phụ thuộc đang chạy...): chờ trạng thái thật.
         let deadline = Instant::now() + timeout;
         loop {
-            // SAFETY: live handle with SERVICE_QUERY_STATUS; `status` is a local out-pointer.
-            unsafe { QueryServiceStatus(h.0, &mut status) }
-                .ctx(format!("đọc trạng thái service {name}"))?;
+            query(&mut status)?;
             if status.dwCurrentState == SERVICE_STOPPED {
                 return Ok(true);
             }
@@ -1469,8 +1992,8 @@ impl Scm for Win32Scm {
         }
     }
 
-    fn delete(&self, name: &str) -> Result<(), ModelError> {
-        let scm = open_manager(SC_MANAGER_CONNECT)?;
+    fn delete(&self, name: &str) -> Result<(), ScmError> {
+        let scm = connect()?;
         let h = match open_service(&scm, name, DELETE_ACCESS) {
             Ok(h) => h,
             Err(e)
@@ -1479,7 +2002,7 @@ impl Scm for Win32Scm {
             {
                 return Ok(());
             }
-            Err(e) => return Err(api_err(e, format!("mở service {name}"))),
+            Err(e) => return Err(ScmError::win("mở được", &e)),
         };
         // SAFETY: live handle opened with DELETE access.
         let r = unsafe { DeleteService(h.0) };
@@ -1488,23 +2011,32 @@ impl Scm for Win32Scm {
         match r {
             Ok(()) => Ok(()),
             Err(e) if is_err(&e, ERROR_SERVICE_MARKED_FOR_DELETE) => Ok(()),
-            Err(e) => Err(api_err(e, format!("xóa service {name}"))),
+            Err(e) => Err(ScmError::win("xóa được", &e)),
         }
+    }
+
+    fn recheck(&self, name: &str) -> Result<Recheck, ScmError> {
+        let scm = connect()?;
+        let h = match open_service(&scm, name, SERVICE_QUERY_STATUS) {
+            Ok(h) => h,
+            Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(Recheck::Absent),
+            Err(e) => return Err(ScmError::win("kiểm tra lại được", &e)),
+        };
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: live handle with SERVICE_QUERY_STATUS; `status` is a local out-pointer.
+        unsafe { QueryServiceStatus(h.0, &mut status) }
+            .map_err(|e| ScmError::win("kiểm tra lại được", &e))?;
+        Ok(if status.dwCurrentState == SERVICE_STOPPED {
+            Recheck::Stopped
+        } else {
+            Recheck::NotStopped
+        })
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Áp và hoàn tác
 // ---------------------------------------------------------------------------------------------
-
-/// Dòng lệnh dựng từ exe đã giải: exe trong ngoặc kép, rồi đối số (nếu có).
-pub fn command_line(exe: &Path, args: &str) -> String {
-    if args.is_empty() {
-        format!("\"{}\"", exe.display())
-    } else {
-        format!("\"{}\" {args}", exe.display())
-    }
-}
 
 fn outcome(status: ItemStatus, message: String) -> ServiceApplyOutcome {
     ServiceApplyOutcome { status, message }
@@ -1518,30 +2050,153 @@ pub struct ServiceEnv<'a> {
     pub app_files: &'a BTreeSet<String>,
     /// Mã lần chạy (sẽ là `ApplyContext::run_id`); dấu sở hữu = `TransferOS:<run_id>`.
     pub run_id: &'a str,
-    /// Tên (chữ thường) các service khác có trong gói: coi là phụ thuộc có.
-    pub package_services: &'a BTreeSet<String>,
-    /// Kết quả kiểm ACL cả cây chương trình (ADR 0014 mục 2.2a: DACL không null, chủ sở hữu
-    /// SYSTEM/Administrators/TrustedInstaller, không ACE ghi cho SID khác, trên thư mục cài, các
-    /// cha tới gốc và mọi file của app). Hàm kiểm do việc W2 cung cấp; `false` → `Manual`.
+    /// Thư mục cài đích của app (sẽ là `ApplyContext::install_dir`), tuyệt đối; so sau
+    /// [`normalize_file_path`].
+    pub install_dir: &'a str,
+    /// Kết quả kiểm ACL cây chương trình và tổ tiên (ADR 0014 mục 2.2a), do hàm của W0 làm và lõi
+    /// lưu cho cả app; `false` → `Manual`.
     pub program_tree_secure: bool,
 }
 
-/// Áp một service lên máy đích (ADR 0014 mục 3), chạy với quyền admin.
+/// Tên file (không phân biệt hoa thường, bỏ `.exe`) của trình thông dịch/host: danh sách chặn tối
+/// thiểu của ADR 0014 mục 2.2a (thêm `python*`, `pythonw*` theo tiền tố).
+const INTERPRETERS: &[&str] = &[
+    "rundll32",
+    "regsvr32",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
+    "msiexec",
+    "conhost",
+    "wsl",
+    "bash",
+    "node",
+    "java",
+    "javaw",
+];
+
+/// Exe là trình thông dịch/host (mã thật chạy là script/tham số, ADR 0014 mục 2.2a).
+pub fn is_interpreter(exe: &Path) -> bool {
+    let Some(file) = exe.file_name() else {
+        return true;
+    };
+    let file = file.to_string_lossy().to_lowercase();
+    let stem = file.strip_suffix(".exe").unwrap_or(&file);
+    INTERPRETERS.contains(&stem) || stem.starts_with("python")
+}
+
+fn stat_in(ctx: &ApplyContext, lp: &LogicalPath) -> Result<Option<Stat>, ModelError> {
+    let root = ctx
+        .roots
+        .get(&lp.root)
+        .ok_or_else(|| ModelError::Unmapped(format!("chưa có thư mục đích cho {:?}", lp.root)))?;
+    Ok(stat_beneath(Path::new(root), Path::new(&lp.rel))?)
+}
+
+/// Lỗi `Failed` của mục 2.2: `what` là câu nói nguyên nhân (đã có tên service).
+fn not_created(what: String) -> ModelError {
+    invalid(format!("{what}, nên Transfer OS không tạo dịch vụ này."))
+}
+
+fn manual(name: &str, why: &str) -> ServiceApplyOutcome {
+    outcome(
+        ItemStatus::Manual,
+        format!(
+            "Transfer OS không tự tạo dịch vụ {name} vì {why}. Hãy cài lại ứng dụng hoặc tạo dịch \
+             vụ bằng tay."
+        ),
+    )
+}
+
+/// Bước 1 của ADR 0014 mục 3: giải `exe`, `args` theo mục 2.1, 2.2 (không đạt → `Err` = `Failed`)
+/// và 2.2a (không đạt → `Ok(Err(Manual))`), dựng dòng lệnh.
+fn prepare(
+    p: &ServicePayload,
+    ctx: &ApplyContext,
+    env: &ServiceEnv<'_>,
+    install_dir: &str,
+) -> Result<Result<String, ServiceApplyOutcome>, ModelError> {
+    let name = &p.name;
+    let exe = ctx.resolve(&p.exe)?;
+    let exe_norm = normalize_file_path(&exe);
+    if !env.app_files.contains(&exe_norm) {
+        return Err(not_created(format!(
+            "Tệp chương trình của dịch vụ {name} chưa được chép sang máy mới"
+        )));
+    }
+    if !is_under(&exe_norm, install_dir) {
+        return Err(not_created(format!(
+            "Tệp chương trình của dịch vụ {name} nằm ngoài thư mục cài của ứng dụng"
+        )));
+    }
+    if !matches!(stat_in(ctx, &p.exe)?, Some(Stat::File(_))) {
+        return Err(not_created(format!(
+            "Không tìm thấy tệp chương trình của dịch vụ {name} trên máy mới (hoặc tệp là liên kết)"
+        )));
+    }
+    let within_dir = |norm: &str| norm == install_dir || is_under(norm, install_dir);
+    let mut tokens = Vec::with_capacity(p.args.len());
+    let mut args_inside = true;
+    for a in &p.args {
+        match a {
+            ArgToken::Text { value } => {
+                args_inside &= !looks_like_path(value);
+                tokens.push(value.clone());
+            }
+            ArgToken::Path { path } => {
+                let real = ctx.resolve(path)?;
+                if !matches!(stat_in(ctx, path)?, Some(Stat::File(_) | Stat::Dir(_))) {
+                    return Err(not_created(format!(
+                        "Dịch vụ {name} cần một tệp hoặc thư mục không có trên máy mới"
+                    )));
+                }
+                args_inside &= within_dir(&normalize_file_path(&real));
+                tokens.push(real.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let in_program_files = [PathRoot::ProgramFiles, PathRoot::ProgramFilesX86]
+        .iter()
+        .filter_map(|r| ctx.roots.get(r))
+        .any(|root| is_under(install_dir, &normalize_file_path(Path::new(root))));
+    let why = if !in_program_files {
+        Some("thư mục cài của ứng dụng không nằm trong Program Files".to_string())
+    } else if is_interpreter(&exe) {
+        let file = exe.file_name().unwrap_or_default().to_string_lossy();
+        Some(format!("dịch vụ chạy qua chương trình trung gian {file}"))
+    } else if !args_inside {
+        Some("dòng lệnh của dịch vụ trỏ ra ngoài thư mục cài của ứng dụng".to_string())
+    } else if !env.program_tree_secure {
+        Some("quyền tệp chương trình cho phép người dùng thường sửa".to_string())
+    } else {
+        None
+    };
+    Ok(match why {
+        Some(why) => Err(manual(name, &why)),
+        None => Ok(build_command_line(&exe, &tokens)),
+    })
+}
+
+/// Áp một service lên máy đích, pha `Create` (ADR 0014 mục 3), chạy với quyền admin.
 ///
-/// Thứ tự: kiểm payload → giải `exe` bằng `ctx.resolve` (phải thuộc `env.app_files`, nếu không →
-/// `Failed`; gốc khác `ProgramFiles`/`ProgramFilesX86` → `Manual`; file phải có thật và không
-/// phải reparse point, kiểm từng cấp bằng `nofollow`) → cây chương trình không an toàn
-/// (`env.program_tree_secure = false`) → `Manual` → đã có service cùng tên → `Skipped` →
-/// tài khoản `user` → `Manual` → phụ thuộc không có trên máy đích và không có trong
-/// `env.package_services` → `Failed` → `record(ServiceUndo { name, marker })` (journal **trước**)
-/// → `create` (đã có → `Skipped`) → `set_marker` → `configure` → `write_parameters`.
-/// Không khởi động service.
+/// Thứ tự: kiểm payload → giải và kiểm `exe`, `args` (mục 2.1, 2.2: exe thuộc `env.app_files`, dưới
+/// `env.install_dir`, là file thật không qua liên kết; token `path` có thật — không đạt →
+/// `Failed`; mục 2.2a: thư mục cài dưới `ProgramFiles`/`ProgramFilesX86`, exe không phải trình
+/// thông dịch, đối số trong thư mục cài, cây chương trình an toàn — không đạt → `Manual`) →
+/// tài khoản `user` → `Manual` → đã có service cùng tên → **xung đột** (`Manual`, ghi
+/// [`ServiceGuard`]) → `record(ServiceUndo)` (journal **trước**) → `CreateServiceW` luôn
+/// `SERVICE_DISABLED` (`ERROR_SERVICE_EXISTS`/`MARKED_FOR_DELETE` → xung đột, ghi
+/// [`ServiceGuard`]) → `set_marker` → `configure` → `write_parameters`. Không khởi động service;
+/// kiểu khởi động thật đặt ở [`activate_service`].
 pub fn apply_service(
     scm: &dyn Scm,
     payload: &ServicePayload,
     ctx: &ApplyContext,
     env: &ServiceEnv<'_>,
-    record: &mut dyn FnMut(ServiceUndo) -> Result<(), ModelError>,
+    record: &mut dyn FnMut(ServiceRecord) -> Result<(), ModelError>,
 ) -> ServiceApplyOutcome {
     match apply_inner(scm, payload, ctx, env, record) {
         Ok(o) => o,
@@ -1549,55 +2204,24 @@ pub fn apply_service(
     }
 }
 
-/// Exe trên máy đích; `Ok(Err(outcome))` = dừng với `Manual`.
-fn resolve_exe(
-    p: &ServicePayload,
-    ctx: &ApplyContext,
-    env: &ServiceEnv<'_>,
-) -> Result<Result<PathBuf, ServiceApplyOutcome>, ModelError> {
-    let name = &p.name;
-    let exe = ctx.resolve(&p.exe)?;
-    if !env.app_files.contains(&normalize_file_path(&exe)) {
-        return Err(invalid(format!(
-            "Tệp chương trình của dịch vụ {name} chưa được chép sang máy mới, nên Transfer OS \
-             không tạo dịch vụ này."
-        )));
-    }
-    if !matches!(
-        p.exe.root,
-        PathRoot::ProgramFiles | PathRoot::ProgramFilesX86
-    ) {
-        return Ok(Err(outcome(
-            ItemStatus::Manual,
-            format!(
-                "Chương trình của dịch vụ {name} nằm ngoài thư mục Program Files, nên để an toàn \
-                 Transfer OS không tự tạo dịch vụ này. Hãy cài lại ứng dụng hoặc tạo dịch vụ \
-                 bằng tay."
-            ),
-        )));
-    }
-    let root = ctx.roots.get(&p.exe.root).ok_or_else(|| {
-        ModelError::Unmapped(format!("chưa có thư mục đích cho {:?}", p.exe.root))
-    })?;
-    match stat_beneath(Path::new(root), Path::new(&p.exe.rel))? {
-        Some(Stat::File(_)) => {}
-        _ => {
-            return Err(invalid(format!(
-                "Không tìm thấy tệp chương trình của dịch vụ {name} trên máy mới (hoặc tệp là \
-                 liên kết), nên Transfer OS không tạo dịch vụ này."
-            )));
-        }
-    }
-    if !env.program_tree_secure {
-        return Ok(Err(outcome(
-            ItemStatus::Manual,
-            format!(
-                "Transfer OS không tự tạo dịch vụ {name} vì quyền tệp chương trình cho phép \
-                 người dùng thường sửa. Hãy cài lại ứng dụng hoặc tạo dịch vụ bằng tay."
-            ),
-        )));
-    }
-    Ok(Ok(exe))
+fn conflict(
+    name: &str,
+    install_dir: &str,
+    record: &mut dyn FnMut(ServiceRecord) -> Result<(), ModelError>,
+) -> Result<ServiceApplyOutcome, ModelError> {
+    record(ServiceRecord::Guard(ServiceGuard {
+        guard: name.to_string(),
+        install_dir: install_dir.to_string(),
+    }))?;
+    tracing::warn!(service = %name, "service with the same name already exists: conflict");
+    Ok(outcome(
+        ItemStatus::Manual,
+        format!(
+            "Máy mới đã có một dịch vụ cùng tên {name}, nên Transfer OS không tạo dịch vụ này và \
+             giữ nguyên dịch vụ đang có. Hãy kiểm tra dịch vụ đó; nếu cần, tạo lại dịch vụ của ứng \
+             dụng bằng tay."
+        ),
+    ))
 }
 
 fn apply_inner(
@@ -1605,24 +2229,18 @@ fn apply_inner(
     p: &ServicePayload,
     ctx: &ApplyContext,
     env: &ServiceEnv<'_>,
-    record: &mut dyn FnMut(ServiceUndo) -> Result<(), ModelError>,
+    record: &mut dyn FnMut(ServiceRecord) -> Result<(), ModelError>,
 ) -> Result<ServiceApplyOutcome, ModelError> {
     p.validate()?;
     let marker = marker_for(env.run_id)?;
     let name = &p.name;
-    let exe = match resolve_exe(p, ctx, env)? {
-        Ok(exe) => exe,
+    let install_dir = normalize_file_path(Path::new(env.install_dir));
+    let install_dir = install_dir.trim_end_matches('\\');
+    check_install_dir(name, install_dir)?;
+    let command = match prepare(p, ctx, env, install_dir)? {
+        Ok(c) => c,
         Err(o) => return Ok(o),
     };
-    let skipped = || {
-        outcome(
-            ItemStatus::Skipped,
-            format!("Máy mới đã có dịch vụ {name} nên giữ nguyên, không thay đổi."),
-        )
-    };
-    if scm.exists(name)? {
-        return Ok(skipped());
-    }
     if p.account.kind == AccountKind::User {
         let account = p.account.account.as_deref().unwrap_or_default();
         return Ok(outcome(
@@ -1633,28 +2251,21 @@ fn apply_inner(
             ),
         ));
     }
-    for dep in &p.dependencies {
-        // Nhóm (`+…`) không kiểm được qua SCM: Windows báo khi khởi động.
-        if dep.starts_with('+') || env.package_services.contains(&dep.to_lowercase()) {
-            continue;
-        }
-        if !scm.exists(dep)? {
-            return Err(invalid(format!(
-                "Dịch vụ {name} cần dịch vụ {dep} để chạy, nhưng máy mới không có dịch vụ đó."
-            )));
-        }
+    if scm.exists(name)? {
+        return conflict(name, install_dir, record);
     }
-    record(ServiceUndo {
+    record(ServiceRecord::Owned(ServiceUndo {
         name: name.clone(),
         marker: marker.clone(),
-    })?;
-    if scm.create(p, &command_line(&exe, &p.args))? == CreateOutcome::AlreadyExists {
-        return Ok(skipped());
+        install_dir: install_dir.to_string(),
+    }))?;
+    if scm.create(p, &command)? == CreateOutcome::AlreadyExists {
+        return conflict(name, install_dir, record);
     }
     scm.set_marker(name, &marker)?;
     scm.configure(p)?;
     scm.write_parameters(name, &p.parameters)?;
-    tracing::info!(service = %name, "service created (not started)");
+    tracing::info!(service = %name, "service created disabled (not started)");
     let mut message = format!(
         "Đã tạo dịch vụ {name} nhưng chưa chạy. Dịch vụ sẽ tự chạy khi bạn khởi động lại máy \
          hoặc mở ứng dụng. Các thiết lập khác của dịch vụ (xử lý khi lỗi, quyền truy cập, điều \
@@ -1669,28 +2280,135 @@ fn apply_inner(
     Ok(outcome(ItemStatus::Done, message))
 }
 
-/// Hoàn tác (lặp lại được): service không còn/đã đánh dấu xóa → `Ok`; dấu mất hoặc khác
-/// `undo.marker` → `Ok`, không đụng, `tracing::warn!` theo tên; dấu khớp → dừng (chờ tối đa
-/// [`STOP_TIMEOUT`]); vẫn chạy → `Err` (chạy lại được); đã dừng → `DeleteService`.
-pub fn undo_service(scm: &dyn Scm, undo: &ServiceUndo) -> Result<(), ModelError> {
-    undo.validate()?;
-    let name = &undo.name;
-    match scm.state(name)? {
-        ServiceState::Absent => Ok(()),
-        ServiceState::Present { marker } if marker.as_deref() == Some(undo.marker.as_str()) => {
-            if !scm.stop(name, STOP_TIMEOUT)? {
-                return Err(invalid(format!(
-                    "Dịch vụ {name} vẫn đang chạy sau {} giây nên chưa gỡ được. Hãy dừng dịch vụ \
-                     này (và các dịch vụ phụ thuộc vào nó) rồi hoàn tác lại.",
-                    STOP_TIMEOUT.as_secs()
-                )));
-            }
-            scm.delete(name)
+/// Pha `Activate` (ADR 0014 mục 2.10, 3): service còn mang đúng `marker` → `ChangeServiceConfigW`
+/// đặt kiểu khởi động của payload (bỏ qua khi `disabled`); dấu mất/khác, không còn service hay lỗi
+/// khi kiểm → `Err` (lõi đổi mục thành `Failed` "đã tạo nhưng chưa bật được"). Không khởi động
+/// service; không ghi journal.
+pub fn activate_service(scm: &dyn Scm, p: &ServicePayload, marker: &str) -> Result<(), ModelError> {
+    p.validate()?;
+    let name = &p.name;
+    match scm.probe(name) {
+        Ok(Probe::Present {
+            marker: Some(m), ..
+        }) if m == marker => {}
+        Ok(_) => {
+            return Err(invalid(format!(
+                "Dịch vụ {name} đã được tạo nhưng chưa bật được, vì có vẻ dịch vụ đã bị thay \
+                 đổi sau khi tạo."
+            )));
         }
-        ServiceState::Present { .. } => {
+        Err(e) => {
+            return Err(invalid(format!(
+                "Đã tạo dịch vụ {name} nhưng chưa bật được: không {} dịch vụ này (mã lỗi \
+                 0x{:08X}).",
+                e.action, e.code
+            )));
+        }
+    }
+    if start_flag(p.start).is_some() {
+        scm.set_start(name, p.start)?;
+    }
+    tracing::info!(service = %name, "service activated (not started)");
+    Ok(())
+}
+
+fn blocked(reason: String, install_dir: &str) -> ServiceUndoError {
+    ServiceUndoError::Blocked {
+        reason,
+        keep: PathBuf::from(install_dir),
+    }
+}
+
+/// Loại "còn chạy" (ADR 0014 mục 2.4).
+fn still_running(name: &str, install_dir: &str) -> ServiceUndoError {
+    blocked(
+        format!(
+            "Dịch vụ {name} vẫn đang chạy nên Transfer OS chưa gỡ được và giữ lại thư mục \
+             {install_dir}. Hãy dừng dịch vụ này (và các dịch vụ phụ thuộc vào nó) rồi chạy lại \
+             hoàn tác."
+        ),
+        install_dir,
+    )
+}
+
+/// Loại "không chứng minh được sở hữu".
+fn not_owned(name: &str, install_dir: &str) -> ServiceUndoError {
+    blocked(
+        format!(
+            "Dịch vụ {name} đang dùng tệp trong thư mục {install_dir} nhưng không do Transfer \
+             OS tạo, nên Transfer OS không xóa nó và giữ lại thư mục này. Nếu không cần dịch vụ \
+             này, hãy tự xóa nó rồi chạy lại hoàn tác."
+        ),
+        install_dir,
+    )
+}
+
+/// Loại "lỗi khi kiểm/gỡ", kèm mã lỗi.
+fn check_failed(name: &str, e: ScmError, install_dir: &str) -> ServiceUndoError {
+    blocked(
+        format!(
+            "Không {} dịch vụ {name} (mã lỗi 0x{:08X}), nên Transfer OS giữ lại thư mục \
+             {install_dir}. Hãy kiểm tra dịch vụ này rồi chạy lại hoàn tác.",
+            e.action, e.code
+        ),
+        install_dir,
+    )
+}
+
+/// Hoàn tác một bản ghi service (lặp lại được; ADR 0014 mục 2.3, 2.4, 3). Mọi lỗi API →
+/// [`ServiceUndoError::Blocked`] giữ thư mục cài, không bao giờ lỗi thường; bản ghi hỏng →
+/// [`ServiceUndoError::Invalid`] (không gọi SCM).
+///
+/// [`ServiceUndo`]: không còn → `Ok`; dấu mất/khác mà ImagePath không trỏ vào thư mục cài → `Ok`,
+/// `tracing::warn!`; dấu mất/khác mà trỏ vào (kể cả mất điện giữa `CreateServiceW` và ghi dấu) →
+/// "không chứng minh được sở hữu"; dấu khớp → dừng (chờ tối đa [`STOP_TIMEOUT`]), còn chạy → "còn
+/// chạy"; đã dừng → `DeleteService`, mở lại: không còn hoặc `STOPPED` → `Ok`, khác → "còn chạy".
+///
+/// [`ServiceGuard`]: không bao giờ xóa gì; không còn hoặc không trỏ vào thư mục cài → `Ok`; còn trỏ
+/// vào → "không chứng minh được sở hữu".
+pub fn undo_service(scm: &dyn Scm, record: &ServiceRecord) -> Result<(), ServiceUndoError> {
+    match record {
+        ServiceRecord::Owned(u) => undo_owned(scm, u),
+        ServiceRecord::Guard(g) => undo_guard(scm, g),
+    }
+}
+
+fn undo_guard(scm: &dyn Scm, g: &ServiceGuard) -> Result<(), ServiceUndoError> {
+    g.validate()?;
+    let (name, dir) = (&g.guard, &g.install_dir);
+    match scm.probe(name) {
+        Ok(Probe::Absent) => Ok(()),
+        Ok(Probe::Present { image_path, .. }) if !points_into(&image_path, dir) => Ok(()),
+        Ok(Probe::Present { .. }) => Err(not_owned(name, dir)),
+        Err(e) => Err(check_failed(name, e, dir)),
+    }
+}
+
+fn undo_owned(scm: &dyn Scm, u: &ServiceUndo) -> Result<(), ServiceUndoError> {
+    u.validate()?;
+    let (name, dir) = (&u.name, &u.install_dir);
+    let fail = |e| check_failed(name, e, dir);
+    match scm.probe(name).map_err(fail)? {
+        Probe::Absent => return Ok(()),
+        Probe::Present { marker, image_path } if marker.as_deref() != Some(u.marker.as_str()) => {
+            if points_into(&image_path, dir) {
+                return Err(not_owned(name, dir));
+            }
             tracing::warn!(service = %name, "service not created by this transfer, left untouched");
+            return Ok(());
+        }
+        Probe::Present { .. } => {}
+    }
+    if !scm.stop(name, STOP_TIMEOUT).map_err(fail)? {
+        return Err(still_running(name, dir));
+    }
+    scm.delete(name).map_err(fail)?;
+    match scm.recheck(name).map_err(fail)? {
+        Recheck::Absent | Recheck::Stopped => {
+            tracing::info!(service = %name, "service removed");
             Ok(())
         }
+        Recheck::NotStopped => Err(still_running(name, dir)),
     }
 }
 
@@ -1700,6 +2418,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
     use super::*;
     use crate::TempDir;
     use crate::settings::common::testing::TestKey;
@@ -1708,7 +2428,8 @@ mod tests {
         serde_json::json!({"name":"AcmeSync","display_name":"Acme Sync Service",
             "description":"Đồng bộ dữ liệu Acme",
             "service_type":"own_process","start":"auto_delayed","error_control":"normal",
-            "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},"args":"-service",
+            "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},
+            "args":[{"type":"text","value":"-service"}],
             "load_order_group":null,"dependencies":["Tcpip"],
             "account":{"kind":"local_system"},"sid_type":"unrestricted","required_privileges":[],
             "parameters":[{"name":"Port","data":{"type":"dword","value":8080}}],
@@ -1717,6 +2438,16 @@ mod tests {
 
     fn sample() -> ServicePayload {
         serde_json::from_value(sample_json()).unwrap()
+    }
+
+    fn text(v: &str) -> ArgToken {
+        ArgToken::Text { value: v.into() }
+    }
+
+    fn pf_path(rel: &str) -> ArgToken {
+        ArgToken::Path {
+            path: LogicalPath::new(PathRoot::ProgramFiles, rel).unwrap(),
+        }
     }
 
     fn lookup(name: &str) -> Option<String> {
@@ -1743,6 +2474,7 @@ mod tests {
         p.validate().unwrap();
         assert_eq!(p.start, StartType::AutoDelayed);
         assert_eq!(p.account.kind, AccountKind::LocalSystem);
+        assert_eq!(p.args, [text("-service")]);
         assert_eq!(serde_json::to_value(&p).unwrap(), sample_json());
         let mut j = sample_json();
         j.as_object_mut().unwrap().remove("parameters_truncated");
@@ -1755,15 +2487,23 @@ mod tests {
             serde_json::from_value(serde_json::json!({"kind":"user","account":r"MAY\ten"}))
                 .unwrap();
         assert_eq!(user.account.as_deref(), Some(r"MAY\ten"));
+        // Token đường dẫn đúng dạng ADR mục 2.1.
+        let tok: ArgToken = serde_json::from_value(serde_json::json!(
+            {"type":"path","path":{"root":{"kind":"program_files"},"rel":"Acme\\acme.conf"}}))
+        .unwrap();
+        assert_eq!(tok, pf_path(r"Acme\acme.conf"));
 
         let mut secret = sample();
-        secret.args = "--token=test-secret-123".into();
+        secret.args = vec![
+            text("--token=test-secret-123"),
+            pf_path(r"test-secret-000\a.conf"),
+        ];
         secret.description = Some("test-secret-789".into());
         secret.parameters.push(RegValue {
             name: "ApiKey".into(),
             data: RegData::Sz("test-secret-456".into()),
         });
-        let dbg = format!("{secret:?}");
+        let dbg = format!("{secret:?} {:?}", secret.args);
         assert!(!dbg.contains("test-secret"), "{dbg}");
         assert!(dbg.contains("AcmeSync"));
     }
@@ -1782,6 +2522,20 @@ mod tests {
         let mut j = sample_json();
         j["service_type"] = serde_json::json!("kernel_driver");
         assert!(serde_json::from_value::<ServicePayload>(j).is_err());
+        // `args` là danh sách token, không còn là chuỗi.
+        for args in [
+            serde_json::json!("-service"),
+            serde_json::json!([{"type":"text","value":"x","extra":1}]),
+            serde_json::json!([{"type":"other","value":"x"}]),
+            serde_json::json!([{"value":"x"}]),
+        ] {
+            let mut j = sample_json();
+            j["args"] = args.clone();
+            assert!(
+                serde_json::from_value::<ServicePayload>(j).is_err(),
+                "{args}"
+            );
+        }
 
         let check = |f: &dyn Fn(&mut ServicePayload)| {
             let mut p = sample();
@@ -1796,7 +2550,19 @@ mod tests {
         assert!(check(&|p| p.name = "a\0b".into()).is_err());
         assert!(check(&|p| p.exe.rel = String::new()).is_err());
         assert!(check(&|p| p.exe.rel = r"..\Windows\x.exe".into()).is_err());
-        assert!(check(&|p| p.args = "a\nb".into()).is_err());
+        assert!(check(&|p| p.args = vec![text("a\nb")]).is_err());
+        assert!(check(&|p| p.args = vec![text("")]).is_ok());
+        assert!(
+            check(&|p| {
+                p.args = vec![ArgToken::Path {
+                    path: LogicalPath {
+                        root: PathRoot::ProgramFiles,
+                        rel: r"..\x".into(),
+                    },
+                }]
+            })
+            .is_err()
+        );
         assert!(check(&|p| p.dependencies = vec![String::new()]).is_err());
         assert!(check(&|p| p.dependencies = vec!["+NetworkProvider".into()]).is_ok());
         assert!(check(&|p| p.account.kind = AccountKind::User).is_err());
@@ -1878,14 +2644,97 @@ mod tests {
             normalize_image_path(r"\??\C:\Program Files\Acme\x.sys", &lookup),
             r"C:\Program Files\Acme\x.sys"
         );
+    }
+
+    /// Bảng "Parsing C command-line arguments" của Microsoft (phần đối số).
+    #[test]
+    fn splits_args_like_command_line_to_argv() {
+        let cases: [(&str, &[&str]); 8] = [
+            (r#""a b c" d e"#, &["a b c", "d", "e"]),
+            (r#""ab\"c" "\\" d"#, &[r#"ab"c"#, r"\", "d"]),
+            (r#"a\\\b d"e f"g h"#, &[r"a\\\b", "de fg", "h"]),
+            (r#"a\\\"b c d"#, &[r#"a\"b"#, "c", "d"]),
+            (r#"a\\\\"b c" d e"#, &[r"a\\b c", "d", "e"]),
+            (r#"a"b"" c d"#, &[r#"ab""#, "c", "d"]),
+            ("  \t a\t\"\" b  ", &["a", "", "b"]),
+            ("", &[]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(split_args(input), want, "{input}");
+        }
         assert_eq!(
-            command_line(Path::new(r"D:\Apps\Acme\a.exe"), "-x"),
-            r#""D:\Apps\Acme\a.exe" -x"#
+            split_command_line(r#""C:\a b\x.exe" -s "x y""#).unwrap(),
+            [r"C:\a b\x.exe", "-s", "x y"]
+        );
+        // Tên chương trình không xử lý `\`.
+        assert_eq!(
+            split_command_line(r#""C:\dir\\" a"#).unwrap(),
+            [r"C:\dir\\", "a"]
         );
         assert_eq!(
-            command_line(Path::new(r"D:\Apps\Acme\a.exe"), ""),
-            r#""D:\Apps\Acme\a.exe""#
+            split_command_line(r"C:\Program Files\x.exe -k").unwrap(),
+            [r"C:\Program", r"Files\x.exe", "-k"]
         );
+        for bad in ["", "  ", r#""C:\open"#, r#""C:\a"b"#, "a\0b"] {
+            assert_eq!(split_command_line(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn command_line_roundtrips_tokens() {
+        let exe = Path::new(r"C:\Program Files\Acme\svc.exe");
+        assert_eq!(
+            build_command_line(exe, &[]),
+            r#""C:\Program Files\Acme\svc.exe""#
+        );
+        assert_eq!(
+            build_command_line(
+                exe,
+                &[
+                    String::new(),
+                    "-x".into(),
+                    r"C:\Program Files\Acme\".into(),
+                    r#"a\\"b"#.into(),
+                    r"C:\Acme\data\".into(),
+                ]
+            ),
+            concat!(
+                r#""C:\Program Files\Acme\svc.exe" "" -x "C:\Program Files\Acme\\""#,
+                r#" "a\\\\\"b" C:\Acme\data\"#
+            )
+        );
+        let tokens: Vec<String> = [
+            "",
+            "-service",
+            r"C:\Program Files\Acme\",
+            r"C:\Program Files\Acme\\\",
+            r#"a\\\"b"#,
+            r#"say "hi""#,
+            "tab\there",
+            r"\\server\share\x",
+            r"x\\",
+            "\"",
+            r"\",
+            r#"\""#,
+            r#"""""#,
+            "a\\ b",
+            "Xin chào",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let cmd = build_command_line(exe, &tokens);
+        let back = split_command_line(&cmd).unwrap();
+        assert_eq!(back[0], exe.to_string_lossy());
+        assert_eq!(back[1..], tokens[..], "{cmd}");
+        for t in &tokens {
+            let one = build_command_line(exe, std::slice::from_ref(t));
+            assert_eq!(
+                split_command_line(&one).unwrap()[1..],
+                *std::slice::from_ref(t),
+                "{one}"
+            );
+        }
     }
 
     #[test]
@@ -1948,6 +2797,100 @@ mod tests {
         );
     }
 
+    fn no_long(_: &str) -> Option<String> {
+        None
+    }
+
+    /// Tên ngắn giả: `C:\PROGRA~1` ↔ `C:\Program Files` (không phân biệt hoa thường).
+    fn fake_long(p: &str) -> Option<String> {
+        let lower = p.to_lowercase();
+        lower
+            .strip_prefix(r"c:\progra~1")
+            .filter(|rest| rest.is_empty())
+            .map(|_| r"C:\Program Files".to_string())
+    }
+
+    fn into(image: &str, dir: &str) -> bool {
+        points_into_with(image, dir, &lookup, &fake_long)
+    }
+
+    /// Phép "trỏ vào thư mục cài" (ADR 0014 mục 2.4, bản 4e15f6f).
+    #[test]
+    fn points_into_install_dir_after_normalizing() {
+        let app = r"C:\App";
+        // Khác hoa/thường.
+        assert!(into(r#""c:\APP\svc.exe" -x"#, app));
+        assert!(into(r"C:\app\bin\svc.exe", r"c:\APP\"));
+        // So theo thành phần: C:\App không chứa C:\App2.
+        assert!(!into(r"C:\App2\svc.exe", app));
+        assert!(!into(r#""C:\App2\svc.exe" C:\App2\x.dll"#, app));
+        // `..` gộp trước khi so.
+        assert!(into(r"C:\Other\..\App\svc.exe", app));
+        assert!(!into(r"C:\App\..\Other\svc.exe", app));
+        // `\\?\`, `\??\`, `/`.
+        assert!(into(r"\\?\C:\App\svc.exe", app));
+        assert!(into(r"\??\C:\App\svc.exe", app));
+        assert!(into("C:/App/svc.exe", app));
+        // `%ProgramFiles%`.
+        let acme = r"C:\Program Files\Acme";
+        assert!(into(r#""%ProgramFiles%\Acme\svc.exe" -service"#, acme));
+        assert!(!into(r#""%ProgramFiles%\Other\svc.exe""#, acme));
+        // Tên 8.3 ở ImagePath hoặc ở thư mục cài.
+        assert!(into(r"C:\PROGRA~1\Acme\svc.exe", acme));
+        assert!(into(r"C:\Program Files\Acme\svc.exe", r"C:\PROGRA~1\Acme"));
+        assert!(!points_into_with(
+            r"C:\PROGRA~1\Acme\svc.exe",
+            acme,
+            &lookup,
+            &no_long
+        ));
+        // Không ngoặc, có dấu cách: mọi tiền tố CreateProcess sẽ thử.
+        assert!(into(r"C:\Program Files\Acme\svc.exe -k", acme));
+        // Đối số là đường dẫn trong thư mục cài.
+        assert!(into(r#""C:\Other\host.exe" C:\App\plugin.dll"#, app));
+        assert!(into(r#""C:\Other\host.exe" --dir=C:\App\data"#, app));
+        assert!(into(r#""C:\Other\host.exe" "C:/App/x y""#, app));
+        // Không tách/chuẩn hóa được → coi như có trỏ vào.
+        for unknown in [
+            "",
+            r#""C:\App2\svc.exe"#,
+            r#""C:\App2\svc.exe"x"#,
+            "svc.exe -k",
+            r"%NoSuchVar%\svc.exe",
+            r"C:\..\..\svc.exe",
+        ] {
+            assert!(into(unknown, app), "{unknown:?}");
+        }
+        assert!(into(r"C:\Other\svc.exe", "khong-tuyet-doi"));
+        // Service của Windows, thư mục khác: không trỏ vào.
+        assert!(!into(r"%SystemRoot%\System32\svchost.exe -k netsvcs", acme));
+        assert!(!into(r#""D:\Tools\x.exe" -p 50%"#, app));
+    }
+
+    /// Tên 8.3 thật của `%ProgramFiles%` (bỏ qua nếu ổ tắt tên 8.3).
+    #[test]
+    fn points_into_expands_real_short_names() {
+        let long = std::env::var("ProgramFiles").unwrap();
+        let w = HSTRING::from(long.as_str());
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `buf` is a live, writable slice; the path is a NUL-terminated HSTRING.
+        let len = unsafe { GetShortPathNameW(&w, Some(&mut buf)) } as usize;
+        assert!(len > 0 && len < buf.len());
+        let short = String::from_utf16_lossy(&buf[..len]);
+        let inside = format!(r"{long}\TransferOS-khong-co\svc.exe");
+        let short_inside = format!(r"{short}\TransferOS-khong-co\svc.exe");
+        assert!(points_into(&inside, &long));
+        assert!(points_into(
+            &short_inside,
+            &format!(r"{long}\TransferOS-khong-co")
+        ));
+        assert!(points_into(
+            &inside,
+            &format!(r"{short}\TransferOS-khong-co")
+        ));
+        assert!(!points_into(&inside, &format!(r"{long}\TransferOS-khac")));
+    }
+
     fn raw(name: &str, service_type: u32, path: &str) -> RawService {
         RawService {
             name: name.into(),
@@ -1989,7 +2932,7 @@ mod tests {
             p.exe,
             LogicalPath::new(PathRoot::ProgramFiles, r"Acme\AcmeSvc.exe").unwrap()
         );
-        assert_eq!(p.args, "-service");
+        assert_eq!(p.args, [text("-service")]);
         assert_eq!(p.start, StartType::AutoDelayed);
         assert_eq!(p.account.kind, AccountKind::Virtual);
         assert_eq!(p.sid_type, SidType::Unrestricted);
@@ -2012,7 +2955,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shared.service_type, ServiceType::ShareProcess);
-        assert_eq!(shared.args, "-k z");
+        assert_eq!(shared.args, [text("-k"), text("z")]);
         // Driver (kernel, file system), user service: không bao giờ thu.
         for t in [0x1, 0x2, 0x50, 0x60, 0xD0] {
             let r = raw("D", t, r"C:\Program Files\Acme\d.exe");
@@ -2049,6 +2992,44 @@ mod tests {
             to_payload(&big, &dirs, &source_roots(), &lookup),
             Converted::TooLarge
         );
+    }
+
+    /// Đối số tách theo `CommandLineToArgvW` thành token (ADR 0014 mục 2.1).
+    #[test]
+    fn collects_argument_tokens() {
+        let dirs = [PathBuf::from(r"C:\Program Files\Acme")];
+        let args = |image: &str| convert(&raw("A", 0x10, image), &dirs).map(|p| p.args);
+        assert_eq!(
+            args(r#""C:\Program Files\Acme\a.exe" --conf "C:\Program Files\Acme\a b.conf" -v"#),
+            Some(vec![text("--conf"), pf_path(r"Acme\a b.conf"), text("-v")])
+        );
+        assert_eq!(
+            args(r#""C:\Program Files\Acme\a.exe" "" "x \"y\"""#),
+            Some(vec![text(""), text(r#"x "y""#)])
+        );
+        assert_eq!(
+            args(r#""C:\Program Files\Acme\a.exe" "%ProgramFiles%\Acme\data""#),
+            Some(vec![pf_path(r"Acme\data")])
+        );
+        // Biến môi trường giải trước khi tách (như SCM): không ngoặc thì dấu cách trong giá trị
+        // tách đối số ra, `C:\Program` không đổi được → không thu.
+        assert_eq!(
+            args(r#""C:\Program Files\Acme\a.exe" %ProgramFiles%\Acme\data"#),
+            None
+        );
+        // Trông như đường dẫn mà không đổi được: không thu cả service.
+        for image in [
+            r#""C:\Program Files\Acme\a.exe" -log D:\x.log"#,
+            r#""C:\Program Files\Acme\a.exe" %SystemRoot%\x.dll"#,
+            r#""C:\Program Files\Acme\a.exe" -p 50%"#,
+            r#""C:\Program Files\Acme\a.exe" \\srv\share"#,
+            r#""C:\Program Files\Acme\a.exe" --url=http://x"#,
+            r#""C:\Program Files\Acme\a.exe" --conf=C:\Program Files\Acme\a.conf"#,
+            r#""C:\Program Files\Acme\a.exe" //srv/x"#,
+        ] {
+            assert_eq!(args(image), None, "{image}");
+        }
+        assert!(looks_like_path("C:/x") && !looks_like_path("-service"));
     }
 
     #[test]
@@ -2135,20 +3116,53 @@ mod tests {
         assert!(read_values(&key).1, "có khóa con → truncated");
     }
 
+    #[test]
+    fn create_is_always_disabled_and_activation_maps_start() {
+        for start in [
+            StartType::Auto,
+            StartType::AutoDelayed,
+            StartType::Demand,
+            StartType::Disabled,
+        ] {
+            let p = ServicePayload { start, ..sample() };
+            let (t, s, e) = create_flags(&p);
+            assert_eq!(s, SERVICE_DISABLED, "{start:?}");
+            assert_eq!(t, SERVICE_WIN32_OWN_PROCESS);
+            assert_eq!(e, SERVICE_ERROR(1));
+        }
+        assert_eq!(start_flag(StartType::Auto), Some(SERVICE_AUTO_START));
+        assert_eq!(start_flag(StartType::AutoDelayed), Some(SERVICE_AUTO_START));
+        assert_eq!(start_flag(StartType::Demand), Some(SERVICE_DEMAND_START));
+        assert_eq!(start_flag(StartType::Disabled), None);
+    }
+
     // ---- áp/hoàn tác với SCM giả ----
 
-    /// SCM giả: tên (chữ thường) → dấu sở hữu; ghi lại thứ tự gọi.
+    #[derive(Clone, Debug)]
+    struct FakeSvc {
+        marker: Option<String>,
+        image_path: String,
+        start: StartType,
+    }
+
+    /// SCM giả: tên (chữ thường) → service; ghi lại thứ tự gọi.
     struct FakeScm {
-        services: RefCell<BTreeMap<String, Option<String>>>,
+        services: RefCell<BTreeMap<String, FakeSvc>>,
         commands: RefCell<Vec<String>>,
         log: RefCell<Vec<String>>,
         fail_create: bool,
         /// Mất điện giả sau `CreateServiceW`, trước khi ghi dấu.
         fail_marker: bool,
-        /// Bên khác tạo service cùng tên giữa `exists` và `create`.
-        race: bool,
+        /// Bên khác tạo service cùng tên (ImagePath này) giữa `exists` và `create`.
+        race: Option<String>,
         stops: bool,
+        /// Lỗi API giả ở bước (`probe`, `stop`, `delete`, `recheck`).
+        fault: Option<&'static str>,
+        /// Sau `delete`, `recheck` thấy service còn (ví dụ còn handle mở).
+        linger: Option<Recheck>,
     }
+
+    const ACCESS_DENIED: u32 = 0x8007_0005;
 
     impl FakeScm {
         fn new() -> Self {
@@ -2158,17 +3172,32 @@ mod tests {
                 log: RefCell::default(),
                 fail_create: false,
                 fail_marker: false,
-                race: false,
+                race: None,
                 stops: true,
+                fault: None,
+                linger: None,
             };
-            f.add("Tcpip", None);
+            f.add(
+                "Tcpip",
+                None,
+                r"%SystemRoot%\System32\svchost.exe -k netsvcs",
+            );
             f
         }
 
-        fn add(&self, name: &str, marker: Option<&str>) {
-            self.services
-                .borrow_mut()
-                .insert(name.to_lowercase(), marker.map(str::to_string));
+        fn add(&self, name: &str, marker: Option<&str>, image_path: &str) {
+            self.services.borrow_mut().insert(
+                name.to_lowercase(),
+                FakeSvc {
+                    marker: marker.map(str::to_string),
+                    image_path: image_path.into(),
+                    start: StartType::Demand,
+                },
+            );
+        }
+
+        fn get(&self, name: &str) -> Option<FakeSvc> {
+            self.services.borrow().get(&name.to_lowercase()).cloned()
         }
 
         fn push(&self, s: String) {
@@ -2178,23 +3207,44 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.log.borrow().clone()
         }
+
+        fn clear(&self) {
+            self.log.borrow_mut().clear();
+        }
+
+        fn fault(&self, step: &'static str) -> Result<(), ScmError> {
+            if self.fault == Some(step) {
+                return Err(ScmError {
+                    action: "mở được",
+                    code: ACCESS_DENIED,
+                });
+            }
+            Ok(())
+        }
     }
 
     impl Scm for FakeScm {
         fn exists(&self, name: &str) -> Result<bool, ModelError> {
-            Ok(self.services.borrow().contains_key(&name.to_lowercase()))
+            Ok(self.get(name).is_some())
         }
         fn create(&self, p: &ServicePayload, command: &str) -> Result<CreateOutcome, ModelError> {
             self.push(format!("create {}", p.name));
             if self.fail_create {
                 return Err(ModelError::Other("giả lỗi tạo".into()));
             }
-            if self.race {
-                self.add(&p.name, None);
+            if let Some(other) = &self.race {
+                self.add(&p.name, None, other);
                 return Ok(CreateOutcome::AlreadyExists);
             }
+            // Như `Win32Scm::create`: kiểu khởi động lấy từ `create_flags`.
+            assert_eq!(create_flags(p).1, SERVICE_DISABLED);
             self.commands.borrow_mut().push(command.into());
-            self.add(&p.name, None);
+            self.add(&p.name, None, command);
+            self.services
+                .borrow_mut()
+                .get_mut(&p.name.to_lowercase())
+                .unwrap()
+                .start = StartType::Disabled;
             Ok(CreateOutcome::Created)
         }
         fn set_marker(&self, name: &str, marker: &str) -> Result<(), ModelError> {
@@ -2202,7 +3252,8 @@ mod tests {
             if self.fail_marker {
                 return Err(ModelError::Other("giả mất điện".into()));
             }
-            self.add(name, Some(marker));
+            let mut s = self.services.borrow_mut();
+            s.get_mut(&name.to_lowercase()).unwrap().marker = Some(marker.into());
             Ok(())
         }
         fn configure(&self, p: &ServicePayload) -> Result<(), ModelError> {
@@ -2213,29 +3264,54 @@ mod tests {
             self.push(format!("parameters {name} {}", values.len()));
             Ok(())
         }
-        fn state(&self, name: &str) -> Result<ServiceState, ModelError> {
-            Ok(match self.services.borrow().get(&name.to_lowercase()) {
-                None => ServiceState::Absent,
-                Some(m) => ServiceState::Present { marker: m.clone() },
+        fn set_start(&self, name: &str, start: StartType) -> Result<(), ModelError> {
+            self.push(format!("set_start {name} {start:?}"));
+            let mut s = self.services.borrow_mut();
+            s.get_mut(&name.to_lowercase()).unwrap().start = start;
+            Ok(())
+        }
+        fn probe(&self, name: &str) -> Result<Probe, ScmError> {
+            self.fault("probe")?;
+            Ok(match self.get(name) {
+                None => Probe::Absent,
+                Some(s) => Probe::Present {
+                    marker: s.marker,
+                    image_path: s.image_path,
+                },
             })
         }
-        fn stop(&self, name: &str, _: Duration) -> Result<bool, ModelError> {
+        fn stop(&self, name: &str, _: Duration) -> Result<bool, ScmError> {
             self.push(format!("stop {name}"));
+            self.fault("stop")?;
             Ok(self.stops)
         }
-        fn delete(&self, name: &str) -> Result<(), ModelError> {
+        fn delete(&self, name: &str) -> Result<(), ScmError> {
             self.push(format!("delete {name}"));
-            self.services.borrow_mut().remove(&name.to_lowercase());
+            self.fault("delete")?;
+            if self.linger.is_none() {
+                self.services.borrow_mut().remove(&name.to_lowercase());
+            }
             Ok(())
+        }
+        fn recheck(&self, name: &str) -> Result<Recheck, ScmError> {
+            self.push(format!("recheck {name}"));
+            self.fault("recheck")?;
+            Ok(match (self.linger, self.get(name)) {
+                (Some(r), _) => r,
+                (None, None) => Recheck::Absent,
+                (None, Some(_)) => Recheck::NotStopped,
+            })
         }
     }
 
-    /// Máy đích giả: gốc ProgramFiles/ProgramData trong thư mục tạm, exe của app đã chép.
+    /// Máy đích giả: gốc ProgramFiles/ProgramData trong thư mục tạm, exe của app đã chép vào
+    /// `PF\Acme` (thư mục cài) và `PD\Acme`.
     struct Target {
         _tmp: TempDir,
         ctx: ApplyContext,
         files: BTreeSet<String>,
         exe: PathBuf,
+        install_dir: String,
     }
 
     fn target() -> Target {
@@ -2257,21 +3333,36 @@ mod tests {
         };
         Target {
             exe: pf.join(r"Acme\AcmeSvc.exe"),
+            install_dir: normalize_file_path(&pf.join("Acme")),
             _tmp: tmp,
             ctx,
             files,
         }
     }
 
+    impl Target {
+        /// Thêm file của app (đã chép) dưới gốc ProgramFiles.
+        fn add_file(&mut self, rel: &str) -> PathBuf {
+            let path = Path::new(&self.ctx.roots[&PathRoot::ProgramFiles]).join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"MZ").unwrap();
+            self.files.insert(normalize_file_path(&path));
+            path
+        }
+    }
+
     const RUN: &str = "0123abcd";
-    static NO_SERVICES: BTreeSet<String> = BTreeSet::new();
+
+    fn marker() -> String {
+        format!("TransferOS:{RUN}")
+    }
 
     /// Môi trường áp chuẩn: exe của app đã chép, cây chương trình an toàn.
     fn env(t: &Target) -> ServiceEnv<'_> {
         ServiceEnv {
             app_files: &t.files,
             run_id: RUN,
-            package_services: &NO_SERVICES,
+            install_dir: &t.install_dir,
             program_tree_secure: true,
         }
     }
@@ -2281,42 +3372,56 @@ mod tests {
         p: &ServicePayload,
         t: &Target,
         env: &ServiceEnv<'_>,
-    ) -> (ServiceApplyOutcome, Vec<ServiceUndo>) {
-        let mut undos = Vec::new();
-        let o = apply_service(scm, p, &t.ctx, env, &mut |u| {
-            scm.push(format!("journal {}", u.name));
-            undos.push(u);
+    ) -> (ServiceApplyOutcome, Vec<ServiceRecord>) {
+        let mut records = Vec::new();
+        let o = apply_service(scm, p, &t.ctx, env, &mut |r| {
+            scm.push(format!("journal {}", r.name()));
+            records.push(r);
             Ok(())
         });
-        (o, undos)
-    }
-
-    fn run_with(
-        scm: &FakeScm,
-        p: &ServicePayload,
-        t: &Target,
-        package: &BTreeSet<String>,
-    ) -> (ServiceApplyOutcome, Vec<ServiceUndo>) {
-        let env = ServiceEnv {
-            package_services: package,
-            ..env(t)
-        };
-        run_env(scm, p, t, &env)
+        (o, records)
     }
 
     fn run(
         scm: &FakeScm,
         p: &ServicePayload,
         t: &Target,
-    ) -> (ServiceApplyOutcome, Vec<ServiceUndo>) {
+    ) -> (ServiceApplyOutcome, Vec<ServiceRecord>) {
         run_env(scm, p, t, &env(t))
     }
 
+    fn owned(t: &Target) -> ServiceRecord {
+        ServiceRecord::Owned(ServiceUndo {
+            name: "AcmeSync".into(),
+            marker: marker(),
+            install_dir: t.install_dir.clone(),
+        })
+    }
+
+    fn guard(t: &Target) -> ServiceRecord {
+        ServiceRecord::Guard(ServiceGuard {
+            guard: "AcmeSync".into(),
+            install_dir: t.install_dir.clone(),
+        })
+    }
+
+    /// `Blocked` giữ đúng thư mục cài, lý do chứa `needle`.
+    fn assert_blocked(r: Result<(), ServiceUndoError>, t: &Target, needle: &str) {
+        match r {
+            Err(ServiceUndoError::Blocked { reason, keep }) => {
+                assert_eq!(keep, PathBuf::from(&t.install_dir));
+                assert!(reason.contains(needle), "{reason}");
+                assert!(reason.contains("AcmeSync"), "{reason}");
+            }
+            other => panic!("cần Blocked, có {other:?}"),
+        }
+    }
+
     #[test]
-    fn apply_records_journal_before_creating() {
-        let t = target();
+    fn apply_creates_disabled_after_journal() {
+        let mut t = target();
         let scm = FakeScm::new();
-        let (o, undos) = run(&scm, &sample(), &t);
+        let (o, records) = run(&scm, &sample(), &t);
         assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
         assert_eq!(
             scm.calls(),
@@ -2328,148 +3433,257 @@ mod tests {
                 "parameters AcmeSync 1"
             ]
         );
-        assert_eq!(
-            undos,
-            [ServiceUndo {
-                name: "AcmeSync".into(),
-                marker: format!("TransferOS:{RUN}"),
-            }]
-        );
+        assert_eq!(records, [owned(&t)]);
         assert_eq!(
             *scm.commands.borrow(),
             [format!("\"{}\" -service", t.exe.display())]
         );
-        assert_eq!(
-            scm.state("acmesync").unwrap(),
-            ServiceState::Present {
-                marker: Some(format!("TransferOS:{RUN}"))
-            }
-        );
+        let svc = scm.get("acmesync").unwrap();
+        assert_eq!(svc.marker, Some(marker()));
+        assert_eq!(svc.start, StartType::Disabled, "pha Create luôn tắt");
         assert!(!o.message.contains("-service"), "{}", o.message);
 
         let mut p = sample();
         p.parameters_truncated = true;
         let (o, _) = run(&FakeScm::new(), &p, &t);
         assert!(o.message.contains("Parameters"), "{}", o.message);
+
+        // Token đường dẫn: giải theo máy đích, bọc ngoặc khi có dấu cách.
+        let conf = t.add_file(r"Acme\a b.conf");
+        let mut p = sample();
+        p.args = vec![text("--conf"), pf_path(r"Acme\a b.conf"), text("")];
+        let scm = FakeScm::new();
+        let (o, _) = run(&scm, &p, &t);
+        assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
+        let cmd = scm.commands.borrow()[0].clone();
+        assert_eq!(
+            cmd,
+            format!("\"{}\" --conf \"{}\" \"\"", t.exe.display(), conf.display())
+        );
+        assert_eq!(
+            split_command_line(&cmd).unwrap(),
+            [
+                t.exe.to_string_lossy().into_owned(),
+                "--conf".into(),
+                conf.to_string_lossy().into_owned(),
+                String::new()
+            ]
+        );
     }
 
     #[test]
-    fn apply_skips_existing_and_defers_user_accounts() {
+    fn existing_service_is_a_conflict_with_guard_record() {
         let t = target();
         let scm = FakeScm::new();
-        scm.add("AcmeSync", None);
-        let (o, undos) = run(&scm, &sample(), &t);
-        assert_eq!(o.status, ItemStatus::Skipped);
-        assert!(undos.is_empty() && scm.calls().is_empty());
+        scm.add("AcmeSync", None, r"C:\Other\x.exe");
+        let (o, records) = run(&scm, &sample(), &t);
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert!(o.message.contains("cùng tên"), "{}", o.message);
+        assert_eq!(records, [guard(&t)]);
+        assert_eq!(scm.calls(), ["journal AcmeSync"]);
+        // Có dấu của chính lần chạy này cũng không coi là "đã giống".
+        let scm = FakeScm::new();
+        scm.add(
+            "AcmeSync",
+            Some(&marker()),
+            &format!("\"{}\"", t.exe.display()),
+        );
+        assert_eq!(run(&scm, &sample(), &t).0.status, ItemStatus::Manual);
 
+        // Lỗi exe kiểm trước "đã có": vẫn Failed, không ghi gì.
+        let scm = FakeScm::new();
+        scm.add("AcmeSync", None, r"C:\Other\x.exe");
+        let mut p = sample();
+        p.exe = LogicalPath::new(PathRoot::ProgramFiles, r"Acme\Gone.exe").unwrap();
+        let (o, records) = run(&scm, &p, &t);
+        assert_eq!(o.status, ItemStatus::Failed);
+        assert!(records.is_empty() && scm.calls().is_empty());
+
+        // Tài khoản user: Manual, không gọi SCM.
         let mut p = sample();
         p.account = ServiceAccount {
             kind: AccountKind::User,
             account: Some(r"MAY\svc".into()),
         };
         let scm = FakeScm::new();
-        let (o, undos) = run(&scm, &p, &t);
+        let (o, records) = run(&scm, &p, &t);
         assert_eq!(o.status, ItemStatus::Manual);
-        assert!(undos.is_empty() && scm.calls().is_empty());
+        assert!(records.is_empty() && scm.calls().is_empty());
+
+        // Ghi bản ghi bảo vệ lỗi: Failed.
+        let scm = FakeScm::new();
+        scm.add("AcmeSync", None, r"C:\Other\x.exe");
+        let o = apply_service(&scm, &sample(), &t.ctx, &env(&t), &mut |_| {
+            Err(ModelError::Other("journal hỏng".into()))
+        });
+        assert_eq!(o.status, ItemStatus::Failed);
     }
 
     #[test]
-    fn apply_requires_copied_app_exe_under_program_files() {
-        let t = target();
+    fn apply_requires_copied_app_exe_in_install_dir() {
+        let mut t = target();
         let scm = FakeScm::new();
         // Exe ngoài app_files (exe có sẵn của app khác / file hệ thống): Failed.
+        let other = t.add_file(r"Other\Other.exe");
+        t.files.remove(&normalize_file_path(&other));
         let mut p = sample();
         p.exe = LogicalPath::new(PathRoot::ProgramFiles, r"Other\Other.exe").unwrap();
-        fs::create_dir_all(t.exe.parent().unwrap().with_file_name("Other")).unwrap();
-        fs::write(
-            t.exe
-                .parent()
-                .unwrap()
-                .with_file_name("Other")
-                .join("Other.exe"),
-            b"MZ",
-        )
-        .unwrap();
-        let (o, undos) = run(&scm, &p, &t);
+        let (o, records) = run(&scm, &p, &t);
         assert_eq!(o.status, ItemStatus::Failed);
         assert!(o.message.contains("chưa được chép"), "{}", o.message);
-        assert!(undos.is_empty() && scm.calls().is_empty());
+        assert!(records.is_empty() && scm.calls().is_empty());
+
+        // Trong app_files nhưng ngoài thư mục cài: Failed.
+        t.files.insert(normalize_file_path(&other));
+        let (o, records) = run(&scm, &p, &t);
+        assert_eq!(o.status, ItemStatus::Failed);
+        assert!(o.message.contains("ngoài thư mục cài"), "{}", o.message);
+        assert!(records.is_empty() && scm.calls().is_empty());
 
         // Trong app_files nhưng file không còn trên đĩa: Failed.
         let mut missing = t.files.clone();
-        let gone = t.exe.with_file_name("Gone.exe");
-        missing.insert(normalize_file_path(&gone));
+        missing.insert(normalize_file_path(&t.exe.with_file_name("Gone.exe")));
         let mut p = sample();
         p.exe = LogicalPath::new(PathRoot::ProgramFiles, r"Acme\Gone.exe").unwrap();
         let env_missing = ServiceEnv {
             app_files: &missing,
             ..env(&t)
         };
-        let (o, undos) = run_env(&scm, &p, &t, &env_missing);
+        let (o, records) = run_env(&scm, &p, &t, &env_missing);
         assert_eq!(o.status, ItemStatus::Failed);
-        assert!(undos.is_empty() && scm.calls().is_empty());
+        assert!(records.is_empty() && scm.calls().is_empty());
 
-        // Dưới ProgramData (tài khoản máy): Manual.
+        // Token đường dẫn không có trên đĩa: Failed.
         let mut p = sample();
-        p.exe = LogicalPath::new(PathRoot::ProgramData, r"Acme\AcmeSvc.exe").unwrap();
-        let (o, undos) = run(&scm, &p, &t);
-        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
-        assert!(undos.is_empty() && scm.calls().is_empty());
+        p.args = vec![pf_path(r"Acme\khong-co.conf")];
+        assert_eq!(run(&scm, &p, &t).0.status, ItemStatus::Failed);
 
-        // Gốc chưa ánh xạ, run_id hỏng: Failed.
+        // Gốc chưa ánh xạ, run_id hỏng, thư mục cài hỏng: Failed.
         let mut p = sample();
         p.exe = LogicalPath::new(PathRoot::ProgramFilesX86, r"Acme\AcmeSvc.exe").unwrap();
         assert_eq!(run(&scm, &p, &t).0.status, ItemStatus::Failed);
-        let bad_run = ServiceEnv {
-            run_id: "",
-            ..env(&t)
-        };
-        assert_eq!(
-            run_env(&scm, &sample(), &t, &bad_run).0.status,
-            ItemStatus::Failed
-        );
+        for bad in [
+            ServiceEnv {
+                run_id: "",
+                ..env(&t)
+            },
+            ServiceEnv {
+                install_dir: "Acme",
+                ..env(&t)
+            },
+        ] {
+            assert_eq!(
+                run_env(&scm, &sample(), &t, &bad).0.status,
+                ItemStatus::Failed
+            );
+        }
         assert!(scm.calls().is_empty());
     }
 
+    /// Phần chạy quyền cao (ADR 0014 mục 2.2a): không đạt → Manual, không gọi SCM.
     #[test]
-    fn insecure_program_tree_is_manual() {
-        let t = target();
-        let scm = FakeScm::new();
+    fn elevated_checks_are_manual() {
+        let mut t = target();
+        let manual_case = |t: &Target, p: &ServicePayload, env: &ServiceEnv<'_>, needle: &str| {
+            let scm = FakeScm::new();
+            let (o, records) = run_env(&scm, p, t, env);
+            assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+            assert!(o.message.contains(needle), "{}", o.message);
+            assert!(records.is_empty() && scm.calls().is_empty());
+        };
+        // Cây chương trình không an toàn (câu bắt buộc của lead).
         let insecure = ServiceEnv {
             program_tree_secure: false,
             ..env(&t)
         };
-        let (o, undos) = run_env(&scm, &sample(), &t, &insecure);
-        assert_eq!(o.status, ItemStatus::Manual);
-        assert!(
-            o.message
-                .contains("quyền tệp chương trình cho phép người dùng thường sửa"),
-            "{}",
-            o.message
+        manual_case(
+            &t,
+            &sample(),
+            &insecure,
+            "quyền tệp chương trình cho phép người dùng thường sửa",
         );
-        assert!(undos.is_empty() && scm.calls().is_empty());
-        assert!(!scm.exists("AcmeSync").unwrap());
+        // Thư mục cài dưới ProgramData.
+        let pd_dir =
+            normalize_file_path(&Path::new(&t.ctx.roots[&PathRoot::ProgramData]).join("Acme"));
+        let mut p = sample();
+        p.exe = LogicalPath::new(PathRoot::ProgramData, r"Acme\AcmeSvc.exe").unwrap();
+        let pd_env = ServiceEnv {
+            install_dir: &pd_dir,
+            ..env(&t)
+        };
+        manual_case(&t, &p, &pd_env, "Program Files");
+        // Trình thông dịch đi kèm trong thư mục cài.
+        t.add_file(r"Acme\python3.exe");
+        let mut p = sample();
+        p.exe = LogicalPath::new(PathRoot::ProgramFiles, r"Acme\python3.exe").unwrap();
+        manual_case(&t, &p, &env(&t), "python3.exe");
+        // Token chữ trông như đường dẫn; token đường dẫn ngoài thư mục cài.
+        let mut p = sample();
+        p.args = vec![text(r"--log=C:\x.log")];
+        manual_case(&t, &p, &env(&t), "ngoài thư mục cài");
+        t.add_file(r"Other\x.conf");
+        let mut p = sample();
+        p.args = vec![pf_path(r"Other\x.conf")];
+        manual_case(&t, &p, &env(&t), "ngoài thư mục cài");
+        // Token đường dẫn là chính thư mục cài: được.
+        let mut p = sample();
+        p.args = vec![text("--home"), pf_path("Acme")];
+        assert_eq!(run(&FakeScm::new(), &p, &t).0.status, ItemStatus::Done);
+
+        for (exe, blocked) in [
+            (r"C:\x\PowerShell.EXE", true),
+            (r"C:\x\pythonw3.11.exe", true),
+            (r"C:\x\cmd", true),
+            (r"C:\x\javaw.exe", true),
+            (r"C:\x\AcmeSvc.exe", false),
+            (r"C:\x\nodejs-helper.exe", false),
+        ] {
+            assert_eq!(is_interpreter(Path::new(exe)), blocked, "{exe}");
+        }
     }
 
     #[test]
-    fn apply_checks_dependencies() {
+    fn activation_sets_real_start_only_with_marker() {
         let t = target();
-        let mut p = sample();
-        p.dependencies = vec!["Tcpip".into(), "AcmeHelper".into(), "+SomeGroup".into()];
         let scm = FakeScm::new();
-        let (o, undos) = run(&scm, &p, &t);
-        assert_eq!(o.status, ItemStatus::Failed);
-        assert!(o.message.contains("AcmeHelper"), "{}", o.message);
-        assert!(undos.is_empty() && scm.calls().is_empty());
-
-        // Phụ thuộc có trong gói: được.
-        let package = BTreeSet::from(["acmehelper".to_string()]);
-        let (o, _) = run_with(&FakeScm::new(), &p, &t, &package);
-        assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
-        // Phụ thuộc đã có trên máy đích: được.
-        let scm = FakeScm::new();
-        scm.add("AcmeHelper", None);
+        let p = sample();
         assert_eq!(run(&scm, &p, &t).0.status, ItemStatus::Done);
+        scm.clear();
+        activate_service(&scm, &p, &marker()).unwrap();
+        assert_eq!(scm.calls(), ["set_start AcmeSync AutoDelayed"]);
+        assert_eq!(scm.get("AcmeSync").unwrap().start, StartType::AutoDelayed);
+
+        // `disabled`: không đổi gì.
+        let scm = FakeScm::new();
+        let off = ServicePayload {
+            start: StartType::Disabled,
+            ..sample()
+        };
+        run(&scm, &off, &t);
+        scm.clear();
+        activate_service(&scm, &off, &marker()).unwrap();
+        assert!(scm.calls().is_empty());
+
+        // Dấu khác, mất dấu, không còn service, lỗi khi kiểm: lỗi, không bật.
+        let scm = FakeScm::new();
+        scm.add("AcmeSync", Some("TransferOS:ffff"), "x");
+        assert!(activate_service(&scm, &p, &marker()).is_err());
+        scm.add("AcmeSync", None, "x");
+        assert!(activate_service(&scm, &p, &marker()).is_err());
+        let scm = FakeScm::new();
+        let e = activate_service(&scm, &p, &marker())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("chưa bật được"), "{e}");
+        let scm = FakeScm {
+            fault: Some("probe"),
+            ..FakeScm::new()
+        };
+        let e = activate_service(&scm, &p, &marker())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("0x80070005"), "{e}");
+        assert!(scm.calls().is_empty());
     }
 
     #[test]
@@ -2488,96 +3702,218 @@ mod tests {
             fail_create: true,
             ..FakeScm::new()
         };
-        let (o, undos) = run(&scm, &sample(), &t);
+        let (o, records) = run(&scm, &sample(), &t);
         assert_eq!(o.status, ItemStatus::Failed);
         assert_eq!(scm.calls(), ["journal AcmeSync", "create AcmeSync"]);
-        undo_service(&scm, &undos[0]).unwrap();
+        undo_service(&scm, &records[0]).unwrap();
         assert_eq!(scm.calls().len(), 2);
     }
 
+    /// Mất điện giữa `CreateServiceW` và ghi dấu: không suy sở hữu, chặn, giữ thư mục cài.
     #[test]
-    fn power_loss_before_marker_leaves_service_alone() {
+    fn power_loss_before_marker_blocks_undo() {
         let t = target();
         let scm = FakeScm {
             fail_marker: true,
             ..FakeScm::new()
         };
-        let (o, undos) = run(&scm, &sample(), &t);
+        let (o, records) = run(&scm, &sample(), &t);
         assert_eq!(o.status, ItemStatus::Failed);
         assert!(scm.exists("AcmeSync").unwrap());
-        scm.log.borrow_mut().clear();
-        undo_service(&scm, &undos[0]).unwrap();
-        assert!(scm.calls().is_empty(), "không dấu → không đụng");
+        scm.clear();
+        assert_blocked(
+            undo_service(&scm, &records[0]),
+            &t,
+            "không do Transfer OS tạo",
+        );
+        assert!(scm.calls().is_empty(), "không dừng, không xóa");
         assert!(scm.exists("AcmeSync").unwrap());
+        // Người dùng xóa bằng tay rồi chạy lại: Ok.
+        scm.services.borrow_mut().remove("acmesync");
+        undo_service(&scm, &records[0]).unwrap();
+    }
+
+    /// Bên khác tạo cùng tên giữa kiểm và tạo: xung đột, bản ghi bảo vệ, không bao giờ xóa.
+    #[test]
+    fn race_on_create_is_a_conflict_and_never_deleted() {
+        let t = target();
+        let foreign_into = format!("\"{}\" -x", t.exe.display());
+        for (image, blocked) in [(r"C:\Other\x.exe".to_string(), false), (foreign_into, true)] {
+            let scm = FakeScm {
+                race: Some(image.clone()),
+                ..FakeScm::new()
+            };
+            let (o, records) = run(&scm, &sample(), &t);
+            assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+            assert_eq!(records, [owned(&t), guard(&t)]);
+            scm.clear();
+            for r in records.iter().rev() {
+                let res = undo_service(&scm, r);
+                if blocked {
+                    assert_blocked(res, &t, "không do Transfer OS tạo");
+                } else {
+                    res.unwrap();
+                }
+            }
+            assert!(scm.calls().is_empty(), "{image}");
+            assert!(scm.exists("AcmeSync").unwrap());
+        }
     }
 
     #[test]
-    fn race_on_create_is_skipped_and_never_undone() {
+    fn guard_undo_never_deletes() {
         let t = target();
+        let g = guard(&t);
+        let scm = FakeScm::new();
+        undo_service(&scm, &g).unwrap();
+        scm.add("AcmeSync", None, r"C:\Other\x.exe");
+        undo_service(&scm, &g).unwrap();
+        // Tên thư mục anh em cùng tiền tố: không trỏ vào.
+        scm.add("AcmeSync", None, &format!(r"{}2\x.exe", t.install_dir));
+        undo_service(&scm, &g).unwrap();
+        // Trỏ vào thư mục cài (khác hoa/thường), kể cả có dấu của Transfer OS: chặn.
+        let upper = format!("\"{}\"", t.exe.display()).to_uppercase();
+        scm.add("AcmeSync", Some(&marker()), &upper);
+        assert_blocked(undo_service(&scm, &g), &t, "không do Transfer OS tạo");
+        assert!(scm.calls().is_empty());
         let scm = FakeScm {
-            race: true,
+            fault: Some("probe"),
             ..FakeScm::new()
         };
-        let (o, undos) = run(&scm, &sample(), &t);
-        assert_eq!(o.status, ItemStatus::Skipped, "{}", o.message);
-        assert_eq!(scm.calls(), ["journal AcmeSync", "create AcmeSync"]);
-        scm.log.borrow_mut().clear();
-        undo_service(&scm, &undos[0]).unwrap();
-        assert!(scm.calls().is_empty());
-        assert!(scm.exists("AcmeSync").unwrap());
+        assert_blocked(undo_service(&scm, &g), &t, "mã lỗi 0x80070005");
     }
 
     #[test]
     fn undo_is_repeatable_and_checks_marker() {
         let t = target();
         let scm = FakeScm::new();
-        let (_, undos) = run(&scm, &sample(), &t);
-        let u = &undos[0];
-        scm.log.borrow_mut().clear();
+        let (_, records) = run(&scm, &sample(), &t);
+        let u = &records[0];
+        scm.clear();
         undo_service(&scm, u).unwrap();
-        assert_eq!(scm.calls(), ["stop AcmeSync", "delete AcmeSync"]);
-        assert_eq!(scm.state("AcmeSync").unwrap(), ServiceState::Absent);
+        assert_eq!(
+            scm.calls(),
+            ["stop AcmeSync", "delete AcmeSync", "recheck AcmeSync"]
+        );
+        assert!(scm.get("AcmeSync").is_none());
         // Lần hai: không còn → Ok, không gọi gì.
-        scm.log.borrow_mut().clear();
+        scm.clear();
         undo_service(&scm, u).unwrap();
         assert!(scm.calls().is_empty());
 
-        // Người dùng tạo lại cùng tên (dấu khác hoặc không dấu): không đụng.
+        // Dấu khác/không dấu: trỏ ra chỗ khác → không đụng, Ok; trỏ vào thư mục cài → chặn.
+        let into_dir = format!("\"{}\"", t.exe.display());
         for other in [Some("TransferOS:ffff"), None] {
             let scm = FakeScm::new();
-            scm.add("AcmeSync", other);
+            scm.add("AcmeSync", other, r"C:\Other\x.exe");
             undo_service(&scm, u).unwrap();
+            scm.add("AcmeSync", other, &into_dir);
+            assert_blocked(undo_service(&scm, u), &t, "không do Transfer OS tạo");
             assert!(scm.calls().is_empty());
             assert!(scm.exists("AcmeSync").unwrap());
         }
 
-        // Không dừng kịp: lỗi, không xóa; chạy lại khi đã dừng thì xóa.
+        // Không dừng kịp: "còn chạy", không xóa; chạy lại khi đã dừng thì xóa.
         let scm = FakeScm {
             stops: false,
             ..FakeScm::new()
         };
-        scm.add("AcmeSync", Some(&u.marker));
-        let e = undo_service(&scm, u).unwrap_err().to_string();
-        assert!(e.contains("AcmeSync"), "{e}");
+        scm.add("AcmeSync", Some(&marker()), &into_dir);
+        assert_blocked(undo_service(&scm, u), &t, "vẫn đang chạy");
         assert_eq!(scm.calls(), ["stop AcmeSync"]);
         assert!(scm.exists("AcmeSync").unwrap());
         let scm = FakeScm { stops: true, ..scm };
         undo_service(&scm, u).unwrap();
         assert!(!scm.exists("AcmeSync").unwrap());
 
-        // Undo hỏng: lỗi, không gọi SCM.
-        let bad = ServiceUndo {
-            name: r"a\b".into(),
-            marker: "TransferOS:1".into(),
-        };
-        assert!(undo_service(&scm, &bad).is_err());
-        let bad = ServiceUndo {
-            name: "a".into(),
-            marker: "khác".into(),
-        };
-        assert!(undo_service(&scm, &bad).is_err());
-        let j = serde_json::json!({"name":"a","marker":"TransferOS:1","extra":1});
-        assert!(serde_json::from_value::<ServiceUndo>(j).is_err());
+        // Mở lại sau DeleteService: STOPPED → Ok; khác → "còn chạy".
+        for (linger, ok) in [(Recheck::Stopped, true), (Recheck::NotStopped, false)] {
+            let scm = FakeScm {
+                linger: Some(linger),
+                ..FakeScm::new()
+            };
+            scm.add("AcmeSync", Some(&marker()), &into_dir);
+            let r = undo_service(&scm, u);
+            if ok {
+                r.unwrap();
+            } else {
+                assert_blocked(r, &t, "vẫn đang chạy");
+            }
+        }
+
+        // Mọi lỗi API (kể cả đánh dấu xóa khi mở lại) → "lỗi khi kiểm/gỡ", không bao giờ lỗi thường.
+        for step in ["probe", "stop", "delete", "recheck"] {
+            let scm = FakeScm {
+                fault: Some(step),
+                ..FakeScm::new()
+            };
+            scm.add("AcmeSync", Some(&marker()), &into_dir);
+            assert_blocked(undo_service(&scm, u), &t, "mã lỗi 0x80070005");
+        }
+
+        // Bản ghi hỏng: Invalid, không gọi SCM.
+        let scm = FakeScm::new();
+        for bad in [
+            ServiceRecord::Owned(ServiceUndo {
+                name: r"a\b".into(),
+                marker: marker(),
+                install_dir: t.install_dir.clone(),
+            }),
+            ServiceRecord::Owned(ServiceUndo {
+                name: "a".into(),
+                marker: "khác".into(),
+                install_dir: t.install_dir.clone(),
+            }),
+            ServiceRecord::Owned(ServiceUndo {
+                name: "a".into(),
+                marker: marker(),
+                install_dir: "Acme".into(),
+            }),
+            ServiceRecord::Guard(ServiceGuard {
+                guard: "a".into(),
+                install_dir: String::new(),
+            }),
+        ] {
+            assert!(matches!(
+                undo_service(&scm, &bad),
+                Err(ServiceUndoError::Invalid(_))
+            ));
+        }
+        assert!(scm.calls().is_empty());
+    }
+
+    #[test]
+    fn records_have_exact_json_forms() {
+        let t = target();
+        let o = serde_json::to_value(owned(&t)).unwrap();
+        assert_eq!(
+            o,
+            serde_json::json!({"name":"AcmeSync","marker":marker(),"install_dir":t.install_dir})
+        );
+        let g = serde_json::to_value(guard(&t)).unwrap();
+        assert_eq!(
+            g,
+            serde_json::json!({"guard":"AcmeSync","install_dir":t.install_dir})
+        );
+        assert_eq!(
+            serde_json::from_value::<ServiceRecord>(o).unwrap(),
+            owned(&t)
+        );
+        assert_eq!(
+            serde_json::from_value::<ServiceRecord>(g).unwrap(),
+            guard(&t)
+        );
+        for bad in [
+            serde_json::json!({"name":"a","marker":"TransferOS:1"}),
+            serde_json::json!({"name":"a","marker":"TransferOS:1","install_dir":"c:\\a","x":1}),
+            serde_json::json!({"guard":"a","install_dir":"c:\\a","marker":"TransferOS:1"}),
+            serde_json::json!({"name":"a","marker":"TransferOS:1","image_path":"c:\\a"}),
+        ] {
+            assert!(
+                serde_json::from_value::<ServiceRecord>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     // ---- máy thật ----
@@ -2609,6 +3945,12 @@ mod tests {
         assert!(empty.services.is_empty());
         assert!(!has_kernel_driver_in(std::slice::from_ref(&tmp.0)).unwrap());
         assert!(collect_services(&[], &roots).unwrap().services.is_empty());
+        // Kiểm (chỉ đọc) một service thật và một tên không có.
+        assert!(matches!(Win32Scm.probe("Tcpip"), Ok(Probe::Present { .. })));
+        assert_eq!(
+            Win32Scm.probe("TransferOS-khong-co-service-nay"),
+            Ok(Probe::Absent)
+        );
     }
 
     #[test]
@@ -2629,7 +3971,7 @@ mod tests {
             start: StartType::AutoDelayed,
             error_control: ErrorControl::Normal,
             exe: LogicalPath::new(PathRoot::ProgramFiles, format!(r"{dir_name}\svc.exe")).unwrap(),
-            args: "-service".into(),
+            args: vec![text("-service"), text("")],
             load_order_group: None,
             dependencies: vec!["Tcpip".into()],
             account: ServiceAccount {
@@ -2649,31 +3991,41 @@ mod tests {
             ..Default::default()
         };
         let files = BTreeSet::from([normalize_file_path(&exe)]);
-        // Kiểm ACL thật (W2) chưa có: thư mục thử dưới Program Files do admin tạo.
+        let install_dir = normalize_file_path(&dir);
+        // Kiểm ACL thật (W0) chưa có: thư mục thử dưới Program Files do admin tạo.
         let env = ServiceEnv {
             app_files: &files,
             run_id: RUN,
-            package_services: &NO_SERVICES,
+            install_dir: &install_dir,
             program_tree_secure: true,
         };
-        let mut undos = Vec::new();
-        let o = apply_service(&Win32Scm, &p, &ctx, &env, &mut |u| {
-            undos.push(u);
+        let mut records = Vec::new();
+        let o = apply_service(&Win32Scm, &p, &ctx, &env, &mut |r| {
+            records.push(r);
             Ok(())
         });
         assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
-        assert_eq!(
-            Win32Scm.state(&name).unwrap(),
-            ServiceState::Present {
-                marker: Some(undos[0].marker.clone())
-            }
-        );
+        let Ok(Probe::Present { marker: m, .. }) = Win32Scm.probe(&name) else {
+            panic!("service vừa tạo phải có");
+        };
+        assert_eq!(m, Some(marker()));
         assert_eq!(read_parameters(&name).0, p.parameters);
-        let again = apply_service(&Win32Scm, &p, &ctx, &env, &mut |_| Ok(()));
-        assert_eq!(again.status, ItemStatus::Skipped);
-        undo_service(&Win32Scm, &undos[0]).unwrap();
-        undo_service(&Win32Scm, &undos[0]).unwrap();
-        assert_eq!(Win32Scm.state(&name).unwrap(), ServiceState::Absent);
+        activate_service(&Win32Scm, &p, &marker()).unwrap();
+        // Lần áp thứ hai: xung đột, bản ghi bảo vệ chặn (service còn trỏ vào thư mục cài).
+        let mut again_records = Vec::new();
+        let again = apply_service(&Win32Scm, &p, &ctx, &env, &mut |r| {
+            again_records.push(r);
+            Ok(())
+        });
+        assert_eq!(again.status, ItemStatus::Manual);
+        assert!(matches!(
+            undo_service(&Win32Scm, &again_records[0]),
+            Err(ServiceUndoError::Blocked { .. })
+        ));
+        undo_service(&Win32Scm, &records[0]).unwrap();
+        undo_service(&Win32Scm, &records[0]).unwrap();
+        undo_service(&Win32Scm, &again_records[0]).unwrap();
+        assert_eq!(Win32Scm.probe(&name), Ok(Probe::Absent));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
