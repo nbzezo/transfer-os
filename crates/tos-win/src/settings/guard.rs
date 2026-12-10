@@ -318,26 +318,54 @@ fn valid_name(p: &str) -> bool {
         .any(|c| u32::from(c) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
 }
 
-/// Bỏ tiền tố thiết bị: `\\?\`, `\??\`, `\\.\` + `X:\…` → `X:\…`; + `UNC\…` → `\\…`. Tiền tố
-/// thiết bị khác (`\\?\GLOBALROOT`, `\\.\pipe`, `\\?\Volume{…}`) → `None`. Phần tử thứ hai:
-/// đường dẫn có `\\?\` (Win32 không chuẩn hóa).
-fn strip_device_prefix(s: &str) -> Option<(String, bool)> {
-    for (prefix, verbatim) in [(r"\\?\", true), (r"\??\", false), (r"\\.\", false)] {
-        let Some(rest) = s.strip_prefix(prefix) else {
-            continue;
-        };
-        if let Some(unc) = rest
-            .get(..4)
-            .filter(|h| h.eq_ignore_ascii_case(r"UNC\"))
-            .map(|_| &rest[4..])
-        {
-            return Some((format!(r"\\{unc}"), verbatim));
-        }
-        let b = rest.as_bytes();
-        let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-        return drive.then(|| (rest.to_string(), verbatim));
+/// Bỏ tiền tố thiết bị (`\\?\`, `\??\`, `\\.\`, đã nhận ra ở bên gọi): theo sau là `X:\…` thì
+/// ra `X:\…`, là `UNC\…` thì ra `\\…`. Tiền tố thiết bị khác (`\\?\GLOBALROOT`, `\\.\pipe`, `\\?\Volume{…}`) →
+/// `None`. Không có tiền tố → giữ nguyên.
+fn strip_device_prefix(s: &str) -> Option<String> {
+    let Some(rest) = [r"\\?\", r"\??\", r"\\.\"]
+        .iter()
+        .find_map(|prefix| s.strip_prefix(prefix))
+    else {
+        return Some(s.to_string());
+    };
+    if let Some(unc) = rest
+        .get(..4)
+        .filter(|h| h.eq_ignore_ascii_case(r"UNC\"))
+        .map(|_| &rest[4..])
+    {
+        return Some(format!(r"\\{unc}"));
     }
-    Some((s.to_string(), false))
+    let b = rest.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    drive.then(|| rest.to_string())
+}
+
+/// Bỏ **một** cặp ngoặc kép bao ngoài.
+fn unquote(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(s)
+}
+
+/// Đường dẫn Win32 không chuẩn hóa: `\\?\` và `\??\` (chuyển nguyên xuống NT, không gộp `.`/`..`,
+/// không bỏ dấu chấm/cách cuối).
+fn is_verbatim(s: &str) -> bool {
+    s.starts_with(r"\\?\") || s.starts_with(r"\??\")
+}
+
+/// Gấp chữ để so tên như bảng hoa/thường của NTFS: mỗi ký tự lấy `to_uppercase()` nếu kết quả
+/// đúng một ký tự, không thì giữ nguyên (`ß`, `İ` giữ nguyên). Chỉ dùng để **so**, không bao giờ
+/// dựng đường dẫn để mở từ bản đã gấp.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 /// `(đầu, phần còn lại)`: đầu là `X:` (đường dẫn `X:\…`) hoặc `\\máy\chia-sẻ`.
@@ -394,39 +422,64 @@ fn expand_long(head: &str, parts: &[String], verbatim: bool, long: Lookup<'_>) -
     out
 }
 
-/// Dạng so sánh của một đường dẫn (ADR 0014 mục 2.4), với biến môi trường và
+/// Dạng chuẩn của một đường dẫn (ADR 0014 mục 2.4), với biến môi trường và
 /// `GetLongPathNameW` của máy đang chạy. Xem [`normalize_path_with`].
 pub fn normalize_path(raw: &str) -> Option<Vec<String>> {
     normalize_path_with(raw, &env_lookup, &long_path_name)
 }
 
-/// Dạng so sánh của một đường dẫn: các thành phần chữ thường, phần tử đầu là `x:` hoặc
-/// `\\máy\chia-sẻ`. Các bước (ma trận quyết định của W0):
-/// - bỏ khoảng trắng và **một** cặp ngoặc kép bao ngoài, giải `%VAR%` bằng `env`, `/` → `\`;
-/// - `\\?\`, `\??\`, `\\.\` + `X:\` hoặc `UNC\`: bỏ tiền tố; tiền tố thiết bị khác → `None`;
-/// - `.`/`..` gộp theo từ vựng như `GetFullPathNameW`; `..` vượt gốc → `None`; dấu chấm/cách
-///   cuối mỗi thành phần bị bỏ (ngữ nghĩa Win32);
-/// - riêng đường dẫn có `\\?\` (Win32 không chuẩn hóa): giữ nguyên từng thành phần (kể cả dấu
-///   chấm/cách cuối), có thành phần `.`/`..` → `None`;
-/// - mở rộng tên 8.3 bằng `long` (phần chưa có thì mở rộng phần cha có thật).
+/// Dạng chuẩn của một đường dẫn: các thành phần **giữ nguyên chữ gốc** (dùng để mở), phần tử
+/// đầu là `X:` hoặc `\\máy\chia-sẻ`. So sánh luôn qua [`within`]/[`hits`] (gấp chữ bằng
+/// [`fold`]). Các bước (ma trận quyết định của W0):
+/// - nhận ra đường dẫn verbatim (`\\?\`, `\??\`, sau khi bỏ một cặp ngoặc kép bao ngoài) **trước**
+///   mọi thao tác cắt khoảng trắng: verbatim thì không cắt gì, không đổi `/` (có `/` → `None`),
+///   giữ nguyên từng thành phần kể cả dấu chấm/cách cuối, có thành phần `.`/`..` → `None`;
+/// - không verbatim: bỏ khoảng trắng hai đầu và một cặp ngoặc kép, `/` → `\`, `\\.\` + `X:\` hoặc
+///   `UNC\`: bỏ tiền tố (tiền tố thiết bị khác → `None`); `.`/`..` gộp theo từ vựng như
+///   `GetFullPathNameW` (`..` vượt gốc → `None`); luật Win32 cho dấu chấm/cách cuối: thành phần
+///   cuối bỏ hết dấu chấm/cách cuối, thành phần giữa bỏ đúng một dấu chấm cuối; thành phần giữa
+///   còn tận cùng bằng dấu chấm hay dấu cách (`App..`, `App `) → `None` (không chắc Win32 hiểu
+///   thế nào);
+/// - giải `%VAR%` bằng `env`;
+/// - mở rộng tên 8.3 bằng `long` (phần chưa có thì mở rộng phần cha có thật; UNC không tra).
 ///
 /// `None` (không chuẩn hóa được) khi: còn `%` hay NUL, không tuyệt đối (`X:\…`, `\\máy\chia-sẻ`),
 /// thành phần có ký tự không hợp lệ (`:` của luồng ADS, `"`, `*`...) hoặc chỉ gồm dấu chấm/cách.
 pub fn normalize_path_with(raw: &str, env: Lookup<'_>, long: Lookup<'_>) -> Option<Vec<String>> {
-    let t = raw.trim();
-    let t = t
-        .strip_prefix('"')
-        .and_then(|x| x.strip_suffix('"'))
-        .unwrap_or(t);
+    let quoted = unquote(raw);
+    let verbatim = is_verbatim(quoted);
+    let t = if verbatim {
+        quoted
+    } else {
+        let t = unquote(raw.trim());
+        if is_verbatim(t) {
+            // Khoảng trắng bao ngoài một đường dẫn verbatim: không đoán.
+            return None;
+        }
+        t
+    };
     let s = expand_env(t, env);
     if s.contains(['%', '\0']) {
         return None;
     }
-    let s = s.replace('/', "\\");
-    let (s, verbatim) = strip_device_prefix(&s)?;
+    let s = if verbatim {
+        if s.contains('/') {
+            return None;
+        }
+        strip_device_prefix(&s)?
+    } else {
+        let s = s.replace('/', "\\");
+        if s.starts_with(r"\??\") {
+            // `/??/`: Win32 không coi là đường dẫn NT.
+            return None;
+        }
+        strip_device_prefix(&s)?
+    };
     let (head, rest) = split_head(&s)?;
+    let segs: Vec<&str> = rest.split('\\').filter(|p| !p.is_empty()).collect();
+    let ends_with_sep = rest.is_empty() || rest.ends_with('\\');
     let mut parts: Vec<String> = Vec::new();
-    for p in rest.split('\\').filter(|p| !p.is_empty()) {
+    for (i, p) in segs.iter().copied().enumerate() {
         if verbatim {
             if p == "." || p == ".." {
                 return None;
@@ -440,11 +493,19 @@ pub fn normalize_path_with(raw: &str, env: Lookup<'_>, long: Lookup<'_>) -> Opti
                 parts.pop()?;
             }
             _ => {
-                let t = p.trim_end_matches(['.', ' ']);
-                if t.is_empty() {
+                let name = if i + 1 == segs.len() && !ends_with_sep {
+                    p.trim_end_matches(['.', ' '])
+                } else {
+                    let n = p.strip_suffix('.').unwrap_or(p);
+                    if n.ends_with(['.', ' ']) {
+                        return None;
+                    }
+                    n
+                };
+                if name.is_empty() {
                     return None;
                 }
-                parts.push(t.to_string());
+                parts.push(name.to_string());
             }
         }
     }
@@ -453,18 +514,19 @@ pub fn normalize_path_with(raw: &str, env: Lookup<'_>, long: Lookup<'_>) -> Opti
     }
     let full = format!("{}\\", expand_long(&head, &parts, verbatim, long));
     let (head, rest) = split_head(&full)?;
-    let mut out = vec![head.to_lowercase()];
+    let mut out = vec![head];
     out.extend(
         rest.split('\\')
             .filter(|p| !p.is_empty())
-            .map(str::to_lowercase),
+            .map(str::to_string),
     );
     Some(out)
 }
 
-/// `path` nằm trong hoặc bằng `dir` (cả hai đã chuẩn hóa), so theo thành phần.
+/// `path` nằm trong hoặc bằng `dir` (cả hai đã chuẩn hóa), so theo thành phần, gấp chữ bằng
+/// [`fold`].
 fn within(path: &[String], dir: &[String]) -> bool {
-    path.len() >= dir.len() && path[..dir.len()] == *dir
+    path.len() >= dir.len() && path.iter().zip(dir).all(|(a, b)| fold(a) == fold(b))
 }
 
 /// Kết luận "trỏ vào" cho một đường dẫn đã chuẩn hóa (Lead-P5): đường dẫn UNC (`\\máy\…`,
@@ -473,7 +535,7 @@ fn within(path: &[String], dir: &[String]) -> bool {
 /// chứng minh được là không. Trừ khi thư mục cài cũng là UNC cùng `\\máy\chia-sẻ`: khi đó so
 /// theo thành phần. Còn lại: [`within`].
 fn hits(path: &[String], dir: &[String]) -> bool {
-    (path[0].starts_with(r"\\") && path[0] != dir[0]) || within(path, dir)
+    (path[0].starts_with(r"\\") && fold(&path[0]) != fold(&dir[0])) || within(path, dir)
 }
 
 /// Đường dẫn tuyệt đối dựng lại từ các thành phần đã chuẩn hóa.
@@ -710,11 +772,12 @@ pub(crate) fn is_pe<R: Read + Seek>(f: &mut R) -> bool {
     matches!(pe_machine(f), Ok(Some(_)))
 }
 
-/// Khóa của `app_files` như lõi điền (`service::normalize_file_path`): bỏ `\\?\`, `/` → `\`, chữ
-/// thường.
+/// Khóa so của `app_files`: bỏ `\\?\`, `/` → `\`, gấp chữ bằng [`fold`]. Lõi điền `app_files`
+/// đã chữ thường (`service::normalize_file_path`); gấp cả hai bên bằng cùng hàm. Tên mà chữ
+/// thường làm mất thông tin (`İ`) không khớp → `NotCopied` (bảo thủ).
 fn file_key(raw: &str) -> String {
     let s = raw.replace('/', "\\");
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
+    fold(s.strip_prefix(r"\\?\").unwrap_or(&s))
 }
 
 /// `(gốc ổ, phần còn lại)` để mở từng cấp từ gốc ổ.
@@ -759,9 +822,9 @@ pub fn check_role(
             return Err(RoleError::OutsideInstall);
         }
     }
+    let wanted = [file_key(raw), file_key(&joined(&comps))];
     if matches!(role, Role::Code | Role::TypeLib | Role::Resource)
-        && !app_files.contains(&file_key(raw))
-        && !app_files.contains(&joined(&comps))
+        && !app_files.iter().any(|k| wanted.contains(&file_key(k)))
     {
         return Err(RoleError::NotCopied);
     }
@@ -2603,6 +2666,180 @@ mod tests {
         crate::walk::tests::junction(&t.pf.join("link"), &t.pf);
         assert_eq!(t.rule(&t.pf.join(r"link\App"), all), AclRule::Reparse);
         assert_eq!(t.rule(&app, all), AclRule::Pass);
+    }
+
+    // ---- phản biện Codex: verbatim và gấp chữ ----
+
+    fn norm(raw: &str) -> Option<Vec<String>> {
+        normalize_path_with(raw, &lookup, &no_long)
+    }
+
+    fn comps(v: &[&str]) -> Option<Vec<String>> {
+        Some(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// Verbatim nhận ra trước mọi thao tác cắt: giữ dấu cách/chấm cuối của mọi thành phần.
+    #[test]
+    fn verbatim_paths_keep_trailing_spaces_and_dots() {
+        assert_eq!(norm(r"\\?\C:\App "), comps(&["C:", "App "]));
+        assert_eq!(norm(r#""\\?\C:\App ""#), comps(&["C:", "App "]));
+        assert_eq!(
+            norm(r"\\?\C:\App \svc.exe"),
+            comps(&["C:", "App ", "svc.exe"])
+        );
+        assert_eq!(
+            norm(r"\\?\C:\App\svc.exe. "),
+            comps(&["C:", "App", "svc.exe. "])
+        );
+        assert_eq!(norm(r"\??\C:\App.\x"), comps(&["C:", "App.", "x"]));
+        assert_eq!(
+            norm(r"\\?\UNC\srv\share\A "),
+            comps(&[r"\\srv\share", "A "])
+        );
+        // Verbatim: `/` là ký tự trong tên, không phải dấu ngăn → không chuẩn hóa được.
+        assert_eq!(norm(r"\\?\C:\App/x"), None);
+        // Khoảng trắng bao ngoài một đường dẫn verbatim: không đoán.
+        assert_eq!(norm(r" \\?\C:\App"), None);
+        assert_eq!(norm(r#""\\?\C:\App" "#), None);
+        // `/??/` không phải đường dẫn NT.
+        assert_eq!(norm("/??/C:/App"), None);
+        // Không verbatim: luật Win32.
+        assert_eq!(
+            norm(r"  C:\App\svc.exe .  "),
+            comps(&["C:", "App", "svc.exe"])
+        );
+        assert_eq!(norm(r"C:\App.\x"), comps(&["C:", "App", "x"]));
+        assert_eq!(norm(r"C:\App.\"), comps(&["C:", "App"]));
+        for unsure in [r"C:\App \x", r"C:\App..\x", r"C:\App .\x", r"C:\App\..."] {
+            assert_eq!(norm(unsure), None, "{unsure:?}");
+        }
+        // Chữ gốc được giữ để mở.
+        assert_eq!(
+            norm(r"c:\Program Files\ACME"),
+            comps(&["c:", "Program Files", "ACME"])
+        );
+
+        let path = |p: &str, dir: &str| points_into_path_with(p, dir, &lookup, &no_long);
+        // Thư mục cài verbatim có dấu cách cuối; exe trong nó.
+        assert!(path(r"\\?\C:\App \svc.exe", r"\\?\C:\App "));
+        assert!(path(r#""\\?\C:\App \svc.exe""#, r"\\?\C:\App "));
+        // `App` và `App ` là hai thư mục khác nhau.
+        assert!(!path(r"\\?\C:\App \svc.exe", r"C:\App"));
+        assert!(!path(r"C:\App\svc.exe", r"\\?\C:\App "));
+        assert!(!path(r"\\?\C:\App\svc.exe", r"\\?\C:\App "));
+        // Dòng lệnh và đối số.
+        let cmd = |c: &str, dir: &str| points_into_command_with(c, dir, &lookup, &no_long);
+        assert!(cmd(r#""\\?\C:\App \svc.exe" -k"#, r"\\?\C:\App "));
+        assert!(!cmd(r#""\\?\C:\App \svc.exe" -k"#, r"C:\App"));
+        assert!(points_into_args_with(
+            r#"--x "\\?\C:\App \a.conf""#,
+            r"\\?\C:\App ",
+            &lookup,
+            &no_long
+        ));
+    }
+
+    #[test]
+    fn fold_follows_ntfs_upcase() {
+        assert_eq!(fold("abc"), "ABC");
+        assert_eq!(fold("Tiếng Việt"), "TIẾNG VIỆT");
+        // `ß` → "SS" (hai ký tự) và `İ` → giữ nguyên.
+        assert_eq!(fold("ß"), "ß");
+        assert_eq!(fold("İ"), "İ");
+        assert_eq!(fold("i\u{307}"), "I\u{307}");
+        assert_ne!(fold("İApp"), fold("i\u{307}App"));
+        let path = |p: &str, dir: &str| points_into_path_with(p, dir, &lookup, &no_long);
+        // Hoa/thường thường vẫn so được.
+        assert!(path(r"C:\APP\x.exe", r"c:\app"));
+        assert!(path(r"c:\app\x.exe", r"C:\APP\"));
+        assert!(path(r"C:\ỨNG DỤNG\x.exe", r"c:\ứng dụng"));
+        // `İApp` và `i̇App` là hai tên khác nhau trên NTFS.
+        assert!(!path(r"C:\İApp\x.exe", "C:\\i\u{307}App"));
+        assert!(!path("C:\\i\u{307}App\\x.exe", r"C:\İApp"));
+        assert!(path(r"C:\İApp\x.exe", r"C:\İAPP"));
+    }
+
+    /// Đường dẫn để mở dựng từ chữ gốc: `İApp` và `i̇App` (U+0069 U+0307), `Sp` và `Sp ` (tạo qua
+    /// `\\?\`) là bốn thư mục khác nhau; `check_role` mở đúng đối tượng.
+    #[test]
+    fn check_role_opens_the_exact_object() {
+        let tmp = TempDir::new("tos-test-guard-exact").unwrap();
+        let root = tmp.0.to_str().unwrap().to_string();
+        let x64 = pe(0x80, b"PE\0\0\x64\x86");
+        let dotted = "i\u{307}App";
+        let dirs = [
+            (format!(r"{root}\İApp"), &x64[..]),
+            (format!(r"{root}\{dotted}"), &b"MZ"[..]),
+            (format!(r"\\?\{root}\Sp "), &x64[..]),
+            (format!(r"{root}\Sp"), &b"MZ"[..]),
+        ];
+        let mut files = BTreeSet::new();
+        for (dir, body) in &dirs {
+            fs::create_dir(dir).unwrap();
+            let exe = format!(r"{dir}\svc.exe");
+            fs::write(&exe, body).unwrap();
+            files.insert(exe);
+        }
+        let x = |dir: &str| {
+            check_role(
+                Path::new(&format!(r"{dir}\svc.exe")),
+                Role::Code,
+                &files,
+                dir,
+            )
+        };
+        let ok = Ok(RoleOk {
+            pe: Some(PeInfo { machine: 0x8664 }),
+        });
+        assert_eq!(x(&dirs[0].0), ok);
+        assert_eq!(x(&dirs[1].0), Err(RoleError::NotPe));
+        assert_eq!(x(&dirs[2].0), ok);
+        assert_eq!(x(&dirs[3].0), Err(RoleError::NotPe));
+        // `app_files` của lõi đã chữ thường: `i̇app` khớp `i̇App`, không khớp `İApp`.
+        let lowered: BTreeSet<String> = files.iter().map(|f| f.to_lowercase()).collect();
+        let lx = |dir: &str| {
+            check_role(
+                Path::new(&format!(r"{dir}\svc.exe")),
+                Role::Code,
+                &lowered,
+                dir,
+            )
+        };
+        assert_eq!(lx(&dirs[0].0), Err(RoleError::NotCopied));
+        assert_eq!(lx(&dirs[1].0), Err(RoleError::NotPe));
+        assert_eq!(lx(&dirs[2].0), ok);
+    }
+
+    /// ACL xét đúng thư mục: `İApp` cho Users ghi, `i̇App` an toàn; `Sp ` (verbatim) an toàn,
+    /// `Sp` cho Users ghi.
+    #[test]
+    fn program_tree_acl_checks_the_exact_directory() {
+        let t = AclTree::new();
+        let pf = t.pf.to_str().unwrap().to_string();
+        let dotted = format!("{pf}\\i\u{307}App");
+        let cases = [
+            (
+                format!(r"{pf}\İApp"),
+                "(A;;0x1301bf;;;BU)",
+                AclRule::WriteAce,
+            ),
+            (dotted, "", AclRule::Pass),
+            (format!(r"\\?\{pf}\Sp "), "", AclRule::Pass),
+            (format!(r"{pf}\Sp"), "(A;;0x1301bf;;;BU)", AclRule::WriteAce),
+        ];
+        for (dir, extra, _) in &cases {
+            fs::create_dir(dir).unwrap();
+            fs::write(format!(r"{dir}\svc.exe"), b"MZ").unwrap();
+            set_sddl(Path::new(dir), &AclTree::sddl(&t.me, extra)).unwrap();
+            set_sddl(
+                Path::new(&format!(r"{dir}\svc.exe")),
+                &AclTree::sddl(&t.me, ""),
+            )
+            .unwrap();
+        }
+        for (dir, _, want) in &cases {
+            assert_eq!(t.rule(Path::new(dir), MAX_TREE_ITEMS), *want, "{dir:?}");
+        }
     }
 
     /// Chỉ đọc: ACL mặc định của `Program Files` (Windows 11) đạt cả luật tổ tiên lẫn luật cây;
