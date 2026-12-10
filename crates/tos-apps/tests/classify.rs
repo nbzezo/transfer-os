@@ -6,7 +6,8 @@ use tos_apps::classify::{
 };
 use tos_apps::scan::{ScannedApp, Scope};
 use tos_model::{
-    AppBlock, AppSource, AppStrategy, Arch, Tier, WINGET_CONFIDENT, WingetHow, WingetMatch,
+    AppBlock, AppId, AppRecord, AppSource, AppStrategy, Arch, InstallScope, MachineInfo, Manifest,
+    SCHEMA_VERSION, Tier, WINGET_CONFIDENT, WingetHow, WingetMatch,
 };
 
 const ALL_BLOCKS: [AppBlock; 5] = [
@@ -53,16 +54,24 @@ fn red_wins_over_rule_and_winget() {
     }
 }
 
-/// Dòng 2: thành phần hệ thống ⇒ Vàng, `Skip`, kể cả có mã winget tin cậy.
+/// Dòng 2: thành phần hệ thống không vào manifest, kể cả có mã winget tin cậy; Vàng/`Skip` chỉ giữ chỗ.
 #[test]
-fn system_component_is_skipped() {
+fn system_component_is_left_out_of_manifest() {
     let c = classify(&input(
         true,
         wm(WingetHow::Catalog, 100),
         &[AppBlock::System],
     ));
+    assert!(!c.in_manifest);
     assert_eq!((c.tier, c.strategy), (Tier::Yellow, AppStrategy::Skip));
     assert_eq!(c.reasons, [block_reason(AppBlock::System)]);
+    // Có thêm lý do Đỏ: Đỏ thắng, vẫn vào manifest để người dùng biết phải cài tay.
+    let red = classify(&input(false, None, &[AppBlock::System, AppBlock::Driver]));
+    assert!(red.in_manifest);
+    assert_eq!(
+        (red.tier, red.strategy),
+        (Tier::Red, AppStrategy::ManualOnly)
+    );
 }
 
 /// Dòng 3: mã winget tin cậy ⇒ Xanh, `Reinstall`, với mọi cách khớp không mờ.
@@ -151,6 +160,9 @@ fn arch_mismatch_is_yellow() {
     let c = classify(&i);
     assert_eq!((c.tier, c.strategy), (Tier::Yellow, AppStrategy::CopyWhole));
     assert!(c.reasons.iter().any(|r| r.contains("kiến trúc")));
+    // Không khẳng định chép được: máy mới kiểm lại.
+    assert!(!c.reasons.iter().any(|r| r == "Chỉ chép nguyên khối được."));
+    assert!(c.reasons.last().unwrap().contains("máy mới sẽ kiểm lại"));
     // Cùng kiến trúc, hoặc chưa biết máy đích: không lệch.
     i.target_arch = Some(Arch::X64);
     assert_eq!(classify(&i).strategy, AppStrategy::Reinstall);
@@ -234,5 +246,114 @@ fn every_block_has_a_reason() {
     for b in ALL_BLOCKS {
         let r = block_reason(b);
         assert!(!r.is_empty() && r.ends_with('.'), "{b:?}");
+    }
+}
+
+fn record(id: u64, i: &ClassifyInput, c: &tos_apps::classify::Classification) -> AppRecord {
+    AppRecord {
+        id: AppId(id),
+        name: format!("Ứng dụng {id}"),
+        version: None,
+        publisher: None,
+        install_dir: None,
+        sources: vec![AppSource::UninstallKey],
+        winget_id: i.winget.map(|_| "Vendor.App".into()),
+        tier: c.tier,
+        reasons: c.reasons.clone(),
+        strategy: c.strategy,
+        components: vec![],
+        scope: Some(InstallScope::Machine),
+        arch: i.arch,
+        winget_match: i.winget,
+        rule: i.has_rule.then(|| "App".into()),
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: c.blocks.clone(),
+        notes: vec![],
+    }
+}
+
+/// Mọi kết quả vào manifest đều qua `Manifest::check_apps` và luật cưỡng chế Plan (ADR 0013 mục 5): mọi tổ hợp lý do
+/// chặn × mã winget (không có, dưới ngưỡng, mờ, tin cậy) × quy tắc × kiến trúc.
+#[test]
+fn every_result_passes_check_apps_and_plan_rules() {
+    let wingets = [
+        None,
+        wm(WingetHow::Catalog, WINGET_CONFIDENT - 1),
+        wm(WingetHow::Fuzzy, WINGET_CONFIDENT - 1),
+        wm(WingetHow::Map, WINGET_CONFIDENT),
+        wm(WingetHow::Rule, 100),
+    ];
+    let arches = [
+        (None, None),
+        (Some(Arch::X64), Some(Arch::X64)),
+        (Some(Arch::Arm64), Some(Arch::X64)),
+        (Some(Arch::X86), Some(Arch::Arm64)),
+    ];
+    let mut apps = Vec::new();
+    for mask in 0u32..(1 << ALL_BLOCKS.len()) {
+        let blocks: Vec<AppBlock> = ALL_BLOCKS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, b)| *b)
+            .collect();
+        for winget in wingets {
+            for rule in [false, true] {
+                for (arch, target_arch) in arches {
+                    let i = ClassifyInput {
+                        has_rule: rule,
+                        winget,
+                        blocks: blocks.clone(),
+                        arch,
+                        target_arch,
+                    };
+                    let c = classify(&i);
+                    if !c.in_manifest {
+                        assert!(blocks.contains(&AppBlock::System) && !forces_red(&blocks));
+                        continue;
+                    }
+                    let ctx = format!("{blocks:?} {winget:?} {rule} {arch:?}/{target_arch:?}");
+                    // Luật cưỡng chế Plan ở máy đích.
+                    if c.strategy == AppStrategy::Reinstall {
+                        assert!(i.winget.is_some(), "{ctx}");
+                    }
+                    if forbids_copy_whole(&c.blocks) {
+                        assert_ne!(c.strategy, AppStrategy::CopyWhole, "{ctx}");
+                    }
+                    if c.tier == Tier::Red {
+                        assert!(
+                            matches!(c.strategy, AppStrategy::ManualOnly | AppStrategy::Skip),
+                            "{ctx}"
+                        );
+                    }
+                    manifest(vec![record(1, &i, &c)])
+                        .check_apps()
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    apps.push(record(apps.len() as u64 + 1, &i, &c));
+                }
+            }
+        }
+    }
+    // Cả lô trong một gói.
+    manifest(apps).check_apps().unwrap();
+}
+
+fn manifest(apps: Vec<AppRecord>) -> Manifest {
+    Manifest {
+        schema_version: SCHEMA_VERSION,
+        package_id: "7c1e0a52d9f04b1c".into(),
+        created_unix: 1_765_000_000,
+        source: MachineInfo {
+            hostname: "MAY-CU".into(),
+            os_product: "Windows 11 Pro".into(),
+            os_build: 26100,
+            os_display_version: "24H2".into(),
+            arch: Arch::X64,
+            locale: "vi-VN".into(),
+        },
+        users: vec![],
+        items: vec![],
+        apps,
     }
 }

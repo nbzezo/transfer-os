@@ -9,13 +9,20 @@
 //! | # | Điều kiện | Mức | Chiến lược |
 //! |---|---|---|---|
 //! | 1 | `blocks` có `Driver`, `Antivirus` hoặc `MachineLicense` | Đỏ | `ManualOnly` |
-//! | 2 | `blocks` có `System` | Vàng | `Skip` |
+//! | 2 | `blocks` có `System` | **không vào manifest** ([`Classification::in_manifest`] = `false`) | (Vàng, `Skip` nếu sau này hiện) |
 //! | 3 | mã winget tin cậy (≥ [`WINGET_CONFIDENT`], không `Fuzzy`), cùng kiến trúc chạy được | Xanh | `Reinstall` |
 //! | 4 | có quy tắc (`rule`) | Xanh | `CopyWhole`, hoặc `ManualOnly` nếu bị cấm chép nguyên khối |
 //! | 5 | còn lại (mã winget dưới ngưỡng hay `Fuzzy`, không có mã, khác kiến trúc) | Vàng | như dòng 4 |
 //!
 //! Chép nguyên khối bị cấm khi `blocks` có `Driver`, `System` hoặc `Packaged` (ADR 0013 mục 5, ADR 0014). Mức Đỏ luôn
 //! đi cùng `Driver`/`Antivirus`/`MachineLicense`, đúng ràng buộc `Manifest::check_apps`.
+//!
+//! Dòng 2 theo ADR 0013 mục 1: thành phần hệ thống bị bỏ như `excluded.json`; bên dựng manifest **phải** bỏ app có
+//! `in_manifest = false` trước khi tạo `AppRecord`. Mức Vàng/`Skip` chỉ giữ chỗ cho tùy chọn "hiện cả app hệ thống" về
+//! sau. Có cả `System` và lý do Đỏ thì dòng 1 thắng: app vẫn vào manifest để người dùng biết phải cài tay.
+//!
+//! Khác kiến trúc không phải `AppBlock` (ADR 0013 mục 1): máy nguồn chỉ hạ xuống Vàng, không đề xuất cài lại tự động;
+//! chép nguyên khối có được hay không do máy đích kiểm (ADR 0014).
 //!
 //! Chiến lược chỉ là **đề xuất** của máy nguồn: máy đích tự cưỡng chế lại theo `blocks`/`tier` (ADR 0013 mục 5).
 //! Không log tên app hay mã winget (ADR 0013 mục 9).
@@ -51,6 +58,8 @@ pub struct Classification {
     pub strategy: AppStrategy,
     /// Câu tiếng Việt cho `AppRecord::reasons`, theo thứ tự quan trọng.
     pub reasons: Vec<String>,
+    /// `false` ⇒ không tạo `AppRecord` (thành phần hệ thống, dòng 2).
+    pub in_manifest: bool,
 }
 
 /// Lý do chặn suy ra được ngay từ kết quả quét (P4-1): gói Appx ⇒ `Packaged`. Các lý do khác (driver, antivirus,
@@ -123,6 +132,7 @@ pub fn classify(input: &ClassifyInput) -> Classification {
             blocks,
             strategy: AppStrategy::ManualOnly,
             reasons,
+            in_manifest: true,
         };
     }
     // 2. Thành phần hệ thống: không chuyển.
@@ -132,6 +142,7 @@ pub fn classify(input: &ClassifyInput) -> Classification {
             blocks,
             strategy: AppStrategy::Skip,
             reasons,
+            in_manifest: false,
         };
     }
     if mismatch {
@@ -146,6 +157,7 @@ pub fn classify(input: &ClassifyInput) -> Classification {
             blocks,
             strategy: AppStrategy::Reinstall,
             reasons,
+            in_manifest: true,
         };
     }
     match &input.winget {
@@ -159,27 +171,31 @@ pub fn classify(input: &ClassifyInput) -> Classification {
     }
     // 4. Có quy tắc: cài đặt mang sang được, nhưng không cài lại tự động.
     if input.has_rule && !mismatch {
-        reasons.push(copy_reason(no_copy).into());
+        reasons.push(copy_reason(no_copy, false).into());
         return Classification {
             tier: Tier::Green,
             blocks,
             strategy: fallback,
             reasons,
+            in_manifest: true,
         };
     }
     // 5. Còn lại.
-    reasons.push(copy_reason(no_copy).into());
+    reasons.push(copy_reason(no_copy, mismatch).into());
     Classification {
         tier: Tier::Yellow,
         blocks,
         strategy: fallback,
         reasons,
+        in_manifest: true,
     }
 }
 
-fn copy_reason(no_copy: bool) -> &'static str {
+fn copy_reason(no_copy: bool, mismatch: bool) -> &'static str {
     if no_copy {
         "Không chép nguyên khối được: cài lại bằng tay."
+    } else if mismatch {
+        "Đề xuất chép nguyên khối; máy mới sẽ kiểm lại kiến trúc trước khi chép, không được thì cài tay."
     } else {
         "Chỉ chép nguyên khối được."
     }
