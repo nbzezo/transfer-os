@@ -8,8 +8,8 @@ use tos_model::{ItemData, ItemId, ItemKind, Manifest, ModelError};
 
 use crate::crypt::{self, ReadKey};
 use crate::{
-    INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, PackageKey, PackageSource, chunk_name,
-    is_encrypted_blob, validate,
+    BaseInput, INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, PackageKey, PackageSource,
+    chunk_name, is_encrypted_blob, validate, validate_index,
 };
 
 pub struct PackageReader<S> {
@@ -18,10 +18,29 @@ pub struct PackageReader<S> {
     /// số khối → vị trí trong `index.chunks`
     chunks: BTreeMap<u32, usize>,
     streams: BTreeMap<(ItemId, Option<String>), Stream>,
-    /// Khối vừa giải nén: mục đọc theo thứ tự nên phần lớn lần đọc trúng khối này.
-    cache: Option<(u32, Vec<u8>)>,
+    /// Khối vừa giải nén (`true` = khối của gói nền, số khối): mục đọc theo thứ tự nên phần lớn lần đọc trúng
+    /// khối này.
+    cache: Option<(bool, u32, Vec<u8>)>,
     /// `Some` = gói mã hóa (ADR 0015): mọi khối phải mã hóa với cùng thông tin khóa.
     key: Option<ReadKey>,
+    /// Gói nền của gói tăng dần (ADR 0016): nơi lấy khối cho đoạn `base = true`.
+    base: Option<BaseSide<S>>,
+}
+
+struct BaseSide<S> {
+    source: S,
+    index: PackageIndex,
+    chunks: BTreeMap<u32, usize>,
+    key: Option<ReadKey>,
+}
+
+fn chunk_map(index: &PackageIndex) -> BTreeMap<u32, usize> {
+    index
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.n, i))
+        .collect()
 }
 
 struct Stream {
@@ -48,7 +67,63 @@ impl<S: PackageSource> PackageReader<S> {
         Ok((manifest, reader))
     }
 
-    /// Gói mở bằng `open_encrypted` (true) hay `open` (false). Theo hàm dựng đã dùng, không đọc
+    /// Mở gói tăng dần **không mã hóa** cùng gói nền của nó (ADR 0016 mục 4): kiểm bước 1 index → gói nền như
+    /// `BaseInput::open` (mỗi blob một lần) → so băm hai blob nền với `manifest.base` (`BaseMismatch`) → `validate`
+    /// với index nền. Đoạn mượn đọc khối từ `base_source`, kiểm cỡ + băm theo index nền như mọi khối. Gói không phải
+    /// gói tăng dần → lỗi (dùng `open`).
+    pub fn open_with_base(
+        mut source: S,
+        mut base_source: S,
+    ) -> Result<(Manifest, Self), ModelError> {
+        let manifest_blob = get_meta(&mut source, MANIFEST)?;
+        if is_encrypted_blob(&manifest_blob) {
+            return Err(ModelError::InvalidPackage(
+                "gói đã mã hóa, cần mật khẩu".into(),
+            ));
+        }
+        let manifest: Manifest = parse(&manifest_blob, MANIFEST)?;
+        let index: PackageIndex = parse(&get_meta(&mut source, INDEX)?, INDEX)?;
+        validate_index(&index)?;
+        let Some(r) = &manifest.base else {
+            return Err(ModelError::InvalidPackage(
+                "gói không phải gói tăng dần".into(),
+            ));
+        };
+        let base = BaseInput::open(&mut base_source)?;
+        base.matches(r)?;
+        validate(&manifest, &index, Some(base.index()))?;
+        let (base_index, _) = base.into_parts();
+        let mut reader = Self::build(source, &manifest, index, None);
+        reader.base = Some(BaseSide {
+            source: base_source,
+            chunks: chunk_map(&base_index),
+            index: base_index,
+            key: None,
+        });
+        Ok((manifest, reader))
+    }
+
+    /// Như `open_with_base` cho gói tăng dần **đã mã hóa**: `key` của gói tăng dần, `base_key` của gói nền (từ
+    /// `unlock_with_base`). Hai manifest được xác thực lại từ byte vừa đọc. Trộn mã hóa/không mã hóa → lỗi.
+    pub fn open_encrypted_with_base(
+        mut source: S,
+        key: &PackageKey,
+        mut base_source: S,
+        base_key: &PackageKey,
+    ) -> Result<(Manifest, Self), ModelError> {
+        let p =
+            crypt::open_encrypted_parts_with_base(&mut source, key, &mut base_source, base_key)?;
+        let mut reader = Self::build(source, &p.manifest, p.index, Some(p.key));
+        reader.base = Some(BaseSide {
+            source: base_source,
+            chunks: chunk_map(&p.base_index),
+            index: p.base_index,
+            key: Some(p.base_key),
+        });
+        Ok((p.manifest, reader))
+    }
+
+    /// Gói mở bằng `open_encrypted*` (true) hay `open*` (false). Theo hàm dựng đã dùng, không đọc
     /// từ gói.
     pub fn encrypted(&self) -> bool {
         self.key.is_some()
@@ -82,14 +157,14 @@ impl<S: PackageSource> PackageReader<S> {
         for st in streams.values_mut() {
             st.segments.sort_by_key(|&i| index.segments[i].file_offset);
         }
-        let chunks = index.chunks.iter().enumerate().map(|(i, c)| (c.n, i));
         Self {
-            chunks: chunks.collect(),
+            chunks: chunk_map(&index),
             source,
             index,
             streams,
             cache: None,
             key,
+            base: None,
         }
     }
 
@@ -105,48 +180,86 @@ impl<S: PackageSource> PackageReader<S> {
         has.then_some(ItemReader { pkg: self, id })
     }
 
-    fn chunk(&mut self, n: u32) -> Result<&[u8], ModelError> {
-        if !matches!(&self.cache, Some((c, _)) if *c == n) {
+    /// Khối `n` đã giải nén, của gói nền khi `base`.
+    fn chunk(&mut self, n: u32, base: bool) -> Result<&[u8], ModelError> {
+        if !matches!(&self.cache, Some((b, c, _)) if *c == n && *b == base) {
             self.cache = None;
-            let bad = |why: &str| ModelError::InvalidPackage(format!("khối {n} {why}"));
-            let info = self
-                .chunks
-                .get(&n)
-                .map(|&i| &self.index.chunks[i])
-                .ok_or_else(|| bad("không có trong index"))?;
-            let mut blob = self.source.get(&chunk_name(n))?;
-            if !crypt::stored_matches(info, &blob) {
-                return Err(bad("sai băm"));
-            }
-            // ADR 0015 mục 6: cỡ + băm → header → thẻ GCM → giải nén → `raw_len` của header.
-            let (frame, header_raw) = match &self.key {
-                Some(key) => {
-                    let (plain, raw_len) = crypt::open_chunk(key, n, &mut blob)?;
-                    (plain, Some(raw_len))
-                }
-                None if is_encrypted_blob(&blob) => {
-                    return Err(bad(
-                        "có mã hóa nhưng gói này không mã hóa (lẫn khối của gói khác)",
-                    ));
-                }
-                None => (0..blob.len(), None),
+            let raw = if base {
+                let side = self.base.as_mut().ok_or_else(|| {
+                    ModelError::InvalidPackage("đoạn mượn khối nhưng gói nền chưa được mở".into())
+                })?;
+                load_chunk(
+                    &mut side.source,
+                    &side.index,
+                    &side.chunks,
+                    side.key.as_ref(),
+                    n,
+                    true,
+                )?
+            } else {
+                let key = self.key.as_ref();
+                load_chunk(&mut self.source, &self.index, &self.chunks, key, n, false)?
             };
-            // Chống bom nén: không bao giờ giải ra quá raw_size (≤ CHUNK_SIZE, validate đã kiểm).
-            let raw = zstd::bulk::decompress(&blob[frame], info.raw_size as usize)
-                .map_err(|_| bad("giải nén lỗi hoặc vượt kích thước khai báo"))?;
-            if raw.len() as u64 != info.raw_size {
-                return Err(bad("sai kích thước sau giải nén"));
-            }
-            if header_raw.is_some_and(|r| r != info.raw_size) {
-                return Err(bad("có header sai kích thước gốc"));
-            }
-            self.cache = Some((n, raw));
+            self.cache = Some((base, n, raw));
         }
         match &self.cache {
-            Some((_, raw)) => Ok(raw),
+            Some((_, _, raw)) => Ok(raw),
             None => unreachable!("vừa nạp khối"),
         }
     }
+}
+
+/// Đọc, kiểm, (giải mã,) giải nén khối `n` theo `index`. `base`: khối của gói nền: thiếu blob → `BaseMissing`,
+/// sai cỡ/băm → `BaseMismatch` (ADR 0016 mục 4).
+fn load_chunk<S: PackageSource>(
+    source: &mut S,
+    index: &PackageIndex,
+    chunks: &BTreeMap<u32, usize>,
+    key: Option<&ReadKey>,
+    n: u32,
+    base: bool,
+) -> Result<Vec<u8>, ModelError> {
+    let what = if base { "khối nền" } else { "khối" };
+    let bad = |why: &str| ModelError::InvalidPackage(format!("{what} {n} {why}"));
+    let info = chunks
+        .get(&n)
+        .map(|&i| &index.chunks[i])
+        .ok_or_else(|| bad("không có trong index"))?;
+    let mut blob = match source.get(&chunk_name(n)) {
+        Err(e) if base && e.kind() == io::ErrorKind::NotFound => {
+            return Err(ModelError::BaseMissing(format!("thiếu khối nền {n}")));
+        }
+        r => r?,
+    };
+    if !crypt::stored_matches(info, &blob) {
+        if base {
+            return Err(ModelError::BaseMismatch(format!("khối nền {n} sai băm")));
+        }
+        return Err(bad("sai băm"));
+    }
+    // ADR 0015 mục 6: cỡ + băm → header → thẻ GCM → giải nén → `raw_len` của header.
+    let (frame, header_raw) = match key {
+        Some(key) => {
+            let (plain, raw_len) = crypt::open_chunk(key, n, &mut blob)?;
+            (plain, Some(raw_len))
+        }
+        None if is_encrypted_blob(&blob) => {
+            return Err(bad(
+                "có mã hóa nhưng gói này không mã hóa (lẫn khối của gói khác)",
+            ));
+        }
+        None => (0..blob.len(), None),
+    };
+    // Chống bom nén: không bao giờ giải ra quá raw_size (≤ CHUNK_SIZE, validate đã kiểm).
+    let raw = zstd::bulk::decompress(&blob[frame], info.raw_size as usize)
+        .map_err(|_| bad("giải nén lỗi hoặc vượt kích thước khai báo"))?;
+    if raw.len() as u64 != info.raw_size {
+        return Err(bad("sai kích thước sau giải nén"));
+    }
+    if header_raw.is_some_and(|r| r != info.raw_size) {
+        return Err(bad("có header sai kích thước gốc"));
+    }
+    Ok(raw)
 }
 
 /// Dữ liệu một mục (file hoặc cài đặt có luồng) trong gói.
@@ -190,13 +303,13 @@ impl<S: PackageSource> Read for StreamReader<'_, S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while let Some(&i) = self.segments.get(self.next) {
             let s = &self.pkg.index.segments[i];
-            let (chunk, offset, len) = (s.chunk, s.offset, s.len);
+            let (chunk, offset, len, base) = (s.chunk, s.offset, s.len, s.base);
             if self.pos == len {
                 self.next += 1;
                 self.pos = 0;
                 continue;
             }
-            let data = self.pkg.chunk(chunk).map_err(io::Error::other)?;
+            let data = self.pkg.chunk(chunk, base).map_err(io::Error::other)?;
             let start = (offset + self.pos) as usize; // validate: đoạn nằm trong khối
             let n = out.len().min((len - self.pos) as usize);
             out[..n].copy_from_slice(&data[start..start + n]);
@@ -219,7 +332,7 @@ pub(crate) fn read_plain(
     }
     let manifest: Manifest = parse(manifest_blob, MANIFEST)?;
     let index: PackageIndex = parse(&get_meta(source, INDEX)?, INDEX)?;
-    validate(&manifest, &index)?;
+    validate(&manifest, &index, None)?;
     Ok((manifest, index))
 }
 

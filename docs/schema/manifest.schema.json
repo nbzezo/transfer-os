@@ -10,6 +10,17 @@
         "$ref": "#/$defs/AppRecord"
       }
     },
+    "base": {
+      "description": "Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường. Chỉ bản ≥ 4.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BaseRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "created_unix": {
       "type": "integer",
       "format": "int64"
@@ -23,6 +34,10 @@
     "package_id": {
       "description": "Ngẫu nhiên, hex; dùng để nối lại khi đứt và để hoàn tác đúng lần chuyển.",
       "type": "string"
+    },
+    "presync": {
+      "description": "Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5). Chỉ bản ≥ 4; không cùng\nbật với `base`.",
+      "type": "boolean"
     },
     "schema_version": {
       "type": "integer",
@@ -316,6 +331,29 @@
         "x64",
         "arm64",
         "x86"
+      ]
+    },
+    "BaseRef": {
+      "description": "Gói nền mà gói tăng dần mượn khối (ADR 0016 mục 2). Cả hai băm là blake3 hex **chữ thường** trên byte blob đúng\nnhư lưu; đổi gói nền (kể cả chỉ manifest) thì bên đọc báo không khớp.",
+      "type": "object",
+      "properties": {
+        "index_blake3": {
+          "description": "blake3 của `index.json` của gói nền (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).",
+          "type": "string"
+        },
+        "manifest_blake3": {
+          "description": "blake3 của `manifest.json` của gói nền (gói mã hóa: bản mã).",
+          "type": "string"
+        },
+        "package_id": {
+          "description": "Mã gói nền (cùng dạng `package_id`), khác mã gói này kể cả khi so không phân biệt hoa thường.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "package_id",
+        "index_blake3",
+        "manifest_blake3"
       ]
     },
     "DirItem": {
