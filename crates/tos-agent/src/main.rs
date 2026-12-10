@@ -136,8 +136,11 @@ mod win {
             }))
         };
         let gui_user = peer.user_sid().ok().map(tos_model::Sid);
+        // File sao lưu cho việc phiên user (ADR 0007 mục 5, 6, 8) trong `<journal>/backup`.
+        let backups = tos_agent::real::JournalBackups::new(&cfg.journal_dir());
         let mut agent = Agent::new(cfg, machine, Box::new(pairing), emit);
         agent.set_session(gui_user, Some(staging));
+        agent.set_user_backups(Arc::new(backups));
         // Máy nguồn (ADR 0011 phần C): `scan` trả lời trễ; token GUI cho AccessCheck luồng của mục
         // phiên user (ADR 0010 mục 4) lấy từ client của pipe này.
         let respond = {

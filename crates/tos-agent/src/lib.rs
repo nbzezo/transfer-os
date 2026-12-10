@@ -1649,8 +1649,8 @@ impl Agent {
                 "Việc này đã giữ chỗ đủ {MAX_BACKUPS_PER_TASK} file sao lưu."
             )));
         }
-        // Hàm DACL theo SID và niêm phong bằng handle là của làn W (ADR 0007 mục 5, 6); chưa có
-        // thì không tạo file nào: trả đường dẫn user không ghi được là vô ích.
+        // Bản thật: `real::JournalBackups` (`tos_win::user_backup`, ADR 0007 mục 5, 6). Không đặt
+        // (agent không chạy trên Windows) thì không tạo file nào.
         let Some(area) = area else {
             return Err(failed(
                 "Bản agent này chưa giữ chỗ sao lưu cho việc phiên user được.",
