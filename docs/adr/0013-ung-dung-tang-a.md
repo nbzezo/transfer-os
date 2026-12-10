@@ -221,8 +221,9 @@ pub enum AppState {
      `--scope` (có thể cài nhầm vào hồ sơ admin, hoặc đổi thành cài cho cả máy).
    - `scope = None` ⇒ `Manual`.
 3. **Lệnh** (luôn kèm `--exact --source winget --accept-source-agreements --disable-interactivity` và `--scope`):
-   `list --id <id>` (dò), `install --id <id> --silent --accept-package-agreements`, `uninstall --product-code <mã>
-   --silent` (mục 4.5; không gỡ theo `--id`). Chạy bằng đường dẫn exe tuyệt đối đã phân giải, mảng đối số, không qua
+   `list --id <id>` (dò), `install --id <id> --version <V> --silent --accept-package-agreements` (`V` từ (f) mục 4.5;
+   không có `V` thì bỏ `--version`), `uninstall --product-code <mã> --silent` (chỉ agent, app `Machine`, mục 4.5; không gỡ
+   theo `--id`). Chạy bằng đường dẫn exe tuyệt đối đã phân giải, mảng đối số, không qua
    shell. Mọi ngữ cảnh chạy (agent và GUI) đều kiểm `is_winget_id` ngay trước khi dựng đối số. Quyết định chỉ bằng mã thoát
    và file JSON (AGENTS.md), theo **bảng mã riêng cho từng lệnh** ở `tos-apps/src/install.rs`, lấy từ `returnCodes.md` của
    winget-cli, có test. Mỗi bảng chia mã thành các **nhóm rời nhau**: thành công, thành công cần khởi động lại, "đã cài",
@@ -261,14 +262,21 @@ pub enum AppState {
      `list` "không tìm thấy" và không mục nào khớp app; (c) sau cài: `list` thấy app; (d) **đúng một** mục mới trong cả
      scope, và mục đó khớp app; không có mục cũ nào đổi; (e) tên khóa của mục mới (là `ProductCode` winget dùng cho ARP:
      mã MSI `{GUID}` hoặc tên khóa) **là duy nhất** trong ảnh sau cài của cả scope, mọi view, và qua
-     `tos_ipc::is_product_code` (dùng được làm bộ chọn gỡ, cho cả machine lẫn user); (f) **bằng chứng cấu trúc liên kết khóa
-     với sản phẩm vừa cài**: API COM của winget (`Microsoft.Management.Deployment`, catalog cục bộ các gói đã cài, trong
-     đúng ngữ cảnh chạy) trả bản đã cài của gói `winget_id` với `ProductCodes` chứa **đúng** tên khóa đó. (b)–(e) chỉ là
-     điều kiện cần, không chứng minh sở hữu (ảnh chụp ARP không chứng minh không có installer khác chạy cùng lúc; gói cài
-     dạng MSIX không tạo khóa ARP); (f) mới là bằng chứng. Không gọi được API COM, gói không có `ProductCodes`, hay lệch ⇒
-     `reversible = false`. Thiếu một điều kiện ⇒ không ghi `AppInstalled`, `reversible = false`, có việc làm tay "gỡ <app>
-     nếu không cần" khi hoàn tác. Chỉ khớp tên không bao giờ đủ. (API COM: P4-6 làm, chờ thử máy thật cả ngữ cảnh admin lẫn
-     user; tới khi có, mọi bản cài là `reversible = false`.)
+     `tos_ipc::is_product_code` (dùng được làm bộ chọn gỡ); (f) **bằng chứng cấu trúc từ manifest, không qua suy đoán
+     tên**: trước khi cài, agent lấy qua API COM của winget (`Microsoft.Management.Deployment`) từ **catalog từ xa** của
+     nguồn `winget` đã kiểm (mục 4.3), không phải catalog cục bộ/ghép, đúng gói `winget_id` (khớp `Id` chính xác, đúng một
+     kết quả; không, nhiều hay mơ hồ ⇒ (f) không đạt) và **một phiên bản cụ thể** `V` (`PackageVersionInfo`); `install` chạy
+     với `--version V --scope machine`. (f) đạt khi `ProductCodes` của **chính `PackageVersionInfo` V đó** (khai trong
+     manifest: `ProductCode`/`AppsAndFeaturesEntries` của các installer) không rỗng và chứa **đúng** tên khóa mới. Không đọc
+     `ProductCodes` của bản đã cài (bản đó do winget ghép tên–publisher, tự xác nhận lại suy đoán). (b)–(e) chỉ là điều kiện
+     cần (ảnh chụp ARP không chứng minh không có installer khác chạy cùng lúc; gói MSIX không tạo khóa ARP); (f) mới là bằng
+     chứng. Không gọi được API COM, manifest không khai mã, hay lệch ⇒ `reversible = false`. Thiếu một điều kiện ⇒ không ghi
+     `AppInstalled`, `reversible = false`, có việc làm tay "gỡ <app> nếu không cần" khi hoàn tác. Chỉ khớp tên không bao giờ
+     đủ. (API COM: P4-6 làm, chờ thử máy thật; tới khi có, mọi bản cài là `reversible = false`.)
+   - **Chỉ app `InstallScope::Machine` được tự hoàn tác.** App `User` luôn `reversible = false`, không ghi `AppInstalled`
+     (chỉ `AppInstallStarted`), hoàn tác là việc làm tay "gỡ <app> trong tài khoản <user> nếu không cần". Lý do: gỡ trong
+     phiên user phải chạy ở GUI, GUI không có bằng chứng độc lập gắn bản cài với đúng lần chuyển (Codex vòng 5–6); tự gỡ
+     app user cần ADR sau.
    - Kết quả theo **bảng quyết định** (`tos-apps/src/install.rs`), xét **theo thứ tự**, dòng đầu tiên khớp thắng; có
      test cho từng dòng và các giao điểm (đọc khóa lỗi kèm mã thành công, nhóm mã đòi nâng quyền kèm thấy app, …):
 
@@ -276,8 +284,8 @@ pub enum AppState {
      |---|---|---|---|
      | 1 | quá hạn hay hủy (`exit_code = None`) | `Uncertain` | không |
      | 2 | dò sau cài lỗi: đọc khóa lỗi (`entries = None`), `list` quá hạn, mã `list` ngoài hai nhóm "thấy"/"không thấy" | `Uncertain` | không |
-     | 3 | mã nhóm thành công (có/không cần khởi động lại), `list` thấy, đủ (a)–(f) | `Installed*`, `reversible = true` | `AppInstalled` |
-     | 4 | mã nhóm thành công, `list` thấy, thiếu (a)–(f) | `Installed*`, `reversible = false`, việc làm tay | không |
+     | 3 | scope `Machine`, mã nhóm thành công (có/không cần khởi động lại), `list` thấy, đủ (a)–(f) | `Installed*`, `reversible = true` | `AppInstalled` |
+     | 4 | mã nhóm thành công, `list` thấy, scope `User` hay thiếu (a)–(f) | `Installed*`, `reversible = false`, việc làm tay | không |
      | 5 | mã nhóm thành công, `list` không thấy | `Uncertain` | không |
      | 6 | mã nhóm khác thành công, và (`list` thấy, hoặc có mục mới khớp app, hoặc có mục cũ đổi) | `Uncertain` | không |
      | 7 | nhóm "không áp được cho scope / đòi nâng quyền" | `Manual` | không |
@@ -291,8 +299,8 @@ pub enum AppState {
      gỡ, việc làm tay (kiểm **trước** mọi phép "mọi mục…", tránh đúng rỗng). Ngược lại đọc lại khóa Uninstall của cả scope.
      Mục đã mất ⇒ xong (lặp lại được). Mục còn, **không đổi** (cùng `display_version`, cùng `last_write` — người dùng gỡ
      rồi tự cài lại sẽ đổi thời điểm ghi khóa), tên khóa vẫn **duy nhất** trong cả scope mọi view, **và** không mục nào
-     khác khớp `match_names` ⇒ agent (machine) hoặc phiên user `JournalEntry::user` chạy `uninstall --product-code <tên
-     khóa> --scope …` (với user: `UserOp::Winget { action: Uninstall, product_code }`, dưới). Sau `uninstall`, dò lại:
+     khác khớp `match_names` ⇒ agent chạy `uninstall --product-code <tên khóa> --scope machine` (`AppInstalled` có `scope`
+     khác `Machine` ⇒ không gỡ, việc làm tay). Sau `uninstall`, dò lại:
      mục đã mất ⇒ xong; còn ⇒ việc làm tay. Trường hợp khác (đã đổi, trùng tên khóa, có bản khác) ⇒ không gỡ, việc làm
      tay. Mã "không tìm thấy" của `uninstall` chỉ coi là xong khi mục cũng đã mất. Hậu kiểm sau gỡ không thay cho kiểm
      trước gỡ.
@@ -356,26 +364,20 @@ pub enum UserOp {
         app: AppId,
         winget_id: String,
         action: WingetAction,
-        /// Chỉ với `Uninstall`, và bắt buộc: tên khóa Uninstall agent đã kiểm theo mục 4.5. Thiếu với `Uninstall`, hay có
-        /// với hành động khác ⇒ GUI từ chối (`Failed`). GUI kiểm dạng (`is_product_code`), rồi đối chiếu với **sổ cài của
-        /// chính GUI** (dưới) và dò lại khóa ngay trước khi gỡ; không có trong sổ hay lệch ⇒ không gỡ.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product_code: Option<String>,
     },
 }
 
 #[serde(rename_all = "snake_case")]
 pub enum WingetAction {
-    /// `list` có scope + ảnh chụp khóa Uninstall của HKCU user (mục 4.4; cũng là hậu kiểm sau Install/Uninstall).
+    /// `list` có scope + ảnh chụp khóa Uninstall của HKCU user (mục 4.4; cũng là hậu kiểm sau Install).
     Probe,
     Install,
-    /// `uninstall --product-code <product_code> --scope user`; không gỡ theo `--id`.
-    Uninstall,
+    // Không có `Uninstall`: app user không tự hoàn tác (mục 4.5).
 }
 
 pub enum UserTaskOutcome {
     // ... hiện có ...
-    /// `Install`/`Uninstall` đã chạy: mã thoát thô (`None` khi bị dừng vì quá hạn hay hủy). Agent phân loại bằng
+    /// `Install` đã chạy: mã thoát thô (`None` khi bị dừng vì quá hạn hay hủy). Agent phân loại bằng
     /// bảng ở `tos-apps`, rồi gửi `Probe` để hậu kiểm.
     WingetRan { exit_code: Option<i32>, timed_out: bool },
     /// Kết quả `Probe`: mã thoát của `list` (`None` = quá hạn) và ảnh chụp khóa Uninstall
@@ -388,20 +390,9 @@ pub enum UserTaskOutcome {
 
 Agent làm đúng các bước này cho app `Machine` trong chính nó (cùng kiểu `UninstallEntry`).
 
-**Sổ cài của GUI** (bằng chứng độc lập cho gỡ app user): mỗi lần GUI chạy `Install` cho `(task, app, winget_id)` thì
-**chính GUI** chụp khóa Uninstall HKCU trước và sau, gọi API COM như điều kiện (f), và chỉ khi mọi điều kiện (b)–(f) đạt
-theo **quan sát của chính nó** mới ghi `{ app, winget_id, entry: UninstallEntry }` vào sổ của user
-(`%LOCALAPPDATA%\TransferOS\winget-installs.json`, DACL chỉ user + SYSTEM, ghi bền: file tạm + flush + đổi tên). Khi nhận
-`Uninstall`, GUI chỉ gỡ khi `product_code` trùng tên khóa của **một bản ghi trong sổ** cùng `app` và `winget_id`, và khóa
-hiện tại còn, duy nhất trong HKCU mọi view, cùng `display_version` và `last_write` với bản ghi; gỡ xong (khóa đã mất) thì
-xóa bản ghi. Không có bản ghi hay lệch ⇒ không gỡ, trả `UserTaskOutcome::Failed` với thông báo (agent ra việc
-làm tay). Như vậy dữ liệu agent gửi (kể cả journal) không đủ để GUI gỡ một app mà GUI không tự cài và tự chứng minh.
-Phạm vi mối đe dọa: chống agent lỗi/nhầm và journal bị sửa; **không** chống agent nâng quyền bị chiếm (tiến trình admin tự
-gỡ được mọi app mà không cần GUI) — ghi rõ để không ai dựa vào sổ này cho mục đích đó.
-
 GUI xử lý `UserOp::Winget`: kiểm `winget_id` bằng `is_winget_id`, kiểm phiên đang chạy đúng SID của task, phân giải
 `winget.exe` của user theo danh tính gói App Installer và kiểm nguồn `winget` (mục 4.3; sai ⇒ `WingetUnavailable`), dựng
-**mảng đối số cố định** theo `action` (mục 4.3; `Uninstall` theo `product_code`), không shell, không nhận dòng lệnh hay cờ tùy ý từ agent. Không log
+**mảng đối số cố định** theo `action` (mục 4.3), không shell, không nhận dòng lệnh hay cờ tùy ý từ agent. Không log
 khung/payload (ADR 0008).
 
 8. **Ánh xạ user**: planner gom thêm SID của các app `Reinstall` có `scope = User(sid)` vào kiểm `CheckCode::TargetAccount`
@@ -486,7 +477,7 @@ Danh sách app đã cài là dữ liệu riêng của người dùng: **log** (t
 số đếm (số app, số mục) và mã kết quả (`AppOutcome`, mã thoát, `CheckCode`); không ghi `name`, `winget_id`, `publisher`,
 đường dẫn cài, `UninstallEntry` hay nội dung file `export`. Tên app chỉ hiện trên GUI và trong `Report` (dữ liệu của người
 dùng, không phải log). `Debug` của `JournalAction::{AppInstallStarted, AppInstalled}`, `UninstallEntry` và
-`UserOp::Winget` **che** `winget_id`, `product_code`, tên, đường dẫn khóa, thư mục cài, `match_names` (chỉ in loại scope
+`UserOp::Winget` **che** `winget_id`, tên, đường dẫn khóa, thư mục cài, `match_names` (chỉ in loại scope
 và số mục), để log `{:?}` một kiểu bao ngoài không lộ danh sách app; test kiểm. `UninstallEntry` chỉ có đường dẫn khóa, tên, phiên bản, thư mục cài, thời điểm ghi; không có giá trị khác của khóa.
 
 ## Tương thích
@@ -534,8 +525,8 @@ Test bắt buộc ở làn M: JSON `InstallScope` đúng hai dạng tag kề; `c
 cũ (thiếu mọi trường mới, có `winget_id`) đọc được và qua `tos_package::validate`; `narrowed` bỏ chọn một mục `guessed`
 vẫn qua `check_apps`; `AppInstalled` cũ (`{winget_id}`) đọc được với `scope = Machine`, `installed`/`match_names` rỗng, ghi lại ra đúng dạng cũ;
 `tos_package::validate` nhận manifest 1, 2, 3, từ chối 0 và 4; manifest 2 dạng JSON có app cũ (thiếu mọi trường mới, có
-`winget_id`) qua `tos_package::validate`; `Debug` các kiểu ở mục 9 không chứa `winget_id`/tên/khóa giả; `UserOp::Winget`
-có `product_code` tuần tự hóa được và thiếu thì không ghi; `check_apps` từ chối `blocks` có `Driver`/`Antivirus`/`MachineLicense` mà `tier ≠ Red`; `UserOp::Winget` tuần tự hóa
+`winget_id`) qua `tos_package::validate`; `Debug` các kiểu ở mục 9 không chứa `winget_id`/tên/khóa giả; `WingetAction`
+không có `Uninstall`; `check_apps` từ chối `blocks` có `Driver`/`Antivirus`/`MachineLicense` mà `tier ≠ Red`; `UserOp::Winget` tuần tự hóa
 được cạnh tag `op` (trường `action`); vòng tuần tự hóa `AppResult`, `Event::App`, `UserTaskOutcome::{WingetRan,
 WingetProbe}` (phân biệt `entries: None` với rỗng), `UninstallEntry::last_write` dạng chuỗi; schema sinh lại khớp file.
 
@@ -557,7 +548,7 @@ Codex (`codex exec -s read-only`, 2026-12-10) phản biện bản đầu, 14 ý;
 | 1 | Ghi `AppInstalled` trước khi cài có thể gỡ nhầm app người dùng tự cài sau mất điện | Journal hai bước, danh tính = khóa Uninstall mới, hoàn tác chỉ gỡ khi mọi khóa còn (mục 4.5) |
 | 2 | Thử lại không `--scope` có thể cài vào hồ sơ admin | Bỏ; không có trình cài cho scope ⇒ `Manual` (mục 4.2) |
 | 3 | `list`/`uninstall` không lọc scope | Mọi lệnh có `--scope`; phân biệt "không tìm thấy" với lỗi (mục 4.3, 4.4) |
-| 4 | `UserOp::Install` thiếu dò, thiếu lỗi khởi chạy; user của app không vào kiểm ánh xạ | `UserOp::Winget{Probe,Install,Uninstall}`, `WingetUnavailable`, kiểm SID phiên, ánh xạ user của app (mục 4.7, 4.8) |
+| 4 | `UserOp::Install` thiếu dò, thiếu lỗi khởi chạy; user của app không vào kiểm ánh xạ | `UserOp::Winget{Probe,Install}` (vòng 6 bỏ `Uninstall`), `WingetUnavailable`, kiểm SID phiên, ánh xạ user của app (mục 4.7, 4.8) |
 | 5 | Kill tiến trình theo tên lấy từ gói quá rộng | Bỏ `stop_processes` khỏi gói; quy tắc của máy đích, danh sách cấm, kiểm image path và phiên, chỉ đóng nhẹ (mục 4.7) |
 | 6 | Gói cũ bị kiểm loại; scope mặc định `Machine` | `winget_match` một chiều; `scope: Option`, `None` ⇒ `Manual` (mục 1, 8) |
 | 7 | `narrowed` làm `guessed ⊄ components`; `Manifest::validate` không tồn tại | `narrowed` lọc cả hai; `check_apps` gọi từ `tos_package::validate` (mục 1) |
@@ -601,13 +592,17 @@ Codex vòng 4 (2026-12-10, phần sửa sau duyệt) — 4 ý chặn, đã sửa
 
 | Ý | Xử lý |
 |---|---|
-| `WingetAction::Uninstall` thiếu danh tính để GUI gỡ đúng | `UserOp::Winget::product_code` bắt buộc với `Uninstall`; vòng 5: GUI chỉ gỡ mã có trong **sổ cài của chính GUI** (GUI tự cài, tự chứng minh, so `display_version`/`last_write`) (mục 4.7) |
-| "Khóa mới + khớp tên" chưa chứng minh sở hữu | Điều kiện (a)–(f); vòng 5 thêm (f): API COM của winget trả `ProductCodes` của bản đã cài chứa đúng khóa đó — bằng chứng cấu trúc; thiếu ⇒ `reversible = false`; (e) đòi `is_product_code` (mục 4.5) |
+| `WingetAction::Uninstall` thiếu danh tính để GUI gỡ đúng | Vòng 6: bỏ hẳn `WingetAction::Uninstall`; app `User` không tự hoàn tác (`reversible = false`, việc làm tay); chỉ agent gỡ app `Machine` (mục 4.5, 4.7) |
+| "Khóa mới + khớp tên" chưa chứng minh sở hữu | Điều kiện (a)–(f); vòng 6: (f) lấy `ProductCodes` khai trong manifest của đúng phiên bản `V` từ catalog từ xa của nguồn đã kiểm (cài bằng `--version V`), không đọc bản đã cài do winget ghép tên; thiếu ⇒ `reversible = false`; (e) đòi `is_product_code` (mục 4.5) |
 | `--id --version` cho nhiều khóa không xác định duy nhất | Bỏ; chỉ gỡ khi đúng một khóa, bằng `--product-code`, tên khóa duy nhất mọi view (mục 4.5) |
 | `winget source export` in từng đối tượng, không phải mảng | `source export -n winget`, đúng một đối tượng, stdout chuyển thẳng vào file tạm bằng handle (mục 4.3) |
 
 Codex vòng 5: ý 3, 4 vòng 4 đủ; ý 1, 2 còn thiếu bằng chứng độc lập/cấu trúc ⇒ thêm sổ cài của GUI và điều kiện (f) như
 bảng trên; ý nên sửa mới (`reversible = true` với tên khóa không dùng được làm bộ chọn) ⇒ (e) đòi `is_product_code`.
+
+Codex vòng 6: (f) theo bản đã cài chỉ xác nhận lại phép ghép tên–publisher của winget; sổ cài của GUI không gắn lần
+chuyển ⇒ đổi (f) sang `ProductCodes` của manifest phiên bản `V` (catalog từ xa) và bỏ tự gỡ app user (bỏ
+`WingetAction::Uninstall`, `product_code`, sổ cài của GUI); ý nên sửa về cửa ghi sổ hết đối tượng.
 
 Ý nên sửa cũng đã xử lý: nhóm mã rời nhau + thứ tự xét bảng (mục 4.3, 4.5); `Debug` che trường app (mục 9); từ chối
 khóa tổ tiên của khóa cấm và kiểm lại khi hoàn tác (làn W); test tích hợp manifest 2; kiểm rỗng trước khi hoàn tác.

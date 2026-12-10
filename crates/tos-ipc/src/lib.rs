@@ -130,15 +130,10 @@ pub enum UserOp {
         app: AppId,
         winget_id: String,
         action: WingetAction,
-        /// Chỉ với `Uninstall`, và bắt buộc (ADR 0013 mục 4.5, 4.7): tên khóa Uninstall agent đã kiểm. Thiếu với
-        /// `Uninstall`, hay có với hành động khác ⇒ GUI từ chối. GUI kiểm dạng (`is_product_code`), chỉ gỡ mã có trong
-        /// sổ cài của chính GUI (bản GUI tự cài và tự chứng minh) và dò lại khóa ngay trước khi gỡ.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product_code: Option<String>,
     },
 }
 
-/// `Debug` che mã winget và mã sản phẩm của `Winget` (ADR 0013 mục 9: log không lộ danh sách app).
+/// `Debug` che mã winget của `Winget` (ADR 0013 mục 9: log không lộ danh sách app).
 impl std::fmt::Debug for UserOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -157,22 +152,16 @@ impl std::fmt::Debug for UserOp {
                 .field("stream_files", stream_files)
                 .finish(),
             UserOp::Undo { entry } => f.debug_struct("Undo").field("entry", entry).finish(),
-            UserOp::Winget {
-                app,
-                action,
-                product_code,
-                ..
-            } => f
+            UserOp::Winget { app, action, .. } => f
                 .debug_struct("Winget")
                 .field("app", app)
                 .field("action", action)
-                .field("product_code", &product_code.as_ref().map(|_| "<ẩn>"))
                 .finish_non_exhaustive(),
         }
     }
 }
 
-/// Dạng hợp lệ của `UserOp::Winget::product_code` (tên một khóa Uninstall, ADR 0013 mục 4.7): không rỗng,
+/// Dạng hợp lệ của tên khóa Uninstall dùng làm bộ chọn `uninstall --product-code` (ADR 0013 mục 4.5): không rỗng,
 /// ≤ 255 ký tự, không bắt đầu bằng `-` (không thành cờ của winget), không có `\`, `/`, ký tự điều khiển.
 pub fn is_product_code(s: &str) -> bool {
     !s.is_empty()
@@ -185,10 +174,10 @@ pub fn is_product_code(s: &str) -> bool {
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WingetAction {
-    /// `list` có scope + ảnh chụp khóa Uninstall của HKCU user; cũng là hậu kiểm sau Install/Uninstall.
+    /// `list` có scope + ảnh chụp khóa Uninstall của HKCU user; cũng là hậu kiểm sau Install.
     Probe,
     Install,
-    Uninstall,
+    // Không có `Uninstall`: app user không tự hoàn tác (ADR 0013 mục 4.5).
 }
 
 /// File tạm chứa một luồng của mục cài đặt cho applier phiên user (ADR 0010 mục 6).
@@ -209,7 +198,7 @@ pub enum UserTaskOutcome {
     Failed {
         message: String,
     },
-    /// `Install`/`Uninstall` đã chạy: mã thoát thô (`None` khi bị dừng vì quá hạn hay hủy).
+    /// `Install` đã chạy: mã thoát thô (`None` khi bị dừng vì quá hạn hay hủy).
     WingetRan {
         exit_code: Option<i32>,
         timed_out: bool,

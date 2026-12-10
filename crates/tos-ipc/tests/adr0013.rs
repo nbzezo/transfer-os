@@ -43,20 +43,12 @@ fn user_op_winget_sits_beside_op_tag() {
         app: AppId(3),
         winget_id: "Zoom.Zoom".into(),
         action: WingetAction::Probe,
-        product_code: None,
     };
     assert_eq!(
         serde_json::to_value(&op).unwrap(),
         json!({"op": "winget", "app": 3, "winget_id": "Zoom.Zoom", "action": "probe"})
     );
-    for (action, product_code) in [
-        (WingetAction::Probe, None),
-        (WingetAction::Install, None),
-        (
-            WingetAction::Uninstall,
-            Some("{11111111-2222-3333-4444-555555555555}".into()),
-        ),
-    ] {
+    for action in [WingetAction::Probe, WingetAction::Install] {
         round_trip(&Frame::Event(Event::UserTask {
             task_id: 1,
             user: Sid("S-1-5-21-1-2-3-1001".into()),
@@ -64,23 +56,22 @@ fn user_op_winget_sits_beside_op_tag() {
                 app: AppId(3),
                 winget_id: "Zoom.Zoom".into(),
                 action,
-                product_code,
             },
         }));
     }
-    let un = UserOp::Winget {
+    // Không có hành động gỡ trong phiên user (ADR 0013 mục 4.5, vòng 6).
+    assert!(
+        serde_json::from_value::<WingetAction>(json!("uninstall")).is_err(),
+        "uninstall phải bị từ chối"
+    );
+    let install = UserOp::Winget {
         app: AppId(3),
         winget_id: "Zoom.Zoom".into(),
-        action: WingetAction::Uninstall,
-        product_code: Some("ZoomUMX".into()),
+        action: WingetAction::Install,
     };
-    assert_eq!(
-        serde_json::to_value(&un).unwrap()["product_code"],
-        json!("ZoomUMX")
-    );
-    // Debug không lộ mã winget hay mã sản phẩm (ADR 0013 mục 9).
-    let d = format!("{un:?}");
-    assert!(!d.contains("Zoom") && d.contains("Uninstall"), "{d}");
+    // Debug không lộ mã winget (ADR 0013 mục 9).
+    let d = format!("{install:?}");
+    assert!(!d.contains("Zoom") && d.contains("Install"), "{d}");
 }
 
 #[test]
