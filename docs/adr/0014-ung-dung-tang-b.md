@@ -1,6 +1,6 @@
 # ADR 0014 — Ứng dụng tầng B: chép nguyên khối (service, scheduled task, COM, liên kết file, shortcut, chặn, kiểm sau chép)
 
-Trạng thái: đề xuất · 2026-12-10 (Lead-P5) · làn M (+ cài đặt ở làn W, A, C, U) · mã: `crates/tos-model/src/{manifest,plan,apply}.rs`,
+Trạng thái: đã duyệt · 2026-12-10 · lead chính (đề xuất: Lead-P5) · làn M (+ cài đặt ở làn W, A, C, U) · mã: `crates/tos-model/src/{manifest,plan,apply}.rs`,
 `crates/tos-ipc/src/lib.rs`, `docs/schema/`, `crates/tos-win/src/settings/{service,task,shortcut,classes}.rs`,
 `crates/tos-win/src/launch.rs`, `crates/tos-apps/src/`, `crates/tos-core/src/planner.rs`
 
@@ -230,6 +230,14 @@ theo thứ tự ngược journal. `keep` chỉ chặn bốn hành động file: 
 thuộc B, A không dừng được thì B vẫn được thử dừng/gỡ. Cuối cùng báo "hoàn tác chưa xong" kèm từng `reason`, journal giữ
 nguyên để chạy lại (như hiện tại khi có lỗi; `ProfileCreated` giữ như ADR 0009). Lý do không dừng toàn bộ: dữ liệu, cài
 đặt, app khác không phụ thuộc thứ đang chạy vẫn phải gỡ được.
+
+**Phép "trỏ vào thư mục cài"** (ImagePath của service, exe/thư mục làm việc/token `path` của action task, giá trị `path`
+của gốc Classes, dùng ở mục 2.3, 2.4, 3, 4, 6) do một hàm chung của W0 (`guard.rs`) làm, cùng cách chuẩn hóa với kiểm đường
+dẫn mục 2.2: tách dòng lệnh theo `CommandLineToArgvW`, giải biến môi trường, bỏ tiền tố `\\?\`, mở rộng tên ngắn 8.3
+(`GetLongPathNameW`; phần chưa tồn tại thì mở rộng phần cha có thật), so **không phân biệt hoa thường theo thành phần
+đường dẫn** (không so tiền tố chuỗi: `C:\App` không chứa `C:\App2`). Không tách hay chuẩn hóa được → coi như **có trỏ
+vào** (`UndoBlocked` loại "không chứng minh được sở hữu"), không bao giờ coi là của bên khác rồi `Ok`. Test (W0): khác
+hoa/thường, tên 8.3, `C:\App` với `C:\App2`, ImagePath không tách được, có `\\?\`, có `%ProgramFiles%`.
 
 **2.5 Máy nguồn chỉ đọc.** SCM mở với `SC_MANAGER_ENUMERATE_SERVICE`, service với `SERVICE_QUERY_CONFIG`; Task Scheduler
 chỉ `GetFolder`/`GetFolders`/`GetTasks`/`get_Xml`; `.lnk` đọc từ bản chụp bằng `IPersistFile::Load(STGM_READ)` và **không**
@@ -799,3 +807,6 @@ chép và chặn app, ca chạy đua còn lại có bản ghi bảo vệ chỉ �
 `DeleteService` tách ba kết quả, đánh dấu xóa → `UndoBlocked` (2, mục 3); thêm loại `reason` "lỗi khi kiểm/gỡ" (3, mục 2.4).
 Lượt 8: không còn điểm chặn; hai điểm nên sửa (bản ghi bảo vệ là ngoại lệ của "không ghi journal", tách lỗi khi kiểm của
 bản ghi bảo vệ sang loại "lỗi khi kiểm/gỡ") đã sửa.
+
+Lead chính (2026-12-10) duyệt bản sau Codex lượt 6–8, kèm điều kiện đã ghi vào mục 2.4: phép "trỏ vào thư mục cài" so sau
+chuẩn hóa như `guard.rs`, không chuẩn hóa được thì coi như có trỏ vào.
