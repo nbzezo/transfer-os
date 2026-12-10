@@ -557,6 +557,21 @@ mod tests {
         assert!(names(&tmp.0).is_empty());
     }
 
+    /// SID không phải tài khoản đang chạy: với nó, mọi thư mục test đều "chủ khác".
+    const OTHER_SID: &str = "S-1-5-21-1-2-3-1002";
+
+    /// Thư mục `name` trong `temp`, chủ là tài khoản này, không có `.lock` (lần chạy bị giết trước khi tạo khóa).
+    fn without_lock(temp: &Path, name: &str) -> PathBuf {
+        let WebviewDataDir { dir, lock, path } =
+            WebviewDataDir::create_named(temp, name, &me()).unwrap();
+        delete_opened(&lock).unwrap();
+        drop(lock);
+        drop(dir);
+        assert!(path.exists() && !path.join(LOCK_FILE).exists());
+        assert_eq!(owner_dacl(&path).0, format!("O:{}", me()));
+        path
+    }
+
     #[test]
     fn cleanup_skips_other_owner_other_names_links_and_fresh_dirs_without_lock() {
         let tmp = TempDir::new("tos-test-wv").unwrap();
@@ -576,11 +591,11 @@ mod tests {
             &tmp.0.join(format!("{PREFIX}{}", "44".repeat(16))),
             &outside.0,
         );
-        // Thư mục đúng mẫu nhưng chưa có `.lock` (đang được tạo).
-        let fresh = tmp.0.join(format!("{PREFIX}{}", "55".repeat(16)));
-        fs::create_dir(&fresh).unwrap();
+        // Thư mục đúng mẫu nhưng chưa có `.lock` (đang được tạo), chủ đặt rõ là tài khoản này: thư mục tạo bằng
+        // `fs::create_dir` trong tiến trình nâng quyền (runner CI) có chủ mặc định là Administrators.
+        let fresh = without_lock(&tmp.0, &format!("{PREFIX}{}", "55".repeat(16)));
 
-        assert!(cleanup_stale_as(&tmp.0, "S-1-5-21-1-2-3-1002", SystemTime::now()).is_empty());
+        assert!(cleanup_stale_as(&tmp.0, OTHER_SID, SystemTime::now()).is_empty());
         assert!(other_path.exists());
         assert!(fresh.exists());
         assert!(tmp.0.join("tos-wv-keep").exists() && tmp.0.join("unrelated").exists());
@@ -590,8 +605,11 @@ mod tests {
         assert!(cleanup_stale_as(&tmp.0, &me(), SystemTime::now()).is_empty());
         assert!(!other_path.exists());
         assert!(fresh.exists());
-        // Quá 10 phút: dọn cả thư mục không `.lock`.
+        // Quá 10 phút nhưng chủ khác: vẫn không dọn thư mục không `.lock`.
         let later = SystemTime::now() + NO_LOCK_GRACE + Duration::from_secs(1);
+        assert!(cleanup_stale_as(&tmp.0, OTHER_SID, later).is_empty());
+        assert!(fresh.exists());
+        // Quá 10 phút, đúng chủ: dọn cả thư mục không `.lock`.
         assert!(cleanup_stale_as(&tmp.0, &me(), later).is_empty());
         assert!(!fresh.exists());
         assert_eq!(fs::read(outside.0.join("keep.txt")).unwrap(), b"keep");
