@@ -10,7 +10,9 @@
     "%APPDATA%\\qBittorrent\\"
   ],
   "registry": [],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa mật khẩu proxy, Web UI và địa chỉ tracker kèm passkey: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }

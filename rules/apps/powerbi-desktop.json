@@ -14,7 +14,7 @@
     "Không chép dữ liệu PowerBI Desktop: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
   ],
   "post": [
-    "Mở PowerBI Desktop trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+    "Tệp báo cáo .pbix do phần chép dữ liệu người dùng mang sang; mở Power BI Desktop và đăng nhập lại để làm mới dữ liệu."
   ],
   "source": "tos"
 }

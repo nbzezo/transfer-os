@@ -13,7 +13,7 @@
     "Không chép dữ liệu GOG Galaxy: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
   ],
   "post": [
-    "Mở GOG Galaxy trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+    "Mở GOG Galaxy trên máy mới và đăng nhập lại tài khoản. Dữ liệu chỉ lưu trên máy cũ (nếu có) cần xuất hoặc chép riêng."
   ],
   "source": "tos"
 }

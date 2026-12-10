@@ -7,13 +7,15 @@
   "always": false,
   "winget_id": "OBSProject.OBSStudio",
   "files": [
-    "%APPDATA%\\obs-studio\\basic\\profiles\\",
     "%APPDATA%\\obs-studio\\basic\\scenes\\"
   ],
   "registry": [],
-  "sensitive": true,
+  "sensitive": false,
   "notes": [
-    "Chứa khóa phát trực tiếp (stream key): mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+    "Không chép dữ liệu OBS Studio Profiles: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Cảnh đã được chép. Hồ sơ phát (khóa phát, đăng nhập Twitch/YouTube) không chép: nhập lại trong Cài đặt → Phát trực tiếp."
   ],
   "source": "tos"
 }

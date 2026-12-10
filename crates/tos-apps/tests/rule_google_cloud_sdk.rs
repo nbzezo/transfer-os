@@ -35,7 +35,7 @@ fn file_is_valid() {
     let rule = this_rule();
     assert_eq!(rule.winget_id.as_deref(), Some("Google.CloudSDK"));
     assert_eq!(rule.source, "tos");
-    assert!(rule.sensitive);
+    assert!(!rule.sensitive);
 }
 
 #[test]
@@ -71,61 +71,25 @@ fn resolves_for_one_user() {
             FileTarget {
                 path: LogicalPath::new(
                     PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\gcloud\\configurations"
+                    r"AppData\Roaming\gcloud\configurations"
                 )
                 .unwrap(),
                 is_dir: true,
-                owner: Some(sid.clone())
+                owner: Some(sid.clone()),
             },
             FileTarget {
                 path: LogicalPath::new(
                     PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\gcloud\\active_config"
+                    r"AppData\Roaming\gcloud\active_config"
                 )
                 .unwrap(),
                 is_dir: false,
-                owner: Some(sid.clone())
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\gcloud\\credentials.db"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone())
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\gcloud\\access_tokens.db"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone())
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\gcloud\\legacy_credentials"
-                )
-                .unwrap(),
-                is_dir: true,
-                owner: Some(sid.clone())
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\gcloud\\application_default_credentials.json"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone())
+                owner: Some(sid.clone()),
             }
         ]
     );
     assert_eq!(t.registry, Vec::<tos_apps::rules::RegTarget>::new());
     assert_eq!(t.excludes, Vec::<tos_model::LogicalPath>::new());
-    assert!(t.sensitive);
+    assert!(!t.sensitive);
     assert_eq!(t.stop_processes, Vec::<String>::new());
 }

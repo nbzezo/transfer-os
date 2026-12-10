@@ -58,18 +58,22 @@ fn resolves_for_one_user() {
         t.files,
         [
             FileTarget {
-                path: LogicalPath::new(PathRoot::Profile(sid.clone()), ".terraform.d").unwrap(),
-                is_dir: true,
-                owner: Some(sid.clone())
+                path: LogicalPath::new(
+                    PathRoot::Profile(sid.clone()),
+                    r".terraform.d\credentials.tfrc.json"
+                )
+                .unwrap(),
+                is_dir: false,
+                owner: Some(sid.clone()),
             },
             FileTarget {
                 path: LogicalPath::new(
                     PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\terraform.rc"
+                    r"AppData\Roaming\terraform.rc"
                 )
                 .unwrap(),
                 is_dir: false,
-                owner: Some(sid.clone())
+                owner: Some(sid.clone()),
             }
         ]
     );

@@ -65,11 +65,11 @@ fn resolves_for_one_user() {
         [FileTarget {
             path: LogicalPath::new(
                 PathRoot::Profile(sid.clone()),
-                "AppData\\Roaming\\DBeaverData"
+                r"AppData\Roaming\DBeaverData\workspace6"
             )
             .unwrap(),
             is_dir: true,
-            owner: Some(sid.clone())
+            owner: Some(sid.clone()),
         }]
     );
     assert_eq!(t.registry, Vec::<tos_apps::rules::RegTarget>::new());

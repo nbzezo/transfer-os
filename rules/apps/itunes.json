@@ -13,7 +13,7 @@
     "Không chép dữ liệu iTunes: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
   ],
   "post": [
-    "Mở iTunes trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+    "Thư viện nhạc (thư mục iTunes trong Nhạc) do phần chép dữ liệu người dùng mang sang; trên máy mới đăng nhập Apple ID và chọn Tài khoản → Cấp quyền → Cấp quyền cho máy tính này."
   ],
   "source": "tos"
 }

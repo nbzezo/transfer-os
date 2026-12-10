@@ -9,16 +9,15 @@
   "winget_id": "Google.CloudSDK",
   "files": [
     "%APPDATA%\\gcloud\\configurations\\",
-    "%APPDATA%\\gcloud\\active_config",
-    "%APPDATA%\\gcloud\\credentials.db",
-    "%APPDATA%\\gcloud\\access_tokens.db",
-    "%APPDATA%\\gcloud\\legacy_credentials\\",
-    "%APPDATA%\\gcloud\\application_default_credentials.json"
+    "%APPDATA%\\gcloud\\active_config"
   ],
   "registry": [],
-  "sensitive": true,
+  "sensitive": false,
   "notes": [
-    "Chứa token Google Cloud: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+    "Không chép dữ liệu Google Cloud SDK: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Trên máy mới chạy `gcloud auth login`, và `gcloud auth application-default login` nếu dùng thư viện Google Cloud; cấu hình dự án đã được chép."
   ],
   "source": "tos"
 }

@@ -239,11 +239,11 @@ const GROUPS: &[(&str, Group)] = &[
     ("foobar2000", Plain),
     ("foxit-pdf-reader", Plain),
     ("gimp", Plain),
-    ("git-configuration", Plain),
+    ("git-configuration", Portable),
     ("go-configuration", Plain),
     ("gog-galaxy", Session),
     ("google-chrome", Session),
-    ("google-cloud-sdk", Portable),
+    ("google-cloud-sdk", Session),
     ("google-drive-settings", Session),
     ("gradle", Portable),
     ("greenshot", Plain),
@@ -261,7 +261,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("keepass", Bound),
     ("krita", Plain),
     ("kubernetes-kubectl", Portable),
-    ("libreoffice", Plain),
+    ("libreoffice", Portable),
     ("lightshot", Plain),
     ("logitech-options", Plain),
     ("logseq", Plain),
@@ -285,8 +285,8 @@ const GROUPS: &[(&str, Group)] = &[
     ("notepad-settings", Plain),
     ("notion", Session),
     ("npm-configuration", Portable),
-    ("obs-studio", Portable),
-    ("obs-studio-profiles", Portable),
+    ("obs-studio", Session),
+    ("obs-studio-profiles", Session),
     ("obsidian", Session),
     ("onedrive-settings", Session),
     ("openvpn", Portable),
@@ -301,8 +301,8 @@ const GROUPS: &[(&str, Group)] = &[
     ("powershell-profiles", Plain),
     ("process-hacker", Plain),
     ("putty-sessions", Portable),
-    ("qbittorrent", Plain),
-    ("qbittorrent-settings", Plain),
+    ("qbittorrent", Portable),
+    ("qbittorrent-settings", Portable),
     ("razer-synapse", Session),
     ("rdp-connection-history", Plain),
     ("remote-desktop-manager", Portable),
@@ -357,7 +357,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("winscp-sessions", Portable),
     ("winzip", Plain),
     ("wireguard", Bound),
-    ("wireshark", Plain),
+    ("wireshark", Portable),
     ("xmind", Session),
     ("yarn-configuration", Portable),
     ("zalo", Session),
@@ -434,6 +434,13 @@ const SESSION_DIRS: &[&str] = &[
     // Bộ đệm token SSO/phiên của AWS CLI: đăng nhập lại bằng `aws sso login`, không mang đi.
     r"%USERPROFILE%\.aws\sso\cache",
     r"%USERPROFILE%\.aws\cli\cache",
+    // Token Google Cloud (credentials.db, access_tokens.db, ADC): đăng nhập lại bằng `gcloud auth login`.
+    r"%APPDATA%\gcloud",
+    // Hồ sơ OBS: khóa phát và token OAuth của dịch vụ phát.
+    r"%APPDATA%\obs-studio",
+    r"%APPDATA%\obs-studio\basic\profiles",
+    // Zalo: chưa tách được tin nhắn khỏi phiên đăng nhập (chờ thử máy thật).
+    r"%LOCALAPPDATA%\ZaloPC",
 ];
 
 /// Khóa cũ của quy tắc nhóm B/C; như `SESSION_DIRS`.
@@ -493,7 +500,6 @@ const PORTABLE_PATHS: &[&str] = &[
     r"%APPDATA%\gnupg",
     r"%APPDATA%\terraform.rc",
     r"%APPDATA%\pip\pip.ini",
-    r"%APPDATA%\gcloud",
     r"%APPDATA%\helm",
     r"%APPDATA%\FileZilla\sitemanager.xml",
     r"%APPDATA%\FileZilla\recentservers.xml",
@@ -506,7 +512,11 @@ const PORTABLE_PATHS: &[&str] = &[
     r"%APPDATA%\code4ward",
     r"%APPDATA%\GHISLER",
     r"%APPDATA%\Ditto",
-    r"%APPDATA%\obs-studio\basic\profiles",
+    r"%APPDATA%\LibreOffice",
+    r"%USERPROFILE%\.gitconfig",
+    r"%APPDATA%\qBittorrent",
+    r"%LOCALAPPDATA%\qBittorrent",
+    r"%APPDATA%\Wireshark",
     r"%LOCALAPPDATA%\Devolutions\RemoteDesktopManager",
     r"%LOCALAPPDATA%\pnpm\config",
 ];
@@ -543,6 +553,10 @@ const NEVER_NAMES: &[&str] = &[
     "c.pwd",
     "ProtectedUserKey.bin",
     "loginusers.vdf",
+    "credentials.db",
+    "access_tokens.db",
+    "legacy_credentials",
+    "application_default_credentials.json",
 ];
 
 /// Thư mục nhóm B/C được chép, kèm lý do (lead chính duyệt).
@@ -555,8 +569,44 @@ const SAFE_DIRS: &[(&str, &str)] = &[
     ("microsoft-office-365", r"%APPDATA%\Microsoft\Word\"),
     ("microsoft-office-365", r"%APPDATA%\Microsoft\PowerPoint\"),
     ("microsoft-outlook", r"%APPDATA%\Microsoft\Signatures\"),
-    // P4-7 (#120, lead chính duyệt): lịch sử trò chuyện; chờ thử máy thật xem có phiên đăng nhập không.
-    ("zalo", r"%LOCALAPPDATA%\ZaloPC\"),
+    // Cấu hình dự án, tài khoản mặc định của gcloud; không có token (token ở credentials.db, access_tokens.db).
+    ("google-cloud-sdk", r"%APPDATA%\gcloud\configurations\"),
+    // Cảnh OBS (bố cục nguồn); khóa phát và token nằm trong basic\profiles, không chép.
+    ("obs-studio-profiles", r"%APPDATA%\obs-studio\basic\scenes\"),
+];
+
+/// Thư mục nhóm A được chép (A chỉ chép đúng file cần; thư mục phải có lý do).
+const PORTABLE_DIRS: &[(&str, &str)] = &[
+    // Khóa SSH: cả thư mục là bộ khóa, known_hosts, config.
+    ("ssh-keys", r"%USERPROFILE%\.ssh\"),
+    // Kết nối, script SQL; credentials-config.json mã hóa bằng khóa cố định của DBeaver (mang đi được).
+    ("dbeaver", r"%APPDATA%\DBeaverData\workspace6\"),
+    // Tệp .ovpn kèm chứng chỉ, khóa riêng.
+    ("openvpn", r"%USERPROFILE%\OpenVPN\config\"),
+    // Phiên SecureCRT (mỗi phiên một tệp .ini).
+    ("securecrt", r"%APPDATA%\VanDyke\Config\"),
+    // Script khởi tạo Gradle đi kèm gradle.properties.
+    ("gradle", r"%USERPROFILE%\.gradle\init.d\"),
+    // Thư mục cấu hình của các công cụ quản lý kết nối: tệp kết nối và cài đặt nằm chung.
+    ("heidisql", r"%APPDATA%\HeidiSQL\"),
+    ("mremoteng", r"%APPDATA%\mRemoteNG\"),
+    (
+        "remote-desktop-manager",
+        r"%LOCALAPPDATA%\Devolutions\RemoteDesktopManager\",
+    ),
+    ("royalts", r"%APPDATA%\code4ward\"),
+    ("total-commander", r"%APPDATA%\GHISLER\"),
+    // Cấu hình và lịch sử ShareX (token tải lên trong UploadersConfig.json).
+    ("sharex", r"%USERPROFILE%\Documents\ShareX\"),
+    // CSDL lịch sử bộ nhớ tạm.
+    ("ditto-clipboard-manager", r"%APPDATA%\Ditto\"),
+    // Hồ sơ người dùng LibreOffice (cài đặt, mật khẩu đã lưu mã hóa bằng mật khẩu chính).
+    ("libreoffice", r"%APPDATA%\LibreOffice\4\user\"),
+    // Cài đặt, torrent đang tải (BT_backup có tracker kèm passkey).
+    ("qbittorrent", r"%APPDATA%\qBittorrent\"),
+    ("qbittorrent-settings", r"%LOCALAPPDATA%\qBittorrent\"),
+    // Hồ sơ Wireshark (bảng khóa giải mã).
+    ("wireshark", r"%APPDATA%\Wireshark\"),
 ];
 
 /// Khóa nhóm B/C được chép, kèm lý do.
@@ -582,6 +632,243 @@ fn covers(path: &str, dir: &str) -> bool {
     p.len() <= d.len() && p.iter().zip(&d).all(|(p, d)| p == d)
 }
 
+/// `(slug, mục)` có trong danh sách duyệt (so không phân biệt hoa thường).
+fn listed(list: &[(&str, &str)], slug: &str, item: &str) -> bool {
+    list.iter()
+        .any(|(s, d)| *s == slug && d.eq_ignore_ascii_case(item))
+}
+
+/// Vi phạm của một quy tắc thuộc nhóm `g`.
+fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
+    let mut bad = Vec::new();
+    if (g == Portable) != r.sensitive {
+        bad.push(format!("{slug}: nhóm {g:?} mà sensitive = {}", r.sensitive));
+    }
+    for f in &r.files {
+        for c in parts(f) {
+            if NEVER_NAMES.iter().any(|n| glob_match(n, &c)) {
+                bad.push(format!("{slug}: {f} có tên cấm {c}"));
+            }
+        }
+        for d in SESSION_DIRS.iter().filter(|d| covers(f, d)) {
+            bad.push(format!("{slug}: {f} chép cả hồ sơ ứng dụng {d}"));
+        }
+        if g != Portable {
+            for p in PORTABLE_PATHS.iter().filter(|p| overlaps(p, f)) {
+                bad.push(format!("{slug}: {f} chạm bí mật {p} mà không thuộc nhóm A"));
+            }
+        }
+        let is_dir = f.ends_with('\\');
+        if is_dir && g == Portable && !listed(PORTABLE_DIRS, slug, f) {
+            bad.push(format!(
+                "{slug}: nhóm A chỉ chép đúng file cần, thư mục {f} chưa được duyệt"
+            ));
+        }
+        if is_dir && matches!(g, Session | Bound) && !listed(SAFE_DIRS, slug, f) {
+            bad.push(format!(
+                "{slug}: nhóm {g:?} chỉ chép file cụ thể, thư mục {f} chưa được duyệt"
+            ));
+        }
+    }
+    for k in &r.registry {
+        for d in SESSION_KEYS.iter().filter(|d| covers(k, d)) {
+            bad.push(format!("{slug}: {k} chép cả khóa ứng dụng {d}"));
+        }
+        if g != Portable {
+            for p in PORTABLE_KEYS.iter().filter(|p| overlaps(p, k)) {
+                bad.push(format!("{slug}: {k} chạm bí mật {p} mà không thuộc nhóm A"));
+            }
+        }
+        if matches!(g, Session | Bound) && !listed(SAFE_KEYS, slug, k) {
+            bad.push(format!("{slug}: nhóm {g:?} chép khóa {k} chưa được duyệt"));
+        }
+    }
+    if matches!(g, Session | Bound) && r.post.iter().all(|p| p.trim().is_empty()) {
+        bad.push(format!("{slug}: nhóm {g:?} cần post hướng dẫn"));
+    }
+    bad
+}
+
+#[test]
+fn rules_follow_their_group() {
+    let mut bad = Vec::new();
+    for (slug, r) in repo_rules() {
+        if let Some((_, g)) = GROUPS.iter().find(|(s, _)| *s == slug) {
+            bad.extend(violations(&slug, *g, &r));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Quy tắc giả để kiểm từng khẳng định của `violations` có bắt được lỗi.
+fn fake(files: &[&str], registry: &[&str], sensitive: bool, post: &[&str]) -> tos_apps::AppRule {
+    serde_json::from_value(serde_json::json!({
+        "name": "Gia", "category": "Other", "display_match": ["Gia"], "always": false,
+        "winget_id": null, "files": files, "registry": registry, "sensitive": sensitive,
+        "notes": [], "post": post, "source": "tos"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn violations_catch_each_case() {
+    let ok =
+        |slug: &str, g, r: &tos_apps::AppRule| assert!(violations(slug, g, r).is_empty(), "{slug}");
+    let bad = |slug: &str, g, r: &tos_apps::AppRule, want: &str| {
+        let v = violations(slug, g, r);
+        assert!(v.iter().any(|m| m.contains(want)), "{slug}: {v:?}");
+    };
+    let post = ["Đăng nhập lại."];
+    // Hồ sơ Electron (thư mục cũ trong SESSION_DIRS) hay thư mục cha: nhóm nào cũng không được.
+    bad(
+        "x",
+        Plain,
+        &fake(&[r"%APPDATA%\Slack\"], &[], false, &[]),
+        "hồ sơ ứng dụng",
+    );
+    bad(
+        "x",
+        Plain,
+        &fake(&[r"%APPDATA%\"], &[], false, &[]),
+        "hồ sơ ứng dụng",
+    );
+    bad(
+        "x",
+        Plain,
+        &fake(&[], &[r"HKCU\SOFTWARE\Zoom"], false, &[]),
+        "khóa ứng dụng",
+    );
+    // Tên cấm ở bất kỳ thành phần nào.
+    bad(
+        "x",
+        Plain,
+        &fake(&[r"%APPDATA%\App\Local Storage\"], &[], false, &[]),
+        "tên cấm",
+    );
+    bad(
+        "x",
+        Session,
+        &fake(&[r"%APPDATA%\App\tdata\key"], &[], false, &post),
+        "tên cấm",
+    );
+    // A <=> sensitive; bí mật mang đi được ngoài nhóm A.
+    bad(
+        "x",
+        Portable,
+        &fake(&[r"%USERPROFILE%\.npmrc"], &[], false, &[]),
+        "sensitive",
+    );
+    bad(
+        "x",
+        Plain,
+        &fake(&[r"%USERPROFILE%\.npmrc"], &[], true, &[]),
+        "sensitive",
+    );
+    bad(
+        "x",
+        Plain,
+        &fake(&[r"%USERPROFILE%\.aws\config"], &[], false, &[]),
+        "không thuộc nhóm A",
+    );
+    bad(
+        "x",
+        Session,
+        &fake(&[], &[r"HKCU\SOFTWARE\HeidiSQL"], false, &post),
+        "không thuộc nhóm A",
+    );
+    // A: thư mục phải được duyệt; file cụ thể thì được.
+    bad(
+        "x",
+        Portable,
+        &fake(&[r"%USERPROFILE%\.kube\"], &[], true, &[]),
+        "nhóm A chỉ chép",
+    );
+    ok(
+        "x",
+        Portable,
+        &fake(&[r"%USERPROFILE%\.kube\config"], &[], true, &[]),
+    );
+    ok(
+        "ssh-keys",
+        Portable,
+        &fake(&[r"%USERPROFILE%\.ssh\"], &[], true, &[]),
+    );
+    // B/C: thư mục, khóa phải được duyệt; cần post.
+    bad(
+        "x",
+        Session,
+        &fake(&[r"%APPDATA%\NewApp\"], &[], false, &post),
+        "chỉ chép file cụ thể",
+    );
+    bad(
+        "x",
+        Bound,
+        &fake(&[], &[r"HKCU\SOFTWARE\NewApp"], false, &post),
+        "chưa được duyệt",
+    );
+    bad("x", Session, &fake(&[], &[], false, &[" "]), "cần post");
+    ok(
+        "x",
+        Session,
+        &fake(&[r"%APPDATA%\NewApp\settings.json"], &[], false, &post),
+    );
+    ok("zalo", Session, &fake(&[], &[], false, &post));
+    // Quy tắc thường không chạm gì cấm thì qua.
+    ok(
+        "x",
+        Plain,
+        &fake(
+            &[r"%APPDATA%\WinRAR\"],
+            &[r"HKCU\SOFTWARE\WinRAR"],
+            false,
+            &[],
+        ),
+    );
+}
+
+#[test]
+fn group_lists_are_consistent() {
+    let rules = repo_rules();
+    let rule = |slug: &str| rules.iter().find(|(s, _)| s == slug).map(|(_, r)| r);
+    // Mỗi mục duyệt thuộc quy tắc đúng nhóm, có thật trong quy tắc đó, không trùng, không chứa tên cấm.
+    for (list, groups, regs) in [
+        (SAFE_DIRS, &[Session, Bound][..], false),
+        (SAFE_KEYS, &[Session, Bound][..], true),
+        (PORTABLE_DIRS, &[Portable][..], false),
+    ] {
+        for (i, (slug, item)) in list.iter().enumerate() {
+            assert!(
+                GROUPS.iter().any(|(s, g)| s == slug && groups.contains(g)),
+                "{slug}: nhóm"
+            );
+            let r = rule(slug).unwrap_or_else(|| panic!("{slug}: không có quy tắc"));
+            let have = if regs { &r.registry } else { &r.files };
+            assert!(
+                have.iter().any(|x| x.eq_ignore_ascii_case(item)),
+                "{slug}: {item} không có trong quy tắc"
+            );
+            assert!(!list[..i].contains(&(slug, item)), "{slug}: {item} trùng");
+            assert!(
+                parts(item)
+                    .iter()
+                    .all(|c| !NEVER_NAMES.iter().any(|n| glob_match(n, c))),
+                "{item}"
+            );
+        }
+    }
+    // Bộ so `covers` theo thành phần: cha và chính nó trúng, con và tên gần giống thì không.
+    assert!(covers(r"%APPDATA%\", r"%APPDATA%\Slack"));
+    assert!(covers(r"%APPDATA%\slack\", r"%APPDATA%\Slack"));
+    assert!(covers(
+        r"%USERPROFILE%\AppData\Roaming\Slack",
+        r"%APPDATA%\Slack"
+    ));
+    assert!(!covers(
+        r"%APPDATA%\Slack\settings.json",
+        r"%APPDATA%\Slack"
+    ));
+    assert!(!covers(r"%APPDATA%\SlackX\", r"%APPDATA%\Slack"));
+}
 /// Mọi quy tắc trong `rules/apps` theo tên file (slug).
 fn repo_rules() -> Vec<(String, tos_apps::AppRule)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules/apps");
@@ -609,93 +896,4 @@ fn every_rule_has_exactly_one_group() {
         slugs, table,
         "GROUPS phải có đúng mọi quy tắc trong rules/apps"
     );
-}
-
-#[test]
-fn rules_follow_their_group() {
-    let group = |slug: &str| GROUPS.iter().find(|(s, _)| *s == slug).map(|(_, g)| *g);
-    let mut bad = Vec::new();
-    for (slug, r) in repo_rules() {
-        let Some(g) = group(&slug) else { continue };
-        if (g == Portable) != r.sensitive {
-            bad.push(format!("{slug}: nhóm {g:?} mà sensitive = {}", r.sensitive));
-        }
-        for f in &r.files {
-            for c in parts(f) {
-                if NEVER_NAMES.iter().any(|n| glob_match(n, &c)) {
-                    bad.push(format!("{slug}: {f} có tên cấm {c}"));
-                }
-            }
-            for d in SESSION_DIRS.iter().filter(|d| covers(f, d)) {
-                bad.push(format!("{slug}: {f} chép cả hồ sơ ứng dụng {d}"));
-            }
-            if g != Portable {
-                for p in PORTABLE_PATHS.iter().filter(|p| overlaps(p, f)) {
-                    bad.push(format!("{slug}: {f} chạm bí mật {p} mà không thuộc nhóm A"));
-                }
-            }
-            if matches!(g, Session | Bound)
-                && f.ends_with('\\')
-                && !SAFE_DIRS
-                    .iter()
-                    .any(|(s, d)| *s == slug && d.eq_ignore_ascii_case(f))
-            {
-                bad.push(format!(
-                    "{slug}: nhóm {g:?} chỉ chép file cụ thể, {f} là thư mục"
-                ));
-            }
-        }
-        for k in &r.registry {
-            for d in SESSION_KEYS.iter().filter(|d| covers(k, d)) {
-                bad.push(format!("{slug}: {k} chép cả khóa ứng dụng {d}"));
-            }
-            if g != Portable {
-                for p in PORTABLE_KEYS.iter().filter(|p| overlaps(p, k)) {
-                    bad.push(format!("{slug}: {k} chạm bí mật {p} mà không thuộc nhóm A"));
-                }
-            }
-            if matches!(g, Session | Bound)
-                && !SAFE_KEYS
-                    .iter()
-                    .any(|(s, d)| *s == slug && d.eq_ignore_ascii_case(k))
-            {
-                bad.push(format!("{slug}: nhóm {g:?} chép khóa {k} chưa được duyệt"));
-            }
-        }
-        if matches!(g, Session | Bound) && r.post.iter().all(|p| p.trim().is_empty()) {
-            bad.push(format!("{slug}: nhóm {g:?} cần post hướng dẫn"));
-        }
-    }
-    assert!(bad.is_empty(), "{bad:#?}");
-}
-
-#[test]
-fn group_lists_are_consistent() {
-    // Danh sách cho phép không được chứa tên cấm, và mỗi mục thuộc quy tắc nhóm B/C có thật.
-    for (slug, d) in SAFE_DIRS.iter().chain(SAFE_KEYS) {
-        assert!(
-            GROUPS
-                .iter()
-                .any(|(s, g)| s == slug && matches!(g, Session | Bound)),
-            "{slug}"
-        );
-        assert!(
-            parts(d)
-                .iter()
-                .all(|c| !NEVER_NAMES.iter().any(|n| glob_match(n, c))),
-            "{d}"
-        );
-    }
-    // Bộ so `covers` theo thành phần: cha và chính nó trúng, con và tên gần giống thì không.
-    assert!(covers(r"%APPDATA%\", r"%APPDATA%\Slack"));
-    assert!(covers(r"%APPDATA%\slack\", r"%APPDATA%\Slack"));
-    assert!(covers(
-        r"%USERPROFILE%\AppData\Roaming\Slack",
-        r"%APPDATA%\Slack"
-    ));
-    assert!(!covers(
-        r"%APPDATA%\Slack\settings.json",
-        r"%APPDATA%\Slack"
-    ));
-    assert!(!covers(r"%APPDATA%\SlackX\", r"%APPDATA%\Slack"));
 }

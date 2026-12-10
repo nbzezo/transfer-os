@@ -56,12 +56,26 @@ fn resolves_for_one_user() {
     let sid = Sid(USER.into());
     assert_eq!(
         t.files,
-        [FileTarget {
-            path: LogicalPath::new(PathRoot::Profile(sid.clone()), "AppData\\Roaming\\helm")
+        [
+            FileTarget {
+                path: LogicalPath::new(
+                    PathRoot::Profile(sid.clone()),
+                    r"AppData\Roaming\helm\repositories.yaml"
+                )
                 .unwrap(),
-            is_dir: true,
-            owner: Some(sid.clone())
-        }]
+                is_dir: false,
+                owner: Some(sid.clone()),
+            },
+            FileTarget {
+                path: LogicalPath::new(
+                    PathRoot::Profile(sid.clone()),
+                    r"AppData\Roaming\helm\registry\config.json"
+                )
+                .unwrap(),
+                is_dir: false,
+                owner: Some(sid.clone()),
+            }
+        ]
     );
     assert_eq!(t.registry, Vec::<tos_apps::rules::RegTarget>::new());
     assert_eq!(t.excludes, Vec::<tos_model::LogicalPath>::new());

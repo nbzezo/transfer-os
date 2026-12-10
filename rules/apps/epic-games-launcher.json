@@ -13,7 +13,7 @@
     "Không chép dữ liệu Epic Games Launcher: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
   ],
   "post": [
-    "Mở Epic Games Launcher trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+    "Mở Epic Games Launcher trên máy mới và đăng nhập lại tài khoản. Dữ liệu chỉ lưu trên máy cũ (nếu có) cần xuất hoặc chép riêng."
   ],
   "source": "tos"
 }

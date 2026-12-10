@@ -13,7 +13,7 @@
     "Không chép dữ liệu XMind: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
   ],
   "post": [
-    "Mở XMind trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+    "Tệp sơ đồ .xmind do phần chép dữ liệu người dùng mang sang; mở XMind và đăng nhập lại để kích hoạt."
   ],
   "source": "tos"
 }

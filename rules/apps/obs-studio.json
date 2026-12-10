@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "OBSProject.OBSStudio",
-  "files": [
-    "%APPDATA%\\obs-studio\\"
-  ],
+  "files": [],
   "registry": [],
-  "sensitive": true,
+  "sensitive": false,
   "notes": [
-    "Chứa khóa phát trực tiếp (stream key): mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+    "Không chép dữ liệu OBS Studio: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Hồ sơ OBS có khóa phát và token đăng nhập dịch vụ: trên máy cũ dùng Hồ sơ → Xuất và Bộ sưu tập cảnh → Xuất, rồi Nhập trên máy mới; nhập lại khóa phát nếu cần."
   ],
   "source": "tos"
 }

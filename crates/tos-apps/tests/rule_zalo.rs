@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tos_apps::rules::{FileTarget, RuleSet};
 use tos_apps::{AppRule, slug};
-use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
+use tos_model::{Sid, UserProfile};
 
 const SLUG: &str = "zalo";
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -62,16 +62,7 @@ fn matches_real_display_names_only() {
 #[test]
 fn resolves_for_one_user() {
     let t = this_rule().resolve(&[user()], None).unwrap();
-    let sid = Sid(USER.into());
-    assert_eq!(
-        t.files,
-        [FileTarget {
-            path: LogicalPath::new(PathRoot::Profile(sid.clone()), r"AppData\Local\ZaloPC")
-                .unwrap(),
-            is_dir: true,
-            owner: Some(sid.clone()),
-        },]
-    );
+    assert_eq!(t.files, Vec::<FileTarget>::new());
     assert!(t.excludes.is_empty());
     assert!(t.registry.is_empty());
     assert!(!t.sensitive);

@@ -35,7 +35,7 @@ fn file_is_valid() {
     let rule = this_rule();
     assert_eq!(rule.winget_id.as_deref(), Some("OBSProject.OBSStudio"));
     assert_eq!(rule.source, "tos");
-    assert!(rule.sensitive);
+    assert!(!rule.sensitive);
 }
 
 #[test]
@@ -67,29 +67,18 @@ fn resolves_for_one_user() {
     let sid = Sid(USER.into());
     assert_eq!(
         t.files,
-        [
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\obs-studio\\basic\\profiles"
-                )
-                .unwrap(),
-                is_dir: true,
-                owner: Some(sid.clone())
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    "AppData\\Roaming\\obs-studio\\basic\\scenes"
-                )
-                .unwrap(),
-                is_dir: true,
-                owner: Some(sid.clone())
-            }
-        ]
+        [FileTarget {
+            path: LogicalPath::new(
+                PathRoot::Profile(sid.clone()),
+                r"AppData\Roaming\obs-studio\basic\scenes"
+            )
+            .unwrap(),
+            is_dir: true,
+            owner: Some(sid.clone()),
+        }]
     );
     assert_eq!(t.registry, Vec::<tos_apps::rules::RegTarget>::new());
     assert_eq!(t.excludes, Vec::<tos_model::LogicalPath>::new());
-    assert!(t.sensitive);
+    assert!(!t.sensitive);
     assert_eq!(t.stop_processes, Vec::<String>::new());
 }

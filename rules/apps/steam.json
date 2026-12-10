@@ -13,7 +13,7 @@
     "Không chép dữ liệu Steam: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
   ],
   "post": [
-    "Đăng nhập Steam trên máy mới; game cài lại từ thư viện, lưu game đồng bộ qua Steam Cloud."
+    "Đăng nhập Steam trên máy mới và cài lại game; lưu game không dùng Steam Cloud nằm trong thư mục của game hoặc Tài liệu, cần chép riêng."
   ],
   "source": "tos"
 }

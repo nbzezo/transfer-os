@@ -7,7 +7,7 @@
   "always": false,
   "winget_id": "Hashicorp.Terraform",
   "files": [
-    "%USERPROFILE%\\.terraform.d\\",
+    "%USERPROFILE%\\.terraform.d\\credentials.tfrc.json",
     "%APPDATA%\\terraform.rc"
   ],
   "registry": [],

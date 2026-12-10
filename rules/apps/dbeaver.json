@@ -7,7 +7,7 @@
   "always": false,
   "winget_id": "dbeaver.dbeaver",
   "files": [
-    "%APPDATA%\\DBeaverData\\"
+    "%APPDATA%\\DBeaverData\\workspace6\\"
   ],
   "registry": [],
   "sensitive": true,

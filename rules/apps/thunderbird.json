@@ -13,7 +13,7 @@
     "Không chép hồ sơ Thunderbird: chứa mật khẩu (logins.json, key4.db) và cookie."
   ],
   "post": [
-    "Trên máy cũ dùng Công cụ → Xuất để xuất hồ sơ ra tệp .zip, trên máy mới dùng Công cụ → Nhập. Thư lưu cục bộ (POP, Local Folders) chỉ chuyển được theo cách này."
+    "Tài khoản IMAP/Exchange: chỉ cần thêm lại tài khoản, thư đồng bộ từ máy chủ. Thư lưu cục bộ (POP, Local Folders): trên máy cũ dùng tiện ích ImportExportTools NG xuất thư mục thư ra tệp mbox rồi nhập trên máy mới. Không dùng Công cụ → Xuất vì tệp đó chứa cả mật khẩu đã lưu."
   ],
   "source": "tos"
 }

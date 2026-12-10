@@ -7,16 +7,14 @@
   ],
   "always": false,
   "winget_id": "VNGCorp.Zalo",
-  "files": [
-    "%LOCALAPPDATA%\\ZaloPC\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
   "stop_processes": [
     "Zalo.exe"
   ],
   "notes": [
-    "Thư mục ZaloPC chứa dữ liệu tin nhắn của từng tài khoản đã đăng nhập trên máy cũ."
+    "Không chép thư mục ZaloPC: chưa xác định được phần tin nhắn tách khỏi phiên đăng nhập của máy cũ."
   ],
   "license": "Miễn phí.",
   "post": [
