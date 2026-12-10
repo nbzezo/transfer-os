@@ -392,6 +392,21 @@ fn firefox_copies_allowed_files_of_every_profile_and_never_secrets() {
     for r in &got {
         assert!(!is_never_copied(last(r)), "{r}");
     }
+    // Journal rollback đi cùng CSDL (kiểm độc lập với FIREFOX_FILES).
+    for f in [
+        "places.sqlite",
+        "places.sqlite-wal",
+        "places.sqlite-journal",
+        "favicons.sqlite",
+        "favicons.sqlite-wal",
+        "favicons.sqlite-journal",
+        "extensions.json",
+    ] {
+        assert!(
+            got.contains(&format!(r"{FF}\Profiles\abc.default-release\{f}")),
+            "{f}"
+        );
+    }
     let names: Vec<(&str, &str, Option<&str>)> = f
         .extensions
         .iter()
@@ -453,6 +468,12 @@ fn firefox_unverifiable_metadata_blocks_copy() {
             "mặc định của bản cài",
         ),
         (
+            "installs.ini là thư mục (không đọc được)",
+            good.to_string(),
+            Some("THU_MUC"),
+            "",
+        ),
+        (
             "installs.ini trỏ ra ngoài",
             good.to_string(),
             Some("[AAA]\nDefault=C:\\Firefox\\khac\n"),
@@ -462,19 +483,26 @@ fn firefox_unverifiable_metadata_blocks_copy() {
     for (case, ini, installs, name) in cases {
         let t = Tmp::new("ff-meta");
         let ff = firefox_tree(&t.0, &ini);
-        if let Some(text) = installs {
-            write(&ff.join("installs.ini"), text);
+        match installs {
+            Some("THU_MUC") => {
+                std::fs::remove_file(ff.join("installs.ini")).unwrap();
+                std::fs::create_dir(ff.join("installs.ini")).unwrap();
+            }
+            Some(text) => write(&ff.join("installs.ini"), text),
+            None => {}
         }
         firefox_profile(&ff.join(r"Profiles\abc.default-release"));
         let found = scan_user(&sid(), &t.0);
         let f = &found[0];
         assert!(f.files.is_empty(), "{case}: {:?}", rels(f));
-        assert!(
-            f.warnings
-                .contains(&Warning::FirefoxProfileOutside { name: name.into() }),
-            "{case}: {:?}",
-            f.warnings
-        );
+        let want = if name.is_empty() {
+            Warning::Unreadable {
+                what: "installs.ini".into(),
+            }
+        } else {
+            Warning::FirefoxProfileOutside { name: name.into() }
+        };
+        assert!(f.warnings.contains(&want), "{case}: {:?}", f.warnings);
     }
     // Đối chứng: cùng cây, metadata hợp lệ (Install trỏ đúng hồ sơ, khác hoa thường và dấu `/`) thì chép.
     let t = Tmp::new("ff-meta-ok");

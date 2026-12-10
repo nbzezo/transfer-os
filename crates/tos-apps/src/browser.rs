@@ -465,22 +465,20 @@ fn firefox(sid: &Sid, b: &Browser, dir: &Path, found: &mut Found) {
         .map(|(_, parts, _)| parts.join(r"\").to_lowercase())
         .collect();
     let mut defaults: Vec<String> = install_defaults(&ini, Some("Install"));
-    let mut installs_ini = false;
-    match probe(&dir.join("installs.ini"), false) {
-        Probe::Missing => {}
-        Probe::Found(p) => match std::fs::read_to_string(p) {
-            Ok(t) => {
-                defaults.extend(install_defaults(&parse_ini(&t), None));
-                installs_ini = true;
-            }
-            Err(_) => all_inside = false,
-        },
-        Probe::Bad => all_inside = false,
-    }
-    if !installs_ini && dir.join("installs.ini").exists() {
-        found.warnings.push(Warning::Unreadable {
-            what: "installs.ini".into(),
-        });
+    let installs = match probe(&dir.join("installs.ini"), false) {
+        Probe::Missing => Some(String::new()),
+        Probe::Found(p) => std::fs::read_to_string(p).ok(),
+        Probe::Bad => None,
+    };
+    match installs {
+        Some(t) => defaults.extend(install_defaults(&parse_ini(&t), None)),
+        // Có mà không đọc được (từ chối truy cập, liên kết, lỗi đọc): không chép, báo ngay ở nhánh lỗi.
+        None => {
+            all_inside = false;
+            found.warnings.push(Warning::Unreadable {
+                what: "installs.ini".into(),
+            });
+        }
     }
     for d in defaults {
         if !known.contains(&d.replace('/', r"\").to_lowercase()) {
