@@ -35,6 +35,7 @@ fn start_accepts_old_and_new_forms() {
         Call::Start(Some(StartOptions {
             base: Some("goi-nen".into()),
             presync: false,
+            password: None,
         }))
     );
     for call in [
@@ -42,6 +43,7 @@ fn start_accepts_old_and_new_forms() {
         Call::Start(Some(StartOptions {
             base: None,
             presync: true,
+            password: None,
         })),
     ] {
         round_trip(&Frame::Request(Request { id: 3, call }));
@@ -59,6 +61,7 @@ fn export_and_import_take_optional_base() {
             dir: "E:\\".into(),
             base_dir: None,
             presync: false,
+            password: None,
         }
     );
     assert_eq!(
@@ -66,6 +69,7 @@ fn export_and_import_take_optional_base() {
         Call::ImportFrom {
             dir: "E:\\goi".into(),
             base_dir: None,
+            password: None,
         }
     );
     for call in [
@@ -73,15 +77,18 @@ fn export_and_import_take_optional_base() {
             dir: "E:\\".into(),
             base_dir: Some("E:\\goi-nen".into()),
             presync: false,
+            password: None,
         },
         Call::ExportTo {
             dir: "E:\\".into(),
             base_dir: None,
             presync: true,
+            password: None,
         },
         Call::ImportFrom {
             dir: "E:\\goi-moi".into(),
             base_dir: Some("E:\\goi-nen".into()),
+            password: None,
         },
     ] {
         round_trip(&Frame::Request(Request { id: 4, call }));
@@ -106,6 +113,7 @@ fn package_ready_carries_base_and_presync() {
             total_bytes: 10,
             base: base.map(Into::into),
             presync,
+            encrypted: false,
         })
     };
     round_trip(&ready(Some("goi-nen"), false));
