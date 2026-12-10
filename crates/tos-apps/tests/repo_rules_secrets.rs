@@ -684,8 +684,9 @@ fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
                 "{slug}: nhóm {g:?} chỉ chép file cụ thể, thư mục {f} chưa được duyệt"
             ));
         }
+        // Mọi nhóm: file trong hồ sơ ứng dụng cũ (có thể là token) phải được duyệt, kể cả khi xếp nhầm nhóm.
         let in_session = SESSION_DIRS.iter().any(|d| overlaps(d, f));
-        if !is_dir && in_session && matches!(g, Session | Bound) && !listed(SAFE_DIRS, slug, f) {
+        if !is_dir && in_session && !listed(SAFE_DIRS, slug, f) {
             bad.push(format!(
                 "{slug}: nhóm {g:?}, file {f} nằm trong hồ sơ ứng dụng mà chưa được duyệt"
             ));
@@ -833,7 +834,19 @@ fn violations_catch_each_case() {
         Session,
         &fake(&[r"%APPDATA%\NewApp\settings.json"], &[], false, &post),
     );
-    // File con của hồ sơ ứng dụng cũ (có thể là token) phải được duyệt.
+    // File con của hồ sơ ứng dụng cũ (có thể là token) phải được duyệt, ở mọi nhóm.
+    bad(
+        "x",
+        Plain,
+        &fake(&[r"%APPDATA%\Slack\token.json"], &[], false, &[]),
+        "chưa được duyệt",
+    );
+    bad(
+        "x",
+        Portable,
+        &fake(&[r"%APPDATA%\Slack\token.json"], &[], true, &[]),
+        "chưa được duyệt",
+    );
     bad(
         "x",
         Session,

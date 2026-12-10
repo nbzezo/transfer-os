@@ -31,6 +31,8 @@
   - **B** (phiên, token đăng nhập lại được qua máy chủ: Slack, Teams, Dropbox, VPN...): không chép phiên, token,
     cookie, bộ đệm; chỉ file cụ thể chắc chắn không có bí mật, không chắc thì `files` rỗng và hướng dẫn trong `post`.
     Thư mục hay khóa registry phải nằm trong danh sách duyệt `SAFE_DIRS`/`SAFE_KEYS` kèm lý do.
+  - Ở mọi nhóm, file nằm dưới thư mục hồ sơ ứng dụng cũ (`SESSION_DIRS`: hồ sơ Electron, bộ đệm token) cũng phải có
+    trong `SAFE_DIRS` kèm lý do; thư mục nhóm A phải có trong `PORTABLE_DIRS`.
   - **C** (bí mật gắn máy hoặc kho mật khẩu của app: SSMS, Thunderbird, KeePass khóa tài khoản Windows): không chép,
     `post` hướng dẫn cách chính thức (xuất/nhập).
   - Còn lại: quy tắc thường.
