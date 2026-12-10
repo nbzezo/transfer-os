@@ -182,7 +182,8 @@ function Invoke-Package {
     } else {
         @(
             '*** BẢN CHƯA KÝ SỐ ***',
-            'Các file .exe chưa có chữ ký số. Windows SmartScreen hoặc Microsoft Defender có thể cảnh báo hay chặn.',
+            'Các file .exe trong thư mục này chưa được ký số, nên Windows SmartScreen hoặc Microsoft Defender có thể',
+            'cảnh báo hoặc chặn.',
             'Chỉ dùng bản lấy từ nguồn nội bộ tin cậy, và chỉ bỏ qua cảnh báo khi IT cho phép.'
         )
     }
@@ -203,9 +204,10 @@ function Invoke-Package {
         'https://developer.microsoft.com/microsoft-edge/webview2/ , cài xong rồi mở lại tos.exe.',
         '',
         'MÁY CŨ',
-        'Transfer OS chỉ đọc trên máy cũ: không sửa, không xóa dữ liệu, cài đặt hay ứng dụng của bạn.',
-        'Riêng phần hiển thị giao diện (WebView2) vẫn tạo một thư mục dữ liệu nhỏ của chính nó trong',
-        '%LOCALAPPDATA%\com.transferos.gui trên máy đang chạy.',
+        'Transfer OS không thay đổi hay xóa dữ liệu, cài đặt và ứng dụng của bạn trên máy cũ.',
+        'Trên mỗi máy chạy nó, phần mềm chỉ tạo thêm hai thư mục riêng để làm việc:',
+        '  %LOCALAPPDATA%\com.transferos.gui   phần hiển thị giao diện (WebView2)',
+        '  %ProgramData%\TransferOS           tos-agent.exe',
         '',
         'TRONG THƯ MỤC',
         '  tos.exe          giao diện, mở file này',

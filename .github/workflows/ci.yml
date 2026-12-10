@@ -180,18 +180,23 @@ jobs:
         shell: powershell
         run: .\testlab\Test-Scripts.ps1
 
-  # Kiểm cú pháp workflow (cả release.yml, vốn chỉ chạy tay hoặc theo tag) và script đóng gói scripts/*.ps1,
-  # không build. Build thật của bản USB nằm ở release.yml.
+  # Kiểm workflow (cả release.yml, vốn chỉ chạy tay hoặc theo tag) và script đóng gói scripts/*.ps1, không build.
+  # Build thật của bản USB nằm ở release.yml. Chỉ dùng công cụ có sẵn trên runner (yq, pwsh), không tải thêm.
   workflows:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.workflows == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: actionlint
-        uses: docker://rhysd/actionlint:1.7.7
-        with:
-          args: -color
+      - name: Parse .github/workflows/*.yml
+        run: |
+          for f in .github/workflows/*.yml; do yq eval '.' "$f" > /dev/null || exit 1; done
+      # release.yml cầm secret ký số: mọi `uses:` phải là action actions/* ghim theo SHA commit 40 ký tự.
+      - name: release.yml chỉ dùng actions/* ghim SHA
+        run: |
+          bad=$(grep -nE '^\s*(-\s*)?uses:' .github/workflows/release.yml \
+            | grep -vE 'uses:\s*actions/[A-Za-z0-9_.-]+@[0-9a-f]{40}(\s|$)' || true)
+          if [ -n "$bad" ]; then echo "Action chưa ghim SHA hoặc không phải actions/*:"; echo "$bad"; exit 1; fi
       - name: Parse scripts/*.ps1 (có BOM UTF-8)
         shell: pwsh
         run: |

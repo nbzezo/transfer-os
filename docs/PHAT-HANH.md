@@ -8,7 +8,8 @@ Bản USB là một thư mục, không có bộ cài: `tos.exe` (giao diện), `
 - **Trên GitHub**: Actions > `release` > Run workflow, hoặc đẩy tag `v<phiên bản>` (phải trùng `version` trong
   `Cargo.toml` gốc và `apps/gui/src-tauri/tauri.conf.json`, workflow kiểm). Tải artifact
   `TransferOS-portable-<phiên bản>-x64[-CHUA-KY]` ở trang lần chạy, giữ 30 ngày. Workflow không chạy trên PR; job
-  `workflows` của `ci.yml` chỉ kiểm cú pháp (actionlint) và parse `scripts/*.ps1`.
+  `workflows` của `ci.yml` chỉ parse YAML các workflow (`yq` có sẵn trên runner), kiểm mọi `uses:` của
+  `release.yml` là `actions/*` ghim SHA commit, và parse `scripts/*.ps1` (có BOM UTF-8).
 - **Trên máy dev**: `pwsh -File .\scripts\New-Portable.ps1` → `target\portable\TransferOS-portable\` và
   `target\portable\TransferOS-portable-<phiên bản>-x64-CHUA-KY.zip`. Cần Rust stable (MSVC) và Node 24.
 
@@ -21,6 +22,10 @@ dev/test không bị build lại. `tos.exe` được tauri-build link vcruntime 
 gom của `scripts/New-Portable.ps1`.
 
 ## Ký số
+
+**Hiện chưa có chứng chỉ.** Dự án không tự tạo, không mua chứng chỉ và không nhúng bí mật nào vào repo; bước ký
+trong `release.yml` để sẵn và tự bỏ qua cho tới khi người dùng có chứng chỉ và IT thêm secret (mục "Việc chờ
+người / máy thật"). Mọi bản build tới lúc đó đều "CHƯA KÝ".
 
 Workflow chỉ ký khi repo có **cả hai** secret dưới đây; thiếu một trong hai thì bỏ qua bước ký, tên artifact có
 `-CHUA-KY` và `README-USB.txt` ghi "BẢN CHƯA KÝ SỐ". Khi có chứng chỉ, workflow ký cả 3 exe bằng
@@ -39,6 +44,11 @@ IT thêm ở Settings > Secrets and variables > Actions (người có quyền ad
   rồi dán thẳng vào ô secret, xóa file tạm sau đó.
 - Trong workflow: PFX giải mã vào `RUNNER_TEMP`, nạp vào kho chứng chỉ của user chạy job (signtool chọn theo
   thumbprint, mật khẩu không nằm trên dòng lệnh), rồi xóa cả file lẫn chứng chỉ trong kho sau bước, kể cả khi lỗi.
+- Job ký chỉ dùng action của GitHub (`actions/*`) ghim theo SHA commit, không action bên thứ ba, không cache;
+  checkout không giữ token (`persist-credentials: false`). Khi nâng phiên bản action, ghim SHA mới (lấy bằng
+  `git ls-remote https://github.com/actions/<tên> refs/tags/<tag>`), job `workflows` của `ci.yml` chặn `@tag`.
+- Chỉ chạy trên runner GitHub-hosted (VM bỏ sau mỗi job). Không chuyển job này sang self-hosted runner: khóa riêng
+  nạp với `PersistKeySet` còn nằm trong hồ sơ user của runner sau khi gỡ chứng chỉ khỏi kho.
 - Từ 2023 khóa riêng của chứng chỉ code signing (OV/EV) phải nằm trong thiết bị phần cứng (token, HSM), nên nhiều
   nhà cung cấp không còn cấp file `.pfx`. Khi đó dùng một trong hai cách, cần sửa bước ký của `release.yml`:
   - **Azure Trusted Signing** (Microsoft): action `azure/trusted-signing-action`, đăng nhập Azure bằng OIDC
@@ -49,7 +59,7 @@ IT thêm ở Settings > Secrets and variables > Actions (người có quyền ad
 
 `tos.exe` hỏi WebView2 loader phiên bản runtime trước khi tạo cửa sổ (`apps/gui/src-tauri/src/webview2.rs`). Không
 có runtime (hoặc trả `0.0.0.0`, chuỗi rỗng, sai dạng) thì hiện hộp thoại tiếng Việt chỉ tới trang tải chính thức
-của Microsoft, nút "Mở trang tải" mở trình duyệt, rồi thoát với mã 3. Việc hỏi phiên bản không ghi gì lên máy.
+của Microsoft, nút "Mở trang tải về" mở trình duyệt, rồi thoát với mã 3. Việc hỏi phiên bản không ghi gì lên máy.
 
 ## Việc chờ người / máy thật
 
@@ -70,8 +80,10 @@ của Microsoft, nút "Mở trang tải" mở trình duyệt, rồi thoát với
   (b) đặt `data_directory` vào thư mục tạm, xóa khi thoát (vẫn ghi, nhưng không để lại);
   (c) đặt trên USB cạnh exe, quay về (a)/(b) khi USB chỉ đọc; cần thử WebView2 trên FAT32/exFAT.
   Đổi (b)/(c) là sửa `apps/gui/src-tauri` (tạo cửa sổ bằng `WebviewWindowBuilder` thay vì từ `tauri.conf.json`).
-- **`tos-agent` dùng `%ProgramData%\TransferOS`** cho journal, báo cáo, gói nhận về trên mọi máy. Cần xác nhận máy
-  nguồn không tạo thư mục này (hoặc ghi vào ADR).
+- **`tos-agent` ghi `%ProgramData%\TransferOS` trên cả máy nguồn.** Ngoài journal, báo cáo, gói nhận về (máy đích),
+  từ ADR 0010 mục 6 (#67) agent mở `%ProgramData%\TransferOS\staging` ngay lúc khởi động trên mọi máy, kể cả máy
+  nguồn, và dọn run cũ ở đó. `README-USB.txt` đã ghi đúng hai thư mục này. Cần lead chọn: ghi vào ADR là ngoại lệ
+  "thư mục làm việc của chính Transfer OS", hay chỉ mở staging khi máy đóng vai máy đích (sửa `tos-agent`, làn C).
 - **Giấy phép bên thứ ba**: gói mới có `LICENSE` của dự án và `rules/NOTICE.md`. Ghi công các crate và gói npm nằm
   trong exe (ví dụ `lucide-react`, ISC) cần sinh tự động lúc đóng gói (`cargo about`, `license-checker`...), phải
   thêm công cụ vào CI.

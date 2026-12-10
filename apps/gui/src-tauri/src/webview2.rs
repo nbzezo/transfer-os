@@ -12,7 +12,7 @@ pub const EXIT_NO_WEBVIEW2: i32 = 3;
 pub const DOWNLOAD_URL: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
 
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows dialog shows it; tests read it everywhere
-const TITLE: &str = "Transfer OS chưa mở được";
+const TITLE: &str = "Không mở được Transfer OS";
 
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows dialog shows it; tests read it everywhere
 const MESSAGE: &str = "Máy này thiếu Microsoft Edge WebView2 Runtime, hoặc bản cài đã hỏng. \
@@ -24,7 +24,7 @@ Cách sửa:
 3. Cài xong, mở lại Transfer OS.";
 
 #[cfg(windows)]
-const OPEN: &str = "Mở trang tải";
+const OPEN: &str = "Mở trang tải về";
 #[cfg(windows)]
 const CLOSE: &str = "Đóng";
 

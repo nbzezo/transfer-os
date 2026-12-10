@@ -24,15 +24,22 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    # Job này cầm secret ký số: chỉ dùng action của GitHub (actions/*), ghim theo SHA commit (chú thích là tag
+    # lúc ghim); không action bên thứ ba, không cache (rust-cache, cache npm) để bản phát hành build sạch từ mã
+    # nguồn và không nhận lại cache do nhánh khác ghi. Rust lấy bằng rustup có sẵn trên runner.
     steps:
-      - uses: actions/checkout@v5
-      # Không dùng rust-cache: bản phát hành build sạch từ mã nguồn.
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Rust stable (rustup của runner)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup thất bại (mã thoát $LASTEXITCODE)" }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw "rustup default thất bại (mã thoát $LASTEXITCODE)" }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: apps/gui/package-lock.json
       - name: npm ci
         working-directory: apps/gui
         run: npm ci
@@ -107,7 +114,7 @@ jobs:
           }
 
       # Artifact là thư mục gói; GitHub tự nén khi tải về (<tên>.zip).
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.pkg.outputs.name }}
           path: ${{ runner.temp }}/portable/TransferOS-portable
