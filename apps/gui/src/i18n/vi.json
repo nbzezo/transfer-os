@@ -6,7 +6,11 @@
     "restore": "Khôi phục kích thước",
     "close": "Đóng",
     "settings": "Cài đặt và nhật ký",
-    "stepOf": "Bước {n}/{total}"
+    "stepOf": "Bước {n}/{total}",
+    "mockRefused": {
+      "title": "Không mở được Transfer OS",
+      "body": "Bản cài này bị lỗi nên Transfer OS không chạy được. Hãy tải lại bản mới từ trang chính thức."
+    }
   },
   "steps": {
     "chao-mung": "Chào mừng",

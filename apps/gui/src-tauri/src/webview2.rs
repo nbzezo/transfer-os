@@ -77,6 +77,27 @@ pub fn ensure() -> Result<(), i32> {
     }
 }
 
+/// Exit code when this run's WebView2 data folder cannot be created in `%TEMP%` (ADR 0018 mục 1).
+#[cfg(windows)]
+pub const EXIT_NO_DATA_DIR: i32 = 4;
+
+#[cfg(windows)]
+const NO_DATA_DIR: &str = "Transfer OS không tạo được thư mục tạm cho phần hiển thị giao diện (trong thư mục \
+TEMP của tài khoản này). Hãy kiểm tra ổ C còn chỗ trống, rồi mở lại Transfer OS.";
+
+/// Tell the user the data folder could not be created; returns [`EXIT_NO_DATA_DIR`]. No webview starts without
+/// it: the default folder would write to `%LOCALAPPDATA%` of the old machine.
+#[cfg(windows)]
+pub fn no_data_dir() -> i32 {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(TITLE)
+        .set_description(NO_DATA_DIR)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    EXIT_NO_DATA_DIR
+}
+
 #[cfg(not(windows))]
 pub fn ensure() -> Result<(), i32> {
     Ok(())

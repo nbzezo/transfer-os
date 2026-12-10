@@ -75,3 +75,9 @@ windows = { version = "0.62", features = [
 # #[interface] sinh mã gọi `windows_core::...` nên phải khai báo trực tiếp.
 windows-core = "0.62"
 winreg = "0.56"
+# Chờ trình duyệt WebView2 thoát trước khi xóa thư mục dữ liệu tạm (ADR 0018 mục 1). Chỉ GUI bật feature
+# `webview2`; phải đúng bản wry của Tauri đang dùng (lock của apps/gui/src-tauri) để kiểu COM trùng nhau.
+webview2-com = { version = "0.39.1", optional = true }
+
+[features]
+webview2 = ["dep:webview2-com"]

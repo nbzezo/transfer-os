@@ -39,6 +39,9 @@ pub mod system;
 pub mod user_backup;
 pub mod vss;
 pub mod walk;
+#[cfg(feature = "webview2")]
+pub mod webview2;
+pub mod webview_data;
 mod wlan;
 
 use std::path::{Component, Path, PathBuf, Prefix};

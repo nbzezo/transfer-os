@@ -3814,6 +3814,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tos-model",
+ "zeroize",
 ]
 
 [[package]]
@@ -3855,6 +3856,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tos-model",
  "tracing",
+ "webview2-com",
  "windows",
  "windows-core",
  "winreg",

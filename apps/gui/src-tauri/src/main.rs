@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+#[cfg(windows)]
+mod data_dir;
+mod ui_state;
 mod user_task;
 mod webview2;
 
@@ -143,24 +146,64 @@ fn watch_settings(window: tauri::WebviewWindow, mut last: Settings) {
     });
 }
 
+/// Build `main` from its `tauri.conf.json` entry (`"create": false`), with this run's WebView2 data folder.
+/// Release builds turn off the browser keys (F5, Ctrl+R, Ctrl+P, DevTools): a reload is not a user path there.
+fn build_main(app: &tauri::App) -> tauri::Result<tauri::WebviewWindow> {
+    let conf = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .expect("tauri.conf.json defines the main window")
+        .clone();
+    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &conf)?
+        .browser_accelerator_keys(cfg!(debug_assertions));
+    #[cfg(windows)]
+    let builder = builder.data_directory(app.state::<data_dir::Shutdown>().path());
+    builder.build()
+}
+
 fn main() {
     // Before any window: without the WebView2 Runtime Tauri fails with no visible message (P6-6).
     if let Err(code) = webview2::ensure() {
         std::process::exit(code);
     }
-    tauri::Builder::default()
+    // No webview may start before its data folder exists (ADR 0018 mục 1).
+    #[cfg(windows)]
+    let shutdown = match data_dir::prepare() {
+        Ok(dir) => data_dir::Shutdown::new(dir),
+        Err(e) => {
+            eprintln!("tos: cannot create the WebView2 data folder: {e}");
+            std::process::exit(webview2::no_data_dir());
+        }
+    };
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(shutdown);
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
+        .manage(Mutex::new(ui_state::UiState::default()))
         .setup(|app| {
-            let window = app
-                .get_webview_window("main")
-                .expect("tauri.conf.json defines the main window");
+            let window = build_main(app)?;
+            #[cfg(windows)]
+            data_dir::Shutdown::watch(&window);
             let settings = read_settings();
             app.manage(Mutex::new(apply(&window, &settings)));
             app.manage(agent::AgentLink::default());
             watch_settings(window, settings);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![appearance, ipc_call])
-        .run(tauri::generate_context!())
+        .invoke_handler(tauri::generate_handler![
+            appearance,
+            ipc_call,
+            ui_state::ui_state_get,
+            ui_state::ui_state_set
+        ])
+        .build(tauri::generate_context!())
         .expect("failed to start Transfer OS");
+    app.run(|_app, _event| {
+        #[cfg(windows)]
+        data_dir::Shutdown::on_run_event(_app, &_event);
+    });
 }

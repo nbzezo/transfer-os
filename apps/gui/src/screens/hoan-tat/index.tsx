@@ -5,14 +5,14 @@ import { call, expect, IpcFailure, useIpcEvent, type ItemStatus, type Progress, 
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
-import { PACKAGE_KEY } from "../dang-chuyen";
+import { setUiState, uiState } from "../../uiState.ts";
 import "./style.css";
 
 const STATUSES: ItemStatus[] = ["done", "skipped", "failed", "manual"];
 const message = (e: unknown) => (e instanceof IpcFailure ? e.message : String(e));
 
 export function Done() {
-  const packageId = sessionStorage.getItem(PACKAGE_KEY);
+  const packageId = uiState().finished_package ?? null;
   const [report, setReport] = useState<Report>();
   const [error, setError] = useState<string | undefined>(packageId ? undefined : t("done.noTransfer"));
   const [doneTodos, setDoneTodos] = useState<number[]>([]);
@@ -31,7 +31,7 @@ export function Done() {
   useIpcEvent((e) => {
     if (e.event === "progress" && e.data.phase === "rolling_back") setUndoProgress(e.data);
     else if (e.event === "finished" && e.data.package_id === packageId) {
-      sessionStorage.removeItem(PACKAGE_KEY);
+      setUiState({ finished_package: undefined });
       setUndo("done");
     }
   });

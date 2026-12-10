@@ -122,6 +122,17 @@ function Test-SystemOnlyImports([string]$exe) {
     if ($bad.Count) { throw "$(Split-Path -Leaf $exe) cần DLL ngoài Windows: $($bad -join ', ')" }
 }
 
+# Giao diện nhúng trong tos.exe là apps\gui\dist (nén nên không quét được trong exe). Backend giả chỉ được bỏ ra
+# khi build qua tauri CLI (src/ipc/index.ts); còn dấu của nó (kho tos.mock, máy và Wi-Fi mẫu) thì dừng.
+function Test-NoMock([string]$dist) {
+    $files = @(Get-ChildItem -LiteralPath $dist -Recurse -File -Include '*.js', '*.html')
+    if (-not $files.Count) { throw "Không thấy giao diện đã build trong $dist" }
+    $marks = 'tos.mock', '__tosMock', 'LAPTOP-KETOAN', 'VanPhong-5G'
+    $hits = @($files | Select-String -SimpleMatch -Pattern $marks | ForEach-Object { "$($_.Filename): $($_.Pattern)" } |
+            Sort-Object -Unique)
+    if ($hits.Count) { throw "Giao diện có backend giả, không đóng gói: $($hits -join '; ')" }
+}
+
 function Invoke-Build {
     $version = Get-Version
     $old = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
@@ -141,6 +152,7 @@ function Invoke-Build {
     try {
         if (-not (Test-Path -LiteralPath 'node_modules')) { Invoke-Checked 'npm ci' { npm ci } }
         Invoke-Checked 'tauri build (release, không installer)' { npx tauri build --no-bundle --ci }
+        Test-NoMock (Join-Path $Repo 'apps\gui\dist')
     } finally { Pop-Location }
 
     if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }

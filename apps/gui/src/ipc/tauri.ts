@@ -1,10 +1,18 @@
 // Agent backend inside Tauri: `ipc_call` in src-tauri/src/agent.rs starts tos-agent through UAC on first use.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { IpcFailure, type Backend } from "./core.ts";
+import { IpcFailure, type Backend, type UiState, type UiStateStore } from "./core.ts";
 import type { Event, IpcError, Reply } from "./types";
 
 const isIpcError = (e: unknown): e is IpcError => typeof e === "object" && e !== null && "code" in e && "message" in e;
+
+/** Screen state in the src-tauri process (`ui_state_get`, `ui_state_set`). */
+export function tauriUiState(): UiStateStore {
+  return {
+    get: () => invoke<UiState>("ui_state_get"),
+    set: (value) => invoke("ui_state_set", { value }),
+  };
+}
 
 export function tauriBackend(): Backend {
   return {

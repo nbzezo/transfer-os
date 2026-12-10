@@ -144,7 +144,14 @@ impl StagingRoot {
                     .iter()
                     .filter(|c| !ours.iter().any(|r| c.name == **r))
                 {
-                    remove_tree(&self.dir, c, &self.path.join(&c.name), 0, &mut errors);
+                    remove_tree(
+                        &self.dir,
+                        c,
+                        &self.path.join(&c.name),
+                        0,
+                        MAX_DEPTH,
+                        &mut errors,
+                    );
                 }
             }
             Err(e) => errors.push(format!("{}: {e}", self.path.display())),
@@ -359,11 +366,19 @@ fn in_dir(e: WinError, dir: &Path) -> WinError {
 
 /// Xóa `child` của `parent` bằng handle: thư mục thật thì xóa nội dung trước, liên kết thì xóa
 /// chính liên kết. Đổi loại giữa lúc liệt kê và lúc mở → hàm mở/xóa không theo liên kết từ chối.
-fn remove_tree(parent: &File, child: &Child, shown: &Path, depth: usize, errors: &mut Vec<String>) {
+/// Sâu tới `max_depth` cấp thì dừng, báo lỗi. Cũng dùng cho thư mục WebView2 tạm (ADR 0018).
+pub(crate) fn remove_tree(
+    parent: &File,
+    child: &Child,
+    shown: &Path,
+    depth: usize,
+    max_depth: usize,
+    errors: &mut Vec<String>,
+) {
     let is_dir =
         child.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && child.attributes & REPARSE == 0;
     if is_dir {
-        if depth >= MAX_DEPTH {
+        if depth >= max_depth {
             errors.push(format!(
                 "{}: thư mục lồng quá sâu, không dọn",
                 shown.display()
@@ -386,7 +401,7 @@ fn remove_tree(parent: &File, child: &Child, shown: &Path, depth: usize, errors:
         match list_children(&dir) {
             Ok(children) => {
                 for c in &children {
-                    remove_tree(&dir, c, &shown.join(&c.name), depth + 1, errors);
+                    remove_tree(&dir, c, &shown.join(&c.name), depth + 1, max_depth, errors);
                 }
             }
             Err(e) => {

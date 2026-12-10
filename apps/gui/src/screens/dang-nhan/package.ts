@@ -3,12 +3,12 @@
 // come before any screen that wants it is shown (a drive import answers, then announces the package).
 import { t } from "../../i18n";
 import { call, expect, IpcFailure, onEvent, type Event, type Manifest } from "../../ipc";
+import { setUiState, uiState } from "../../uiState.ts";
 
 type Ready = Extract<Event, { event: "package_ready" }>["data"];
 
-// Only the id survives a reload. The manifest stays in page memory: it can carry Wi-Fi keys and registry values,
-// so it is never written to sessionStorage, localStorage or a file (ADR 0008, ADR 0011 mục 5).
-const KEY = "tos.package";
+// Only the id survives a reload (src/uiState.ts, kept by src-tauri). The manifest stays in page memory: it can
+// carry Wi-Fi keys and registry values, so it is never kept anywhere else (ADR 0008, ADR 0011 mục 5).
 
 let ready: Ready | null = null;
 let manifest: Promise<Manifest> | null = null;
@@ -19,12 +19,12 @@ onEvent((e) => {
   // A new package replaces the one before (another drive import before start, ADR 0011 mục 2).
   ready = e.data;
   manifest = null;
-  sessionStorage.setItem(KEY, e.data.package_id);
+  setUiState({ package: e.data.package_id });
   listeners.forEach((l) => l());
 });
 
 /** Id of the package this machine has open, if any (also after a reload). */
-export const packageId = () => ready?.package_id ?? sessionStorage.getItem(KEY);
+export const packageId = () => ready?.package_id ?? uiState().package ?? null;
 
 /** Summary from `package_ready`; `null` before it, and after a reload. */
 export const packageReady = () => ready;
