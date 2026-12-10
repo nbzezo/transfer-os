@@ -11,7 +11,8 @@ use std::sync::{Once, OnceLock};
 
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, HANDLE,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
+    ERROR_SHARING_VIOLATION, HANDLE,
 };
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
@@ -32,6 +33,7 @@ use windows::core::{HSTRING, PWSTR};
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
 use winreg::{RegKey, RegValue};
 
+use crate::vss::Snapshot;
 use crate::walk::{OPEN_FLAGS, REPARSE, SHARE_ALL};
 use crate::{Ctx, LocalMem, Result, TempDir, WinError};
 
@@ -329,15 +331,51 @@ pub struct UserHive {
     // Thứ tự trường = thứ tự drop: đóng khóa (gỡ hive) trước, rồi mới xóa thư mục tạm.
     key: RegKey,
     _temp: Option<TempDir>,
+    source: HiveSource,
+}
+
+/// Hive đã mở từ đâu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiveSource {
+    /// Hive đang nạp (`HKEY_USERS\<SID>`, user đang đăng nhập).
+    Loaded,
+    /// Bản chép của file `NTUSER.DAT` thật.
+    Copy,
+    /// Bản chép từ bản chụp VSS (file thật còn bị giữ, thường ngay sau đăng xuất).
+    Snapshot,
 }
 
 impl UserHive {
     /// User đang đăng nhập (hive đã nạp): `HKEY_USERS\<SID>`. Không thì nạp bản chép của `NTUSER.DAT`.
     pub fn open(user: &UserProfile) -> Result<Self> {
+        Self::open_with(user, None)
+    }
+
+    /// Như [`UserHive::open`]; nếu `NTUSER.DAT` còn bị giữ (lỗi chia sẻ, thường ngay sau đăng
+    /// xuất) và `snapshot` chứa ổ đó thì chép từ đường dẫn trong bản chụp.
+    pub fn open_with(user: &UserProfile, snapshot: Option<&Snapshot>) -> Result<Self> {
         if let Ok(key) = RegKey::predef(HKEY_USERS).open_subkey_with_flags(&user.sid.0, KEY_READ) {
-            return Ok(Self { key, _temp: None });
+            return Ok(Self {
+                key,
+                _temp: None,
+                source: HiveSource::Loaded,
+            });
         }
-        Self::load_copy(&Path::new(&user.profile_dir).join("NTUSER.DAT"))
+        Self::load_copy_from(&Path::new(&user.profile_dir).join("NTUSER.DAT"), snapshot)
+    }
+
+    /// [`UserHive::load_copy`] từ file thật; file bị giữ (lỗi chia sẻ/khóa) và có `snapshot`
+    /// chứa ổ đó thì chép từ bản chụp. Cùng bảo đảm như `load_copy`.
+    pub fn load_copy_from(ntuser: &Path, snapshot: Option<&Snapshot>) -> Result<Self> {
+        let map = snapshot.map(|s| move |p: &Path| s.map(p));
+        let (mut hive, source) = copy_or_snapshot(ntuser, map, Self::load_copy)?;
+        hive.source = source;
+        Ok(hive)
+    }
+
+    /// Hive đã mở từ đâu.
+    pub fn source(&self) -> HiveSource {
+        self.source
     }
 
     /// Chép hive (kèm `.LOG1`/`.LOG2`) ra thư mục tạm rồi nạp bản chép bằng `RegLoadAppKeyW`:
@@ -368,6 +406,7 @@ impl UserHive {
         Ok(Self {
             key,
             _temp: Some(temp),
+            source: HiveSource::Copy,
         })
     }
 
@@ -411,6 +450,29 @@ impl UserHive {
             .map(|k| k.enum_keys().filter_map(|r| r.ok()).collect())
             .unwrap_or_default()
     }
+}
+
+/// `load(ntuser)`; lỗi chia sẻ/khóa (file còn bị giữ) mà có `map` (ánh xạ vào bản chụp) thì
+/// `load(map(ntuser))`. Lỗi khác, hoặc không ánh xạ được, thì trả lỗi gốc.
+fn copy_or_snapshot<T>(
+    ntuser: &Path,
+    map: Option<impl Fn(&Path) -> Result<PathBuf>>,
+    load: impl Fn(&Path) -> Result<T>,
+) -> Result<(T, HiveSource)> {
+    let err = match load(ntuser) {
+        Ok(t) => return Ok((t, HiveSource::Copy)),
+        Err(e) => e,
+    };
+    let held = matches!(&err, WinError::Io { source, .. }
+        if matches!(source.raw_os_error(), Some(c) if c == ERROR_SHARING_VIOLATION.0 as i32
+            || c == ERROR_LOCK_VIOLATION.0 as i32));
+    let Some(map) = map.filter(|_| held) else {
+        return Err(err);
+    };
+    let Ok(shadow) = map(ntuser) else {
+        return Err(err);
+    };
+    load(&shadow).map(|t| (t, HiveSource::Snapshot))
 }
 
 /// Xóa thư mục `tos-hive-<pid>-*` của tiến trình đã chết (bị kill giữa lúc đọc hive). Hive
@@ -968,6 +1030,86 @@ mod tests {
     #[test]
     fn missing_hive_is_an_error() {
         assert!(UserHive::load_copy(Path::new(r"C:\khong-co\NTUSER.DAT")).is_err());
+    }
+
+    /// Giả lập: file thật bị giữ (lỗi 32/33) thì chép từ đường dẫn trong bản chụp; lỗi khác
+    /// (5 = bị từ chối), không có bản chụp, hoặc ổ không có trong bản chụp thì trả lỗi gốc.
+    #[test]
+    fn held_hive_falls_back_to_snapshot_copy() {
+        let real = Path::new(r"C:\Users\b\NTUSER.DAT");
+        let shadow =
+            PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy9\Users\b\NTUSER.DAT");
+        // `load` giả: file thật lỗi `code`, đường dẫn khác thì "nạp" được (trả lại chính nó).
+        let load = |code: i32| {
+            move |p: &Path| -> Result<PathBuf> {
+                if p == real {
+                    Err(io::Error::from_raw_os_error(code)).ctx("mở")
+                } else {
+                    Ok(p.to_path_buf())
+                }
+            }
+        };
+        let map = |p: &Path| -> Result<PathBuf> {
+            assert_eq!(p, real);
+            Ok(shadow.clone())
+        };
+        for code in [32, 33] {
+            let got = copy_or_snapshot(real, Some(map), load(code)).unwrap();
+            assert_eq!(got, (shadow.clone(), HiveSource::Snapshot));
+        }
+        assert!(copy_or_snapshot(real, Some(map), load(5)).is_err());
+        let no_snapshot: Option<fn(&Path) -> Result<PathBuf>> = None;
+        assert!(copy_or_snapshot(real, no_snapshot, load(32)).is_err());
+        let unmapped = |_: &Path| -> Result<PathBuf> { Err(WinError::Invalid("x".into())) };
+        let err = copy_or_snapshot(real, Some(unmapped), load(32)).unwrap_err();
+        assert!(
+            matches!(err, WinError::Io { .. }),
+            "phải trả lỗi gốc: {err}"
+        );
+        let ok = |p: &Path| -> Result<PathBuf> { Ok(p.to_path_buf()) };
+        let got = copy_or_snapshot(real, Some(map), ok).unwrap();
+        assert_eq!(got, (real.to_path_buf(), HiveSource::Copy));
+    }
+
+    /// Cần admin: `NTUSER.DAT` đang bị registry giữ (hive nạp trong nhân, như của user đang hoặc
+    /// vừa đăng xuất) không chép được dù có `SeBackupPrivilege`, đọc được qua bản chụp VSS; file
+    /// thật không bị đổi.
+    ///
+    /// Giữ file bằng handle `share_mode(0)` của tiến trình thường là sai mô hình: CI (run
+    /// 48417037159) cho thấy khi đã bật `SeBackupPrivilege`, mở với `FILE_FLAG_BACKUP_SEMANTICS`
+    /// vẫn đọc được file đó, nên không có lỗi chia sẻ để kiểm.
+    /// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-win -- --ignored snapshot_reads_held_hive`
+    #[test]
+    #[ignore = "cần quyền Administrator (VSS)"]
+    fn snapshot_reads_held_hive() {
+        // Như agent thật: bật đặc quyền sao lưu trước khi đọc hive của user khác.
+        crate::privilege::enable_backup().unwrap();
+        let dir = TempDir::new("tos-test-held-hive").unwrap();
+        let hive_path = dir.0.join("NTUSER.DAT");
+        {
+            let hive = RegKey::load_app_key(&hive_path, false).unwrap();
+            let (shell, _) = hive.create_subkey(SHELL_FOLDERS).unwrap();
+            shell.set_value("Personal", &r"D:\Docs").unwrap();
+        }
+        let before = fs::read(&hive_path).unwrap();
+        // Registry nạp hive đọc-ghi: nhân giữ file như hive của user đang đăng nhập.
+        let holder = RegKey::load_app_key_with_flags(&hive_path, KEY_READ, 0).unwrap();
+        let err = UserHive::load_copy(&hive_path).err().unwrap();
+        assert!(
+            matches!(&err, WinError::Io { source, .. } if source.raw_os_error() == Some(32)),
+            "{err}"
+        );
+        let snap = Snapshot::create(&[&hive_path]).unwrap();
+        let hive = UserHive::load_copy_from(&hive_path, Some(&snap)).unwrap();
+        assert_eq!(hive.source(), HiveSource::Snapshot);
+        assert_eq!(
+            hive.get_string(SHELL_FOLDERS, "Personal").as_deref(),
+            Some(r"D:\Docs")
+        );
+        drop(hive);
+        snap.finish().unwrap();
+        drop(holder);
+        assert_eq!(fs::read(&hive_path).unwrap(), before, "hive gốc bị ghi");
     }
 
     /// Không cần admin: hồ sơ của chính mình có mặt, hive đang nạp đọc được.
