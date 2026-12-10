@@ -6,8 +6,13 @@
 //!   ([`target::import`], [`target::receive`]); [`target::rollback`], [`target::accept`],
 //!   [`target::report`].
 //!
+//! - IT ([`run`]): `tos-cli run --config <file.toml>` đọc [`config`] rồi gọi đúng một lệnh trên,
+//!   chạy được không người (ADR 0017).
+//!
 //! `main.rs` chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
 
+pub mod config;
+pub mod run;
 pub mod settings;
 pub mod source;
 pub mod target;
@@ -21,8 +26,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tos_core::TargetMachine;
 use tos_model::UserProfile;
 
-/// Mã thoát (ngoài 0 = xong, 1 = lỗi khác, 2 = sai tham số do clap trả).
+/// Mã thoát (ADR 0017 mục 7; 0 = xong).
 pub const EXIT_ERROR: i32 = 1;
+/// Sai tham số (clap cũng trả 2), file cấu hình sai, hoặc lựa chọn chưa hỗ trợ.
+pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_ADMIN: i32 = 3;
 /// Kiểm tra trước không đạt hoặc còn lần chuyển khác chưa xong: chưa thay đổi gì.
 pub const EXIT_BLOCKED: i32 = 4;
@@ -30,6 +37,14 @@ pub const EXIT_BLOCKED: i32 = 4;
 pub const EXIT_DECLINED: i32 = 5;
 /// Chép xong nhưng có mục lỗi (xem báo cáo); máy cũ: gửi/đóng gói xong nhưng bỏ qua file đọc lỗi.
 pub const EXIT_PARTIAL: i32 = 6;
+/// Cần mật khẩu gói, sai mật khẩu, hoặc không đọc được file mật khẩu (dành cho P6-2c).
+pub const EXIT_PASSWORD: i32 = 7;
+/// Hết thời gian chờ (mạng; đồng bộ đám mây sau P6-3).
+pub const EXIT_TIMEOUT: i32 = 8;
+/// Gói hỏng hoặc không hợp lệ.
+pub const EXIT_BAD_PACKAGE: i32 = 9;
+/// Cần người trả lời nhưng đang chạy không người (`run --non-interactive`, `unattended = true`).
+pub const EXIT_NEEDS_HUMAN: i32 = 10;
 /// Người dùng bấm Ctrl+C (quy ước 128 + SIGINT).
 pub const EXIT_CANCELLED: i32 = 130;
 
@@ -56,9 +71,32 @@ pub fn fail(code: i32, msg: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-/// Mã thoát của một lỗi: `Fail` mang mã riêng, lỗi khác là 1.
+/// Mã thoát của một lỗi: `Fail` mang mã riêng; không có thì theo nguyên nhân trong chuỗi lỗi
+/// (hết giờ → 8, gói hỏng → 9); còn lại 1.
 pub fn exit_code(e: &anyhow::Error) -> i32 {
-    e.downcast_ref::<Fail>().map_or(EXIT_ERROR, |f| f.code)
+    if let Some(f) = e.downcast_ref::<Fail>() {
+        return f.code;
+    }
+    for cause in e.chain() {
+        if let Some(t) = cause.downcast_ref::<tos_transport::Error>() {
+            match t {
+                tos_transport::Error::Timeout(_) => return EXIT_TIMEOUT,
+                tos_transport::Error::HashMismatch(_) => return EXIT_BAD_PACKAGE,
+                _ => {}
+            }
+        }
+        if let Some(tos_model::ModelError::InvalidPackage(_)) =
+            cause.downcast_ref::<tos_model::ModelError>()
+        {
+            return EXIT_BAD_PACKAGE;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::TimedOut
+        {
+            return EXIT_TIMEOUT;
+        }
+    }
+    EXIT_ERROR
 }
 
 /// Câu hỏi có/không cho người dùng (mã ghép đôi, xác nhận). `true` = đồng ý.
@@ -227,12 +265,18 @@ pub fn ask_stdin(question: &str) -> bool {
     }
 }
 
-/// Mã gói ngẫu nhiên 32 ký tự hex (không phải bí mật; chỉ cần không trùng).
-fn new_package_id() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    let a = RandomState::new().hash_one(std::time::SystemTime::now());
-    let b = RandomState::new().hash_one(std::process::id());
-    format!("{a:016x}{b:016x}")
+/// Mã gói: 16 byte từ nguồn ngẫu nhiên của hệ điều hành, 32 ký tự hex thường (ADR 0015 mục 2).
+/// Mã gói nằm trong dữ liệu xác thực của gói mã hóa nên phải không đoán trước được.
+fn new_package_id() -> anyhow::Result<String> {
+    let mut b = [0u8; 16];
+    // Không lùi về nguồn yếu hơn (ADR 0017 mục 8).
+    getrandom::fill(&mut b).map_err(|_| {
+        fail(
+            EXIT_ERROR,
+            "không lấy được số ngẫu nhiên của hệ điều hành để tạo mã gói",
+        )
+    })?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 fn unix_now() -> i64 {
@@ -251,7 +295,7 @@ mod tests {
         assert!(same_name(r"may\an", r"MAY\AN"));
         assert!(!same_name(r"A\an", r"B\an"));
         assert!(!same_name("an", "anh"));
-        let (a, b) = (new_package_id(), new_package_id());
+        let (a, b) = (new_package_id().unwrap(), new_package_id().unwrap());
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
         tos_transport::file::check_package_id(&a).unwrap();
@@ -277,6 +321,43 @@ mod tests {
         assert_eq!(b.load(Ordering::SeqCst), 1, "Ctrl+C gỡ luật");
         drop(held);
         assert_eq!(b.load(Ordering::SeqCst), 1, "không gỡ lần hai");
+    }
+
+    /// ADR 0017 mục 7: mã thoát theo nguyên nhân trong chuỗi lỗi; `Fail` thắng.
+    #[test]
+    fn exit_codes_follow_cause() {
+        use anyhow::Context;
+        let timeout: anyhow::Result<()> = Err(tos_transport::Error::Timeout("bắt tay").into());
+        assert_eq!(
+            exit_code(&timeout.context("gửi gói").unwrap_err()),
+            EXIT_TIMEOUT
+        );
+        let io: anyhow::Result<()> = Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        assert_eq!(exit_code(&io.context("nối lại").unwrap_err()), EXIT_TIMEOUT);
+        let bad: anyhow::Result<()> =
+            Err(tos_model::ModelError::InvalidPackage("thiếu khối".into()).into());
+        assert_eq!(
+            exit_code(&bad.context("đọc gói").unwrap_err()),
+            EXIT_BAD_PACKAGE
+        );
+        let hash = anyhow::Error::from(tos_transport::Error::HashMismatch("chunks/1".into()));
+        assert_eq!(exit_code(&hash), EXIT_BAD_PACKAGE);
+        let other = anyhow::anyhow!("lỗi khác");
+        assert_eq!(exit_code(&other), EXIT_ERROR);
+        let other_io = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(exit_code(&other_io), EXIT_ERROR);
+        let wrapped = fail(EXIT_BLOCKED, "chặn").context(tos_transport::Error::Timeout("x"));
+        assert_eq!(exit_code(&wrapped), EXIT_BLOCKED, "Fail trong chuỗi thắng");
+        assert_eq!(
+            [
+                EXIT_USAGE,
+                EXIT_PASSWORD,
+                EXIT_TIMEOUT,
+                EXIT_BAD_PACKAGE,
+                EXIT_NEEDS_HUMAN
+            ],
+            [2, 7, 8, 9, 10]
+        );
     }
 
     /// ADR 0008 mục 5: nội dung cảnh báo gói chưa mã hóa.

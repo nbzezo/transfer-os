@@ -151,7 +151,7 @@ fn pack(
 /// `scan`: in user, thư mục, số file và dung lượng sẽ chuyển. Không chụp, không ghi gì.
 pub fn scan(env: &mut Env, users: &[String]) -> Result<()> {
     (env.log)(None);
-    let p = prepare(env, find_sources(env, users)?, false, new_package_id())?;
+    let p = prepare(env, find_sources(env, users)?, false, new_package_id()?)?;
     println!(
         "Máy: {} ({} {})",
         p.manifest.source.hostname,
@@ -251,7 +251,7 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
             println!("Tiếp tục gói dở {id} trong {}.", to.display());
             id
         }
-        None => new_package_id(),
+        None => new_package_id()?,
     };
     let dir = tos_transport::file::package_dir(to, &id)?;
     fs::create_dir_all(&dir).with_context(|| format!("tạo {}", dir.display()))?;
@@ -283,6 +283,16 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
         to.display()
     );
     partial
+}
+
+/// Chạy thử `export` (`run --dry-run`): kiểm ổ ghi gói như [`export`] rồi quét như [`scan`].
+/// Không tạo thư mục, không ghi gì.
+pub fn export_check(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
+    if env.test.is_none() {
+        let src = find_sources(env, users)?;
+        check_export_target(to, &src.drives())?;
+    }
+    scan(env, users)
 }
 
 /// Không ghi gói lên ổ hệ thống hay ổ chứa dữ liệu được chuyển (máy cũ chỉ được đọc; ổ đang chụp
@@ -354,7 +364,7 @@ pub fn send(
             tos_transport::file::check_package_id(id)?;
             id.to_ascii_lowercase()
         }
-        None => new_package_id(),
+        None => new_package_id()?,
     };
     println!("Mã gói: {id} (bị dừng hẳn thì chạy lại lệnh này kèm --resume {id}).");
     let mut prep = prepare(env, find_sources(env, users)?, true, id.clone())?;
