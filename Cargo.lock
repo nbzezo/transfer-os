@@ -1492,6 +1492,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tos-ipc",
  "tos-model",
  "tos-win",
 ]
