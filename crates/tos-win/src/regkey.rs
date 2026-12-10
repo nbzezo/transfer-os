@@ -21,13 +21,25 @@
 //!   riêng `ConflictPolicy::Skip` giữ value có sẵn; value chỉ có ở máy đích giữ nguyên. SID trong
 //!   SDDL đổi bằng `remap_sddl`, đường dẫn trong `Sz`/`ExpandSz`/`MultiSz` đổi theo
 //!   `ApplyContext::path_rewrites` (`Binary` và `Other` giữ nguyên byte).
-//! - **Hoàn tác** lặp lại được: `backup: None` → xóa cây khóa nếu có (liên kết bên trong chỉ xóa
-//!   chính liên kết, không đi theo); có backup → `RegRestoreKeyW(REG_FORCE_RESTORE)` thay cả cây
+//! - **Hoàn tác** lặp lại được: `backup: None` → xóa cây khóa nếu có (cây có liên kết bị lớp kiểm
+//!   động từ chối; hàm xóa cấp thấp cũng không bao giờ đi theo liên kết); có backup → `RegRestoreKeyW(REG_FORCE_RESTORE)` thay cả cây
 //!   bằng bản cũ (cần `SeRestorePrivilege`). Mục của user hoàn tác vào hive của
 //!   `JournalEntry::user` (`settings::hive::UserHives`), không vào HKCU của tiến trình.
 //! - Khóa nguy hiểm bị từ chối khi áp **và** khi hoàn tác, kiểm ngay trong applier (gói tự dựng
-//!   cũng không qua được): [`BLOCKED_KEYS`], [`TOO_BROAD_KEYS`], [`blocked_reason`].
-//!   Hive lớp riêng của user (`HKEY_USERS\<SID>_Classes`, UsrClass.dat) không có đường mở:
+//!   cũng không qua được). Hai lớp, cả hai chạy ở **cả áp lẫn hoàn tác**:
+//!   1. *Tĩnh* trên đường dẫn ([`blocked_reason`]): khớp một mẫu [`BLOCKED_KEYS`]; hoặc là **tổ
+//!      tiên** (tiền tố đúng, từ gốc hive) của đường cố định của một mẫu — sinh tự động từ
+//!      `pattern` và [`BlockedKey::homes`] (`Software\Microsoft\Windows\CurrentVersion` là tổ tiên
+//!      của `Run`, `SYSTEM` của `Services`, `Software\Microsoft\Windows NT\CurrentVersion` của
+//!      `Image File Execution Options`); hoặc nằm trong [`TOO_BROAD_KEYS`] (bổ sung).
+//!   2. *Động* trên cây con **hiện có** ở máy đích: trước khi sao lưu/ghi đè một khóa đã có, trước
+//!      `RegRestoreKeyW` và trước khi xóa cây khi hoàn tác, applier duyệt cây đó (mở
+//!      `REG_OPTION_OPEN_LINK`, không đi theo liên kết, trần độ sâu/số khóa như [`Limits`]). Có hậu
+//!      duệ khớp danh sách chặn (kể cả mẫu ở bất kỳ vị trí nào như `Policies`, `Run`, `Classes`),
+//!      có liên kết registry, hoặc vượt trần duyệt → từ chối cả mục: lúc áp ra `Failed`, lúc hoàn
+//!      tác trả lỗi kèm việc cần làm tay; không sao lưu, khôi phục hay xóa một phần. Bản sao lưu
+//!      chỉ được tạo sau khi cây đã qua lớp này.
+//! - Hive lớp riêng của user (`HKEY_USERS\<SID>_Classes`, UsrClass.dat) không có đường mở:
 //!   `RegHive::User(sid)` chỉ dẫn tới hive chính, SID dạng `…_Classes` bị `check_sid` từ chối.
 //! - Không log hay đưa nội dung value vào thông báo (ADR 0008): chỉ khóa và số value.
 
@@ -141,6 +153,11 @@ pub struct BlockedKey {
     pub pattern: &'static str,
     /// Lý do (tiếng Việt) đưa vào thông báo.
     pub reason: &'static str,
+    /// Khóa cha cố định đã biết của mẫu `Anywhere` (từ gốc hive, đã bỏ `WOW6432Node`; `""` = gốc
+    /// hive). Mọi tiền tố đúng của `home\pattern` là tổ tiên của vùng bị chặn nên cũng bị từ chối
+    /// (ghi đè/hoàn tác cả cây tổ tiên sẽ chạm vùng bị chặn). Mẫu `MachineRoot` khớp từ gốc nên
+    /// tổ tiên sinh thẳng từ `pattern`, để trống.
+    pub homes: &'static [&'static str],
 }
 
 /// Khóa bị từ chối ghi. Trước khi so, mọi tên `WOW6432Node` bị bỏ khỏi đường dẫn, nên mỗi mẫu
@@ -150,115 +167,139 @@ pub const BLOCKED_KEYS: &[BlockedKey] = &[
         scope: BlockScope::MachineRoot,
         pattern: "SYSTEM",
         reason: "cấu hình hệ thống (HKLM\\SYSTEM: service, driver, ControlSet)",
+        homes: &[],
     },
     BlockedKey {
         scope: BlockScope::MachineRoot,
         pattern: "SAM",
         reason: "cơ sở dữ liệu tài khoản (SAM)",
+        homes: &[],
     },
     BlockedKey {
         scope: BlockScope::MachineRoot,
         pattern: "SECURITY",
         reason: "chính sách bảo mật cục bộ (SECURITY)",
+        homes: &[],
     },
     BlockedKey {
         scope: BlockScope::MachineRoot,
         pattern: "HARDWARE",
         reason: "thông tin phần cứng (HARDWARE)",
+        homes: &[],
     },
     BlockedKey {
         scope: BlockScope::MachineRoot,
         pattern: "BCD00000000",
         reason: "cấu hình khởi động (BCD)",
+        homes: &[],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"CurrentControlSet\Services",
         reason: "service và driver (Services)",
+        homes: &["SYSTEM"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"ControlSet*\Services",
         reason: "service và driver (Services)",
+        homes: &["SYSTEM"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Software\Classes",
         reason: "liên kết file, ProgID và COM (Classes) — đi đường cài đặt riêng",
+        homes: &[""],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Classes\CLSID",
         reason: "đăng ký COM (CLSID)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: "Policies",
         reason: "chính sách (Policies)",
+        homes: &["Software", r"Software\Microsoft\Windows\CurrentVersion"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows\CurrentVersion\Run*",
         reason: "chương trình tự chạy (Run, RunOnce)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: "Image File Execution Options",
         reason: "chặn/thay chương trình khi chạy (Image File Execution Options)",
+        homes: &[r"Software\Microsoft\Windows NT\CurrentVersion"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: "SilentProcessExit",
         reason: "chạy chương trình khi tiến trình thoát (SilentProcessExit)",
+        homes: &[r"Software\Microsoft\Windows NT\CurrentVersion"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows NT\CurrentVersion\Winlogon",
         reason: "đăng nhập Windows (Winlogon)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows NT\CurrentVersion\Windows",
         reason: "DLL nạp vào mọi chương trình (AppInit_DLLs)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows NT\CurrentVersion\ProfileList",
         reason: "danh sách hồ sơ user (ProfileList)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Active Setup\Installed Components",
         reason: "lệnh chạy khi đăng nhập (Active Setup)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Command Processor",
         reason: "lệnh tự chạy của cmd (Command Processor)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
         reason: "thư mục hệ thống của user (Shell Folders)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
         reason: "thư mục hệ thống của user (User Shell Folders)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects",
         reason: "tiện ích nạp vào Explorer (Browser Helper Objects)",
+        homes: &["Software"],
     },
     BlockedKey {
         scope: BlockScope::Anywhere,
         pattern: r"Microsoft\Windows\CurrentVersion\ShellServiceObjectDelayLoad",
         reason: "đối tượng Explorer tự nạp (ShellServiceObjectDelayLoad)",
+        homes: &["Software"],
     },
 ];
 
 /// Khóa dùng chung quá rộng để ghi đè/hoàn tác cả cây (so nguyên đường dẫn, bỏ `WOW6432Node`).
+/// Chỉ là phần bổ sung: tổ tiên của mọi mẫu trong [`BLOCKED_KEYS`] đã được sinh tự động
+/// (xem [`BlockedKey::homes`]); các mục dưới đây cũng nằm trong số đó (có test).
 pub const TOO_BROAD_KEYS: &[&str] = &[
     "Software",
     r"Software\Microsoft",
@@ -277,11 +318,13 @@ pub const READ_BLOCKED_KEYS: &[BlockedKey] = &[
         scope: BlockScope::MachineRoot,
         pattern: "SAM",
         reason: "cơ sở dữ liệu tài khoản (SAM) không bao giờ được đọc",
+        homes: &[],
     },
     BlockedKey {
         scope: BlockScope::MachineRoot,
         pattern: "SECURITY",
         reason: "chính sách bảo mật và bí mật LSA (SECURITY) không bao giờ được đọc",
+        homes: &[],
     },
 ];
 
@@ -308,7 +351,42 @@ fn name_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Các đường cố định (từ gốc hive, đã bỏ `WOW6432Node`) nơi mẫu `b` nằm: `MachineRoot` là chính
+/// mẫu, `Anywhere` là `home\pattern` với mỗi [`BlockedKey::homes`].
+fn fixed_paths(b: &BlockedKey) -> Vec<Vec<&'static str>> {
+    let pat = || b.pattern.split('\\');
+    match b.scope {
+        BlockScope::MachineRoot => vec![pat().collect()],
+        BlockScope::Anywhere => b
+            .homes
+            .iter()
+            .map(|h| {
+                h.split('\\')
+                    .filter(|c| !c.is_empty())
+                    .chain(pat())
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
+/// `norm` (đã bỏ `WOW6432Node`) là tổ tiên — tiền tố đúng, khớp từ gốc hive — của một đường cố
+/// định trong [`BLOCKED_KEYS`] → lý do của mẫu đó. Sinh từ danh sách chặn, không liệt kê tay.
+fn ancestor_of_blocked(hive: &RegHive, norm: &[&str]) -> Option<&'static str> {
+    BLOCKED_KEYS
+        .iter()
+        .filter(|b| b.scope == BlockScope::Anywhere || matches!(hive, RegHive::LocalMachine))
+        .find(|b| {
+            fixed_paths(b).iter().any(|full| {
+                norm.len() < full.len() && full.iter().zip(norm).all(|(p, n)| name_matches(p, n))
+            })
+        })
+        .map(|b| b.reason)
+}
+
 /// Lý do từ chối ghi khóa `comps` (đã qua [`parse_key`]) của `hive`; `None` = được ghi.
+/// Từ chối: khớp một mẫu [`BLOCKED_KEYS`]; là tổ tiên của đường cố định của một mẫu
+/// ([`ancestor_of_blocked`]); hoặc nằm trong [`TOO_BROAD_KEYS`] (bổ sung).
 fn blocked_comps(hive: &RegHive, comps: &[&str]) -> Option<String> {
     let norm: Vec<&str> = comps
         .iter()
@@ -333,6 +411,11 @@ fn blocked_comps(hive: &RegHive, comps: &[&str]) -> Option<String> {
         if hit {
             return Some(b.reason.into());
         }
+    }
+    if let Some(reason) = ancestor_of_blocked(hive, &norm) {
+        return Some(format!(
+            "khóa cha của vùng bị chặn ({reason}), quá rộng để ghi đè hay hoàn tác cả cây"
+        ));
     }
     let joined = norm.join("\\");
     if TOO_BROAD_KEYS
@@ -359,6 +442,43 @@ fn label(hive: &RegHive, key: &str) -> String {
         RegHive::LocalMachine => format!(r"HKLM\{key}"),
         RegHive::User(_) => format!(r"HKCU\{key}"),
     }
+}
+
+/// Cây con **hiện có** trên máy đích dưới khóa sắp bị ghi đè/khôi phục/xóa
+/// (kết quả của [`scan_subtree`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Subtree {
+    /// Đường dẫn đầy đủ dưới hive của khóa gốc và mọi hậu duệ đã duyệt.
+    keys: Vec<String>,
+    /// Khóa là liên kết registry (không đi vào).
+    links: Vec<String>,
+    /// Vượt trần duyệt (độ sâu/số khóa): mô tả, phần còn lại chưa duyệt.
+    over_limit: Option<String>,
+}
+
+/// Lớp kiểm động: cây con hiện có → lý do từ chối thao tác trên **cả cây**; `None` = được.
+/// Từ chối khi có hậu duệ khớp danh sách chặn (kể cả mẫu `Anywhere` như `Policies`, `Run`,
+/// `Classes`), có liên kết registry, có tên khóa không hợp lệ, hoặc vượt trần duyệt (không kiểm
+/// hết thì coi như không an toàn).
+fn subtree_refusal(hive: &RegHive, tree: &Subtree) -> Option<String> {
+    if let Some(l) = tree.links.first() {
+        return Some(format!("trong cây có liên kết registry {}", label(hive, l)));
+    }
+    for k in &tree.keys {
+        let why = match parse_key(k) {
+            Ok(comps) => blocked_comps(hive, &comps),
+            Err(e) => Some(e),
+        };
+        if let Some(why) = why {
+            return Some(format!(
+                "trong cây có khóa {} thuộc vùng không được đụng tới: {why}",
+                label(hive, k)
+            ));
+        }
+    }
+    tree.over_limit
+        .as_ref()
+        .map(|o| format!("cây khóa {o} nên không kiểm hết được"))
 }
 
 // ---- RegData ↔ byte thô ----
@@ -928,6 +1048,62 @@ fn delete_path(root: &Key, comps: &[&str], view: RegView) -> io::Result<()> {
     }
 }
 
+/// Duyệt cây con hiện có của `comps` dưới `root` (cho [`subtree_refusal`]): mở bằng
+/// `REG_OPTION_OPEN_LINK`, không đi theo liên kết (ghi vào `links`), dừng ở trần độ sâu/số khóa
+/// của `limits`. Khóa chưa có → cây rỗng. Không mở được một khóa con → lỗi (không kiểm được).
+fn scan_subtree(root: &Key, comps: &[&str], view: RegView, limits: &Limits) -> io::Result<Subtree> {
+    let mut out = Subtree::default();
+    let base = comps.join("\\");
+    match open_path(root, comps, KEY_ENUMERATE_SUB_KEYS, view) {
+        Ok(key) => scan_into(&key, base, 0, view, limits, &mut out)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if is_link_err(&e) => out.links.push(base),
+        Err(e) => return Err(e),
+    }
+    Ok(out)
+}
+
+fn scan_into(
+    key: &Key,
+    path: String,
+    depth: usize,
+    view: RegView,
+    limits: &Limits,
+    out: &mut Subtree,
+) -> io::Result<()> {
+    if out.keys.len() >= limits.max_keys {
+        out.over_limit = Some(format!("có hơn {} khóa", limits.max_keys));
+        return Ok(());
+    }
+    let names = subkey_names(key)?;
+    out.keys.push(path.clone());
+    if names.is_empty() {
+        return Ok(());
+    }
+    if depth >= limits.max_depth {
+        out.over_limit = Some(format!("lồng nhau hơn {} cấp", limits.max_depth));
+        return Ok(());
+    }
+    for wname in names {
+        let child_path = format!(r"{path}\{}", String::from_utf16_lossy(&wname));
+        match open_raw(
+            key,
+            &HSTRING::from_wide(&wname),
+            KEY_ENUMERATE_SUB_KEYS,
+            view,
+        ) {
+            Ok(child) if is_link(&child) => out.links.push(child_path),
+            Ok(child) => scan_into(&child, child_path, depth + 1, view, limits, out)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if out.over_limit.is_some() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 // ---- SDDL ----
 
 const SD_INFO: OBJECT_SECURITY_INFORMATION = OBJECT_SECURITY_INFORMATION(
@@ -1476,6 +1652,16 @@ impl RegistryApplier {
                 };
                 return Ok((ItemStatus::Skipped, msg));
             }
+            // Lớp kiểm động: sao lưu rồi hoàn tác bằng RegRestoreKeyW thay **cả cây** hiện có,
+            // nên cây đó không được chứa vùng bị chặn hay liên kết.
+            let existing = scan_subtree(&root, &comps, r.view, &Limits::default())
+                .ctx(format!("kiểm cây khóa {here} trên máy mới"))?;
+            if let Some(why) = subtree_refusal(&r.hive, &existing) {
+                return Ok((
+                    ItemStatus::Failed,
+                    format!("không ghi khóa {here} vì {why}; chưa thay đổi gì trên máy mới"),
+                ));
+            }
             let backup = save_backup(&key, journal, &here)?;
             journal.record(entry(path.clone(), Some(backup)))?;
             (key, writes, set_acl, false)
@@ -1678,6 +1864,23 @@ impl Applier for RegistryApplier {
         };
         let root_holder = self.root(user)?;
         let root = root_holder.key();
+        // Lớp kiểm động: xóa/khôi phục thay cả cây hiện có. Có vùng bị chặn, liên kết hoặc không
+        // kiểm hết → từ chối cả bản ghi, không làm một phần.
+        let existing = scan_subtree(&root, &comps, *view, &Limits::default())
+            .ctx(format!("kiểm cây khóa {here} trước khi hoàn tác"))?;
+        if let Some(why) = subtree_refusal(hive, &existing) {
+            let manual = match backup {
+                None => format!(
+                    "Cần làm tay: mở Registry Editor, xem cây {here} và chỉ xóa phần do Transfer OS tạo khi đã chắc chắn"
+                ),
+                Some(file) => format!(
+                    "Cần làm tay: mở Registry Editor, xem cây {here}; bản cũ nằm trong file sao lưu {file} (mở bằng File > Load Hive) để tự chép lại phần cần"
+                ),
+            };
+            return Err(ModelError::Other(format!(
+                "không hoàn tác khóa {here} vì {why}; chưa xóa hay khôi phục gì. {manual}"
+            )));
+        }
         match backup {
             None => delete_path(&root, &comps, *view).ctx(format!("xóa khóa {here}"))?,
             Some(file) => {
@@ -1907,6 +2110,130 @@ mod tests {
         for (hive, key) in allowed {
             assert_eq!(blocked_reason(hive, key), None, "{hive:?} {key}");
         }
+    }
+
+    #[test]
+    fn refuses_ancestors_generated_from_blocked_keys() {
+        let m = RegHive::LocalMachine;
+        let u = RegHive::User(Sid(SOURCE.into()));
+        let ancestors: &[(&RegHive, &str)] = &[
+            (&u, r"Software\Microsoft\Windows\CurrentVersion"), // tổ tiên Run
+            (&m, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"),
+            (&m, "SYSTEM"),                    // cha của Services
+            (&u, "System"),                    // home của mẫu Services, mọi hive
+            (&u, r"SYSTEM\CurrentControlSet"), // tổ tiên CurrentControlSet\Services
+            (&m, r"SYSTEM\ControlSet001"),
+            (&m, r"Software\Microsoft\Windows NT\CurrentVersion"), // tổ tiên IFEO
+            (&u, r"software\microsoft\windows nt\currentversion"),
+            (&m, r"SOFTWARE\Microsoft\Active Setup"), // không có trong TOO_BROAD_KEYS
+            (&u, r"Software\Microsoft\Windows\CurrentVersion\Explorer"),
+            (&m, "Software"), // cha của Software\Classes, Software\Policies
+        ];
+        for (hive, key) in ancestors {
+            let comps = parse_key(key).unwrap();
+            let norm: Vec<&str> = comps
+                .iter()
+                .copied()
+                .filter(|c| !c.eq_ignore_ascii_case("WOW6432Node"))
+                .collect();
+            assert!(
+                ancestor_of_blocked(hive, &norm).is_some(),
+                "sinh từ BLOCKED_KEYS: {hive:?} {key}"
+            );
+            assert!(blocked_reason(hive, key).is_some(), "{hive:?} {key}");
+        }
+        // Danh sách tay chỉ là bổ sung: mọi mục đều đã được sinh ra.
+        for key in TOO_BROAD_KEYS {
+            let comps = parse_key(key).unwrap();
+            assert!(ancestor_of_blocked(&u, &comps).is_some(), "{key}");
+        }
+        // Mỗi mẫu Anywhere có đường cố định; mọi tiền tố đúng của nó bị từ chối.
+        for b in BLOCKED_KEYS {
+            let paths = fixed_paths(b);
+            assert!(!paths.is_empty(), "mẫu {} thiếu homes", b.pattern);
+            let hive = if b.scope == BlockScope::Anywhere {
+                &u
+            } else {
+                &m
+            };
+            for full in &paths {
+                assert!(blocked_comps(hive, full).is_some(), "{full:?}");
+                for n in 1..full.len() {
+                    if full[..n].iter().all(|c| !c.ends_with('*')) {
+                        assert!(
+                            blocked_comps(hive, &full[..n]).is_some(),
+                            "{:?}",
+                            &full[..n]
+                        );
+                    }
+                }
+            }
+        }
+        let allowed: &[(&RegHive, &str)] = &[
+            (&u, r"Software\Vendor\App"),
+            (&m, r"SOFTWARE\Vendor\App"),
+            (&m, r"SOFTWARE\WOW6432Node\Vendor"),
+            (&u, r"Software\Microsoft\Office"),
+            (&u, r"Software\Microsoft\Windows\Shell"),
+            (&u, r"Software\Vendor\Microsoft\Windows\CurrentVersion"), // không từ gốc
+            (&u, r"SYSTEM\Something"),
+        ];
+        for (hive, key) in allowed {
+            assert_eq!(blocked_reason(hive, key), None, "{hive:?} {key}");
+        }
+    }
+
+    #[test]
+    fn subtree_refusal_decides_from_descendant_paths() {
+        let m = RegHive::LocalMachine;
+        let u = RegHive::User(Sid(SOURCE.into()));
+        let base = r"Software\Vendor\App";
+        let tree = |children: &[&str]| Subtree {
+            keys: std::iter::once(base.to_string())
+                .chain(children.iter().map(|c| format!(r"{base}\{c}")))
+                .collect(),
+            ..Default::default()
+        };
+        let oks: [&[&str]; 3] = [
+            &[],
+            &["Sub", r"Sub\Deep"],
+            &["PoliciesX", r"Sub\Runner", "ClassesX"],
+        ];
+        for ok in oks {
+            assert_eq!(subtree_refusal(&u, &tree(ok)), None, "{ok:?}");
+            assert_eq!(subtree_refusal(&m, &tree(ok)), None, "{ok:?}");
+        }
+        for (hive, bad) in [
+            (&u, r"Sub\Policies"),
+            (&m, r"Sub\policies\Google"),
+            (&u, r"x\Microsoft\Windows\CurrentVersion\Run"),
+            (
+                &m,
+                r"x\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+            ),
+            (&u, r"Software\Classes\.txt"),
+            (&m, r"Classes\CLSID\{x}"),
+            (&m, r"CurrentControlSet\Services\x"),
+            (&u, "Image File Execution Options"),
+        ] {
+            let why =
+                subtree_refusal(hive, &tree(&["Sub", bad])).unwrap_or_else(|| panic!("{bad}"));
+            assert!(why.contains(bad), "{why}");
+        }
+        let mut linked = tree(&["Sub"]);
+        linked.links.push(format!(r"{base}\Sub\Link"));
+        assert!(subtree_refusal(&u, &linked).unwrap().contains("liên kết"));
+        let over = Subtree {
+            over_limit: Some("có hơn 2 khóa".into()),
+            ..tree(&["Sub"])
+        };
+        assert!(
+            subtree_refusal(&u, &over)
+                .unwrap()
+                .contains("không kiểm hết")
+        );
+        let bad_name = tree(&["a\0b"]);
+        assert!(subtree_refusal(&u, &bad_name).is_some());
     }
 
     #[test]
@@ -2385,6 +2712,90 @@ mod tests {
         assert_eq!(v, 1);
     }
 
+    /// Lớp kiểm động trên khóa thật (không cần admin: kiểm chạy trước khi sao lưu/khôi phục).
+    #[test]
+    fn existing_tree_with_blocked_descendant_is_refused_on_apply_and_undo() {
+        let tk = TestKey::new("regkey-desc");
+        put(&tk.key("App"), "V", 4, &1u32.to_le_bytes());
+        put(&tk.key(r"App\Sub\Policies"), "P", 4, &7u32.to_le_bytes());
+        let key = format!(r"{}\App", tk.0);
+        let policies = format!(r"{key}\Sub\Policies");
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let r = reg(
+            RegHive::LocalMachine,
+            &key,
+            vec![val("V", RegData::Dword(2))],
+        );
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(
+            &item(1, None, &r),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
+        let msg = res.message.unwrap();
+        assert!(msg.contains(r"Sub\Policies"), "{msg}");
+        assert!(
+            journal.entries.is_empty(),
+            "không sao lưu, không ghi journal"
+        );
+        let v: u32 = hkcu().open_subkey(&key).unwrap().get_value("V").unwrap();
+        assert_eq!(v, 1);
+
+        // Hoàn tác `backup: None` (xóa cây) và có backup (khôi phục cả cây): đều từ chối, cây
+        // còn nguyên.
+        let dir = TempDir::new("tos-regkey-desc").unwrap();
+        let file = dir.0.join("backup.hiv");
+        std::fs::write(&file, b"x").unwrap();
+        let mut with_backup = undo_entry(RegHive::LocalMachine, &key);
+        if let JournalAction::RegistryKey { backup, .. } = &mut with_backup.action {
+            *backup = Some(file.to_str().unwrap().into());
+        }
+        for e in [undo_entry(RegHive::LocalMachine, &key), with_backup] {
+            let err = applier.undo(&e).unwrap_err().to_string();
+            assert!(err.contains(r"Sub\Policies"), "{err}");
+            assert!(err.contains("Cần làm tay"), "{err}");
+            assert!(exists(&policies));
+            let v: u32 = hkcu().open_subkey(&key).unwrap().get_value("V").unwrap();
+            assert_eq!(v, 1);
+        }
+        // Undo ở khóa con không chứa vùng bị chặn vẫn chạy.
+        tk.key(r"App\Other\Deep");
+        applier
+            .undo(&undo_entry(RegHive::LocalMachine, &format!(r"{key}\Other")))
+            .unwrap();
+        assert!(!exists(&format!(r"{key}\Other")));
+    }
+
+    #[test]
+    fn scan_stops_at_limits_and_refuses() {
+        let tk = TestKey::new("regkey-scanlim");
+        tk.key(r"App\A\B\C");
+        tk.key(r"App\Z");
+        let hk = hkcu();
+        let root = Key::borrow(&hk);
+        let comps: Vec<&str> = tk.0.split('\\').chain(["App"]).collect();
+        let lim = |max_depth, max_keys| Limits {
+            max_depth,
+            max_keys,
+            ..Limits::default()
+        };
+        let scan = |l: Limits| scan_subtree(&root, &comps, RegView::Native, &l).unwrap();
+        let full = scan(Limits::default());
+        assert_eq!(full.keys.len(), 5, "{:?}", full.keys);
+        assert_eq!(full.over_limit, None);
+        assert_eq!(subtree_refusal(&RegHive::LocalMachine, &full), None);
+        for l in [lim(32, 2), lim(1, 100)] {
+            let t = scan(l);
+            assert!(t.over_limit.is_some(), "{l:?}");
+            assert!(subtree_refusal(&RegHive::LocalMachine, &t).is_some());
+        }
+        let missing: Vec<&str> = tk.0.split('\\').chain(["none"]).collect();
+        let none = scan_subtree(&root, &missing, RegView::Native, &Limits::default()).unwrap();
+        assert_eq!(none, Subtree::default());
+    }
+
     #[test]
     fn limits_stop_collection_with_warnings() {
         let tk = TestKey::new("regkey-limits");
@@ -2574,7 +2985,29 @@ mod tests {
         );
         assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
         assert!(journal.entries.is_empty());
-        // Hoàn tác `backup: None` của App: xóa chính liên kết, đích còn nguyên.
+        // Ghi đè App đang có (cây chứa liên kết): lớp kiểm động từ chối trước khi sao lưu.
+        let r = reg(
+            RegHive::LocalMachine,
+            &app,
+            vec![val("v", RegData::Dword(1))],
+        );
+        let res = applier.apply(
+            &item(2, None, &r),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
+        assert!(res.message.unwrap().contains("liên kết"));
+        assert!(journal.entries.is_empty());
+        // Hoàn tác `backup: None` của App: từ chối cả cây, không xóa gì.
+        let err = applier
+            .undo(&undo_entry(RegHive::LocalMachine, &app))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("liên kết"), "{err}");
+        assert!(exists(&format!(r"{app}\Link")));
+        // Hàm xóa cấp thấp: chỉ xóa chính liên kết, đích còn nguyên.
         delete_path(&root, &parse_key(&app).unwrap(), RegView::Native).unwrap();
         assert!(!exists(&app));
         let v: u32 = hkcu()
@@ -2673,6 +3106,83 @@ mod tests {
         )]));
         let applier = RegistryApplier::with_roots(hkcu(), hives);
         overwrite_then_undo(&applier, &root, RegHive::User(Sid(TARGET.into())));
+    }
+
+    /// Đường thật có đặc quyền: cây có sẵn chứa `Policies` → áp `Failed` trước khi sao lưu; cây đã
+    /// áp (có sao lưu) bị thêm `Policies` sau đó → hoàn tác từ chối, không khôi phục một phần; bỏ
+    /// `Policies` đi thì hoàn tác khôi phục đúng bản cũ.
+    #[test]
+    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
+    fn regkey_admin_blocked_descendant_refuses_apply_and_undo() {
+        let tk = TestKey::new("regkey-admin-desc");
+        put(&tk.key(r"Software\Vendor\App"), "V", 4, &1u32.to_le_bytes());
+        put(
+            &tk.key(r"Software\Vendor\Bad\Sub\Policies"),
+            "P",
+            4,
+            &7u32.to_le_bytes(),
+        );
+        let machine = hkcu()
+            .open_subkey_with_flags(&tk.0, winreg::enums::KEY_ALL_ACCESS)
+            .unwrap();
+        let applier = RegistryApplier::with_roots(machine, UserHives::Fake(BTreeMap::new()));
+        let ctx = ApplyContext::default();
+        let read_v = |rel: &str| -> u32 {
+            hkcu()
+                .open_subkey(format!(r"{}\{rel}", tk.0))
+                .unwrap()
+                .get_value("V")
+                .unwrap()
+        };
+
+        // Cây có sẵn chứa Policies: Failed, không sao lưu, không ghi.
+        put(&tk.key(r"Software\Vendor\Bad"), "V", 4, &1u32.to_le_bytes());
+        let bad = reg(
+            RegHive::LocalMachine,
+            r"Software\Vendor\Bad",
+            vec![val("V", RegData::Dword(2))],
+        );
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(&item(1, None, &bad), None, &ctx, &mut journal);
+        assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
+        assert!(res.message.unwrap().contains("Policies"));
+        assert!(journal.entries.is_empty());
+        assert_eq!(read_v(r"Software\Vendor\Bad"), 1);
+
+        // Áp App (có sao lưu), rồi thêm Policies vào cây: hoàn tác từ chối, cây giữ nguyên.
+        let app = reg(
+            RegHive::LocalMachine,
+            r"Software\Vendor\App",
+            vec![val("V", RegData::Dword(2))],
+        );
+        let res = applier.apply(&item(2, None, &app), None, &ctx, &mut journal);
+        assert_eq!(res.status, ItemStatus::Done, "{:?}", res.message);
+        let entry = journal.entries[0].0.clone();
+        assert!(matches!(
+            &entry.action,
+            JournalAction::RegistryKey {
+                backup: Some(_),
+                ..
+            }
+        ));
+        tk.key(r"Software\Vendor\App\Policies");
+        let err = applier.undo(&entry).unwrap_err().to_string();
+        assert!(
+            err.contains("Policies") && err.contains("Cần làm tay"),
+            "{err}"
+        );
+        assert_eq!(
+            read_v(r"Software\Vendor\App"),
+            2,
+            "không khôi phục một phần"
+        );
+        assert!(exists(&format!(r"{}\Software\Vendor\App\Policies", tk.0)));
+
+        hkcu()
+            .delete_subkey(format!(r"{}\Software\Vendor\App\Policies", tk.0))
+            .unwrap();
+        applier.undo(&entry).unwrap();
+        assert_eq!(read_v(r"Software\Vendor\App"), 1);
     }
 
     /// Hive của user khác chưa đăng nhập: thu từ bản chép `NTUSER.DAT` (cần admin và một user
