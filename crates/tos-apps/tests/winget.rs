@@ -136,14 +136,14 @@ fn priority_order() {
     );
     assert_eq!(
         found,
-        cand("vng.zalo", WingetHow::Installed, CONFIDENCE_INSTALLED)
+        cand("vng.zalo", WingetHow::Catalog, CONFIDENCE_INSTALLED)
     );
 
     // 2. Id của bảng map có trong export (id của quy tắc thì không): Installed 100.
     let found = find_winget("Zalo 24.7.1", None, rule, &set(&["VNG.ZaloPC"]), &map);
     assert_eq!(
         found,
-        cand("VNG.ZaloPC", WingetHow::Installed, CONFIDENCE_INSTALLED)
+        cand("VNG.ZaloPC", WingetHow::Catalog, CONFIDENCE_INSTALLED)
     );
 
     // 3. Có quy tắc, không có gì trong export: Rule 90, thắng bảng map.
