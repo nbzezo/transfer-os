@@ -491,6 +491,10 @@ mod tests {
         let src = source(&["NTUSER.DAT", "NTUSER.DAT.LOG1", "NTUSER.DAT.LOG2"]);
         let parent = TempDir::new("tos-test-hive-parent").unwrap();
         let admin = admin();
+        // CI (GitHub Actions Windows) chạy quyền admin: nhánh thật `BA` được kiểm ở đây.
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            assert_eq!(admin, "BA", "CI phải chạy elevated để kiểm DACL thật");
+        }
         let a = HiveCopy::of_in(&src.0.join("NTUSER.DAT"), &parent.0, &admin).unwrap();
         let b = HiveCopy::of_in(&src.0.join("NTUSER.DAT"), &parent.0, &admin).unwrap();
 
