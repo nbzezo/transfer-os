@@ -1093,6 +1093,7 @@ fn journal_record_rules() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     assert_ne!(apply, collect, "task_id không dùng lại");
@@ -1166,6 +1167,7 @@ fn reserve_backup_and_user_task_done_rules() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     // Chưa có hàm DACL theo SID (W2-2): báo lỗi, không tạo file.
@@ -1589,6 +1591,7 @@ fn user_items_go_through_user_tasks_with_staging() {
         item,
         data_file,
         stream_files,
+        ..
     } = op
     else {
         panic!("{op:?}")

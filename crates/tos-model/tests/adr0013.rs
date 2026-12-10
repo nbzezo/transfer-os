@@ -8,6 +8,9 @@ const SID: &str = "S-1-5-21-1-2-3-1001";
 
 fn app(id: u64, components: &[u64]) -> AppRecord {
     AppRecord {
+        runtimes: Default::default(),
+        main_exe: Default::default(),
+        install_tree: Default::default(),
         id: AppId(id),
         name: format!("App {id}"),
         version: None,
@@ -230,6 +233,7 @@ fn narrowed_keeps_guessed_and_sensitive_inside_components() {
         selected: vec![ItemId(1), ItemId(2)],
         user_map: vec![],
         apps: vec![AppChoice {
+            launch_check: true,
             app: AppId(1),
             strategy: AppStrategy::Reinstall,
         }],
@@ -250,6 +254,7 @@ fn report_apps_default_and_round_trip() {
     assert!(r.apps.is_empty());
 
     let res = AppResult {
+        launch: None,
         app: AppId(3),
         name: "Zoom".into(),
         outcome: AppOutcome::InstalledRebootRequired,

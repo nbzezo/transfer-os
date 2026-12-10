@@ -29,6 +29,7 @@ fn adr_sample_decodes_and_round_trips() {
         item,
         data_file,
         stream_files,
+        ..
     } = op
     else {
         panic!("phải là apply")
@@ -63,6 +64,7 @@ fn stream_files_is_optional_on_the_wire() {
         item,
         data_file: Some(r"C:\t\1".into()),
         stream_files: vec![],
+        app: None,
     };
     let json = serde_json::to_value(&old).unwrap();
     assert!(json.get("stream_files").is_none(), "{json}");

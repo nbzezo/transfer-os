@@ -6,8 +6,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tos_model::{
-    AppId, AppOutcome, Collected, Item, ItemResult, JournalEntry, MachineInfo, Manifest, Plan,
-    Preflight, Report, Sid, UninstallEntry,
+    AppId, AppOutcome, Collected, Item, ItemResult, JournalEntry, LaunchOutcome, MachineInfo,
+    Manifest, Plan, Preflight, Report, Sid, UninstallEntry,
 };
 
 /// Tăng khi đổi giao thức theo cách bản cũ không hiểu. Hai bên chào nhau bằng `Call::Hello`.
@@ -120,6 +120,11 @@ pub enum UserOp {
         /// user của task chỉ đọc được (ADR 0010 mục 6). Thiếu trong JSON = rỗng.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stream_files: Vec<StreamFile>,
+        /// Ngữ cảnh tầng B do agent dựng (ADR 0014 mục 2.2, 9); chỉ có với mục `shortcut`/`class_registration` của
+        /// user. GUI đặt `ApplyContext.{package_id, run_id, app_files, install_dir}` đúng từ đây, không tự suy ra.
+        /// Thiếu = rỗng (applier tầng B khi đó trả `Failed`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<AppApplyContext>,
     },
     Undo {
         entry: JournalEntry,
@@ -131,6 +136,36 @@ pub enum UserOp {
         winget_id: String,
         action: WingetAction,
     },
+    /// Máy đích, sau khi áp xong app chép nguyên khối: chạy thử exe chính trong phiên user này (ADR 0014 mục 9).
+    /// `exe`: đường dẫn tuyệt đối do agent đặt; GUI kiểm lại (tuyệt đối, cục bộ, `.exe`, không reparse point).
+    /// Kết quả: `UserTaskOutcome::Launched`.
+    LaunchCheck {
+        app: AppId,
+        exe: String,
+        timeout_secs: u32,
+    },
+}
+
+/// Ngữ cảnh áp mục tầng B trong phiên user (ADR 0014 mục 9); mục user luôn pha `Create`. Agent là bên tin cậy của pipe;
+/// GUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
+pub struct AppApplyContext {
+    pub package_id: String,
+    pub run_id: String,
+    /// Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.
+    pub app_files: Vec<String>,
+    /// Như `ApplyContext::install_dir`.
+    pub install_dir: String,
+}
+
+/// `Debug` chỉ in số file: đường dẫn trong hồ sơ user lộ tên app và user (ADR 0008).
+impl std::fmt::Debug for AppApplyContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppApplyContext")
+            .field("package_id", &self.package_id)
+            .field("app_files", &self.app_files.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `Debug` che mã winget của `Winget` (ADR 0013 mục 9: log không lộ danh sách app).
@@ -145,17 +180,27 @@ impl std::fmt::Debug for UserOp {
                 item,
                 data_file,
                 stream_files,
+                app,
             } => f
                 .debug_struct("Apply")
                 .field("item", item)
                 .field("data_file", data_file)
                 .field("stream_files", stream_files)
+                .field("app", app)
                 .finish(),
             UserOp::Undo { entry } => f.debug_struct("Undo").field("entry", entry).finish(),
             UserOp::Winget { app, action, .. } => f
                 .debug_struct("Winget")
                 .field("app", app)
                 .field("action", action)
+                .finish_non_exhaustive(),
+            // Đường dẫn exe lộ tên app (ADR 0013 mục 9): chỉ in app và thời gian chờ.
+            UserOp::LaunchCheck {
+                app, timeout_secs, ..
+            } => f
+                .debug_struct("LaunchCheck")
+                .field("app", app)
+                .field("timeout_secs", timeout_secs)
                 .finish_non_exhaustive(),
         }
     }
@@ -213,6 +258,8 @@ pub enum UserTaskOutcome {
     WingetUnavailable {
         message: String,
     },
+    /// Kết quả `UserOp::LaunchCheck` (ADR 0014 mục 9).
+    Launched(LaunchOutcome),
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,6 +416,8 @@ pub enum AppState {
     },
     /// Đang chép thành phần của app.
     Applying,
+    /// Đang chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9).
+    Checking,
     Done {
         outcome: AppOutcome,
     },
@@ -629,6 +678,7 @@ mod tests {
                     item: Box::new(item),
                     data_file: None,
                     stream_files: vec![],
+                    app: None,
                 },
             }),
         ];
