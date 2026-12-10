@@ -23,6 +23,8 @@ tos-model = { path = "../tos-model" }
 # Cùng bản 0.62 với spike P0-4 (ADR 0002).
 windows = { version = "0.62", features = [
     "Wdk_Foundation",
+    # Khóa registry (P4-3): NtDeleteKey xóa chính khóa liên kết, không đi theo đích.
+    "Wdk_System_Registry",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
