@@ -116,6 +116,8 @@ mod win {
         let (deliver, inbox) = pairing_channel();
         let machine = Arc::new(WinMachine::new());
         let mut pairing = NetPairing::new(deliver, cfg.incoming_dir());
+        // Gói nền, `Fetch`, `prune` theo `state.json` (ADR 0016 mục 5–6, P6-1b).
+        pairing.set_store(tos_core::received::ReceivedStore::new(&cfg.data_dir));
         // `info` gửi máy nguồn khi ghép đôi/nối lại: chỗ trống lúc đó (ADR 0011 mục 3).
         let (m, journal) = (machine.clone(), cfg.journal_dir());
         pairing.set_info(move || match tos_agent::target_info(m.as_ref(), &journal) {

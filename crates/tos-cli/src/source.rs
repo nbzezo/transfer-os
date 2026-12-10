@@ -393,10 +393,14 @@ pub fn send(
         // (mục đọc lỗi, lỗi): mục `None` = lỗi nơi ghi/mạng.
         let attempt: std::result::Result<(), (Option<ItemId>, anyhow::Error)> =
             match sender.connect(addr, &id, &mut confirm) {
-                Ok(mut sink) => pack(&prep, &mut sink).map(|_| ()).map_err(|e| match e {
-                    PackError::Unreadable(item, e) => (Some(item), e.into()),
-                    PackError::Other(e) => (None, e.into()),
-                }),
+                Ok(mut sink) => {
+                    // P6-1b: máy nhận (agent, CLI) kiểm `state.json` trước khi dọn khối thừa (ADR 0015 mục 7).
+                    sink.enable_prune();
+                    pack(&prep, &mut sink).map(|_| ()).map_err(|e| match e {
+                        PackError::Unreadable(item, e) => (Some(item), e.into()),
+                        PackError::Other(e) => (None, e.into()),
+                    })
+                }
                 Err(e) => Err((None, e.into())),
             };
         let e = match attempt {

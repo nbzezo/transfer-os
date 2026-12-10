@@ -13,15 +13,17 @@ use tos_core::{DestProbe, FsOps, ProfileOps, TargetMachine};
 use tos_ipc::DriveSpace;
 use tos_model::ModelError;
 
+use tos_core::received::ReceivedStore;
 use tos_ipc::{LinkKind, Role, UnpairReason};
 use tos_transport::net::{
-    CancelHandle, DEFAULT_PORT, EventKind, advertise, discover_with, space_check,
+    CancelHandle, DEFAULT_PORT, EventKind, TargetReply, advertise, discover_with, space_check,
 };
 use tos_transport::{NetReceiver, NetSender};
 use tos_win::WinError;
 use tos_win::firewall::InboundRule;
 use tos_win::user_backup::{UserBackups, is_in_use};
 
+use crate::received;
 use crate::{
     BackupError, Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea,
     StagedFiles, UserBackupArea,
@@ -181,6 +183,11 @@ pub struct NetPairing {
     listening: Arc<Mutex<Option<SocketAddr>>>,
     run: Option<Run>,
     info: Option<Info>,
+    /// `state.json` của gói đã nhận (ADR 0016 mục 5): danh sách gói nền, `Fetch`, `Open { base }`, `prune`. Không
+    /// đặt: không gói nền nào, mọi `prune` bị transport từ chối.
+    store: Option<ReceivedStore>,
+    /// Gói nền của lần nhận đang chạy ([`Pairing::held_base`]).
+    held: Arc<Mutex<Option<String>>>,
 }
 
 /// Dựng `info` (JSON `TargetInfo`) cho máy nguồn mỗi lần ghép đôi/nối lại.
@@ -196,6 +203,40 @@ struct Run {
     /// Máy nguồn: việc gửi gói giao cho luồng giữ kết nối.
     orders: Option<mpsc::Sender<SendOrder>>,
     thread: JoinHandle<()>,
+}
+
+/// Máy đích (P6-1b): `info` kèm gói nền, `Fetch`, kiểm `Open { base }`, `prune` theo `state.json`, cùng một hàm điều
+/// kiện (`received::base_candidate`) ở mọi bước, kiểm lại ở từng lần (ADR 0016 mục 6). Gói nền qua được `Open` thì
+/// giữ trong `held` tới khi lần nhận kết thúc.
+fn wire_received(
+    rx: &mut NetReceiver,
+    store: ReceivedStore,
+    incoming: &Path,
+    info: Option<Info>,
+    held: &Arc<Mutex<Option<String>>>,
+) {
+    let (st, inc) = (store.clone(), incoming.to_path_buf());
+    rx.set_target_info(move |_ctx| TargetReply {
+        target: info.as_ref().map_or_else(|| b"{}".to_vec(), |f| f()),
+        // Kết nối nối lại: transport chỉ giữ gói đã cho ở lần ghép bằng mã gần nhất.
+        bases: received::base_candidates(&st, &inc),
+    });
+    let (st, inc) = (store.clone(), incoming.to_path_buf());
+    rx.set_fetch(move |req| {
+        if !req.listed {
+            // Chỉ để có lý do; không đọc byte nào.
+            received::base_candidate(&st, &inc, req.package_id).map_err(received::fetch_refusal)?;
+            return Err(tos_transport::net::FetchRefusal::NotListed);
+        }
+        received::fetch(&st, &inc, req.package_id, req.name)
+    });
+    let (st, inc, hold) = (store.clone(), incoming.to_path_buf(), held.clone());
+    rx.set_base_check(move |base| {
+        received::base_candidate(&st, &inc, base).map_err(received::fetch_refusal)?;
+        *hold.lock().unwrap_or_else(|p| p.into_inner()) = Some(base.to_string());
+        Ok(())
+    });
+    rx.set_prune_check(move |id| received::prune_verdict(&store, id));
 }
 
 /// Máy nguồn: thời gian tối đa cố nối lại sau khi đứt trong lúc gửi (như `tos-cli send --retry`).
@@ -215,7 +256,14 @@ impl NetPairing {
             listening: Arc::default(),
             run: None,
             info: None,
+            store: None,
+            held: Arc::default(),
         }
+    }
+
+    /// Kho `state.json` (`<data>\packages`) cho máy đích; cùng thư mục dữ liệu với agent.
+    pub fn set_store(&mut self, store: ReceivedStore) {
+        self.store = Some(store);
     }
 
     /// `info` gửi máy nguồn (ADR 0011 mục 3). Không đặt thì gửi `{}`.
@@ -370,6 +418,10 @@ impl Drop for NetPairing {
 }
 
 impl Pairing for NetPairing {
+    fn held_base(&self) -> Option<String> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     fn start(&mut self, generation: u64, role: Role, peer: Option<&str>) -> Result<(), String> {
         self.stop();
         if role == Role::Source {
@@ -403,7 +455,15 @@ impl Pairing for NetPairing {
             let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
             space_check(total, free)
         });
-        if let Some(info) = self.info.clone() {
+        if let Some(store) = self.store.clone() {
+            wire_received(
+                &mut rx,
+                store,
+                &self.incoming,
+                self.info.clone(),
+                &self.held,
+            );
+        } else if let Some(info) = self.info.clone() {
             rx.set_info(move || info());
         }
         // Tiến độ nhận theo byte gốc, giãn nhịp; lần cuối (đủ byte) luôn phát.
@@ -441,8 +501,12 @@ impl Pairing for NetPairing {
         });
         let cancel = rx.cancel_handle();
         let (decide, decided) = mpsc::channel();
-        let (deliver, incoming, stopped) =
-            (self.deliver.clone(), self.incoming.clone(), cancel.clone());
+        let (deliver, incoming, stopped, held) = (
+            self.deliver.clone(),
+            self.incoming.clone(),
+            cancel.clone(),
+            self.held.clone(),
+        );
         let thread = std::thread::spawn(move || {
             let mut confirm = |code: &str| {
                 deliver(generation, PairingEvent::Code(code.into()));
@@ -460,8 +524,10 @@ impl Pairing for NetPairing {
             };
             let r = rx.serve(&incoming, &mut confirm);
             drop((advert, rule)); // dừng mDNS, gỡ luật tường lửa
+            let base = rx.received_base().map(str::to_owned);
+            *held.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let ev = match r {
-                Ok(dir) => PairingEvent::Received { dir },
+                Ok(dir) => PairingEvent::Received { dir, base },
                 Err(_) if stopped.is_cancelled() => return, // chính máy này hủy
                 Err(e) => match EventKind::of(&e) {
                     EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
@@ -555,6 +621,8 @@ fn send_loop(
                         },
                     );
                 });
+                // P6-1b: máy nhận (agent, CLI) kiểm trạng thái gói trước khi dọn khối thừa (ADR 0015 mục 7).
+                sink.enable_prune();
                 (order.pack)(&mut sink)
             }
             Err(e) => Err(SendError::Sink(e)),
