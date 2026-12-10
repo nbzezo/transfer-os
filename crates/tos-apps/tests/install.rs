@@ -831,13 +831,18 @@ fn journal_failure_after_install_is_not_reversible() {
 /// Hoàn tác `AppInstalled` của app User, hay journal thiếu danh tính: không chạy lệnh nào.
 #[test]
 fn undo_never_runs_uninstall_for_user_or_empty_journal() {
-    for (scope, installed) in [(user(), vec![writer()]), (InstallScope::Machine, vec![])] {
+    for (scope, installed, n) in [
+        (user(), vec![writer()], names()),
+        (InstallScope::Machine, vec![], names()),
+        (InstallScope::Machine, vec![writer()], vec![]),
+    ] {
         let mut fake = Fake::new(&[], vec![]);
         assert_eq!(
-            undo_app(&mut fake, &scope, &installed, &names()),
+            undo_app(&mut fake, &scope, &installed, &n),
             UndoDecision::Manual
         );
-        assert!(fake.ran.is_empty());
+        // Không chạy lệnh, không chờ, không đọc khóa.
+        assert!(fake.events.is_empty());
     }
 }
 

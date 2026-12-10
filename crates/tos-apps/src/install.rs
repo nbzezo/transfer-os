@@ -722,7 +722,8 @@ fn probe(r: &mut dyn WingetRunner, id: &str, scope: CommandScope) -> ProbeResult
 }
 
 /// Cài một app: dò, ghi `AppInstallStarted`, chạy `install` (thử lại lỗi tạm), hậu kiểm, ghi `AppInstalled` khi
-/// chứng minh được. `journal` trả lỗi ⇒ dừng an toàn (không cài, hoặc cài được mà `reversible = false`).
+/// chứng minh được. Hợp đồng của `journal`: chỉ trả `Ok` sau khi dòng đã ghi **và flush** xuống đĩa (ADR 0013 mục 4.5);
+/// trả lỗi ⇒ dừng an toàn (không cài, hoặc cài được mà `reversible = false`).
 pub fn install_app(
     runner: &mut dyn WingetRunner,
     req: &InstallRequest,
@@ -861,7 +862,8 @@ pub fn undo_app(
     match_names: &[String],
 ) -> UndoDecision {
     let cmd_scope = CommandScope::of(scope);
-    if !scope.is_machine() || installed.len() != 1 {
+    // Journal thiếu danh tính hay tiêu chí: không chờ, không đọc khóa.
+    if !scope.is_machine() || installed.len() != 1 || match_names.is_empty() {
         return UndoDecision::Manual;
     }
     // Chờ Installer rảnh **trước** khi chụp và kiểm danh tính: không gỡ theo kết quả kiểm đã cũ.
