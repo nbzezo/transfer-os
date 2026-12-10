@@ -411,6 +411,14 @@ impl Applier for SessionUndo<'_> {
     }
 }
 
+/// Dòng tổng khi hoàn tác còn bước lỗi (ADR 0007 mục 7 ý 4): journal giữ nguyên để chạy lại.
+fn unfinished_rollback(failed: usize) -> String {
+    format!(
+        "Hoàn tác chưa xong: còn {failed} bước lỗi (lý do từng bước ở trên). Lần chuyển này vẫn \
+         hoàn tác lại được: xử lý các lỗi đó rồi bấm hoàn tác lần nữa."
+    )
+}
+
 fn open_task(
     tasks: &Mutex<Tasks>,
     emit: &Emit,
@@ -1338,7 +1346,9 @@ impl Agent {
             if failures.is_empty() {
                 let _ = fs::remove_file(dir.join(PACKAGE_MARKER));
             }
-            for message in failures {
+            // ADR 0007 mục 7 ý 4: từng bước lỗi kèm lý do, rồi một dòng tổng cuối cùng.
+            let summary = (!failures.is_empty()).then(|| unfinished_rollback(failures.len()));
+            for message in failures.into_iter().chain(summary) {
                 emit(Event::Warning { message });
             }
             emit(Event::Finished { package_id: id });

@@ -2472,6 +2472,22 @@ fn rollback_user_steps_need_that_user_and_keep_journal() {
             .any(|m| m.contains(&format!("cần đăng nhập tài khoản {NEW}"))),
         "{w:?}"
     );
+    // ADR 0007 mục 7 ý 4: dòng tổng cuối cùng, đếm đủ các bước lỗi báo trước nó.
+    assert_eq!(
+        w.last().unwrap(),
+        &format!(
+            "Hoàn tác chưa xong: còn {} bước lỗi (lý do từng bước ở trên). Lần chuyển này vẫn \
+             hoàn tác lại được: xử lý các lỗi đó rồi bấm hoàn tác lần nữa.",
+            w.len() - 1
+        ),
+        "{w:?}"
+    );
+    assert_eq!(
+        w.iter()
+            .filter(|m| m.starts_with("Hoàn tác chưa xong"))
+            .count(),
+        1
+    );
     assert!(
         !l.machine
             .settings
