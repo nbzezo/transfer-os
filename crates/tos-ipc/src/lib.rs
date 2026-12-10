@@ -98,6 +98,21 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<Secret>,
     },
+    /// Máy đích: mở gói **đã nhận qua mạng** (sau `Event::PackageLocked`, hoặc mở lại một gói trong
+    /// `Reply::Received`), ADR 0015 mục 7. Agent chỉ tra `package_id` trong `state.json` và `incoming\` của nó, không
+    /// nhận đường dẫn. Kết quả như `ImportFrom`: `Reply::Ok` rồi `Event::PackageReady`. Gói mã hóa: `password` bắt
+    /// buộc (`None` → `PasswordRequired`, không tính vào bộ đếm sai); sai → `WrongPassword`, dùng chung bộ đếm sai với
+    /// `ImportFrom` theo mã gói (viết thường). `None` chỉ để mở lại gói rõ đã nhận; gói rõ mà có mật khẩu →
+    /// `BadRequest` "Gói này không mã hóa." (không tính vào bộ đếm). Không có gói nhận qua mạng mã này →
+    /// `InvalidState`.
+    Unlock {
+        package_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
+    },
+    /// Máy đích: các gói đã nhận qua mạng còn giữ trên máy (ADR 0016 mục 5), để GUI mở lại sau khi khởi động lại.
+    /// Kết quả: `Reply::Received`. Chỉ qua pipe: không có trong `TargetInfo` (thông tin đó cũng gửi tới máy nguồn).
+    ListReceived,
     /// Máy nguồn: gửi gói qua mạng; máy đích: bắt đầu áp. Trên dây `params` có thể thiếu hoặc `null` (= `None`,
     /// gói đầy đủ, như trước ADR 0016). Tùy chọn chỉ dành cho máy nguồn; máy đích nhận `Some` khác mặc định →
     /// `BadRequest`.
@@ -343,6 +358,49 @@ pub enum Reply {
     },
     Preflight(Box<Preflight>),
     TargetInfo(TargetInfo),
+    /// Kết quả `ListReceived`: mới nhận trước, tối đa [`MAX_RECEIVED_LISTED`] gói.
+    Received(Vec<ReceivedPackage>),
+}
+
+/// Số gói tối đa trong `Reply::Received`.
+pub const MAX_RECEIVED_LISTED: usize = 64;
+
+/// Một gói đã nhận qua mạng, theo `state.json` của agent (ADR 0016 mục 5).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedPackage {
+    pub package_id: String,
+    /// Lúc nhận xong (giây Unix, giờ máy đích).
+    pub received_unix: i64,
+    /// Gói mã hóa: mở bằng `Unlock`. Gói rõ đã mở được ngay lúc nhận.
+    pub encrypted: bool,
+    /// Gói tăng dần (mượn khối của một gói nền).
+    pub incremental: bool,
+    pub apply: ApplyState,
+    /// Thông tin đọc từ manifest đã xác thực: lúc nhận với gói rõ, lúc `Unlock` thành công với gói mã hóa. `None` =
+    /// chưa đọc được manifest trên máy này. Không phải dấu hiệu "đang mở khóa": khóa chỉ sống trong agent đang chạy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened: Option<OpenedInfo>,
+}
+
+/// Phần manifest máy đích ghi lại khi đã đọc được gói (ADR 0016 mục 5).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct OpenedInfo {
+    /// `Manifest::source.hostname`, chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+    pub source_hostname: String,
+    /// `Manifest::created_unix`.
+    pub created_unix: i64,
+    /// `Manifest::presync`.
+    pub presync: bool,
+}
+
+/// Trạng thái áp bền của một gói đã nhận (ADR 0016 mục 5). Làm gói nền được khi `None` hoặc `RolledBack`.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyState {
+    None,
+    Applying,
+    Applied,
+    RolledBack,
 }
 
 /// Chỗ trống máy đích cho màn Chọn (ADR 0009 mục 3). Kết luận đủ/thiếu chỗ là `low_space` của
@@ -359,19 +417,22 @@ pub struct TargetInfo {
     pub profiles_drive: char,
     /// Ổ journal: bản gốc của file bị ghi đè được sao lưu vào đây.
     pub journal_drive: char,
-    /// Gói gửi trước máy đích đang giữ, dùng làm gói nền được (ADR 0016 mục 6): gói đủ, `presync`, **mã hóa**, chưa
-    /// áp hoặc đã hoàn tác. Trên máy nguồn: chỉ khi kết nối đã ghép bằng mã 6 số. Thiếu trong JSON = rỗng.
+    /// Gói máy đích đang giữ có thể làm gói nền (ADR 0016 mục 6, phương án B): nhận qua mạng, **mã hóa**, không tăng
+    /// dần, đủ, chưa áp hoặc đã hoàn tác; tối đa 64. Máy đích chưa mở khóa thì không biết gói có phải gửi trước không:
+    /// máy nguồn tự giải mã manifest bằng mật khẩu của `Start` rồi mới dùng. Trên máy nguồn: chỉ khi kết nối đã ghép
+    /// bằng mã 6 số. Thiếu trong JSON = rỗng.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_candidates: Vec<BaseCandidate>,
 }
 
-/// Một gói gửi trước dùng làm gói nền được (ADR 0016 mục 6).
+/// Một gói có thể làm gói nền (ADR 0016 mục 6).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
 pub struct BaseCandidate {
     pub package_id: String,
-    /// Như `Manifest::created_unix`.
+    /// `Manifest::created_unix` khi máy đích đã mở gói (`state.json.opened`); chưa mở thì lúc máy đích nhận xong.
     pub created_unix: i64,
-    /// Tên máy nguồn ghi lúc nhận (`state.json`), chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+    /// Tên máy nguồn theo `state.json.opened`; **rỗng** khi máy đích chưa mở gói (GUI máy nguồn hiện tên từ manifest
+    /// nó tự giải mã). Chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
     pub source_hostname: String,
 }
 
@@ -472,6 +533,13 @@ pub enum Event {
         /// mã hóa" (mã hóa không xác thực người tạo gói, ADR 0015 mục 1). Thiếu trong JSON (agent cũ) = `false`.
         #[serde(default)]
         encrypted: bool,
+    },
+    /// Máy đích: đã nhận đủ một gói **mã hóa** qua mạng; chưa đọc được manifest (chưa biết tên máy nguồn hay gói có
+    /// phải gửi trước không). GUI hiện màn nhận gói mã hóa chung, không bắt hỏi mật khẩu ngay; khi người dùng chọn mở
+    /// hoặc áp thì hỏi mật khẩu rồi gọi `Call::Unlock` (ADR 0015 mục 7, ADR 0016 mục 5). Gói rõ nhận qua mạng thì phát
+    /// thẳng `PackageReady`.
+    PackageLocked {
+        package_id: String,
     },
     /// Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).
     PackageSent {

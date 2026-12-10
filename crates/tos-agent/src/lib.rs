@@ -577,6 +577,9 @@ pub fn allowed_while_busy(call: &Call) -> bool {
 /// Tùy chọn của ADR 0016 mà agent chưa cài (P6-1b).
 const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước hay chuyển tăng dần.";
 
+/// `Unlock`/`ListReceived` có trong hợp đồng trước khi agent cài (P6-1b).
+const RECEIVED_NOT_YET: &str = "Bản này chưa mở được gói mã hóa nhận qua mạng.";
+
 /// Số lần sai mật khẩu cho một gói trước khi agent thôi thử (như `tos-cli`, ADR 0015 mục 7). Chỉ chặn đoán qua
 /// pipe trong một phiên; kẻ có ổ vẫn thử offline được (Argon2 làm chậm).
 const MAX_UNLOCK_FAILURES: u32 = 3;
@@ -983,6 +986,10 @@ impl Agent {
                 let ready = self.import_from(Path::new(&dir), password.as_ref())?;
                 self.deferred.push(ready);
                 Ok(Reply::Ok)
+            }
+            // Hợp đồng của P6-1b; agent cài ở PR sau (ADR 0015 mục 7, ADR 0016 mục 5).
+            Call::Unlock { .. } | Call::ListReceived => {
+                Err(err(ErrorCode::BadRequest, RECEIVED_NOT_YET))
             }
             // ADR 0015 mục 7: máy đích không dùng mật khẩu ở `start` (mở khóa ở `import_from`).
             Call::Start(Some(StartOptions {

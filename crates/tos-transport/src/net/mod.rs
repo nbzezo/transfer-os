@@ -825,12 +825,13 @@ pub struct InfoContext {
     pub paired_by_code: bool,
 }
 
-/// `info` gửi cho máy gửi: JSON do agent dựng (chuyển nguyên) và danh sách gói gửi trước dùng làm nền được.
+/// `info` gửi cho máy gửi: JSON do agent dựng (chuyển nguyên) và danh sách gói có thể làm nền.
 #[derive(Clone, Debug, Default)]
 pub struct TargetReply {
     pub target: Vec<u8>,
-    /// Chỉ gói đủ, `presync`, mã hóa, chưa áp (agent lọc). Kết nối nối lại chỉ nhận phần đã cho ở lần ghép
-    /// bằng mã gần nhất (transport tự lọc).
+    /// Chỉ gói nhận qua mạng, mã hóa, không tăng dần, đủ, chưa áp (agent lọc; ADR 0016 mục 6, phương án B). Máy
+    /// nhận chưa mở khóa thì không biết gói có `presync` không: máy gửi kiểm sau khi tự giải mã manifest. Kết nối nối
+    /// lại chỉ nhận phần đã cho ở lần ghép bằng mã gần nhất (transport tự lọc).
     pub bases: Vec<BaseCandidate>,
 }
 

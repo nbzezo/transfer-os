@@ -561,6 +561,16 @@
         }
       ]
     },
+    "ApplyState": {
+      "description": "Trạng thái áp bền của một gói đã nhận (ADR 0016 mục 5). Làm gói nền được khi `None` hoặc `RolledBack`.",
+      "type": "string",
+      "enum": [
+        "none",
+        "applying",
+        "applied",
+        "rolled_back"
+      ]
+    },
     "Arch": {
       "type": "string",
       "enum": [
@@ -570,11 +580,11 @@
       ]
     },
     "BaseCandidate": {
-      "description": "Một gói gửi trước dùng làm gói nền được (ADR 0016 mục 6).",
+      "description": "Một gói có thể làm gói nền (ADR 0016 mục 6).",
       "type": "object",
       "properties": {
         "created_unix": {
-          "description": "Như `Manifest::created_unix`.",
+          "description": "`Manifest::created_unix` khi máy đích đã mở gói (`state.json.opened`); chưa mở thì lúc máy đích nhận xong.",
           "type": "integer",
           "format": "int64"
         },
@@ -582,7 +592,7 @@
           "type": "string"
         },
         "source_hostname": {
-          "description": "Tên máy nguồn ghi lúc nhận (`state.json`), chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.",
+          "description": "Tên máy nguồn theo `state.json.opened`; **rỗng** khi máy đích chưa mở gói (GUI máy nguồn hiện tên từ manifest\nnó tự giải mã). Chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.",
           "type": "string"
         }
       },
@@ -1131,6 +1141,31 @@
             "event": {
               "type": "string",
               "const": "package_ready"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "description": "Máy đích: đã nhận đủ một gói **mã hóa** qua mạng; chưa đọc được manifest (chưa biết tên máy nguồn hay gói có\nphải gửi trước không). GUI hiện màn nhận gói mã hóa chung, không bắt hỏi mật khẩu ngay; khi người dùng chọn mở\nhoặc áp thì hỏi mật khẩu rồi gọi `Call::Unlock` (ADR 0015 mục 7, ADR 0016 mục 5). Gói rõ nhận qua mạng thì phát\nthẳng `PackageReady`.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "package_id"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "package_locked"
             }
           },
           "required": [
@@ -1923,6 +1958,30 @@
         "detail"
       ]
     },
+    "OpenedInfo": {
+      "description": "Phần manifest máy đích ghi lại khi đã đọc được gói (ADR 0016 mục 5).",
+      "type": "object",
+      "properties": {
+        "created_unix": {
+          "description": "`Manifest::created_unix`.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "presync": {
+          "description": "`Manifest::presync`.",
+          "type": "boolean"
+        },
+        "source_hostname": {
+          "description": "`Manifest::source.hostname`, chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_hostname",
+        "created_unix",
+        "presync"
+      ]
+    },
     "PathRoot": {
       "description": "Gốc của một đường dẫn logic. Máy đích tự quyết gốc này nằm ở đâu\n(ví dụ hồ sơ `olduser` trên máy cũ → `C:\\Users\\newuser` trên máy mới).",
       "oneOf": [
@@ -2125,6 +2184,49 @@
         "done_items",
         "total_items",
         "bytes_per_sec"
+      ]
+    },
+    "ReceivedPackage": {
+      "description": "Một gói đã nhận qua mạng, theo `state.json` của agent (ADR 0016 mục 5).",
+      "type": "object",
+      "properties": {
+        "apply": {
+          "$ref": "#/$defs/ApplyState"
+        },
+        "encrypted": {
+          "description": "Gói mã hóa: mở bằng `Unlock`. Gói rõ đã mở được ngay lúc nhận.",
+          "type": "boolean"
+        },
+        "incremental": {
+          "description": "Gói tăng dần (mượn khối của một gói nền).",
+          "type": "boolean"
+        },
+        "opened": {
+          "description": "Thông tin đọc từ manifest đã xác thực: lúc nhận với gói rõ, lúc `Unlock` thành công với gói mã hóa. `None` =\nchưa đọc được manifest trên máy này. Không phải dấu hiệu \"đang mở khóa\": khóa chỉ sống trong agent đang chạy.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenedInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package_id": {
+          "type": "string"
+        },
+        "received_unix": {
+          "description": "Lúc nhận xong (giây Unix, giờ máy đích).",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "package_id",
+        "received_unix",
+        "encrypted",
+        "incremental",
+        "apply"
       ]
     },
     "RegData": {
@@ -2518,6 +2620,26 @@
             "type",
             "value"
           ]
+        },
+        {
+          "description": "Kết quả `ListReceived`: mới nhận trước, tối đa [`MAX_RECEIVED_LISTED`] gói.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "received"
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReceivedPackage"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
         }
       ]
     },
@@ -2865,6 +2987,50 @@
           "required": [
             "method",
             "params"
+          ]
+        },
+        {
+          "description": "Máy đích: mở gói **đã nhận qua mạng** (sau `Event::PackageLocked`, hoặc mở lại một gói trong\n`Reply::Received`), ADR 0015 mục 7. Agent chỉ tra `package_id` trong `state.json` và `incoming\\` của nó, không\nnhận đường dẫn. Kết quả như `ImportFrom`: `Reply::Ok` rồi `Event::PackageReady`. Gói mã hóa: `password` bắt\nbuộc (`None` → `PasswordRequired`, không tính vào bộ đếm sai); sai → `WrongPassword`, dùng chung bộ đếm sai với\n`ImportFrom` theo mã gói (viết thường). `None` chỉ để mở lại gói rõ đã nhận; gói rõ mà có mật khẩu →\n`BadRequest` \"Gói này không mã hóa.\" (không tính vào bộ đếm). Không có gói nhận qua mạng mã này →\n`InvalidState`.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "unlock"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                },
+                "password": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "package_id"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "description": "Máy đích: các gói đã nhận qua mạng còn giữ trên máy (ADR 0016 mục 5), để GUI mở lại sau khi khởi động lại.\nKết quả: `Reply::Received`. Chỉ qua pipe: không có trong `TargetInfo` (thông tin đó cũng gửi tới máy nguồn).",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_received"
+            }
+          },
+          "required": [
+            "method"
           ]
         },
         {
@@ -3228,7 +3394,7 @@
       "type": "object",
       "properties": {
         "base_candidates": {
-          "description": "Gói gửi trước máy đích đang giữ, dùng làm gói nền được (ADR 0016 mục 6): gói đủ, `presync`, **mã hóa**, chưa\náp hoặc đã hoàn tác. Trên máy nguồn: chỉ khi kết nối đã ghép bằng mã 6 số. Thiếu trong JSON = rỗng.",
+          "description": "Gói máy đích đang giữ có thể làm gói nền (ADR 0016 mục 6, phương án B): nhận qua mạng, **mã hóa**, không tăng\ndần, đủ, chưa áp hoặc đã hoàn tác; tối đa 64. Máy đích chưa mở khóa thì không biết gói có phải gửi trước không:\nmáy nguồn tự giải mã manifest bằng mật khẩu của `Start` rồi mới dùng. Trên máy nguồn: chỉ khi kết nối đã ghép\nbằng mã 6 số. Thiếu trong JSON = rỗng.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/BaseCandidate"

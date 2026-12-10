@@ -3555,6 +3555,27 @@ fn target_start_with_password_is_refused() {
     assert!(!l.profile.join("Documents").exists());
 }
 
+/// P6-1b: `Unlock`/`ListReceived` có trong hợp đồng trước khi agent cài → `BadRequest`, gói đang mở giữ nguyên, lời
+/// báo không lộ mật khẩu.
+#[test]
+fn unlock_and_list_received_are_refused_until_implemented() {
+    let pw = test_password();
+    let mut l = lab();
+    load(&mut l, "an");
+    for call in [
+        Call::Unlock {
+            package_id: "0123456789abcdef0123456789abcdef".into(),
+            password: Some(Secret::new(pw.clone())),
+        },
+        Call::ListReceived,
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(!e.message.contains(&pw), "{e:?}");
+    }
+    assert!(l.agent.manifest.is_some());
+}
+
 /// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi chưa có `prune`
 /// (như `NetSink` tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
 /// và ghi được gói chỉ mở bằng mật khẩu đó. Mật khẩu ngắn → `BadRequest`, lần quét còn nguyên.
