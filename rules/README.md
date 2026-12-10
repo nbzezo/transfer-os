@@ -54,3 +54,10 @@ tên app khác gần giống; giải ra đúng `LogicalPath` và khóa cho một
 161 quy tắc đầu tiên, `winget-map.json` và `excluded.json` lấy từ
 [Win11Migrator](https://github.com/AuthorityGate/Win11Migrator) (giấy phép MIT, commit `0b749eef0a7c`), xem `NOTICE.md`.
 Bỏ 1 mục không có thư mục/registry (`Windows Credential Store`: làm bằng collector riêng ở Phase 2).
+Đã bỏ quy tắc nhập `Windows Credential Manager` (chép blob DPAPI `%LOCALAPPDATA%\Microsoft\Credentials\` gắn máy cũ):
+Credential Manager do collector P2-13 (`tos-win/src/settings/credential.rs`) chuyển qua API, chỉ mục Generic. Script
+nhập bỏ `Microsoft\Credentials\`, `Microsoft\Protect\` (`DPAPI_BOUND`) nên không sinh lại quy tắc đó.
+
+Không quy tắc nào được chạm dữ liệu đăng nhập Outlook/Office/Windows (hồ sơ Outlook, `Common\Identity`, `Licensing`,
+Credentials, Protect, Vault, TokenBroker, IdentityCache, OneAuth, `.ost`, token Azure CLI, hồ sơ Teams/Skype): xem
+`crates/tos-apps/tests/repo_rules_secrets.rs`. Bộ lọc của script nhập: `python -m unittest rules/tools/test_import_win11migrator.py`.

@@ -2,16 +2,21 @@
   "name": "Azure CLI",
   "category": "Cloud",
   "display_match": [
-    "*Azure CLI*",
-    "*Microsoft Azure*"
+    "*Azure CLI*"
   ],
   "always": false,
   "winget_id": "Microsoft.AzureCLI",
   "files": [
-    "%USERPROFILE%\\.azure\\"
+    "%USERPROFILE%\\.azure\\config",
+    "%USERPROFILE%\\.azure\\clouds.config"
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép token đăng nhập Azure (msal_token_cache, service_principal_entries): gắn với máy cũ."
+  ],
+  "post": [
+    "Mở PowerShell trên máy mới và chạy `az login` để đăng nhập lại Azure."
+  ],
+  "source": "tos"
 }

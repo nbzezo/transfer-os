@@ -20,9 +20,27 @@ PATH_VARS = ("%USERPROFILE%", "%APPDATA%", "%LOCALAPPDATA%", "%PROGRAMDATA%",
 # File trình duyệt Chromium mã hóa bằng khóa gắn máy (DPAPI/App-Bound): chép sang máy mới
 # không giải mã được, và chép "Local State" còn đè khóa của trình duyệt mới -> mất đăng nhập.
 DPAPI_BOUND = ("\\Login Data", "\\Local State", "\\Cookies", "\\Web Data")
+# Thư mục khóa/bí mật DPAPI của Windows: không chép chính nó và mọi thứ bên dưới (so theo thành phần, không phân biệt
+# hoa thường). Credential Manager do collector P2-13 (tos-win/src/settings/credential.rs) chuyển qua API, chỉ mục
+# Generic; quy tắc nhập hết files thì bị bỏ. Thư mục cha của chúng: test repo_rules_secrets.rs bắt.
+DPAPI_DIRS = ("\\microsoft\\credentials", "\\microsoft\\protect", "\\microsoft\\vault")
 DPAPI_NOTE = ("Không chép mật khẩu/cookie: mã hóa gắn với máy cũ. "
               "Hướng dẫn người dùng bật đồng bộ tài khoản trình duyệt (xem P4-8).")
+DPAPI_DIRS_NOTE = ("Không chép Credential Manager/khóa DPAPI: gắn với máy cũ; "
+                   "mục Generic của Credential Manager do collector riêng chuyển.")
 WINGET_ID = re.compile(r"^[A-Za-z0-9_+\-]+(\.[A-Za-z0-9_+\-]+)+$")
+
+
+def dpapi_file(path: str) -> bool:
+    """File trình duyệt gắn máy (theo tên cuối, không phân biệt hoa thường)."""
+    low = path.lower().replace("/", "\\").rstrip("\\")
+    return low.endswith(tuple(b.lower() for b in DPAPI_BOUND))
+
+
+def dpapi_dir(path: str) -> bool:
+    """Bằng hoặc nằm dưới một thư mục DPAPI_DIRS (so theo thành phần, `/` như `\\`)."""
+    low = path.lower().replace("/", "\\").rstrip("\\") + "\\"
+    return any(d + "\\" in low for d in DPAPI_DIRS)
 
 
 def slug(name: str) -> str:
@@ -55,8 +73,9 @@ def main(src: Path, commit: str) -> None:
         name = e["Name"].strip()
         matches = [m for m in e.get("DisplayMatch", []) if m != "__always__"]
         files = [f for f in e.get("Files", []) if f.startswith(PATH_VARS)]
-        dropped = [f for f in files if f.endswith(DPAPI_BOUND)]
-        files = [f for f in files if f not in dropped]
+        dropped = [f for f in files if dpapi_file(f)]
+        dropped_dirs = [f for f in files if dpapi_dir(f)]
+        files = [f for f in files if f not in dropped and f not in dropped_dirs]
         registry = [r.replace("HKCU:\\", "HKCU\\").replace("HKLM:\\", "HKLM\\").rstrip("\\")
                     for r in e.get("Registry", [])]
         if not files and not registry:
@@ -78,7 +97,8 @@ def main(src: Path, commit: str) -> None:
         # Tên trùng trong danh mục gốc: gộp lại.
         for key, vals in (("display_match", matches), ("files", files), ("registry", registry)):
             rule[key] += [v for v in vals if v not in rule[key]]
-        for note in [e.get("Note")] + ([DPAPI_NOTE] if dropped else []):
+        notes = [e.get("Note")] + ([DPAPI_NOTE] if dropped else []) + ([DPAPI_DIRS_NOTE] if dropped_dirs else [])
+        for note in notes:
             if note and note not in rule["notes"]:
                 rule["notes"].append(note)
 
