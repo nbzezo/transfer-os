@@ -289,7 +289,7 @@ fn no_control(s: &str) -> bool {
 fn check_service_name(name: &str) -> Result<(), ModelError> {
     let n = name.chars().count();
     if n == 0 || n > MAX_NAME_CHARS || name.contains(['\\', '/']) || !no_control(name) {
-        return Err(invalid("tên service trong gói không hợp lệ".into()));
+        return Err(invalid("Tên dịch vụ trong gói không hợp lệ".into()));
     }
     Ok(())
 }
@@ -312,7 +312,7 @@ impl ServicePayload {
     pub fn validate(&self) -> Result<(), ModelError> {
         check_service_name(&self.name)?;
         let name = &self.name;
-        let bad = |what: &str| Err(invalid(format!("service {name}: {what} không hợp lệ")));
+        let bad = |what: &str| Err(invalid(format!("Dịch vụ {name}: {what} không hợp lệ")));
         if self.display_name.chars().count() > MAX_NAME_CHARS || !no_control(&self.display_name) {
             return bad("tên hiển thị");
         }
@@ -390,7 +390,7 @@ fn check_install_dir(name: &str, dir: &str) -> Result<(), ModelError> {
         Ok(())
     } else {
         Err(invalid(format!(
-            "service {name}: thư mục cài của ứng dụng không hợp lệ"
+            "Dịch vụ {name}: thư mục cài của ứng dụng không hợp lệ"
         )))
     }
 }
@@ -400,7 +400,7 @@ impl ServiceUndo {
         check_service_name(&self.name)?;
         if !self.marker.starts_with("TransferOS:") || !no_control(&self.marker) {
             return Err(invalid(format!(
-                "bản ghi hoàn tác service {}: dấu sở hữu không hợp lệ",
+                "Bản ghi hoàn tác dịch vụ {}: dấu sở hữu không hợp lệ",
                 self.name
             )));
         }
