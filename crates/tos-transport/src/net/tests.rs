@@ -20,6 +20,19 @@ fn quick() -> Timeouts {
     }
 }
 
+/// Thời hạn cho các bước không phải điều test đang kiểm: rộng để không đua với tốc độ máy khi máy
+/// nghẽn nặng (bắt tay TLS bản debug có lúc vượt 5 s), nhưng hữu hạn để test không treo.
+fn patient() -> Timeouts {
+    let d = Duration::from_secs(60);
+    Timeouts {
+        connect: d,
+        handshake: d,
+        confirm: d,
+        io: d,
+        idle: d,
+    }
+}
+
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("tos-transport-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
@@ -366,7 +379,7 @@ fn link_local_addresses_are_tried_first() {
 
 /// Đo tốc độ loopback: `cargo test --release -p tos-transport -- --ignored --nocapture loopback_throughput`
 #[test]
-#[ignore]
+#[ignore = "đo tốc độ, không phải test đúng/sai: đẩy 2 GB qua loopback, chạy tay bằng --release"]
 fn loopback_throughput() {
     const N: u32 = 32; // 32 × 64 MB = 2 GB
     let root = tmpdir("net-bench");
@@ -646,9 +659,11 @@ fn answers<const N: usize>(a: [bool; N]) -> impl FnMut(&str) -> bool + Send + 's
     move |_| a.next().expect("hỏi mã quá số lần dự kiến")
 }
 
-/// Chờ tới khi có ít nhất `n` sự kiện.
+/// Chờ tới khi có ít nhất `n` sự kiện. Giới hạn chỉ để test không treo, không phải tiêu chí: bằng
+/// thời hạn dài nhất của `quick()`, vì máy nhận phải báo trong thời hạn đó dù máy chậm tới đâu
+/// (giới hạn 10 s trước đây trượt khi máy nghẽn nặng làm bộ hẹn giờ 3 s báo trễ).
 fn wait_events(seen: &Seen, n: usize) -> Vec<SessionEvent> {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + quick().idle;
     while seen.lock().unwrap().len() < n && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -675,25 +690,33 @@ fn finishes_within<T: Send + 'static>(
 
 #[test]
 fn session_errors_are_reported_not_swallowed() {
-    // Chỉ phiên đầu (kết nối treo) dùng `handshake` ngắn; xem `first_session`.
+    // Chỉ phiên đầu (kết nối treo) dùng `handshake` ngắn; xem `first_session`. Các phiên sau và
+    // máy gửi dùng `patient()`: điều đang kiểm là sự kiện được báo, không phải tốc độ bắt tay.
     let t = Timeouts {
         handshake: Duration::from_secs(1),
-        ..quick()
+        ..patient()
     };
     let root = tmpdir("net-events");
     let codes = Codes::default();
     let c = codes.clone();
     let mut ans = answers([true, false, true]);
+    // Lúc người dùng máy nhận trả lời "không đồng ý".
+    let declined = Arc::new(Mutex::new(None::<Instant>));
+    let dc = declined.clone();
     let (addr, _, seen, h) = watched_receiver(
         &root,
-        quick(),
-        |r| r.session_timeouts = Some(first_session(t, quick())),
+        patient(),
+        |r| r.session_timeouts = Some(first_session(t, patient())),
         move |code| {
             c.lock().unwrap().push(code.into());
-            ans(code)
+            let ok = ans(code);
+            if !ok {
+                *dc.lock().unwrap() = Some(Instant::now());
+            }
+            ok
         },
     );
-    let d = quick().io;
+    let d = patient().io;
 
     // Kết nối TCP rồi im lặng: hết giờ bắt tay.
     let hung = std::net::TcpStream::connect(addr).unwrap();
@@ -719,17 +742,23 @@ fn session_errors_are_reported_not_swallowed() {
     });
     drop((s, rt));
     wait_events(&seen, 3);
-    // Người dùng máy nhận không đồng ý mã: máy gửi nhận thông điệp hủy ngay.
+    // Người dùng máy nhận không đồng ý mã: máy gửi nhận thông điệp hủy ngay. Giới hạn 5 s tính từ
+    // lúc máy nhận trả lời, không tính bắt tay phía trước (chạy theo tốc độ máy).
     let mut snd = sender();
-    let started = Instant::now();
+    snd.timeouts = patient();
     let e = snd.connect(addr, "p", &mut |_| true).err().unwrap();
+    let after_decline = declined
+        .lock()
+        .unwrap()
+        .expect("máy nhận đã trả lời")
+        .elapsed();
     assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
     assert!(
         matches!(EventKind::of(&e), EventKind::PeerCancelled(_)),
         "{e}"
     );
     assert!(e.to_string().contains("mã ghép đôi không khớp"), "{e}");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(after_decline < Duration::from_secs(5), "{after_decline:?}");
     let got = wait_events(&seen, 4);
 
     let kinds: Vec<(EventKind, bool)> = got.iter().map(|e| (e.kind.clone(), e.peer)).collect();
@@ -751,7 +780,9 @@ fn session_errors_are_reported_not_swallowed() {
     }
 
     // Máy nhận vẫn chờ: ghép đôi thật vẫn được.
-    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    let mut snd = sender();
+    snd.timeouts = patient();
+    let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
     seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
 }
@@ -909,11 +940,13 @@ fn receiver_cancel_reaches_sender() {
 #[test]
 fn declines_send_cancel_and_pairing_again_works() {
     // Người dùng máy gửi từ chối trong lúc máy nhận còn đang so mã: máy nhận thấy ngay.
+    // Các bước không phải điều đang kiểm (bắt tay, ghép lại) dùng `patient()`; cận 5 s chỉ đặt cho
+    // việc máy nhận thấy lệnh hủy.
     let root = tmpdir("net-sdecline");
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let (addr, _, _, h) = watched_receiver(
         &root,
-        quick(),
+        patient(),
         |r| {
             r.on_event(move |e| {
                 if matches!(e.kind, EventKind::PeerCancelled(_)) {
@@ -928,6 +961,7 @@ fn declines_send_cancel_and_pairing_again_works() {
         },
     );
     let mut snd = sender();
+    snd.timeouts = patient();
     let e = snd.connect(addr, "p", &mut |_| false).err().unwrap();
     assert!(matches!(EventKind::of(&e), EventKind::Declined(_)), "{e}");
     let e = finishes_within(Duration::from_secs(5), move || h.join().unwrap()).unwrap_err();
@@ -938,8 +972,10 @@ fn declines_send_cancel_and_pairing_again_works() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 
     // Sau khi hủy: máy nhận mới, máy gửi mới ghép lại bình thường.
-    let (addr, _, h) = receiver(&root, true, quick());
-    let mut sink = sender().connect(addr, "p", &mut |_| true).unwrap();
+    let (addr, _, h) = receiver(&root, true, patient());
+    let mut snd = sender();
+    snd.timeouts = patient();
+    let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
     seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
 }
@@ -1181,8 +1217,11 @@ fn open_may_come_late_but_not_after_idle() {
 
     // Quá `idle` mà không `open`: máy nhận đóng kết nối, báo sự kiện, vẫn giữ ghim. Chờ sự kiện
     // (không ngủ đoán giờ) rồi mới `open`: lúc đó kết nối chắc chắn đã đóng.
+    let started = Instant::now();
     let link = snd.pair(addr, &mut no_prompt).unwrap();
     let ev = wait_events(&seen, 2);
+    // Bị cắt bởi chính thời hạn `idle`, không sớm hơn.
+    assert!(started.elapsed() >= t.idle);
     assert!(
         ev.iter()
             .any(|e| e.peer && e.kind == EventKind::TimedOut("máy gửi mở gói")),
