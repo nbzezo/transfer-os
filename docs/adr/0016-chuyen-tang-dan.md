@@ -1,6 +1,6 @@
 # ADR 0016 — Chuyển tăng dần: gửi trước gói nền, hôm bàn giao chỉ gửi phần đổi (P6-1)
 
-Trạng thái: đề xuất · 2026-12-10 · Lead-P6 · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-model/src/manifest.rs`,
+Trạng thái: đã duyệt · 2026-12-10 · lead chính (mạng chỉ dùng gói nền mã hóa; `state.json` theo DACL journal; log Fetch) · Lead-P6 · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-model/src/manifest.rs`,
 `crates/tos-package/src/{lib,write,read}.rs`, `crates/tos-transport/src/{lib,file,cloud}.rs`, `net/{mod,proto}.rs`,
 `crates/tos-ipc/src/lib.rs`, `crates/tos-core/src/source.rs`, `crates/tos-cli`, `crates/tos-agent`, `apps/gui`, `docs/schema/`
 
@@ -28,7 +28,7 @@ Hiện trạng mã (main e5aea14, sau ADR 0013, 0014):
   và `streams` của `Setting`.
 - `SCHEMA_VERSION` = 3 (ADR 0013, dùng chung với 0014); ADR 0013 mục 8 và 0014 ghi "0016 lên 4 nếu đổi manifest".
 
-## Quyết định (đề xuất)
+## Quyết định
 
 ### 1. Mô hình: gói nền gửi trước, gói tăng dần đầy đủ về nội dung nhưng mượn khối của gói nền, áp **một lần**
 
@@ -145,11 +145,16 @@ khẩu sai báo một lỗi chung như ADR 0015.
   đích từ chối gói tăng dần với lỗi `BaseAlreadyApplied` ("Gói gửi trước đã được áp; hoàn tác lần áp đó rồi nhận
   lại"), vì áp chồng sẽ đụng các hạn chế ở mục Bối cảnh.
 - Trạng thái áp không suy từ sự có mặt của `reports\<mã>\` (báo cáo được ghi cả cho lần áp lỗi, và còn lại sau hoàn
-  tác). Agent và CLI đích ghi trạng thái bền cho từng gói đã nhận, `state.json` cạnh thư mục gói:
+  tác). Agent và CLI đích ghi trạng thái bền cho từng gói đã nhận, `state.json`:
   `{ source_hostname, received_unix, presync, apply: "none" | "applying" | "applied" | "rolled_back" }`, đổi sang
   `applying` khi `start` mở journal cho gói đó, `applied` khi xong, `rolled_back` khi hoàn tác thành công. Làm gói nền
-  được khi `none` hoặc `rolled_back`. Thiếu `state.json` (gói nhập từ ổ rời) = chưa áp trên máy này, trừ khi marker
-  `journal\package.txt` đang chỉ gói đó.
+  được khi `none` hoặc `rolled_back`.
+  - Nằm dưới thư mục dữ liệu của agent (`%ProgramData%\TransferOS\packages\<mã>\state.json`, không trong thư mục gói),
+    DACL như journal: chỉ Administrators + SYSTEM (ADR 0007, 0008). Ghi bền: file tạm cùng thư mục, flush, đổi tên đè.
+    Không chứa gì ngoài các trường trên.
+  - Đọc hỏng hoặc thiếu → **coi như có thể đã áp** (không làm gói nền được), không đoán `none`. Ngoại lệ duy nhất: gói
+    **nhập từ ổ rời** (chưa từng có `state.json` trên máy này) **và** marker `journal\package.txt` không chỉ gói đó →
+    chưa áp trên máy này.
 - Sau khi áp xong gói tăng dần (không lỗi), máy đích dọn cả thư mục gói tăng dần và gói nền như hôm nay dọn gói đã áp.
   Hoàn tác không cần gói nền.
 
@@ -166,8 +171,12 @@ từ nơi gói nền đang nằm:
   - Gửi tăng dần qua mạng luôn bắt đầu bằng **ghép đôi mới có so mã 6 số** (`hello { commit: Some }`), tức có người
     xác nhận trên cả hai màn hình trong lần kết nối đó. Nối lại máy đã ghim (`commit: None`) trong cùng lần chạy vẫn
     dùng được cho kết nối đã ghép bằng mã.
-  - Chỉ khi đó, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói gửi trước dùng được**: gói đủ, `presync`,
-    `state.json` là `none`/`rolled_back` (mục 5): `{package_id, created_unix, source_hostname, encrypted}`.
+  - **Chỉ gói gửi trước đã mã hóa làm gói nền qua mạng được** (quyết định của lead chính): manifest gói rõ chứa bí mật
+    (ADR 0008) nằm trên máy đích nhiều ngày, mà `Fetch` mở cho bất kỳ máy nào được xác nhận mã; với gói mã hóa máy lạ
+    chỉ thấy bản mã. Gói `presync` không mã hóa không vào danh sách `Info`, `Fetch` nó → `Nack`; máy nguồn báo "Bản gửi
+    trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ."
+  - Chỉ khi đã ghép bằng mã, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói gửi trước dùng được**: gói đủ,
+    `presync`, **mã hóa**, `state.json` là `none`/`rolled_back` (mục 5): `{package_id, created_unix, source_hostname}`.
     `source_hostname` lấy từ `state.json` (ghi lúc nhận, theo manifest), chỉ để người dùng nhận ra, không phải để
     phân quyền.
   - Sau `Info`, máy nhận chờ `Fetch` **hoặc** `Open` (trước đây chỉ `Open`). `Fetch { package_id, name }` (S→R,
@@ -180,9 +189,12 @@ từ nơi gói nền đang nằm:
     và byte qua callback nhận ngữ cảnh kết nối (đã ghép bằng mã hay chưa), không phải `FnMut()` như `InfoFn` hôm nay.
   - `Open` thêm `base: Option<String>`; máy nhận không có gói nền đủ, gói nền không có trong danh sách của kết nối
     này, hoặc gói nền đã áp → `Reject` có lý do. Sai phiên bản (3 với 4) dừng ở `hello` như ADR 0011.
-  - Rủi ro còn lại: một máy khác được người ở máy đích xác nhận mã 6 số sẽ đọc được manifest của gói gửi trước không
-    mã hóa (gồm bí mật, ADR 0008). Cùng mức tin như việc người đó cho máy lạ gửi gói vào máy đích; gói gửi trước mã
-    hóa thì chỉ lộ bản mã. GUI nguồn mặc định bật mã hóa cho gói gửi trước qua mạng.
+  - Rủi ro còn lại: một máy khác được người ở máy đích xác nhận mã 6 số đọc được **bản mã** manifest và index (rõ) của
+    gói gửi trước; không có mật khẩu thì không lộ nội dung manifest.
+  - Log của `Fetch` và `base_candidates` (cả hai máy) chỉ ghi `package_id` và số byte; không ghi tên máy nguồn, nội dung
+    manifest hay index (ADR 0008, 0013 mục 9).
+- GUI nguồn mặc định bật mã hóa cho "Gửi trước" trên **mọi** đường. Ổ rời/đám mây không mã hóa vẫn được, kèm cảnh báo
+  ADR 0008 như gói thường.
 - Máy nhận qua mạng giữ thư mục gói đã xong khi gói mới tới (đã đúng theo ADR 0011 mục 3); thêm: không dọn gói đang là
   gói nền của gói đang nhận.
 - **Thư mục đám mây (P6-3)**: chờ đồng bộ của gói tăng dần chờ cả các khối nền được mượn (có mặt, đủ cỡ, không còn là
@@ -210,7 +222,8 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
 ### 8. Giới hạn đã biết
 
 - File đổi nội dung mà giữ nguyên cỡ và ngày sửa (công cụ đặt lại mtime) bị coi là không đổi và nhận bản cũ. Chấp nhận
-  như robocopy/rsync mặc định; có thể thêm chế độ so băm sau (mục Phương án đã loại).
+  như robocopy/rsync mặc định; chế độ so băm là tùy chọn sau P6-7 (mục Phương án đã loại). GUI (màn "Bàn giao") và tài
+  liệu IT ghi rõ giới hạn này.
 - Hôm bàn giao máy đích vẫn **áp toàn bộ** (giải nén và ghi mọi file từ gói nền trên đĩa máy đích hoặc ổ rời), và
   trước đó băm lại các khối nền được mượn (mục 4): phần gói nền được đọc hai lần. Phần tiết kiệm là thời gian đọc/nén
   ở nguồn và thời gian truyền, không phải thời gian áp.
@@ -257,6 +270,9 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
 - `BaseInput::open` đọc mỗi blob nền đúng một lần (nguồn giả đếm lần đọc).
 - Test phiên bản: đọc `1..=4`, bên ghi chỉ ghi 4.
 - Test mã hóa dùng mật khẩu sinh tạm (như P6-2a), không hằng số trong mã ngoài vector định dạng.
+- P6-1b/c (không thuộc P6-1a, ghi ở đây để làn T, C nhận): `Info` không liệt kê gói `presync` rõ; `Fetch` gói rõ →
+  `Nack`; `Fetch` khi kết nối chưa ghép bằng mã → `Nack`; `state.json` hỏng/thiếu với gói nhận qua mạng → không làm gói
+  nền được; `state.json` ghi bằng đổi tên (không còn file tạm sau khi ghi); log `Fetch` không chứa tên máy.
 
 ## Hệ quả
 
@@ -295,3 +311,13 @@ Codex (`codex exec -s read-only`, 2026-12-10) nêu 11 điểm, sửa cả 11:
 9. `BaseInput` không dựng được từ reader hiện có mà không đọc hai lần → `BaseInput::open*` đọc mỗi blob một lần.
 10. `Open.total_bytes` kiêm tiến độ và kiểm chỗ trống → tách `total_bytes` và `apply_bytes`.
 11. Mô tả AAD sai → ghi rõ `base` được bảo vệ bởi thẻ xác thực của manifest, AAD giữ nguyên.
+
+Lead chính duyệt (2026-12-10), kèm quyết định đã ghi vào các mục trên:
+
+- Mục 6: chỉ gói gửi trước **đã mã hóa** làm gói nền qua mạng được; gói rõ không vào `Info`, `Fetch` → `Nack`. GUI mặc
+  định bật mã hóa cho "Gửi trước" trên mọi đường.
+- Mục 8: áp toàn bộ hôm bàn giao và băm lại khối nền: đồng ý; áp nhiều lớp để ADR sau. Tiêu chí cỡ + ngày sửa: đồng ý,
+  so băm là tùy chọn sau P6-7; GUI và tài liệu IT ghi rõ giới hạn.
+- Mục 5: `state.json` dưới thư mục dữ liệu agent, DACL như journal, ghi bền, đọc hỏng/thiếu = có thể đã áp (trừ đúng ca
+  gói nhập từ ổ rời).
+- Mục 6: log `Fetch`/`base_candidates` chỉ ghi mã gói và số byte.
