@@ -1806,6 +1806,20 @@ impl source::SourceEnv for FakeSource {
         self.live.fetch_add(1, Ordering::SeqCst);
         Some(Box::new(Held(self.live.clone())))
     }
+    /// Một thư mục OneDrive còn 2 file chưa tải lên, một thư mục không kiểm được.
+    fn pending_uploads(
+        &self,
+        _: &UserProfile,
+    ) -> Vec<Result<tos_win::onedrive::PendingUploads, String>> {
+        vec![
+            Ok(tos_win::onedrive::PendingUploads {
+                files: 2,
+                bytes: 2048,
+                ..Default::default()
+            }),
+            Err("lỗi giả".into()),
+        ]
+    }
 }
 
 /// Agent nguồn: hồ sơ `OLD` có `Documents\a.txt`, `Documents\b.txt`; user GUI = `OLD`; lời trả
@@ -2284,4 +2298,50 @@ fn source_network_send_pauses_resumes_and_cancels() {
     l.agent.shutdown();
     assert!(done.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
     assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+/// P4-12: quét cảnh báo file OneDrive chưa tải lên (số file, dung lượng; không tên file), và
+/// cảnh báo chung khi không kiểm được.
+#[test]
+fn source_scan_warns_onedrive_pending_uploads() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    scan_request(&mut l);
+    let mut warnings = Vec::new();
+    let task = loop {
+        match l.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::Warning { message } => warnings.push(message),
+            Event::UserTask { task_id, .. } => break task_id,
+            _ => {}
+        }
+    };
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Failed {
+                message: "chưa hỗ trợ".into(),
+            },
+        },
+    );
+    assert!(matches!(
+        replies.recv_timeout(Duration::from_secs(30)).unwrap(),
+        Response::Ok { .. }
+    ));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(r"OneDrive của MAY-CU\an còn 2 file (2")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with(r"Không kiểm được file OneDrive chưa tải lên của MAY-CU\an")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|w| !w.contains("lỗi giả")),
+        "không trích lỗi"
+    );
 }

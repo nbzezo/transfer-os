@@ -20,8 +20,10 @@ use tos_model::{
 use tos_package::PackageSink;
 use tos_transport::FileSink;
 use tos_win::access::UserToken;
+use tos_win::onedrive::PendingUploads;
 use tos_win::profile::KnownFolder;
 use tos_win::settings::cloud::CloudFolder;
+use tos_win::vss::VssProgress;
 
 use crate::{
     Control, Emit, SendError, SendOrder, SendSink, TASK_POLL, Tasks, err, failed, invalid, lock,
@@ -62,6 +64,10 @@ pub trait SourceEnv: Send + Sync {
     /// không có. Test: đếm bản quét còn giữ, để kiểm bản chụp được bỏ trên mọi đường.
     fn hold(&self) -> Option<Box<dyn Send + Sync>> {
         None
+    }
+    /// File OneDrive chưa tải lên của `user`, mỗi thư mục OneDrive một kết quả (P4-12).
+    fn pending_uploads(&self, _user: &UserProfile) -> Vec<Result<PendingUploads, String>> {
+        Vec::new()
     }
 }
 
@@ -255,6 +261,47 @@ impl Notes for AgentNotes {
             message: msg.to_string(),
         });
     }
+
+    fn vss(&mut self, step: VssProgress) {
+        (self.0)(Event::Progress(snapshot_progress(step)));
+    }
+}
+
+/// Bước VSS → `Progress { phase: Snapshot }` (P4-12): bước thứ `index` trên `total` của cùng
+/// giai đoạn (tạo hoặc giải phóng), nhãn tiếng Việt không chứa đường dẫn.
+pub(crate) fn snapshot_progress(p: VssProgress) -> Progress {
+    Progress {
+        phase: Phase::Snapshot,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_items: u64::from(p.index.saturating_sub(1)),
+        total_items: u64::from(p.total),
+        current: Some(p.step.label().to_string()),
+        bytes_per_sec: 0,
+    }
+}
+
+/// Cảnh báo file OneDrive chưa tải lên của các user được quét (P4-12).
+fn warn_pending_uploads(env: &dyn SourceEnv, users: &[UserProfile], notes: &mut dyn Notes) {
+    for u in users {
+        for r in env.pending_uploads(u) {
+            match r {
+                Ok(p) => {
+                    if let Some(m) = core_src::onedrive_warning(&u.account, &p) {
+                        notes.warn(&m);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "onedrive pending uploads");
+                    notes.warn(&format!(
+                        "Không kiểm được file OneDrive chưa tải lên của {}; hãy mở OneDrive trên \
+                         máy cũ và đợi đồng bộ xong trước khi chuyển.",
+                        u.account
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Phần chung của các việc máy nguồn chạy trên luồng riêng.
@@ -326,6 +373,7 @@ fn scan_inner(cx: &Ctx, users: Option<Vec<Sid>>, package_id: String) -> Result<S
         return Err(failed("Máy này không có hồ sơ user nào để chuyển."));
     }
     let list: Vec<UserProfile> = profiles.iter().map(|(u, _)| u.clone()).collect();
+    warn_pending_uploads(cx.env.as_ref(), &list, &mut notes);
     let cloud = cx.env.cloud(&list);
     let src = core_src::find_roots(profiles, cloud, &mut notes);
 
@@ -595,6 +643,9 @@ impl SourceEnv for RealSource {
     fn user_token(&self, user: &Sid) -> Option<UserToken> {
         (self.token)(user)
     }
+    fn pending_uploads(&self, user: &UserProfile) -> Vec<Result<PendingUploads, String>> {
+        core_src::real_pending_uploads(user)
+    }
     fn system_drive(&self) -> Option<char> {
         std::env::var("SystemDrive")
             .ok()
@@ -605,6 +656,20 @@ impl SourceEnv for RealSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vss_steps_become_snapshot_progress() {
+        use tos_win::vss::{SnapshotMethod, VssStep};
+        let p = snapshot_progress(VssProgress {
+            method: SnapshotMethod::Com,
+            step: VssStep::GatherWriters,
+            index: 2,
+            total: 5,
+        });
+        assert_eq!(p.phase, Phase::Snapshot);
+        assert_eq!((p.done_items, p.total_items), (1, 5));
+        assert_eq!(p.current.as_deref(), Some(VssStep::GatherWriters.label()));
+    }
 
     #[test]
     fn export_drive_rules() {
