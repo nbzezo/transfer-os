@@ -66,6 +66,10 @@
     "Segment": {
       "type": "object",
       "properties": {
+        "base": {
+          "description": "`true` = đoạn mượn khối của gói nền (ADR 0016 mục 3): `chunk`, `offset`, `len` theo index **gói nền**; chỉ\ncho luồng chính (`stream = None`) của mục `File`.",
+          "type": "boolean"
+        },
         "chunk": {
           "type": "integer",
           "format": "uint32",

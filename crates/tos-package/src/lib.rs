@@ -12,16 +12,22 @@ use tos_model::{
     SettingStream,
 };
 
+mod base;
 mod crypt;
 mod read;
 mod write;
 
+pub use base::BaseInput;
 pub use crypt::{
     Completeness, Encryption, KdfParams, MIN_PASSWORD_CHARS, PackageKey, Password, PasswordError,
-    UnlockError, blob_raw_len, check_complete, encryption, is_encrypted_blob, unlock,
+    UnlockError, UnlockedWithBase, blob_raw_len, check_complete, check_complete_with_base,
+    encryption, is_encrypted_blob, unlock, unlock_with_base,
 };
 pub use read::{ItemReader, PackageReader};
-pub use write::{write_package, write_package_encrypted};
+pub use write::{
+    write_package, write_package_encrypted, write_package_incremental,
+    write_package_incremental_encrypted,
+};
 
 /// Phía gửi ghi blob vào đây (thư mục trên ổ rời, hoặc kết nối mạng tới máy đích).
 /// Hợp đồng ADR 0001 §5; implementation ở `tos-transport` (dùng lại qua `tos_transport::PackageSink`).
@@ -111,20 +117,146 @@ pub struct Segment {
     pub len: u64,
     /// Vị trí trong file gốc.
     pub file_offset: u64,
+    /// `true` = đoạn mượn khối của gói nền (ADR 0016 mục 3): `chunk`, `offset`, `len` theo index **gói nền**; chỉ
+    /// cho luồng chính (`stream = None`) của mục `File`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base: bool,
 }
 
 /// Kiểm manifest + index đến từ máy khác **trước khi** đọc khối hay ghi file nào.
 /// Khi giải nén, bên đọc còn phải chặn kích thước ra ở `ChunkInfo::raw_size` (≤ `CHUNK_SIZE`).
-pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelError> {
+///
+/// `base`: index của gói nền đã kiểm (`BaseInput::index`) khi manifest là gói tăng dần (ADR 0016 mục 3, bước 2).
+/// Thứ tự: mọi kiểm không cần gói nền (manifest, mục, index của chính gói) chạy trước; rồi mới đòi gói nền
+/// (`ModelError::BaseMissing` khi manifest có `base` mà bên gọi không đưa index nền, kể cả khi không có đoạn mượn
+/// nào) và kiểm đoạn mượn theo index nền.
+pub fn validate(
+    manifest: &Manifest,
+    index: &PackageIndex,
+    base: Option<&PackageIndex>,
+) -> Result<(), ModelError> {
+    let bad = |why: String| Err(ModelError::InvalidPackage(why));
+    let streams = check_manifest(manifest)?;
+    if index.package_id != manifest.package_id {
+        return bad("index không thuộc gói này".into());
+    }
+    index_limits(index)?;
+    let chunks = chunk_sizes(index)?;
+    // Đoạn của chính gói: nằm trong khối, thuộc luồng có thật. Đoạn mượn để sau khi có index nền.
+    let mut covered: BTreeMap<StreamKey, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut borrowed = Vec::new();
+    for s in &index.segments {
+        let key = (s.item, s.stream.as_deref());
+        let Some(&size) = streams.get(&key) else {
+            return bad(format!("đoạn trỏ tới luồng không có: {key:?}"));
+        };
+        let in_file = s
+            .file_offset
+            .checked_add(s.len)
+            .is_some_and(|end| end <= size);
+        if !in_file {
+            return bad(format!("đoạn vượt giới hạn: {key:?}"));
+        }
+        if s.base {
+            if manifest.base.is_none() {
+                return bad("đoạn mượn khối của gói nền trong gói không có gói nền".into());
+            }
+            borrowed.push(s);
+        } else {
+            let Some(&raw) = chunks.get(&s.chunk) else {
+                return bad(format!("đoạn trỏ tới khối không có: {}", s.chunk));
+            };
+            if !s.offset.checked_add(s.len).is_some_and(|end| end <= raw) {
+                return bad(format!("đoạn vượt giới hạn: {key:?}"));
+            }
+        }
+        covered.entry(key).or_default().push((s.file_offset, s.len));
+    }
+    for (key, parts) in &mut covered {
+        parts.sort_unstable();
+        let mut next = 0;
+        for &(off, len) in parts.iter() {
+            if off != next {
+                return bad(format!("đoạn chồng hoặc hở: {key:?}"));
+            }
+            next += len;
+        }
+        if next != streams[key] {
+            return bad(format!("thiếu dữ liệu: {key:?}"));
+        }
+    }
+    // Bản ≥ 4 (ADR 0016 mục 3): gói hoàn tất phủ mọi luồng cỡ > 0. Bản 1–3 giữ mức kiểm cũ.
+    if manifest.schema_version >= 4
+        && let Some((key, _)) = streams
+            .iter()
+            .find(|(key, size)| **size > 0 && !covered.contains_key(*key))
+    {
+        return bad(format!("thiếu dữ liệu: {key:?}"));
+    }
+
+    // Bước 2: tham chiếu gói nền.
+    let base_chunks = match (&manifest.base, base) {
+        (None, None) => return Ok(()),
+        (None, Some(_)) => {
+            return bad("bên gọi đưa gói nền cho gói không phải gói tăng dần".into());
+        }
+        (Some(_), None) => {
+            return Err(ModelError::BaseMissing(
+                "gói tăng dần cần gói nền để kiểm và đọc".into(),
+            ));
+        }
+        (Some(r), Some(ix)) => {
+            if !ix.package_id.eq_ignore_ascii_case(&r.package_id) {
+                return Err(ModelError::BaseMismatch("mã gói nền khác".into()));
+            }
+            chunk_sizes(ix)?
+        }
+    };
+    for s in borrowed {
+        let Some(&raw) = base_chunks.get(&s.chunk) else {
+            return bad(format!("đoạn mượn khối {} không có trong gói nền", s.chunk));
+        };
+        if !s.offset.checked_add(s.len).is_some_and(|end| end <= raw) {
+            return bad(format!("đoạn mượn vượt giới hạn khối nền {}", s.chunk));
+        }
+    }
+    Ok(())
+}
+
+/// Phần của `validate` chỉ cần manifest (không cần index): bên ghi gọi trước khi đọc file nào.
+pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), ModelError> {
+    check_manifest(manifest).map(|_| ())
+}
+
+/// Phiên bản, mã gói, `base`/`presync` (ADR 0016 mục 2), ứng dụng (ADR 0013), mục. Trả kích thước từng luồng.
+fn check_manifest(manifest: &Manifest) -> Result<BTreeMap<StreamKey<'_>, u64>, ModelError> {
     let bad = |why: String| Err(ModelError::InvalidPackage(why));
     let version = manifest.schema_version;
     if !(tos_model::MIN_SCHEMA_VERSION..=tos_model::SCHEMA_VERSION).contains(&version) {
         return bad(format!("phiên bản manifest {version}"));
     }
-    if index.package_id != manifest.package_id {
-        return bad("index không thuộc gói này".into());
+    if !valid_package_id(&manifest.package_id) {
+        return bad("mã gói không hợp lệ".into());
     }
-    index_limits(index)?;
+    if version < 4 && (manifest.base.is_some() || manifest.presync) {
+        return bad(format!(
+            "manifest bản {version} không có gói nền hay gửi trước"
+        ));
+    }
+    if let Some(r) = &manifest.base {
+        // `file::package_dir` đưa mã về chữ thường: hai mã chỉ khác hoa thường là cùng một thư mục.
+        if !valid_package_id(&r.package_id)
+            || r.package_id.eq_ignore_ascii_case(&manifest.package_id)
+        {
+            return bad("mã gói nền không hợp lệ".into());
+        }
+        if !is_hex64_lower(&r.index_blake3) || !is_hex64_lower(&r.manifest_blake3) {
+            return bad("băm gói nền không hợp lệ".into());
+        }
+        if manifest.presync {
+            return bad("gói gửi trước không được là gói tăng dần".into());
+        }
+    }
     // Bản ghi ứng dụng (ADR 0013 mục 1).
     manifest.check_apps()?;
 
@@ -199,43 +331,7 @@ pub fn validate(manifest: &Manifest, index: &PackageIndex) -> Result<(), ModelEr
             ItemKind::RegistryKey(_) => {}
         }
     }
-
-    let chunks = chunk_sizes(index)?;
-
-    // Đoạn: nằm trong khối, thuộc luồng có thật, nối liền từ 0 đến đúng kích thước luồng.
-    let mut covered: BTreeMap<StreamKey, Vec<(u64, u64)>> = BTreeMap::new();
-    for s in &index.segments {
-        let key = (s.item, s.stream.as_deref());
-        let Some(&size) = streams.get(&key) else {
-            return bad(format!("đoạn trỏ tới luồng không có: {key:?}"));
-        };
-        let Some(&raw) = chunks.get(&s.chunk) else {
-            return bad(format!("đoạn trỏ tới khối không có: {}", s.chunk));
-        };
-        let in_chunk = s.offset.checked_add(s.len).is_some_and(|end| end <= raw);
-        let in_file = s
-            .file_offset
-            .checked_add(s.len)
-            .is_some_and(|end| end <= size);
-        if !in_chunk || !in_file {
-            return bad(format!("đoạn vượt giới hạn: {key:?}"));
-        }
-        covered.entry(key).or_default().push((s.file_offset, s.len));
-    }
-    for (key, mut parts) in covered {
-        parts.sort_unstable();
-        let mut next = 0;
-        for (off, len) in parts {
-            if off != next {
-                return bad(format!("đoạn chồng hoặc hở: {key:?}"));
-            }
-            next += len;
-        }
-        if next != streams[&key] {
-            return bad(format!("thiếu dữ liệu: {key:?}"));
-        }
-    }
-    Ok(())
+    Ok(streams)
 }
 
 /// Khối: số không trùng, kích thước trong giới hạn. Trả số khối → `raw_size`.
@@ -273,6 +369,17 @@ pub(crate) fn index_limits_with(
     if index.segments.iter().any(long) {
         return bad("tên luồng trong index quá dài");
     }
+    // Đoạn mượn (ADR 0016 mục 3, bước 1): chỉ kiểm dạng; khối nằm trong gói nền, kiểm ở `validate`.
+    let bad_borrow = |s: &Segment| {
+        s.stream.is_some()
+            || s.len == 0
+            || s.chunk > MAX_CHUNK
+            || s.offset.checked_add(s.len).is_none()
+            || s.file_offset.checked_add(s.len).is_none()
+    };
+    if index.segments.iter().any(|s| s.base && bad_borrow(s)) {
+        return bad("đoạn mượn khối của gói nền không hợp lệ");
+    }
     Ok(())
 }
 
@@ -292,11 +399,12 @@ fn valid_package_id(id: &str) -> bool {
 }
 
 /// Phần của `validate` chỉ cần index: mã khối, cỡ, băm hex, đoạn nằm trong khối. Dùng khi chưa
-/// có manifest để đối chiếu (gói mã hóa chưa mở khóa, ADR 0015 mục 6).
+/// có manifest để đối chiếu (gói mã hóa chưa mở khóa, ADR 0015 mục 6). Đoạn mượn chỉ kiểm dạng
+/// (`index_limits`), không đòi khối có trong index của chính gói (ADR 0016 mục 3, bước 1).
 pub(crate) fn validate_index(index: &PackageIndex) -> Result<(), ModelError> {
     index_limits(index)?;
     let chunks = chunk_sizes(index)?;
-    for s in &index.segments {
+    for s in index.segments.iter().filter(|s| !s.base) {
         let Some(&raw) = chunks.get(&s.chunk) else {
             return Err(ModelError::InvalidPackage(format!(
                 "đoạn trỏ tới khối không có: {}",
@@ -320,6 +428,11 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Băm trong `BaseRef`: 64 hex chữ thường (so bằng `==` với `blake3::Hash::to_hex`).
+fn is_hex64_lower(s: &str) -> bool {
+    is_hex64(s) && !s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 #[cfg(test)]
 mod rw_tests;
 
@@ -333,6 +446,8 @@ mod tests {
     fn manifest() -> Manifest {
         Manifest {
             schema_version: SCHEMA_VERSION,
+            base: None,
+            presync: false,
             package_id: "p1".into(),
             created_unix: 0,
             source: MachineInfo {
@@ -375,6 +490,7 @@ mod tests {
             offset,
             len,
             file_offset,
+            base: false,
         }
     }
 
@@ -398,9 +514,18 @@ mod tests {
             seg(None, 4, 6, 4),
             seg(Some("Zone.Identifier"), 10, 3, 0),
         ]);
-        validate(&manifest(), &ix).unwrap();
-        // Không có đoạn nào cho một mục = mục không có trong gói (hợp lệ).
-        validate(&manifest(), &index(vec![])).unwrap();
+        validate(&manifest(), &ix, None).unwrap();
+        // Bản 1–3: không có đoạn nào cho một mục = mục không có trong gói (hợp lệ).
+        let mut v3 = manifest();
+        v3.schema_version = 3;
+        validate(&v3, &index(vec![]), None).unwrap();
+        // Bản 4 (ADR 0016 mục 3): mọi luồng cỡ > 0 phải có đoạn, kể cả ADS.
+        let err = validate(&manifest(), &index(vec![]), None).unwrap_err();
+        assert!(err.to_string().contains("thiếu dữ liệu"), "{err}");
+        let main_only = index(vec![seg(None, 0, 10, 0)]);
+        let err = validate(&manifest(), &main_only, None).unwrap_err();
+        assert!(err.to_string().contains("Zone.Identifier"), "{err}");
+        validate(&v3, &main_only, None).unwrap();
     }
 
     #[test]
@@ -417,14 +542,17 @@ mod tests {
             }], // khối không có
         ];
         for (i, segs) in cases.into_iter().enumerate() {
-            assert!(validate(&manifest(), &index(segs)).is_err(), "case {i}");
+            assert!(
+                validate(&manifest(), &index(segs), None).is_err(),
+                "case {i}"
+            );
         }
         let mut other = index(vec![]);
         other.package_id = "p2".into();
-        assert!(validate(&manifest(), &other).is_err());
+        assert!(validate(&manifest(), &other, None).is_err());
         let mut unnamable = index(vec![]);
         unnamable.chunks[0].n = MAX_CHUNK + 1; // "chunks/1000000.zst" không phải tên blob hợp lệ
-        assert!(validate(&manifest(), &unnamable).is_err());
+        assert!(validate(&manifest(), &unnamable, None).is_err());
     }
 
     #[test]
@@ -433,7 +561,7 @@ mod tests {
         if let ItemKind::File(f) = &mut m.items[0].kind {
             f.path.rel = r"..\..\Windows\x".into();
         }
-        assert!(validate(&m, &index(vec![])).is_err());
+        assert!(validate(&m, &index(vec![]), None).is_err());
     }
 
     #[test]
@@ -446,7 +574,7 @@ mod tests {
             f.alt_streams.clear();
         }
         m.items.push(dup);
-        assert!(validate(&m, &index(vec![])).is_err());
+        assert!(validate(&m, &index(vec![]), None).is_err());
 
         // Thư mục trùng đường dẫn với file cũng không được.
         m.items[1].kind = ItemKind::Directory(DirItem {
@@ -454,7 +582,7 @@ mod tests {
             attributes: 0,
             sddl: None,
         });
-        assert!(validate(&m, &index(vec![])).is_err());
+        assert!(validate(&m, &index(vec![]), None).is_err());
 
         // Cùng tên nhưng khác gốc thì được.
         m.items[1].kind = ItemKind::Directory(DirItem {
@@ -462,7 +590,11 @@ mod tests {
             attributes: 0,
             sddl: None,
         });
-        validate(&m, &index(vec![])).unwrap();
+        let full = index(vec![
+            seg(None, 0, 10, 0),
+            seg(Some("Zone.Identifier"), 10, 3, 0),
+        ]);
+        validate(&m, &full, None).unwrap();
 
         let mut m = manifest();
         if let ItemKind::File(f) = &mut m.items[0].kind {
@@ -472,7 +604,7 @@ mod tests {
             };
             f.alt_streams.push(again);
         }
-        assert!(validate(&m, &index(vec![])).is_err());
+        assert!(validate(&m, &index(vec![]), None).is_err());
     }
 
     #[test]

@@ -341,6 +341,8 @@ fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
     };
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: id.into(),
         created_unix: 0,
         source: machine_info(19045),
@@ -404,6 +406,7 @@ fn load(l: &mut Lab, account: &str) {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     ok(
@@ -606,9 +609,16 @@ fn every_call() -> Vec<Call> {
         },
         Call::Preflight,
         Call::TargetInfo,
-        Call::ExportTo { dir: "x".into() },
-        Call::ImportFrom { dir: "x".into() },
-        Call::Start,
+        Call::ExportTo {
+            dir: "x".into(),
+            base_dir: None,
+            presync: false,
+        },
+        Call::ImportFrom {
+            dir: "x".into(),
+            base_dir: None,
+        },
+        Call::Start(None),
         Call::Pause,
         Call::Resume,
         Call::Cancel,
@@ -749,7 +759,7 @@ fn cancel_pair_generations_and_lock() {
     // `start` bị từ chối không khóa cancel_pair.
     ok(&mut l.agent, pair);
     assert_eq!(
-        fails(&mut l.agent, Call::Start).code,
+        fails(&mut l.agent, Call::Start(None)).code,
         ErrorCode::InvalidState
     );
     ok(&mut l.agent, Call::CancelPair);
@@ -795,7 +805,7 @@ fn no_network_pairing_fails_clearly() {
 fn start_applies_in_background_then_rollback() {
     let mut l = lab();
     load(&mut l, "an");
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     let evs = until_finished(&mut l);
     assert!(
         evs.iter().any(|e| matches!(e, Event::Progress(p)
@@ -868,7 +878,7 @@ fn start_creates_missing_profile_and_journals_it() {
             .any(|c| c.code == CheckCode::ProfileCreate && c.severity == CheckSeverity::Info)
     );
     assert!(!l.profile.exists(), "preflight không tạo hồ sơ");
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     until_finished(&mut l);
     assert_eq!(
         fs::read(l.profile.join(r"Documents\a.txt")).unwrap(),
@@ -904,7 +914,7 @@ fn start_creates_missing_profile_and_journals_it() {
 fn start_refused_by_errors_changes_nothing() {
     let mut l = lab();
     load(&mut l, "khach");
-    let e = fails(&mut l.agent, Call::Start);
+    let e = fails(&mut l.agent, Call::Start(None));
     assert_eq!(e.code, ErrorCode::InvalidState);
     assert_eq!(e.message, "Máy mới chưa có tài khoản khach");
     assert!(!l.root.join(r"data\journal").exists(), "chưa mở journal");
@@ -945,6 +955,7 @@ fn start_stops_on_profile_read_error() {
         &mut a,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     ok(
@@ -953,7 +964,7 @@ fn start_stops_on_profile_read_error() {
             plan: test_plan("an"),
         },
     );
-    let e = fails(&mut a, Call::Start);
+    let e = fails(&mut a, Call::Start(None));
     assert_eq!(e.code, ErrorCode::Failed, "{e:?}");
     assert!(
         FileJournal::resume(&l.root.join(r"data2\journal"))
@@ -998,6 +1009,40 @@ fn pause_resume_cancel_control_running_job() {
     assert_eq!(seen.recv().unwrap(), (false, true));
 }
 
+/// ADR 0016: tùy chọn gửi trước / tăng dần chưa cài (P6-1b) bị từ chối rõ, không lặng lẽ thành gói đầy đủ.
+#[test]
+fn incremental_options_are_refused_until_implemented() {
+    let mut l = lab();
+    for call in [
+        Call::ExportTo {
+            dir: "x".into(),
+            base_dir: Some("y".into()),
+            presync: false,
+        },
+        Call::ExportTo {
+            dir: "x".into(),
+            base_dir: None,
+            presync: true,
+        },
+        Call::ImportFrom {
+            dir: "x".into(),
+            base_dir: Some("y".into()),
+        },
+        Call::Start(Some(tos_ipc::StartOptions {
+            base: Some("goi-nen".into()),
+            presync: false,
+        })),
+        Call::Start(Some(tos_ipc::StartOptions {
+            base: None,
+            presync: true,
+        })),
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, ErrorCode::BadRequest, "{e:?}");
+        assert!(e.message.contains("chưa hỗ trợ"), "{e:?}");
+    }
+}
+
 #[test]
 fn source_side_calls_fail_clearly() {
     let mut l = lab();
@@ -1006,14 +1051,23 @@ fn source_side_calls_fail_clearly() {
         ErrorCode::Failed
     );
     assert_eq!(
-        fails(&mut l.agent, Call::ExportTo { dir: "x".into() }).code,
+        fails(
+            &mut l.agent,
+            Call::ExportTo {
+                dir: "x".into(),
+                base_dir: None,
+                presync: false
+            }
+        )
+        .code,
         ErrorCode::Failed
     );
     assert_eq!(
         fails(
             &mut l.agent,
             Call::ImportFrom {
-                dir: r"C:\khong\CON".into()
+                dir: r"C:\khong\CON".into(),
+                base_dir: None,
             }
         )
         .code,
@@ -1252,12 +1306,13 @@ fn settings_go_through_applier_table_and_roll_back() {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     let mut plan = test_plan("an");
     plan.selected.extend([ItemId(3), ItemId(4), ItemId(5)]);
     ok(&mut l.agent, Call::SetPlan { plan });
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     until_finished(&mut l);
     let Reply::Report(r) = ok(
         &mut l.agent,
@@ -1307,6 +1362,7 @@ fn import(l: &mut Lab, dir: &Path) -> Response {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     )
 }
@@ -1343,6 +1399,7 @@ fn import_from_emits_package_ready_and_replaces_package() {
             id: 7,
             call: Call::ImportFrom {
                 dir: a.to_string_lossy().into_owned(),
+                base_dir: None,
             },
         })
         .unwrap();
@@ -1355,7 +1412,10 @@ fn import_from_emits_package_ready_and_replaces_package() {
             source,
             total_items,
             total_bytes,
+            base,
+            presync,
         } => {
+            assert_eq!((base, presync), (None, false));
             assert_eq!(package_id, PKG);
             assert_eq!(source, machine_info(19045));
             assert_eq!(total_items, 2);
@@ -1421,7 +1481,7 @@ fn target_set_plan_follows_package_stage() {
             },
         );
     }
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     until_finished(&mut l);
     let e = fails(
         &mut l.agent,
@@ -1431,7 +1491,7 @@ fn target_set_plan_follows_package_stage() {
     );
     assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
     assert_eq!(
-        fails(&mut l.agent, Call::Start).code,
+        fails(&mut l.agent, Call::Start(None)).code,
         ErrorCode::InvalidState
     );
     // Gói mới (sau khi áp xong) mở lại được và nhận lựa chọn mới.
@@ -1563,12 +1623,13 @@ fn start_with_user_items(l: &mut Lab) {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     let mut plan = test_plan("an");
     plan.selected.extend([ItemId(3), ItemId(4)]);
     ok(&mut l.agent, Call::SetPlan { plan });
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
 }
 
 /// Đợi `Event::UserTask` kế tiếp.
@@ -1739,12 +1800,13 @@ fn user_items_cancel_other_user_and_staging_errors() {
             &mut l.agent,
             Call::ImportFrom {
                 dir: dir.to_string_lossy().into_owned(),
+                base_dir: None,
             },
         );
         let mut plan = test_plan("an");
         plan.selected.push(ItemId(3));
         ok(&mut l.agent, Call::SetPlan { plan });
-        ok(&mut l.agent, Call::Start);
+        ok(&mut l.agent, Call::Start(None));
         let evs = until_finished(&mut l);
         assert!(
             !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
@@ -1915,7 +1977,15 @@ fn source_scan_choose_and_export() {
     );
     // Đang quét: chỉ lệnh được phép khi bận.
     assert_eq!(
-        fails(&mut l.agent, Call::ExportTo { dir: "x".into() }).code,
+        fails(
+            &mut l.agent,
+            Call::ExportTo {
+                dir: "x".into(),
+                base_dir: None,
+                presync: false
+            }
+        )
+        .code,
         ErrorCode::InvalidState
     );
     let mine = tos_model::Collected {
@@ -2001,7 +2071,7 @@ fn source_scan_choose_and_export() {
         },
     );
     assert_eq!(
-        fails(&mut l.agent, Call::Start).code,
+        fails(&mut l.agent, Call::Start(None)).code,
         ErrorCode::InvalidState,
         "chưa ghép đôi"
     );
@@ -2011,6 +2081,8 @@ fn source_scan_choose_and_export() {
         &mut l.agent,
         Call::ExportTo {
             dir: out.to_string_lossy().into_owned(),
+            base_dir: None,
+            presync: false,
         },
     );
     let evs = until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2123,7 +2195,7 @@ fn start_send(l: &mut Lab, m: &Manifest) {
             },
         },
     );
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     assert!(l.agent.source_sending());
 }
 
@@ -2236,6 +2308,8 @@ fn source_scan_released_on_every_path() {
         &mut l.agent,
         Call::ExportTo {
             dir: l.root.join("usb-xuat").to_string_lossy().into_owned(),
+            base_dir: None,
+            presync: false,
         },
     );
     until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2844,6 +2918,7 @@ fn staging_opens_once_and_only_for_apply_with_streams() {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     let mut plan = test_plan("an");
@@ -2853,7 +2928,7 @@ fn staging_opens_once_and_only_for_apply_with_streams() {
     assert_eq!(tree(&root), before, "lệnh không áp không chạm staging");
     assert_eq!(stage.opened(), 0);
 
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     assert_eq!(answer_user_tasks(&mut l), 3);
     assert_eq!(stage.opened(), 1, "hai mục có luồng, mở một lần");
     assert!(!root.join("cu").exists(), "mở lúc áp mới dọn run cũ");
@@ -2885,12 +2960,13 @@ fn apply_without_streams_and_rollback_leave_staging_alone() {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     let mut plan = test_plan("an");
     plan.selected.push(ItemId(4));
     ok(&mut l.agent, Call::SetPlan { plan });
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     assert_eq!(answer_user_tasks(&mut l), 1);
     ok(
         &mut l.agent,
@@ -2934,6 +3010,8 @@ fn source_calls_leave_staging_alone() {
         &mut l.agent,
         Call::ExportTo {
             dir: out.to_string_lossy().into_owned(),
+            base_dir: None,
+            presync: false,
         },
     );
     until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2976,6 +3054,7 @@ fn second_agent(l: &Lab, stage: &FakeStage, root: &Path) -> (Agent, mpsc::Receiv
         &mut second,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
         },
     );
     let mut plan = test_plan("an");
@@ -3011,7 +3090,7 @@ fn second_agent_does_not_clean_staging_of_applying_agent() {
         ..Default::default()
     };
     let (mut second, _events) = second_agent(&l, &other, &root);
-    let e = fails(&mut second, Call::Start);
+    let e = fails(&mut second, Call::Start(None));
     assert!(e.message.contains("đang có một lần chuyển"), "{e:?}");
     let e = fails(
         &mut second,
@@ -3069,7 +3148,7 @@ fn staging_reopens_for_each_apply() {
         ..Default::default()
     };
     let (mut second, events) = second_agent(&l, &other, &root);
-    ok(&mut second, Call::Start);
+    ok(&mut second, Call::Start(None));
     assert_eq!(answer_tasks(&mut second, &events), 2);
     assert_eq!(other.opened(), 1);
     assert!(!root.join("mot").exists(), "B mở staging là dọn run của A");
@@ -3089,7 +3168,7 @@ fn staging_reopens_for_each_apply() {
     plan.package_id = "goi-hai".into();
     plan.selected.push(ItemId(3));
     ok(&mut l.agent, Call::SetPlan { plan });
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     let (task, _, op) = next_user_task(&mut l);
     let UserOp::Apply { stream_files, .. } = op else {
         panic!("{op:?}")

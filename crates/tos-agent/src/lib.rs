@@ -21,8 +21,8 @@ use tos_core::{
 };
 use tos_ipc::{
     Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind, PROTOCOL_VERSION, Phase,
-    Progress, Reply, Request, Response, Role, StreamFile, TargetInfo, UnpairReason, UserOp,
-    UserTaskOutcome,
+    Progress, Reply, Request, Response, Role, StartOptions, StreamFile, TargetInfo, UnpairReason,
+    UserOp, UserTaskOutcome,
 };
 use tos_model::{
     Applier, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal, JournalAction,
@@ -569,6 +569,9 @@ pub fn allowed_while_busy(call: &Call) -> bool {
     )
 }
 
+/// Tùy chọn của ADR 0016 mà agent chưa cài (P6-1b).
+const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước hay chuyển tăng dần.";
+
 fn err(code: ErrorCode, message: impl Into<String>) -> IpcError {
     IpcError {
         code,
@@ -946,13 +949,20 @@ impl Agent {
                 None => Err(invalid("Chưa ghép đôi với máy mới.")),
             },
             Call::TargetInfo => self.target_info(),
-            Call::ImportFrom { dir } => {
+            // Gói tăng dần, gửi trước (ADR 0016): agent cài ở P6-1b; tới đó từ chối rõ, không lặng lẽ bỏ qua.
+            Call::ImportFrom {
+                base_dir: Some(_), ..
+            } => Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET)),
+            Call::ImportFrom { dir, .. } => {
                 let ready = self.import_from(Path::new(&dir))?;
                 self.deferred.push(ready);
                 Ok(Reply::Ok)
             }
-            Call::Start if self.source_active() => self.source_start(),
-            Call::Start => self.start(),
+            Call::Start(Some(o)) if o != StartOptions::default() => {
+                Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET))
+            }
+            Call::Start(_) if self.source_active() => self.source_start(),
+            Call::Start(_) => self.start(),
             // Gửi qua mạng chạy ở phía mạng (không phải việc của agent): dừng = hủy kết nối.
             Call::Cancel if self.job.is_none() && self.source_sending() => {
                 let _ = self.cancel_pairing(self.generation);
@@ -1006,7 +1016,12 @@ impl Agent {
             }
             // `scan` trả lời trễ, xử lý ở `handle`.
             Call::Scan { .. } => Err(failed("Lệnh quét đi đường khác.")),
-            Call::ExportTo { dir } => self.export_to(&dir),
+            Call::ExportTo {
+                dir,
+                base_dir: None,
+                presync: false,
+            } => self.export_to(&dir),
+            Call::ExportTo { .. } => Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET)),
             Call::GetManifest { package_id } => self.get_manifest(&package_id),
         }
     }
@@ -1184,6 +1199,8 @@ impl Agent {
             source: manifest.source.clone(),
             total_items: manifest.items.len() as u64,
             total_bytes: package_bytes(&manifest),
+            base: manifest.base.as_ref().map(|b| b.package_id.clone()),
+            presync: manifest.presync,
         };
         // ADR 0008: chỉ log mã gói, số mục, số byte.
         tracing::info!(package = %id, items = manifest.items.len(), "package opened");
@@ -1587,6 +1604,8 @@ pub fn target_info(machine: &dyn Machine, journal_dir: &Path) -> Result<TargetIn
         program_data_drive: letter("ProgramData", &t.program_data)?,
         profiles_drive: letter("thư mục hồ sơ", &t.profiles_dir)?,
         journal_drive: t.journal_drive.to_ascii_uppercase(),
+        // Danh sách gói gửi trước dùng làm nền được: P6-1b (`state.json`, ADR 0016 mục 5–6).
+        base_candidates: vec![],
     })
 }
 

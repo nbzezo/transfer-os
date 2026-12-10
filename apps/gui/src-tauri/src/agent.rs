@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(waiting.join().unwrap(), Ok(Reply::Pong));
 
         let c = conn.clone();
-        let waiting = std::thread::spawn(move || c.call(Call::Start));
+        let waiting = std::thread::spawn(move || c.call(Call::Start(None)));
         answer(
             &conn,
             &sent,
