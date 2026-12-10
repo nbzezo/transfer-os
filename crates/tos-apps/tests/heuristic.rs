@@ -15,6 +15,15 @@ fn roaming(entries: Vec<Entry>) -> Listing {
     }
 }
 
+fn all_bases(entries: Vec<Entry>) -> Listing {
+    Listing {
+        roaming: entries.clone(),
+        local: entries.clone(),
+        program_data: entries.clone(),
+        hkcu_software: entries,
+    }
+}
+
 /// `(gốc, đường dẫn tương đối nối bằng \, cách khớp)` để so gọn.
 fn flat(gs: &[Guess]) -> Vec<(Base, String, Via)> {
     gs.iter()
@@ -23,18 +32,27 @@ fn flat(gs: &[Guess]) -> Vec<(Base, String, Via)> {
 }
 
 #[test]
-fn tokens_are_whole_words_without_company_noise() {
+fn tokens_keep_every_word_publisher_drops_legal_suffixes() {
+    assert_eq!(tokens("Acme Software"), ["acme", "software"]);
+    assert_eq!(tokens("Notepad++"), ["notepad++"]);
+    assert_eq!(tokens("7-Zip"), ["7", "zip"]);
+    assert_eq!(tokens("C# Studio"), ["c#", "studio"]);
+    // Chữ Việt dạng NFD (chữ + dấu kết hợp) không bị cắt đôi.
     assert_eq!(
-        tokens("Zoom Video Communications, Inc."),
+        tokens("Co\u{302}\u{309} phần"),
+        ["co\u{302}\u{309}", "phần"]
+    );
+    assert_eq!(
+        publisher_tokens("Zoom Video Communications, Inc."),
         ["zoom", "video", "communications"]
     );
     assert_eq!(
-        tokens("The Git Development Community"),
+        publisher_tokens("The Git Development Community"),
         ["git", "development", "community"]
     );
-    assert_eq!(tokens("Công ty Cổ phần MISA"), ["misa"]);
-    assert_eq!(tokens("Notepad++"), ["notepad"]);
-    assert_eq!(tokens("7-Zip"), ["7", "zip"]);
+    assert_eq!(publisher_tokens("Công ty Cổ phần MISA"), ["misa"]);
+    // "Software" không phải hậu tố pháp nhân: giữ.
+    assert_eq!(publisher_tokens("Acme Software GmbH"), ["acme", "software"]);
 }
 
 #[test]
@@ -46,7 +64,6 @@ fn git_does_not_take_github() {
         ..Listing::default()
     };
     assert!(guess("Git", Some("The Git Development Community"), &l).is_empty());
-    // Thư mục đúng tên thì khớp.
     let mut l = l;
     l.roaming.push(e("Git", &[]));
     assert_eq!(
@@ -61,14 +78,24 @@ fn git_does_not_take_github() {
 #[test]
 fn zoom_and_zoomit_stay_apart() {
     let l = roaming(vec![e("Zoom", &["data", "logs"]), e("ZoomIt", &[])]);
-    // Thương hiệu là phần đầu của cả publisher lẫn tên app: lấy cả thư mục `Zoom`.
+    // `Zoom` là thư mục hãng nhưng không con nào mang tên app: không lấy cả thư mục hãng.
+    assert!(
+        guess(
+            "Zoom Workplace (64-bit)",
+            Some("Zoom Video Communications, Inc."),
+            &l
+        )
+        .is_empty()
+    );
+    // Hãng là phần đầu của cả publisher lẫn tên app: con mang phần còn lại của tên app thì lấy.
+    let l2 = roaming(vec![e("Zoom", &["Workplace", "data"])]);
     assert_eq!(
         flat(&guess(
             "Zoom Workplace (64-bit)",
             Some("Zoom Video Communications, Inc."),
-            &l
+            &l2
         )),
-        [(Base::Roaming, "Zoom".into(), Via::Brand)]
+        [(Base::Roaming, r"Zoom\Workplace".into(), Via::BrandChild)]
     );
     // ZoomIt không lấy `Zoom`; `ZoomIt` đúng tên thì lấy.
     assert_eq!(
@@ -84,7 +111,7 @@ fn zoom_and_zoomit_stay_apart() {
 #[test]
 fn code_is_not_vs_code() {
     let l = Listing {
-        roaming: vec![e("Code", &["User"]), e("Visual Studio", &[])],
+        roaming: vec![e("Code", &["User"]), e("Visual Studio", &["Code"])],
         hkcu_software: vec![e("Microsoft", &["VSCode"]), e("Classes", &["vscode"])],
         ..Listing::default()
     };
@@ -96,12 +123,40 @@ fn code_is_not_vs_code() {
         )
         .is_empty()
     );
-    // Không publisher, phần đầu tên app không đủ làm thương hiệu.
+    // Không publisher: phần đầu tên app không đủ làm hãng.
     assert!(guess("Visual Studio Code", None, &l).is_empty());
 }
 
 #[test]
-fn brand_folder_prefers_the_app_child() {
+fn whole_words_only_no_joining_no_dropping() {
+    // Ghép từ không khớp.
+    let l = roaming(vec![e("FooBar", &[]), e("A BC", &[])]);
+    assert!(guess("Foo Bar", None, &l).is_empty());
+    assert!(guess("AB C", None, &l).is_empty());
+    // Không bỏ từ của tên app hay tên thư mục.
+    let l = roaming(vec![e("Acme Software", &[]), e("Acme Technologies", &[])]);
+    assert!(guess("Acme", None, &l).is_empty());
+    let l = roaming(vec![e("Notepad", &[])]);
+    assert!(guess("Notepad++ (64-bit x64)", Some("Notepad++ Team"), &l).is_empty());
+    let l = roaming(vec![e("Notepad++", &["plugins"])]);
+    assert!(guess("Notepad", None, &l).is_empty());
+    assert_eq!(
+        flat(&guess("Notepad++ (64-bit x64)", Some("Notepad++ Team"), &l)),
+        [(Base::Roaming, "Notepad++".into(), Via::Name)]
+    );
+}
+
+/// Thư mục hãng không có con mang tên app: không lấy gì (không kéo dữ liệu của app khác cùng hãng).
+#[test]
+fn brand_folder_alone_is_never_taken() {
+    let l = all_bases(vec![e("Acme", &["OtherApp", "Common", "Secrets"])]);
+    assert!(guess("Acme Writer", Some("Acme"), &l).is_empty());
+    assert!(guess("Acme Writer", Some("Acme Inc."), &l).is_empty());
+    assert_eq!(guess_rule("Acme Writer", Some("Acme"), &l), None);
+}
+
+#[test]
+fn brand_folder_child_is_taken() {
     let l = Listing {
         roaming: vec![e("Mozilla", &["Firefox", "Extensions"])],
         local: vec![e("Mozilla", &["Firefox", "updates"])],
@@ -113,8 +168,6 @@ fn brand_folder_prefers_the_app_child() {
         [
             (Base::Roaming, r"Mozilla\Firefox".into(), Via::BrandChild),
             (Base::Local, r"Mozilla\Firefox".into(), Via::BrandChild),
-            // Không con nào mang tên app: cả thư mục thương hiệu.
-            (Base::ProgramData, "Mozilla".into(), Via::Brand),
             (
                 Base::HkcuSoftware,
                 r"Mozilla\Mozilla Firefox".into(),
@@ -125,6 +178,14 @@ fn brand_folder_prefers_the_app_child() {
                 r"Mozilla\Firefox".into(),
                 Via::BrandChild
             ),
+        ]
+    );
+    // Publisher không nằm đầu tên app: con mang đúng tên app vẫn được chọn.
+    assert_eq!(
+        flat(&guess("Firefox", Some("Mozilla Corporation"), &l))[..2],
+        [
+            (Base::Roaming, r"Mozilla\Firefox".into(), Via::BrandChild),
+            (Base::Local, r"Mozilla\Firefox".into(), Via::BrandChild),
         ]
     );
     let l = Listing {
@@ -157,86 +218,149 @@ fn version_and_arch_are_ignored_in_the_app_name() {
         flat(&guess("7-Zip 23.01 (x64)", Some("Igor Pavlov"), &l)),
         [(Base::Roaming, "7-Zip".into(), Via::Name)]
     );
-    let l = roaming(vec![e("Notepad++", &["plugins"])]);
-    assert_eq!(
-        flat(&guess("Notepad++ (64-bit x64)", Some("Notepad++ Team"), &l)),
-        [(Base::Roaming, "Notepad++".into(), Via::Name)]
-    );
 }
 
 #[test]
 fn excluded_and_short_names_are_never_chosen() {
     for name in EXCLUDED_NAMES {
-        let l = Listing {
-            roaming: vec![e(name, &[name])],
-            local: vec![e(name, &[])],
-            program_data: vec![e(name, &[])],
-            hkcu_software: vec![e(name, &[name])],
-        };
+        let l = all_bases(vec![e(name, &[name])]);
         assert!(guess(name, Some(name), &l).is_empty(), "{name}");
     }
-    // Microsoft là publisher: không bao giờ lấy thư mục thương hiệu `Microsoft`.
+    // Microsoft là publisher: không bao giờ lấy gì dưới thư mục `Microsoft`.
     let l = Listing {
         local: vec![e("Microsoft", &["Teams"])],
         hkcu_software: vec![e("Microsoft", &["Teams"])],
         ..Listing::default()
     };
     assert!(guess("Microsoft Teams", Some("Microsoft Corporation"), &l).is_empty());
-    // Dưới 3 ký tự.
-    let l = roaming(vec![e("Qt", &[]), e("R", &[])]);
+    // Con bị loại dưới thư mục hãng hợp lệ.
+    let l = roaming(vec![e("Acme", &["Temp", "Cache"])]);
+    assert!(guess("Temp", Some("Acme"), &l).is_empty());
+    // Dưới 3 ký tự chữ.
+    let l = roaming(vec![e("Qt", &[]), e("R", &[]), e("C++", &[])]);
     assert!(guess("Qt", Some("Qt"), &l).is_empty());
     assert!(guess("R", None, &l).is_empty());
+    assert!(guess("C++", None, &l).is_empty());
 }
 
-/// Không khóa đoán nào nằm dưới `Software\Classes`, `Software\Policies` hay `Software\Microsoft` (nơi chứa mọi mẫu
-/// `BLOCKED_KEYS` của hive user), với mọi tên app thử.
+/// Không khóa đoán nào nằm dưới `Software\Classes`, `Software\Policies`, `Software\Microsoft` hay `Wow6432Node`.
 #[test]
 fn guessed_keys_never_reach_blocked_trees() {
-    let hkcu = vec![
-        e("Classes", &["Acme", "Acme Writer"]),
-        e("Policies", &["Acme", "Acme Writer"]),
-        e("Microsoft", &["Acme", "Acme Writer", "Windows"]),
-        e("Wow6432Node", &["Acme"]),
-        e("Acme", &["Acme Writer", "Writer", "Classes"]),
-    ];
     let l = Listing {
-        hkcu_software: hkcu,
+        hkcu_software: tricky_keys(),
         ..Listing::default()
     };
-    for (app, publisher) in [
+    for (app, publisher) in tricky_apps() {
+        for g in guess(app, publisher, &l) {
+            assert!(
+                g.rel
+                    .iter()
+                    .all(|r| !["classes", "policies", "microsoft", "wow6432node"]
+                        .contains(&r.to_lowercase().as_str())),
+                "{app}: {:?}",
+                g.rel
+            );
+        }
+    }
+}
+
+fn tricky_keys() -> Vec<Entry> {
+    vec![
+        e("Classes", &["Acme", "Acme Writer", "CLSID"]),
+        e("Policies", &["Acme", "Acme Writer", "Microsoft"]),
+        e(
+            "Microsoft",
+            &["Acme", "Acme Writer", "Windows", "Command Processor"],
+        ),
+        e("Wow6432Node", &["Acme"]),
+        e("Acme", &["Acme Writer", "Writer", "Classes", "Policies"]),
+        e("Acme Writer", &[]),
+    ]
+}
+
+fn tricky_apps() -> Vec<(&'static str, Option<&'static str>)> {
+    vec![
         ("Acme Writer", Some("Acme")),
         ("Acme Writer", Some("Acme Inc.")),
         ("Classes", Some("Classes")),
         ("Policies", None),
         ("Windows Writer", Some("Microsoft")),
-    ] {
-        for g in guess(app, publisher, &l) {
-            let top = g.rel[0].to_lowercase();
-            assert!(
-                !["classes", "policies", "microsoft", "wow6432node"].contains(&top.as_str()),
-                "{app}: {:?}",
-                g.rel
-            );
-            assert!(g.rel.iter().all(|r| !r.eq_ignore_ascii_case("classes")));
+        ("Command Processor", Some("Microsoft Corporation")),
+        ("Writer", Some("Acme")),
+    ]
+}
+
+/// Trên Windows: đối chiếu thẳng với danh sách chặn của bộ áp (`tos_win::regkey::blocked_reason`).
+#[cfg(windows)]
+#[test]
+fn guessed_keys_pass_the_applier_block_list() {
+    use tos_model::RegHive;
+    let hive = RegHive::User(Sid("S-1-5-21-1-2-3-1001".into()));
+    // Danh sách chặn có hiệu lực với các cây này.
+    assert!(tos_win::regkey::blocked_reason(&hive, r"Software\Classes\Acme").is_some());
+    assert!(tos_win::regkey::blocked_reason(&hive, r"Software\Policies\Acme").is_some());
+    let l = Listing {
+        hkcu_software: tricky_keys(),
+        ..Listing::default()
+    };
+    let mut seen = 0;
+    for (app, publisher) in tricky_apps() {
+        let Some(rule) = guess_rule(app, publisher, &l) else {
+            continue;
+        };
+        for r in &rule.registry {
+            let key = r.strip_prefix(r"HKCU\").unwrap();
+            assert_eq!(tos_win::regkey::blocked_reason(&hive, key), None, "{r}");
+            seen += 1;
         }
     }
+    assert!(seen > 0, "test phải có khóa đoán để đối chiếu");
 }
 
 #[test]
-fn duplicates_are_merged_and_count_is_capped() {
+fn duplicates_are_merged_and_count_is_capped_in_order() {
     let l = roaming(vec![e("Acme", &[]), e("ACME", &[]), e("acme", &[])]);
     assert_eq!(guess("Acme", None, &l).len(), 1);
-    let many: Vec<Entry> = (0..20)
-        .map(|i| e("Acme", &[&format!("Acme {i}")]))
-        .chain([e("Acme", &["x"])])
-        .collect();
-    let l = Listing {
-        roaming: many.clone(),
-        local: many.clone(),
-        program_data: many.clone(),
-        hkcu_software: many,
+    // Mỗi gốc 3 mục thật sự khác nhau ⇒ 12 > 8: giữ 8 mục đầu theo thứ tự.
+    let l = all_bases(vec![
+        e("Acme Writer", &[]),
+        e("Acme", &["Writer", "Acme Writer"]),
+    ]);
+    let gs = flat(&guess("Acme Writer", Some("Acme"), &l));
+    assert_eq!(gs.len(), MAX_GUESSES);
+    let per_base = |b| {
+        [
+            (b, "Acme Writer".to_string(), Via::Name),
+            (b, r"Acme\Writer".to_string(), Via::BrandChild),
+            (b, r"Acme\Acme Writer".to_string(), Via::BrandChild),
+        ]
     };
-    assert!(guess("Acme Writer", Some("Acme"), &l).len() <= MAX_GUESSES);
+    let mut want: Vec<_> = [Base::Roaming, Base::Local, Base::ProgramData]
+        .into_iter()
+        .flat_map(per_base)
+        .collect();
+    want.truncate(MAX_GUESSES);
+    assert_eq!(gs, want);
+}
+
+/// Mục hỏng ở đầu không đẩy mục hợp lệ ở sau ra khỏi giới hạn.
+#[test]
+fn invalid_guesses_do_not_use_up_the_cap() {
+    // Con mang tên app nhưng chứa ký tự cấm, ở mọi gốc, đứng trước mục hợp lệ duy nhất.
+    let l = Listing {
+        roaming: vec![e("Acme", &["Writer|", "Acme Writer|"])],
+        local: vec![e("Acme", &["Writer|", "Acme Writer|"])],
+        program_data: vec![e("Acme", &["Writer|", "Acme Writer|"])],
+        hkcu_software: vec![
+            e("Acme", &["Writer\u{1}", "Acme Writer\u{1}"]),
+            e("Acme Writer", &[]),
+        ],
+    };
+    // 8 mục hỏng đứng trước mục hợp lệ duy nhất.
+    assert_eq!(guess("Acme Writer", Some("Acme"), &l).len(), MAX_GUESSES);
+    let rule = guess_rule("Acme Writer", Some("Acme"), &l).unwrap();
+    assert!(rule.files.is_empty());
+    assert_eq!(rule.registry, [r"HKCU\Software\Acme Writer"]);
 }
 
 fn user() -> UserProfile {
@@ -252,7 +376,7 @@ fn user() -> UserProfile {
 fn guess_rule_is_a_valid_rule_that_resolves() {
     let l = Listing {
         roaming: vec![e("Mozilla", &["Firefox"])],
-        program_data: vec![e("Mozilla", &[])],
+        program_data: vec![e("Mozilla Firefox", &[])],
         hkcu_software: vec![e("Mozilla", &["Firefox"])],
         ..Listing::default()
     };
@@ -261,7 +385,10 @@ fn guess_rule_is_a_valid_rule_that_resolves() {
     assert_eq!(rule.display_match, ["Mozilla Firefox"]);
     assert_eq!(
         rule.files,
-        [r"%APPDATA%\Mozilla\Firefox\", r"%PROGRAMDATA%\Mozilla\"]
+        [
+            r"%APPDATA%\Mozilla\Firefox\",
+            r"%PROGRAMDATA%\Mozilla Firefox\"
+        ]
     );
     assert_eq!(rule.registry, [r"HKCU\Software\Mozilla\Firefox"]);
     assert!(!rule.sensitive && rule.winget_id.is_none() && rule.stop_processes.is_empty());
@@ -285,4 +412,17 @@ fn guess_rule_drops_names_a_rule_cannot_hold() {
     let l = roaming(vec![e("Acme", &["Writer|"])]);
     assert_eq!(guess_rule("Acme Writer", Some("Acme"), &l), None);
     assert_eq!(guess_rule("Acme Writer", None, &Listing::default()), None);
+}
+
+/// Tên app chứa `*` không có quy tắc đoán: `display_match` là mẫu glob, `*` sẽ khớp cả app khác.
+#[test]
+fn display_name_with_star_has_no_guess_rule() {
+    let l = roaming(vec![e("Acme", &[]), e("Acme Star", &[])]);
+    assert_eq!(guess_rule("Acme *", None, &l), None);
+    assert_eq!(guess_rule("*", None, &l), None);
+    // Quy tắc đoán chỉ khớp đúng tên app của nó.
+    let rule = guess_rule("Acme Star", None, &l).unwrap();
+    let set = tos_apps::rules::RuleSet::from(vec![rule]);
+    assert!(set.match_app("Acme Star").is_some());
+    assert!(set.match_app("Acme Star Pro").is_none());
 }
