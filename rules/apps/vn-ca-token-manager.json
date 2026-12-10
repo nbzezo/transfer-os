@@ -1,0 +1,23 @@
+{
+  "name": "VN CA Token Manager",
+  "category": "Security",
+  "display_match": [
+    "Viettel Token Manager*",
+    "VNPT-CA*",
+    "VNPT CAMS Token Manager*",
+    "BkavCA Token Manager*",
+    "FPT-CA Token Manager*"
+  ],
+  "always": false,
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "Khóa bí mật của chữ ký số nằm trong USB token, không chép được và không cần chép."
+  ],
+  "post": [
+    "Cài lại Token Manager và plugin ký số của nhà cung cấp (thường có sẵn trên ổ ảo hiện ra khi cắm token).",
+    "Cắm token, nhập PIN và thử ký trên cổng dịch vụ công hoặc thuế điện tử."
+  ],
+  "source": "tos"
+}

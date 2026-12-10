@@ -1,0 +1,25 @@
+{
+  "name": "UniKey",
+  "category": "Utilities",
+  "display_match": [
+    "UniKey",
+    "UniKey *"
+  ],
+  "always": false,
+  "winget_id": "UniKey.UniKey",
+  "files": [],
+  "registry": [
+    "HKCU\\SOFTWARE\\PkLong\\UniKey"
+  ],
+  "sensitive": false,
+  "stop_processes": [
+    "UnikeyNT.exe"
+  ],
+  "notes": [
+    "Bảng gõ tắt là file do người dùng tự chọn chỗ lưu, không nằm trong cài đặt của UniKey."
+  ],
+  "post": [
+    "Nếu có bảng gõ tắt: chép file đó sang máy mới rồi mở lại trong Bảng điều khiển UniKey."
+  ],
+  "source": "tos"
+}

@@ -30,6 +30,8 @@
 - `notes`: ghi chú chung cho người dùng (tiếng Việt).
 - `license`: một câu về bản quyền/kích hoạt (tiếng Việt), GUI hiện riêng, ví dụ "Cần nhập lại khóa bản quyền trên máy mới.".
 - `post`: việc người dùng làm tay sau khi chuyển (tiếng Việt), ví dụ "Đăng nhập lại Zalo bằng mã QR.".
+- Quy tắc **chỉ hướng dẫn**: không có `files` lẫn `registry` (khóa bí mật nằm trong token, dữ liệu nằm trong CSDL của app
+  và phải chuyển bằng chức năng sao lưu của chính app). Khi đó bắt buộc có `post`; GUI hiện `notes`/`post`/`license`.
 - `notes`, `post`: tối đa 8 câu; mỗi câu của `notes`, `post`, `license` có chữ, tối đa 500 ký tự.
 - `source`: `"tos"` cho quy tắc tự viết; script nhập không bao giờ ghi đè quy tắc `"tos"`.
 - **Không** đưa vào `files` các file Chromium mã hóa gắn máy: `Login Data`, `Local State`, `Cookies`, `Web Data`.

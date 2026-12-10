@@ -99,6 +99,25 @@ fn unknown_field_is_rejected() {
 }
 
 #[test]
+fn guidance_only_rule_needs_post() {
+    let json = r#"{"name":"X","category":"Other","display_match":["X*"],"source":"tos"}"#;
+    let mut r: AppRule = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        r.validate().unwrap_err(),
+        "không có files, registry lẫn post"
+    );
+    // notes/license không đủ: phải nói người dùng làm gì.
+    r.notes = vec!["Dữ liệu nằm trong token.".into()];
+    r.license = Some("Cần đăng ký lại giấy phép.".into());
+    assert!(r.validate().is_err());
+    r.post = vec!["Cắm token và cài lại Token Manager.".into()];
+    r.validate().unwrap();
+    let t = r.resolve(&[], None).unwrap();
+    assert!(t.files.is_empty() && t.registry.is_empty());
+    assert_eq!(t.post, ["Cắm token và cài lại Token Manager."]);
+}
+
+#[test]
 fn validate_rejects_each_new_constraint() {
     let long = "a".repeat(501);
     type Edit = Box<dyn Fn(&mut AppRule)>;
