@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use tos_apps::rules::{FileTarget, RuleSet};
 use tos_apps::{AppRule, slug};
-use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
+use tos_model::{Sid, UserProfile};
 
 const SLUG: &str = "obs-studio-profiles";
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -36,6 +36,7 @@ fn file_is_valid() {
     assert_eq!(rule.winget_id.as_deref(), Some("OBSProject.OBSStudio"));
     assert_eq!(rule.source, "tos");
     assert!(!rule.sensitive);
+    assert!(rule.files.is_empty() && rule.registry.is_empty() && !rule.post.is_empty());
 }
 
 #[test]
@@ -64,19 +65,7 @@ fn matches_real_display_names_only() {
 #[test]
 fn resolves_for_one_user() {
     let t = this_rule().resolve(&[user()], None).unwrap();
-    let sid = Sid(USER.into());
-    assert_eq!(
-        t.files,
-        [FileTarget {
-            path: LogicalPath::new(
-                PathRoot::Profile(sid.clone()),
-                r"AppData\Roaming\obs-studio\basic\scenes"
-            )
-            .unwrap(),
-            is_dir: true,
-            owner: Some(sid.clone()),
-        }]
-    );
+    assert_eq!(t.files, Vec::<FileTarget>::new());
     assert_eq!(t.registry, Vec::<tos_apps::rules::RegTarget>::new());
     assert_eq!(t.excludes, Vec::<tos_model::LogicalPath>::new());
     assert!(!t.sensitive);

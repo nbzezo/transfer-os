@@ -6,16 +6,14 @@
   ],
   "always": false,
   "winget_id": "OBSProject.OBSStudio",
-  "files": [
-    "%APPDATA%\\obs-studio\\basic\\scenes\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
   "notes": [
-    "Không chép dữ liệu OBS Studio Profiles: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+    "Không chép hồ sơ và cảnh OBS: hồ sơ có khóa phát, token đăng nhập; cảnh có thể chứa URL kèm token (Browser Source, widget)."
   ],
   "post": [
-    "Cảnh đã được chép. Hồ sơ phát (khóa phát, đăng nhập Twitch/YouTube) không chép: nhập lại trong Cài đặt → Phát trực tiếp."
+    "Trên máy cũ dùng Bộ sưu tập cảnh → Xuất và Hồ sơ → Xuất, rồi Nhập trên máy mới; kiểm lại URL nguồn trình duyệt và nhập lại khóa phát."
   ],
   "source": "tos"
 }

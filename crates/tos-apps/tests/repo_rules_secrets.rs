@@ -206,12 +206,12 @@ const GROUPS: &[(&str, Group)] = &[
     ("aws-cli", Portable),
     ("azure-cli", Session),
     ("battle-net", Session),
-    ("beyond-compare", Plain),
+    ("beyond-compare", Portable),
     ("bitwarden", Session),
     ("blender", Plain),
     ("box-drive", Session),
     ("brave-browser", Session),
-    ("calibre", Plain),
+    ("calibre", Portable),
     ("camtasia", Plain),
     ("ccleaner", Plain),
     ("cisco-anyconnect-vpn", Session),
@@ -246,7 +246,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("google-cloud-sdk", Session),
     ("google-drive-settings", Session),
     ("gradle", Portable),
-    ("greenshot", Plain),
+    ("greenshot", Portable),
     ("handbrake", Plain),
     ("heidisql", Portable),
     ("helm", Portable),
@@ -517,6 +517,9 @@ const PORTABLE_PATHS: &[&str] = &[
     r"%APPDATA%\qBittorrent",
     r"%LOCALAPPDATA%\qBittorrent",
     r"%APPDATA%\Wireshark",
+    r"%APPDATA%\Scooter Software",
+    r"%APPDATA%\calibre",
+    r"%APPDATA%\Greenshot",
     r"%LOCALAPPDATA%\Devolutions\RemoteDesktopManager",
     r"%LOCALAPPDATA%\pnpm\config",
 ];
@@ -559,7 +562,7 @@ const NEVER_NAMES: &[&str] = &[
     "application_default_credentials.json",
 ];
 
-/// Thư mục nhóm B/C được chép, kèm lý do (lead chính duyệt).
+/// Mục nhóm B/C được chép kèm lý do: mọi thư mục, và mọi file nằm dưới `SESSION_DIRS` (lead chính duyệt).
 const SAFE_DIRS: &[(&str, &str)] = &[
     // Lead chính chốt (#125): mẫu, từ điển riêng, thư mục khởi động là dữ liệu người dùng.
     ("microsoft-office-365", r"%APPDATA%\Microsoft\Templates\"),
@@ -571,8 +574,14 @@ const SAFE_DIRS: &[(&str, &str)] = &[
     ("microsoft-outlook", r"%APPDATA%\Microsoft\Signatures\"),
     // Cấu hình dự án, tài khoản mặc định của gcloud; không có token (token ở credentials.db, access_tokens.db).
     ("google-cloud-sdk", r"%APPDATA%\gcloud\configurations\"),
-    // Cảnh OBS (bố cục nguồn); khóa phát và token nằm trong basic\profiles, không chép.
-    ("obs-studio-profiles", r"%APPDATA%\obs-studio\basic\scenes\"),
+    ("google-cloud-sdk", r"%APPDATA%\gcloud\active_config"),
+    // Cấu hình Azure CLI (#125): không có token (token ở msal_token_cache).
+    ("azure-cli", r"%USERPROFILE%\.azure\config"),
+    ("azure-cli", r"%USERPROFILE%\.azure\clouds.config"),
+    // Danh sách kho ghi chú Obsidian (đường dẫn, không có tài khoản).
+    ("obsidian", r"%APPDATA%\obsidian\obsidian.json"),
+    // Cấu hình KeePass (đường dẫn CSDL gần đây); không có ProtectedUserKey.bin.
+    ("keepass", r"%APPDATA%\KeePass\KeePass.config.xml"),
 ];
 
 /// Thư mục nhóm A được chép (A chỉ chép đúng file cần; thư mục phải có lý do).
@@ -607,6 +616,12 @@ const PORTABLE_DIRS: &[(&str, &str)] = &[
     ("qbittorrent-settings", r"%LOCALAPPDATA%\qBittorrent\"),
     // Hồ sơ Wireshark (bảng khóa giải mã).
     ("wireshark", r"%APPDATA%\Wireshark\"),
+    // Cấu hình Beyond Compare, hồ sơ kết nối FTP/đám mây.
+    ("beyond-compare", r"%APPDATA%\Scooter Software\"),
+    // Cấu hình calibre (SMTP gửi sách có mật khẩu); thư viện sách nằm ngoài.
+    ("calibre", r"%APPDATA%\calibre\"),
+    // greenshot.ini (token tải ảnh lên).
+    ("greenshot", r"%APPDATA%\Greenshot\"),
 ];
 
 /// Khóa nhóm B/C được chép, kèm lý do.
@@ -667,6 +682,12 @@ fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
         if is_dir && matches!(g, Session | Bound) && !listed(SAFE_DIRS, slug, f) {
             bad.push(format!(
                 "{slug}: nhóm {g:?} chỉ chép file cụ thể, thư mục {f} chưa được duyệt"
+            ));
+        }
+        let in_session = SESSION_DIRS.iter().any(|d| overlaps(d, f));
+        if !is_dir && in_session && matches!(g, Session | Bound) && !listed(SAFE_DIRS, slug, f) {
+            bad.push(format!(
+                "{slug}: nhóm {g:?}, file {f} nằm trong hồ sơ ứng dụng mà chưa được duyệt"
             ));
         }
     }
@@ -811,6 +832,18 @@ fn violations_catch_each_case() {
         "x",
         Session,
         &fake(&[r"%APPDATA%\NewApp\settings.json"], &[], false, &post),
+    );
+    // File con của hồ sơ ứng dụng cũ (có thể là token) phải được duyệt.
+    bad(
+        "x",
+        Session,
+        &fake(&[r"%APPDATA%\Slack\token.json"], &[], false, &post),
+        "chưa được duyệt",
+    );
+    ok(
+        "obsidian",
+        Session,
+        &fake(&[r"%APPDATA%\obsidian\obsidian.json"], &[], false, &post),
     );
     ok("zalo", Session, &fake(&[], &[], false, &post));
     // Quy tắc thường không chạm gì cấm thì qua.
