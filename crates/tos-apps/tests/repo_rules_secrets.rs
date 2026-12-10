@@ -19,6 +19,17 @@ const NEVER_DIRS: &[&str] = &[
     r"%USERPROFILE%\AppData\Local\Microsoft\IdentityCache",
     r"%USERPROFILE%\AppData\Local\Microsoft\OneAuth",
     r"%USERPROFILE%\AppData\Local\Microsoft\Office\Licenses",
+    r"%USERPROFILE%\AppData\Local\Microsoft\Office\*.0\Licensing",
+    r"%USERPROFILE%\AppData\Local\.IdentityService",
+    // Token Azure CLI; `config`, `clouds.config` thì được.
+    r"%USERPROFILE%\.azure\msal_token_cache*",
+    r"%USERPROFILE%\.azure\msal_http_cache*",
+    r"%USERPROFILE%\.azure\service_principal_entries*",
+    r"%USERPROFILE%\.azure\accessTokens.json",
+    // Hồ sơ Electron/WebView2 (cookie, token đăng nhập Microsoft) của Teams cổ điển, Teams mới, Skype.
+    r"%USERPROFILE%\AppData\Roaming\Microsoft\Teams",
+    r"%USERPROFILE%\AppData\Local\Packages\MSTeams_*",
+    r"%USERPROFILE%\AppData\Roaming\Microsoft\Skype for Desktop",
     r"%USERPROFILE%\AppData\Local\Packages\Microsoft.AAD.BrokerPlugin_*",
     // .ost/.nst, .pst, RoamCache: chỉ module Outlook (P4-9) chọn từng file, quy tắc không chép thư mục này.
     r"%USERPROFILE%\AppData\Local\Microsoft\Outlook",
@@ -82,6 +93,10 @@ fn overlap_compares_whole_components() {
         r"%USERPROFILE%\",
         "%localappdata%/Microsoft/IdentityCache/",
         r"%USERPROFILE%\AppData\Local\Packages\Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy\",
+        r"%LOCALAPPDATA%\Microsoft\Office\16.0\Licensing\",
+        r"%USERPROFILE%\.azure\",
+        r"%USERPROFILE%\.azure\msal_token_cache.bin",
+        r"%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\",
     ] {
         assert!(!hits(p, NEVER_DIRS).is_empty(), "{p}");
     }
@@ -90,6 +105,8 @@ fn overlap_compares_whole_components() {
         r"%LOCALAPPDATA%\Microsoft\TokenBrokerX\",
         r"%LOCALAPPDATA%\Microsoft\Outlook2\",
         r"%APPDATA%\Microsoft\Signatures\",
+        r"%USERPROFILE%\.azure\config",
+        r"%LOCALAPPDATA%\Microsoft\Office\16.0\OfficeFileCache\",
         r"%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\",
     ] {
         assert!(hits(p, NEVER_DIRS).is_empty(), "{p}");
@@ -122,12 +139,15 @@ fn no_rule_touches_sign_in_data() {
     let rules = load_rules(&dir).unwrap();
     let mut bad = Vec::new();
     for r in &rules {
-        for f in r.files.iter().chain(&r.exclude) {
+        // Chỉ mục được chép; `exclude` loại bớt nên được phép trỏ vào đường dẫn cấm.
+        for f in &r.files {
             for n in hits(f, NEVER_DIRS) {
                 bad.push(format!("{}: {f} chạm {n}", r.name));
             }
-            let last = parts(f).pop().unwrap_or_default();
-            if NEVER_EXT.iter().any(|e| last.ends_with(e)) {
+            if parts(f)
+                .iter()
+                .any(|c| NEVER_EXT.iter().any(|e| c.ends_with(e)))
+            {
                 bad.push(format!("{}: {f} là bộ đệm hộp thư", r.name));
             }
         }
@@ -140,7 +160,8 @@ fn no_rule_touches_sign_in_data() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// Credential Manager không còn quy tắc chép file: collector P2-13 chuyển qua API. Script nhập không sinh lại.
+/// Credential Manager không còn quy tắc chép file: collector P2-13 chuyển qua API. Script nhập không sinh lại
+/// (bộ lọc `dpapi_dir`, test hành vi ở `rules/tools/test_import_win11migrator.py`; sinh lại thì test trên đỏ).
 #[test]
 fn credential_manager_has_no_file_rule() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
@@ -152,16 +173,4 @@ fn credential_manager_has_no_file_rule() {
             .all(|r| !r.name.to_lowercase().contains("credential")),
         "còn quy tắc Credential"
     );
-    let script = std::fs::read_to_string(root.join("tools/import_win11migrator.py")).unwrap();
-    let bound = script
-        .lines()
-        .skip_while(|l| !l.starts_with("DPAPI_BOUND"))
-        .take_while(|l| !l.starts_with("DPAPI_NOTE"))
-        .collect::<String>();
-    for p in [
-        r#""\\Microsoft\\Credentials\\""#,
-        r#""\\Microsoft\\Protect\\""#,
-    ] {
-        assert!(bound.contains(p), "DPAPI_BOUND thiếu {p}");
-    }
 }

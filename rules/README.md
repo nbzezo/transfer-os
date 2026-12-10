@@ -59,4 +59,5 @@ Credential Manager do collector P2-13 (`tos-win/src/settings/credential.rs`) chu
 nhập bỏ `Microsoft\Credentials\`, `Microsoft\Protect\` (`DPAPI_BOUND`) nên không sinh lại quy tắc đó.
 
 Không quy tắc nào được chạm dữ liệu đăng nhập Outlook/Office/Windows (hồ sơ Outlook, `Common\Identity`, `Licensing`,
-Credentials, Protect, Vault, TokenBroker, IdentityCache, OneAuth, `.ost`): xem `crates/tos-apps/tests/repo_rules_secrets.rs`.
+Credentials, Protect, Vault, TokenBroker, IdentityCache, OneAuth, `.ost`, token Azure CLI, hồ sơ Teams/Skype): xem
+`crates/tos-apps/tests/repo_rules_secrets.rs`. Bộ lọc của script nhập: `python -m unittest rules/tools/test_import_win11migrator.py`.

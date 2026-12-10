@@ -10,7 +10,6 @@
   "always": false,
   "winget_id": "Microsoft.Office",
   "files": [
-    "%APPDATA%\\Microsoft\\Office\\",
     "%APPDATA%\\Microsoft\\Templates\\",
     "%APPDATA%\\Microsoft\\UProof\\",
     "%APPDATA%\\Microsoft\\Proof\\",

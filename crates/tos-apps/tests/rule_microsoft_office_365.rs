@@ -1,5 +1,6 @@
 //! Quy tắc `rules/apps/microsoft-office-365.json`: chỉ chép `Options` của Word, Excel, PowerPoint; không chép
-//! token, giấy phép Office (`Common\Identity`, `Licensing`) hay cả khóa `Office\16.0`/`Office\Common`.
+//! token, giấy phép Office (`Common\Identity`, `Licensing`) hay cả khóa `Office\16.0`/`Office\Common`. Thư mục:
+//! mẫu (Normal.dotm), từ điển riêng, thư mục khởi động Word/Excel/PowerPoint.
 
 use std::path::{Path, PathBuf};
 
@@ -73,8 +74,8 @@ fn matches_real_display_names_only() {
 fn resolves_for_one_user() {
     let t = this_rule().resolve(&[user()], None).unwrap();
     let sid = Sid(USER.into());
+    // Không chép `Microsoft\Office` (lịch sử tài liệu Recent, nội dung chưa kiểm).
     let dirs = [
-        "Office",
         "Templates",
         "UProof",
         "Proof",
