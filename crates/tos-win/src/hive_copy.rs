@@ -774,24 +774,36 @@ mod tests {
         assert_ne!(process(pid), Process::Unknown);
     }
 
-    /// Cần admin: chủ sở hữu không phải Administrators hay tài khoản đang chạy → không dọn.
-    /// Chạy: PowerShell "Run as administrator" →
-    /// `cargo test -p tos-win -- --ignored hive_copy::tests::foreign_owner_is_not_removed`
+    /// Cần admin (`SeRestorePrivilege` để đặt chủ sở hữu khác): chủ sở hữu không phải
+    /// Administrators hay tài khoản đang chạy → không dọn. CI chạy ở bước "tos-win admin tests"
+    /// (tiền tố `hive_admin_`); chạy tay: PowerShell "Run as administrator" →
+    /// `cargo test -p tos-win -- --ignored hive_admin_`
     #[test]
     #[ignore]
-    fn foreign_owner_is_not_removed() {
+    fn hive_admin_foreign_owner_is_not_removed() {
         crate::privilege::enable_backup_restore().unwrap();
         let parent = TempDir::new("tos-test-hive-owner").unwrap();
         let d = stale_dir(&parent.0, &format!("tos-hive-{}-0", dead_pid()));
         let f = OpenOptions::new()
-            .access_mode(windows::Win32::Storage::FileSystem::WRITE_OWNER.0 | READ_CONTROL.0)
+            .access_mode(
+                windows::Win32::Storage::FileSystem::WRITE_OWNER.0
+                    | windows::Win32::Storage::FileSystem::WRITE_DAC.0
+                    | READ_CONTROL.0,
+            )
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(&d)
             .unwrap();
         // Chủ sở hữu: Network Service, không phải Administrators hay tài khoản đang chạy.
         crate::staging::set_protected(&f, "O:NSD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)").unwrap();
-        drop(f);
         remove_stale_in(&parent.0);
         assert!(d.exists(), "dọn thư mục của chủ sở hữu khác");
+        // Đối chứng: chủ sở hữu Administrators thì cùng thư mục đó được dọn.
+        crate::staging::set_protected(&f, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)").unwrap();
+        drop(f);
+        remove_stale_in(&parent.0);
+        assert!(
+            !d.exists(),
+            "đối chứng: chủ sở hữu Administrators phải được dọn"
+        );
     }
 }
