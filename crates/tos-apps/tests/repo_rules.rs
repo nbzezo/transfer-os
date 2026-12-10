@@ -50,7 +50,12 @@ fn repo_rules_resolve() {
         .collect();
     for r in set.rules() {
         let t = r.resolve(&users, None).unwrap();
-        assert!(!t.files.is_empty() || !t.registry.is_empty(), "{}", r.name);
+        // Quy tắc chỉ hướng dẫn (không files/registry) phải có việc làm tay (`post`).
+        assert!(
+            !t.files.is_empty() || !t.registry.is_empty() || !t.post.is_empty(),
+            "{}",
+            r.name
+        );
     }
     assert!(set.always_rules().count() >= 1);
 }

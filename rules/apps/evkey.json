@@ -1,0 +1,20 @@
+{
+  "name": "EVKey",
+  "category": "Utilities",
+  "display_match": [
+    "EVKey",
+    "EVKey *"
+  ],
+  "always": false,
+  "winget_id": "lamquangminh.EVKey",
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "EVKey không cần cài đặt; cài đặt nằm trong file setting.ini cùng thư mục với file EVKey đang chạy (EVKey64.exe hoặc EVKey32.exe). Bản giải nén tay không có trong danh sách app đã cài nên không tự nhận ra."
+  ],
+  "post": [
+    "Đóng EVKey trên cả hai máy, chép file setting.ini nằm cùng thư mục với file EVKey đang dùng trên máy cũ sang cùng thư mục với file EVKey trên máy mới, rồi mở lại EVKey."
+  ],
+  "source": "tos"
+}

@@ -24,6 +24,7 @@ pub mod apps;
 pub mod backup;
 pub mod disk;
 pub mod firewall;
+mod hive_copy;
 pub mod locks;
 pub mod net;
 pub mod nofollow;
@@ -121,9 +122,11 @@ impl Drop for LocalMem {
     }
 }
 
-/// Thư mục tạm riêng, xóa khi drop.
+/// Thư mục tạm riêng cho test, xóa khi drop. Bản chép hive dùng `hive_copy` (ADR 0018 mục 4).
+#[cfg(test)]
 pub(crate) struct TempDir(pub PathBuf);
 
+#[cfg(test)]
 impl TempDir {
     pub(crate) fn new(prefix: &str) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -134,6 +137,7 @@ impl TempDir {
     }
 }
 
+#[cfg(test)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

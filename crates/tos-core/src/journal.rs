@@ -21,7 +21,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use tos_model::{Applier, Journal, JournalAction, JournalEntry, ModelError};
 
@@ -314,14 +314,46 @@ impl FileJournal {
     ///
     /// Bước `ProfileCreated` chạy **sau cùng** và **chỉ khi** các bước khác không lỗi: xóa hồ sơ
     /// khi còn bước chưa hoàn tác là xóa luôn thứ đang nằm trong đó (ADR 0009 mục 4).
+    ///
+    /// `undo` trả `ModelError::UndoBlocked { keep }` (ADR 0014 mục 2.4, ADR 0007 mục 7 ý 3): bước
+    /// đó lỗi, và mọi bản ghi file **cũ hơn** (`FileCreated`, `FileReplaced`, `DirCreated`,
+    /// `DirMetadataChanged`) có đường dẫn nằm dưới hoặc bằng một `keep` không được hoàn tác: thứ
+    /// còn sống đang dùng chúng. Mọi bản ghi khác vẫn hoàn tác. Mỗi `keep` có bản ghi bị giữ thêm
+    /// một dòng lỗi (gộp, vì thư mục cài có thể có hàng nghìn file).
     pub fn rollback(self, appliers: &[&dyn Applier]) -> Result<Vec<String>, ModelError> {
         let mut failures = Vec::new();
         let is_profile =
             |e: &JournalEntry| matches!(e.action, JournalAction::ProfileCreated { .. });
         let steps = self.entries.iter().enumerate().rev();
         let (profiles, others): (Vec<_>, Vec<_>) = steps.partition(|(_, e)| is_profile(e));
+        let mut kept: Vec<Kept> = Vec::new();
         for (i, entry) in others {
-            undo_step(appliers, i, entry, &mut failures);
+            // Duyệt ngược: `kept` chỉ gồm `keep` của bản ghi mới hơn bản ghi này.
+            let held = file_path(&entry.action)
+                .and_then(|p| kept.iter_mut().find(|k| is_within(Path::new(p), &k.path)));
+            if let Some(k) = held {
+                k.held += 1;
+                continue;
+            }
+            if let Some((reason, keep)) = undo_step(appliers, i, entry, &mut failures) {
+                for path in keep {
+                    kept.push(Kept {
+                        path,
+                        step: i,
+                        reason: reason.clone(),
+                        held: 0,
+                    });
+                }
+            }
+        }
+        for k in kept.iter().filter(|k| k.held > 0) {
+            failures.push(format!(
+                "giữ {} mục trong {} vì bước {} chưa hoàn tác được: {}; gỡ kẹt rồi chạy lại hoàn tác",
+                k.held,
+                k.path.display(),
+                k.step,
+                k.reason
+            ));
         }
         if failures.is_empty() {
             for (i, entry) in profiles {
@@ -376,22 +408,88 @@ impl FileJournal {
     }
 }
 
+/// Thư mục bị giữ vì một bước trả `UndoBlocked` (ADR 0014 mục 2.4).
+struct Kept {
+    path: PathBuf,
+    /// Bước đã trả `keep` này và lý do của nó.
+    step: usize,
+    reason: String,
+    /// Số bản ghi file cũ hơn không hoàn tác vì nằm dưới `path`.
+    held: usize,
+}
+
+/// Đường dẫn của bốn hành động file mà `keep` chặn.
+fn file_path(action: &JournalAction) -> Option<&str> {
+    match action {
+        JournalAction::FileCreated { path }
+        | JournalAction::FileReplaced { path, .. }
+        | JournalAction::DirCreated { path }
+        | JournalAction::DirMetadataChanged { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
+/// Một thành phần đường dẫn để so: không phân biệt hoa thường; `\\?\C:` và `C:` như nhau.
+fn component_key(c: Component) -> Option<String> {
+    match c {
+        Component::Prefix(p) => Some(match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                format!("{}:", char::from(d).to_ascii_uppercase())
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            ),
+            _ => p.as_os_str().to_string_lossy().to_lowercase(),
+        }),
+        Component::RootDir | Component::CurDir => None,
+        Component::ParentDir => Some("..".into()),
+        Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+    }
+}
+
+/// `path` nằm dưới hoặc bằng `keep`, so theo **thành phần** (`C:\App` không chứa `C:\App2`).
+/// Không so chắc được (có `..`, `keep` không tuyệt đối) thì coi là nằm dưới: giữ file thừa an toàn
+/// hơn xóa file thứ khác đang dùng.
+fn is_within(path: &Path, keep: &Path) -> bool {
+    let keys = |p: &Path| p.components().filter_map(component_key).collect::<Vec<_>>();
+    let (p, k) = (keys(path), keys(keep));
+    let dotdot = |v: &[String]| v.iter().any(|c| c == "..");
+    if dotdot(&p) || dotdot(&k) || !keep.is_absolute() {
+        return true;
+    }
+    p.starts_with(&k)
+}
+
+/// Hoàn tác một bước; lỗi thì thêm vào `failures`. Bước bị chặn (`UndoBlocked`) thì trả lý do và
+/// `keep`.
 fn undo_step(
     appliers: &[&dyn Applier],
     i: usize,
     entry: &JournalEntry,
     failures: &mut Vec<String>,
-) {
+) -> Option<(String, Vec<PathBuf>)> {
     let Some(applier) = appliers.iter().find(|a| a.name() == entry.owner) else {
         failures.push(format!(
             "bước {i}: không có bộ áp dụng \"{}\" để hoàn tác",
             entry.owner
         ));
-        return;
+        return None;
     };
-    if let Err(e) = applier.undo(entry) {
-        tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
-        failures.push(format!("bước {i}: {e}"));
+    match applier.undo(entry) {
+        Ok(()) => None,
+        // Khớp trước khi đổi lỗi thành chuỗi (ADR 0014 mục 2.4).
+        Err(ModelError::UndoBlocked { reason, keep }) => {
+            tracing::warn!(step = i, owner = %entry.owner, "undo blocked");
+            failures.push(format!("bước {i}: {reason}"));
+            Some((reason, keep))
+        }
+        Err(e) => {
+            tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
+            failures.push(format!("bước {i}: {e}"));
+            None
+        }
     }
 }
 
@@ -483,9 +581,7 @@ mod tests {
             unreachable!()
         }
         fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
-            let JournalAction::FileCreated { path } = &entry.action else {
-                unreachable!()
-            };
+            let path = file_path(&entry.action).unwrap().to_string();
             self.undone.borrow_mut().push(path.clone());
             if self.fail.contains(&path.as_str()) {
                 return Err(ModelError::Other("giả lập lỗi".into()));
@@ -804,6 +900,164 @@ mod tests {
         assert_eq!(j.entries().len(), 4);
         j.rollback(&[&rec]).unwrap();
         assert_eq!(*rec.undone.borrow(), ["c", "b", "a"]);
+    }
+
+    /// Applier cài đặt giả: `undo` của tên trong `blocked` trả `UndoBlocked { keep }`.
+    struct Blocker {
+        undone: RefCell<Vec<String>>,
+        blocked: RefCell<Vec<(&'static str, &'static str)>>,
+    }
+
+    impl Applier for Blocker {
+        fn name(&self) -> &'static str {
+            "svc"
+        }
+        fn can_apply(&self, _: &ItemKind) -> bool {
+            false
+        }
+        fn apply(
+            &self,
+            _: &Item,
+            _: Option<&mut dyn ItemData>,
+            _: &ApplyContext,
+            _: &mut dyn Journal,
+        ) -> ItemResult {
+            unreachable!()
+        }
+        fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+            let JournalAction::Setting { name, .. } = &entry.action else {
+                unreachable!()
+            };
+            self.undone.borrow_mut().push(name.clone());
+            match self.blocked.borrow().iter().find(|(n, _)| n == name) {
+                Some((_, keep)) => Err(ModelError::UndoBlocked {
+                    reason: format!("dịch vụ {name} còn chạy"),
+                    keep: vec![PathBuf::from(keep)],
+                }),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn setting(name: &str) -> JournalEntry {
+        JournalEntry {
+            owner: "svc".into(),
+            user: None,
+            action: JournalAction::Setting {
+                kind: tos_model::SettingKind::EnvVar,
+                name: name.into(),
+                undo: serde_json::json!({}),
+            },
+        }
+    }
+
+    fn dir(path: &str) -> JournalEntry {
+        JournalEntry {
+            owner: "rec".into(),
+            user: None,
+            action: JournalAction::DirCreated { path: path.into() },
+        }
+    }
+
+    /// ADR 0007 mục 7 ý 3, ADR 0014 mục 2.4: `UndoBlocked { keep }` giữ bản ghi file **cũ hơn**
+    /// dưới `keep` (so theo thành phần, không phân biệt hoa thường, kể cả `\\?\`); bản ghi file
+    /// ngoài `keep`, bản ghi mới hơn và `Setting` khác vẫn hoàn tác. Journal giữ; hết kẹt thì xong.
+    #[test]
+    fn undo_blocked_keeps_older_files_under_keep() {
+        let d = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::resume(d.path()).unwrap();
+        for e in [
+            dir(r"C:\App"),
+            entry("rec", r"C:\App\a.exe"),
+            entry("rec", r"\\?\C:\APP\lib\b.dll"),
+            entry("rec", r"C:\App2\c.exe"),
+            entry("rec", r"C:\Other\d.txt"),
+            setting("A"),
+            setting("B"),
+            entry("rec", r"C:\App\new.log"),
+        ] {
+            j.record(e).unwrap();
+        }
+        let rec = Recorder {
+            undone: RefCell::new(vec![]),
+            fail: vec![],
+        };
+        let svc = Blocker {
+            undone: RefCell::new(vec![]),
+            blocked: RefCell::new(vec![("A", r"c:\app")]),
+        };
+        let failures = j.rollback(&[&rec, &svc]).unwrap();
+        assert_eq!(
+            *rec.undone.borrow(),
+            [r"C:\App\new.log", r"C:\Other\d.txt", r"C:\App2\c.exe"],
+            "mới hơn bản ghi chặn, ngoài keep (C:\\App2 không nằm trong C:\\App)"
+        );
+        assert_eq!(*svc.undone.borrow(), ["B", "A"], "Setting khác vẫn chạy");
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures[0], "bước 5: dịch vụ A còn chạy");
+        // Lệch đã chấp nhận (phiên điều phối, 2026-12-10): một dòng mỗi `keep`, ghi đủ đường dẫn
+        // keep, số mục bị giữ và lý do.
+        assert_eq!(
+            failures[1],
+            r"giữ 3 mục trong c:\app vì bước 5 chưa hoàn tác được: dịch vụ A còn chạy; gỡ kẹt rồi chạy lại hoàn tác"
+        );
+
+        // Journal giữ nguyên; hết kẹt thì chạy lại hoàn tác hết và lưu trữ.
+        let j = FileJournal::resume(d.path()).unwrap();
+        assert_eq!(j.entries().len(), 8);
+        rec.undone.borrow_mut().clear();
+        svc.blocked.borrow_mut().clear();
+        assert!(j.rollback(&[&rec, &svc]).unwrap().is_empty());
+        // Điều kiện của lead chính (#110): bản ghi bị giữ vẫn nằm trong journal và được hoàn tác
+        // khi chạy lại sau khi gỡ nguyên nhân.
+        assert_eq!(
+            *rec.undone.borrow(),
+            [
+                r"C:\App\new.log",
+                r"C:\Other\d.txt",
+                r"C:\App2\c.exe",
+                r"\\?\C:\APP\lib\b.dll",
+                r"C:\App\a.exe",
+                r"C:\App",
+            ]
+        );
+        assert_eq!(FileJournal::resume(d.path()).unwrap().entries().len(), 0);
+    }
+
+    /// `UndoBlocked` không có bản ghi file nào dưới `keep`: chỉ lỗi của bước đó, không dòng giữ.
+    #[test]
+    fn undo_blocked_without_files_reports_only_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::resume(d.path()).unwrap();
+        j.record(entry("rec", r"C:\Other\x")).unwrap();
+        j.record(setting("A")).unwrap();
+        let rec = Recorder {
+            undone: RefCell::new(vec![]),
+            fail: vec![],
+        };
+        let svc = Blocker {
+            undone: RefCell::new(vec![]),
+            blocked: RefCell::new(vec![("A", r"C:\App")]),
+        };
+        let failures = j.rollback(&[&rec, &svc]).unwrap();
+        assert_eq!(failures, ["bước 1: dịch vụ A còn chạy"]);
+        assert_eq!(*rec.undone.borrow(), [r"C:\Other\x"]);
+    }
+
+    #[test]
+    fn is_within_compares_components() {
+        let w = |p: &str, k: &str| is_within(Path::new(p), Path::new(k));
+        assert!(w(r"C:\App", r"C:\App"));
+        assert!(w(r"c:\app\X\y.txt", r"C:\App"));
+        assert!(w(r"\\?\C:\App\x", r"C:\App"));
+        assert!(w(r"C:\App\x", r"\\?\c:\APP\"));
+        assert!(w(r"\\Srv\Share\App\x", r"\\srv\share\app"));
+        assert!(!w(r"C:\App2\x", r"C:\App"));
+        assert!(!w(r"C:\Ap", r"C:\App"));
+        assert!(!w(r"D:\App\x", r"C:\App"));
+        // Không so chắc được: coi là nằm dưới (giữ).
+        assert!(w(r"C:\Other\..\App\x", r"C:\App"));
+        assert!(w(r"C:\Other\x", r"App"));
     }
 
     /// ADR 0009 mục 4: `ProfileCreated` hoàn tác sau cùng, và chỉ khi các bước khác không lỗi.
