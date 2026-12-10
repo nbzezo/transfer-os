@@ -16,6 +16,7 @@ use tos_model::{
 };
 use tos_package::{PackageIndex, PackageSink, write_package};
 use tos_win::backup::FileSource;
+use tos_win::onedrive::{PendingUploads, ScanLimits};
 use tos_win::profile::{self, KnownFolder};
 use tos_win::settings::certificate::CertificateCollector;
 use tos_win::settings::cloud::{self, CloudFolder};
@@ -32,7 +33,7 @@ use tos_win::settings::proxy::ProxyCollector;
 use tos_win::settings::regional::RegionalCollector;
 use tos_win::settings::vpn::VpnCollector;
 use tos_win::settings::wifi::WifiCollector;
-use tos_win::vss::Snapshot;
+use tos_win::vss::{Snapshot, SnapshotOptions, VssProgress};
 use tos_win::walk::{Exclusions, walk};
 
 /// Nơi nhận lời nhắn khi quét/đóng gói. `say`: thông tin; `warn`: cảnh báo (không kèm tiền tố
@@ -40,6 +41,8 @@ use tos_win::walk::{Exclusions, walk};
 pub trait Notes {
     fn say(&mut self, msg: &str);
     fn warn(&mut self, msg: &str);
+    /// Một bước chụp/giải phóng bản chụp VSS bắt đầu (P4-12). Mặc định: bỏ qua.
+    fn vss(&mut self, _step: VssProgress) {}
 }
 
 /// Thư mục dữ liệu chuyển ở Phase 1: (tên Known Folder, nhóm hiển thị). Thư mục đích luôn là
@@ -79,6 +82,37 @@ pub fn real_cloud<'a>(profiles: impl IntoIterator<Item = &'a UserProfile>) -> Ve
             cloud::detect_cloud_folders(u, hive.as_ref())
         })
         .collect()
+}
+
+/// File OneDrive chưa tải lên của `user` (P4-12), mỗi thư mục OneDrive một kết quả. OneDrive
+/// không được chuyển (P2-14): file chưa lên đám mây sẽ không có trên máy mới. Lỗi chỉ có thông
+/// điệp chung, không có đường dẫn (ADR 0008).
+pub fn real_pending_uploads(user: &UserProfile) -> Vec<Result<PendingUploads, String>> {
+    let hive = profile::UserHive::open(user).ok();
+    tos_win::onedrive::pending_uploads_for_user(user, hive.as_ref(), &ScanLimits::default())
+        .into_iter()
+        .map(|(_, r)| r.map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// Cảnh báo một dòng cho một thư mục OneDrive còn file chưa tải lên; `None` khi không có file
+/// nào (kể cả khi duyệt chưa hết: không đoán).
+pub fn onedrive_warning(account: &str, p: &PendingUploads) -> Option<String> {
+    if p.files == 0 {
+        return None;
+    }
+    let at_least = if p.stopped.is_some() {
+        "ít nhất "
+    } else {
+        ""
+    };
+    Some(format!(
+        "OneDrive của {account} còn {at_least}{} file ({}) chưa tải lên đám mây. OneDrive không \
+         được chuyển sang máy mới: mở OneDrive trên máy cũ, đợi đồng bộ xong rồi hãy chuyển, nếu \
+         không các file này sẽ không có trên máy mới.",
+        p.files,
+        crate::fmt_bytes(p.bytes)
+    ))
 }
 
 /// User và thư mục sẽ quét, chưa đọc file nào.
@@ -423,7 +457,7 @@ impl Prepared {
     /// Báo VSS xong và xóa bản chụp; cảnh báo writer (app không ổn định lúc chụp).
     pub fn finish(self, notes: &mut dyn Notes) {
         if let Some(s) = self.snapshot {
-            match s.finish() {
+            match s.finish_with(&mut |p| notes.vss(p)) {
                 Ok(w) => w.iter().for_each(|w| notes.warn(w)),
                 Err(e) => notes.warn(&format!("đóng bản chụp ổ đĩa lỗi: {e}")),
             }
@@ -448,7 +482,8 @@ pub fn prepare(
         notes.say("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
         let mut at = src.snapshot_paths();
         at.extend(extra.iter().map(PathBuf::as_path));
-        let s = Snapshot::create(&at)
+        // WMI dự phòng tắt (`wmi_fallback: None`): chờ người dùng quyết (P4-12).
+        let s = Snapshot::create_with(&at, &SnapshotOptions::default(), &mut |p| notes.vss(p))
             .map_err(|e| ModelError::Other(format!("chụp ổ đĩa (VSS): {e}")))?;
         s.warnings().iter().for_each(|w| notes.warn(w));
         Some(s)
@@ -780,6 +815,61 @@ impl Read for WatchedRead<'_> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn onedrive_warning_counts_only() {
+        let none = PendingUploads::default();
+        assert_eq!(onedrive_warning("MAY\\an", &none), None);
+        let p = PendingUploads {
+            files: 3,
+            bytes: 3 * 1024 * 1024,
+            scanned: 10,
+            stopped: None,
+            unreadable_dirs: 0,
+        };
+        let w = onedrive_warning("MAY\\an", &p).unwrap();
+        assert!(w.contains("OneDrive của MAY\\an còn 3 file (3"), "{w}");
+        assert!(!w.contains("ít nhất"), "{w}");
+        let cut = PendingUploads {
+            stopped: Some(tos_win::onedrive::ScanStop::TimeLimit),
+            ..p
+        };
+        assert!(
+            onedrive_warning("an", &cut)
+                .unwrap()
+                .contains("ít nhất 3 file")
+        );
+    }
+
+    /// Chụp VSS thật báo từng bước tạo rồi giải phóng (P4-12). Cần admin.
+    #[test]
+    #[ignore = "gom vào lượt VM"]
+    fn vss_steps_reported() {
+        #[derive(Default)]
+        struct Steps(Vec<VssProgress>);
+        impl Notes for Steps {
+            fn say(&mut self, _: &str) {}
+            fn warn(&mut self, _: &str) {}
+            fn vss(&mut self, p: VssProgress) {
+                self.0.push(p);
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let user = UserProfile {
+            sid: tos_model::Sid("S-1-5-21-1-2-3-1001".into()),
+            account: "MAY\\an".into(),
+            profile_dir: tmp.path().to_string_lossy().into_owned(),
+            is_domain: false,
+        };
+        let mut notes = Steps::default();
+        let src = find_roots(vec![(user, vec![])], vec![], &mut notes);
+        let prep = prepare(src, vec![], true, "goi-vss".into(), &mut notes).unwrap();
+        let created = notes.0.len();
+        assert!(created >= 3, "{:?}", notes.0);
+        assert_eq!(notes.0[0].index, 1);
+        prep.finish(&mut notes);
+        assert!(notes.0.len() > created, "có bước giải phóng");
+    }
     use std::fs;
 
     use tos_model::Sid;
