@@ -17,7 +17,7 @@ use tos_ipc::{ErrorCode, Event, IpcError, Phase, Progress, Reply, UserOp, UserTa
 use tos_model::{
     Collected, Collector, ItemKind, Manifest, ModelError, Plan, RunContext, Sid, UserProfile,
 };
-use tos_package::PackageSink;
+use tos_package::{PackageIndex, PackageKey, PackageSink, Password};
 use tos_transport::FileSink;
 use tos_win::access::UserToken;
 use tos_win::onedrive::PendingUploads;
@@ -330,12 +330,8 @@ fn cancelled() -> IpcError {
 
 /// Quét (luồng riêng): hồ sơ, thư mục dữ liệu, cài đặt (loại theo phiên nhờ GUI thu), bản chụp,
 /// kiểm luồng của mục user bằng token GUI. Thành công → lưu bản quét, trạng thái `Scanned`.
-pub(crate) fn scan(
-    cx: &Ctx,
-    users: Option<Vec<Sid>>,
-    package_id: String,
-) -> Result<Manifest, IpcError> {
-    let r = scan_inner(cx, users, package_id);
+pub(crate) fn scan(cx: &Ctx, users: Option<Vec<Sid>>) -> Result<Manifest, IpcError> {
+    let r = new_package_id().and_then(|id| scan_inner(cx, users, id));
     let mut st = lock(&cx.state);
     match r {
         Ok(prep) => {
@@ -490,16 +486,21 @@ impl PackageSink for DynSink<'_> {
     fn finish(&mut self) -> io::Result<()> {
         self.0.finish()
     }
+    // Phải chuyển tiếp: mặc định `Unsupported` làm mọi gói mã hóa lỗi ghi (ADR 0015 mục 7).
+    fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        self.0.prune(keep)
+    }
 }
 
 /// Đóng gói một lần vào `sink`: mục đọc lỗi → bỏ mục, cảnh báo, `Retry` (mở lại nơi ghi).
 fn pack_once(
     prep: &mut Prepared,
     sink: &mut dyn SendSink,
+    key: Option<&PackageKey>,
     emit: &Emit,
     on_open: &mut dyn FnMut(&tos_model::Item, usize, usize),
 ) -> Result<(), SendError> {
-    match core_src::pack(prep, &mut DynSink(sink), on_open) {
+    match core_src::pack(prep, &mut DynSink(sink), key, on_open) {
         Ok(_) => Ok(()),
         Err(PackError::Unreadable(id, e)) => {
             if let Some(message) = prep.drop_unreadable(id, &e.to_string()) {
@@ -514,16 +515,44 @@ fn pack_once(
 
 /// Việc gửi qua mạng giao cho phía mạng (`Pairing::send`). Tiến độ do nơi ghi mạng báo (byte gốc).
 /// `ctrl`: tạm dừng/dừng của người dùng, kiểm trước mỗi khối.
-pub(crate) fn send_order(mut prep: Scan, emit: Emit, ctrl: Arc<Control>) -> SendOrder {
+///
+/// `password` có → gói mã hóa (ADR 0015 mục 1, 7): khóa suy một lần trên luồng mạng ở lần đóng gói đầu, giữ cho các
+/// lần nối lại; mật khẩu bị xóa ngay sau đó. Chỉ khối đã mã hóa đi qua dây, không bao giờ mật khẩu hay khóa. Nơi ghi
+/// mạng chưa dọn được khối cũ (`prune` → `Unsupported`, tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại.
+pub(crate) fn send_order(
+    mut prep: Scan,
+    emit: Emit,
+    ctrl: Arc<Control>,
+    password: Option<Password>,
+) -> SendOrder {
+    let id = prep.manifest.package_id.clone();
+    let mut password = password;
+    let mut key: Option<PackageKey> = None;
     SendOrder {
-        package_id: prep.manifest.package_id.clone(),
+        package_id: id.clone(),
         total_bytes: prep.total_bytes,
         pack: Box::new(move |sink| {
+            if let Some(p) = password.take() {
+                key = Some(PackageKey::derive(&p, &id).map_err(|e| {
+                    SendError::Fatal(format!("Không tạo được khóa mã hóa gói: {e}"))
+                })?);
+            }
             let mut sink = Controlled {
                 inner: DynSink(sink),
                 ctrl: &ctrl,
             };
-            pack_once(&mut prep, &mut sink, &emit, &mut |_, _, _| {})
+            match pack_once(&mut prep, &mut sink, key.as_ref(), &emit, &mut |_, _, _| {}) {
+                Err(SendError::Sink(e))
+                    if key.is_some() && e.kind() == io::ErrorKind::Unsupported =>
+                {
+                    Err(SendError::Fatal(
+                        "Bản này chưa gửi được gói mã hóa qua mạng (máy mới chưa dọn được khối cũ); \
+                         xuất gói ra ổ rời, hoặc gửi không mã hóa."
+                            .into(),
+                    ))
+                }
+                r => r,
+            }
         }),
     }
 }
@@ -551,57 +580,30 @@ impl<S: PackageSink> PackageSink for Controlled<'_, S> {
     fn finish(&mut self) -> io::Result<()> {
         self.inner.finish()
     }
+    fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        self.inner.prune(keep)
+    }
 }
 
 /// `export_to` (luồng riêng): ghi gói vào `root\<mã gói>`; mục đọc lỗi thì bỏ và ghi lại (khối đã
-/// ghi đúng băm không ghi lại). Xong → `PackageSent`. Mọi đường kết thúc: trạng thái `Done`, bỏ
-/// bản chụp.
-pub(crate) fn export(cx: &Ctx, mut prep: Scan, root: &Path) {
+/// ghi đúng băm không ghi lại). `password` có → gói mã hóa (ADR 0015; khóa suy trên luồng này, Argon2
+/// ~64 MiB). Xong → `PackageSent`. Mọi đường kết thúc (kể cả lỗi suy khóa): trạng thái `Done`, bỏ bản chụp.
+pub(crate) fn export(cx: &Ctx, mut prep: Scan, root: &Path, password: Option<Password>) {
     let id = prep.manifest.package_id.clone();
     let total = prep.total_bytes;
     let emit = cx.emit.clone();
     let mut last: Option<Instant> = None;
-    let r = loop {
-        let sink = match FileSink::create(root, &id) {
-            Ok(s) => s,
-            Err(e) => break Err(format!("Mở thư mục gói: {e}")),
-        };
-        let mut sink = Controlled {
-            inner: sink,
-            ctrl: &cx.ctrl,
-        };
-        let mut done = 0u64;
-        let mut on_open = |item: &tos_model::Item, n: usize, all: usize| {
-            let now = Instant::now();
-            if last.is_none_or(|t| now - t >= PROGRESS_EVERY) {
-                last = Some(now);
-                emit(Event::Progress(Progress {
-                    phase: Phase::Transferring,
-                    done_bytes: done.min(total),
-                    total_bytes: total,
-                    done_items: n.saturating_sub(1) as u64,
-                    total_items: all as u64,
-                    current: None,
-                    bytes_per_sec: 0,
-                }));
-            }
-            done = done.saturating_add(core_src::item_bytes(item));
-        };
-        match pack_once(&mut prep, &mut sink, &emit, &mut on_open) {
-            Ok(()) => break Ok(()),
-            Err(SendError::Retry) => continue,
-            Err(_) if cx.ctrl.cancel.load(Ordering::Acquire) => {
-                break Err("Đã dừng xuất gói.".into());
-            }
-            Err(SendError::Sink(e)) => break Err(format!("Ghi gói lỗi: {e}")),
-            Err(SendError::Fatal(m)) => break Err(m),
-        }
+    let key = password.map(|p| PackageKey::derive(&p, &id)).transpose();
+    let encrypted = matches!(key, Ok(Some(_)));
+    let r = match key {
+        Err(e) => Err(format!("Không tạo được khóa mã hóa gói: {e}")),
+        Ok(key) => export_loop(cx, &mut prep, root, key.as_ref(), &mut last),
     };
     prep.finish(&mut AgentNotes(emit.clone()));
     lock(&cx.state).stage = Stage::Done;
     match r {
         Ok(()) => {
-            tracing::info!(package = %id, "package exported");
+            tracing::info!(package = %id, encrypted, "package exported");
             emit(Event::Progress(Progress {
                 phase: Phase::Transferring,
                 done_bytes: total,
@@ -617,12 +619,62 @@ pub(crate) fn export(cx: &Ctx, mut prep: Scan, root: &Path) {
     }
 }
 
-/// Mã gói ngẫu nhiên 32 ký tự hex (không phải bí mật; chỉ cần không trùng).
-pub(crate) fn new_package_id() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    let a = RandomState::new().hash_one(std::time::SystemTime::now());
-    let b = RandomState::new().hash_one(std::process::id());
-    format!("{a:016x}{b:016x}")
+/// Ghi gói cho tới khi xong hoặc lỗi; mục đọc lỗi → mở lại nơi ghi và ghi lại.
+fn export_loop(
+    cx: &Ctx,
+    prep: &mut Scan,
+    root: &Path,
+    key: Option<&PackageKey>,
+    last: &mut Option<Instant>,
+) -> Result<(), String> {
+    let id = prep.manifest.package_id.clone();
+    let total = prep.total_bytes;
+    let emit = cx.emit.clone();
+    loop {
+        let sink = match FileSink::create(root, &id) {
+            Ok(s) => s,
+            Err(e) => return Err(format!("Mở thư mục gói: {e}")),
+        };
+        let mut sink = Controlled {
+            inner: sink,
+            ctrl: &cx.ctrl,
+        };
+        let mut done = 0u64;
+        let mut on_open = |item: &tos_model::Item, n: usize, all: usize| {
+            let now = Instant::now();
+            if last.is_none_or(|t| now - t >= PROGRESS_EVERY) {
+                *last = Some(now);
+                emit(Event::Progress(Progress {
+                    phase: Phase::Transferring,
+                    done_bytes: done.min(total),
+                    total_bytes: total,
+                    done_items: n.saturating_sub(1) as u64,
+                    total_items: all as u64,
+                    current: None,
+                    bytes_per_sec: 0,
+                }));
+            }
+            done = done.saturating_add(core_src::item_bytes(item));
+        };
+        match pack_once(prep, &mut sink, key, &emit, &mut on_open) {
+            Ok(()) => return Ok(()),
+            Err(SendError::Retry) => continue,
+            Err(_) if cx.ctrl.cancel.load(Ordering::Acquire) => {
+                return Err("Đã dừng xuất gói.".into());
+            }
+            Err(SendError::Sink(e)) => return Err(format!("Ghi gói lỗi: {e}")),
+            Err(SendError::Fatal(m)) => return Err(m),
+        }
+    }
+}
+
+/// Mã gói: 16 byte ngẫu nhiên của hệ điều hành, 32 ký tự hex. Không bí mật, nhưng salt của gói mã hóa suy từ nó
+/// nên phải là nguồn ngẫu nhiên mật mã (ADR 0015 mục 2, như `tos-cli`); không lùi về nguồn yếu hơn.
+pub(crate) fn new_package_id() -> Result<String, IpcError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b)
+        .map_err(|_| failed("Không lấy được số ngẫu nhiên của hệ điều hành để tạo mã gói."))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 /// Lấy token GUI theo user (máy thật: `tos_win::access::pipe_client_token`).

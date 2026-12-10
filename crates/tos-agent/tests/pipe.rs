@@ -195,6 +195,7 @@ fn large_manifest_and_plan_cross_the_pipe() {
         Call::ImportFrom {
             dir: usb.join(ID).to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     ok(&r);

@@ -5,10 +5,13 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
 use tos_model::{
     AppId, AppOutcome, Collected, Item, ItemResult, JournalEntry, LaunchOutcome, MachineInfo,
     Manifest, Plan, Preflight, Report, Sid, UninstallEntry,
 };
+use zeroize::Zeroizing;
 
 /// Tăng khi đổi giao thức theo cách bản cũ không hiểu. Hai bên chào nhau bằng `Call::Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -78,6 +81,10 @@ pub enum Call {
         /// Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         presync: bool,
+        /// Mật khẩu mã hóa gói (ADR 0015 mục 7). `None` = gói **không** mã hóa: GUI chỉ gửi `None` khi người dùng đã
+        /// chọn rõ "Không mã hóa gói". Ngắn hơn 8 ký tự → `BadRequest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
     },
     /// Máy đích: đọc gói từ thư mục (ổ rời).
     ImportFrom {
@@ -86,6 +93,10 @@ pub enum Call {
         /// `manifest.base` cạnh `dir` (cùng thư mục cha).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_dir: Option<String>,
+        /// Mật khẩu mở gói mã hóa (ADR 0015 mục 7). Gói mã hóa mà `None` → `PasswordRequired`; sai →
+        /// `WrongPassword`. Gói không mã hóa thì bỏ qua (`PackageReady::encrypted = false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
     },
     /// Máy nguồn: gửi gói qua mạng; máy đích: bắt đầu áp. Trên dây `params` có thể thiếu hoặc `null` (= `None`,
     /// gói đầy đủ, như trước ADR 0016). Tùy chọn chỉ dành cho máy nguồn; máy đích nhận `Some` khác mặc định →
@@ -128,6 +139,10 @@ pub struct StartOptions {
     /// Gửi trước (ADR 0016 mục 5). Không cùng bật với `base` (agent trả `BadRequest`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub presync: bool,
+    /// Mật khẩu mã hóa gói gửi qua mạng (ADR 0015 mục 1, 7): chỉ máy nguồn dùng để mã hóa, **không bao giờ đi qua dây**
+    /// (giao thức `tos-transport` không mang `Secret`). Máy đích nhận `start` có `password` → `BadRequest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
 }
 
 /// Việc phải chạy trong phiên user (ổ mạng, máy in mạng, Credential Manager, chứng chỉ...).
@@ -395,6 +410,10 @@ pub enum ErrorCode {
     BaseMismatch,
     /// Gói nền đang áp hoặc đã áp trên máy đích: không làm gói nền được (ADR 0016 mục 5).
     BaseAlreadyApplied,
+    /// Gói mã hóa mà chưa có mật khẩu: GUI hỏi mật khẩu rồi gọi lại (ADR 0015 mục 7).
+    PasswordRequired,
+    /// Mật khẩu sai **hoặc** thông tin khóa trong gói hỏng; không phân biệt được (ADR 0015 mục 2, 7).
+    WrongPassword,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -449,6 +468,10 @@ pub enum Event {
         /// Gói gửi trước (`Manifest::presync`): GUI hiện màn chờ, không mở bước chọn/áp (ADR 0016 mục 5).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         presync: bool,
+        /// Gói đã mở bằng mật khẩu (ADR 0015). Luôn ghi, kể cả `false`: màn nhập hiện rõ "Gói đã mã hóa" / "Gói KHÔNG
+        /// mã hóa" (mã hóa không xác thực người tạo gói, ADR 0015 mục 1). Thiếu trong JSON (agent cũ) = `false`.
+        #[serde(default)]
+        encrypted: bool,
     },
     /// Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).
     PackageSent {
@@ -519,6 +542,59 @@ pub enum LinkKind {
     /// Cáp USB bridge / Thunderbolt / USB4 (Windows thấy như card mạng).
     Cable,
     Other,
+}
+
+/// Bí mật đi qua pipe: mật khẩu gói (ADR 0015 mục 7). Trên dây là chuỗi JSON thường; trong bộ nhớ nằm trong
+/// `Zeroizing` (xóa khi drop). `Debug` in `<ẩn>` (kể cả trong `{:?}` của `Call`/`Frame` bao ngoài), không có
+/// `Display`. Khung mang `Secret` không được ghi log (ADR 0008).
+///
+/// Giới hạn đã biết: bộ đệm đọc khung của pipe, chuỗi JS ở GUI và bộ đệm tạm của serde (chuỗi có ký tự thoát)
+/// không được xóa.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    /// Chuỗi bí mật, để chuyển ngay sang kiểu tự xóa của nơi dùng (ví dụ `tos_package::Password`). Không log,
+    /// không ghép vào thông báo.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<ẩn>")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(Self::new)
+    }
+}
+
+impl JsonSchema for Secret {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Secret".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
 }
 
 /// Một dòng trên pipe → Frame. Dòng hỏng trả lỗi, không làm sập agent.
