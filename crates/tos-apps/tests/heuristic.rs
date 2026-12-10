@@ -67,9 +67,11 @@ fn git_does_not_take_github() {
     let mut l = l;
     l.roaming.push(e("Git", &[]));
     assert_eq!(
-        flat(&guess("Git", Some("The Git Development Community"), &l)),
+        flat(&guess("Git", Some("Johannes Schindelin"), &l)),
         [(Base::Roaming, "Git".into(), Via::Name)]
     );
+    // Đánh đổi có chủ ý: `Git` là một đoạn của publisher nên có thể là thư mục hãng, không lấy nguyên.
+    assert!(guess("Git", Some("The Git Development Community"), &l).is_empty());
     // Ngược lại: GitHub Desktop không lấy thư mục `Git`.
     let l = roaming(vec![e("Git", &[])]);
     assert!(guess("GitHub Desktop", Some("GitHub, Inc."), &l).is_empty());
@@ -141,9 +143,11 @@ fn whole_words_only_no_joining_no_dropping() {
     let l = roaming(vec![e("Notepad++", &["plugins"])]);
     assert!(guess("Notepad", None, &l).is_empty());
     assert_eq!(
-        flat(&guess("Notepad++ (64-bit x64)", Some("Notepad++ Team"), &l)),
+        flat(&guess("Notepad++ (64-bit x64)", Some("Don Ho"), &l)),
         [(Base::Roaming, "Notepad++".into(), Via::Name)]
     );
+    // Đánh đổi có chủ ý: tên app là phần đầu publisher ⇒ có thể là thư mục hãng, không lấy nguyên.
+    assert!(guess("Notepad++ (64-bit x64)", Some("Notepad++ Team"), &l).is_empty());
 }
 
 /// Thư mục hãng không có con mang tên app: không lấy gì (không kéo dữ liệu của app khác cùng hãng).
@@ -455,6 +459,14 @@ fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
     assert!(guess("Company", Some("The Company"), &l).is_empty());
     let l = all_bases(vec![e("The Company", &["OtherApp"])]);
     assert!(guess("The Company", Some("The Company"), &l).is_empty());
+    // Tên app là phần đầu (hay một đoạn) của publisher: thư mục đó có thể là của hãng.
+    let l = all_bases(vec![
+        e("Acme", &["OtherApp", "Secrets"]),
+        e("Software", &["X"]),
+    ]);
+    assert!(guess("Acme", Some("Acme Software Inc."), &l).is_empty());
+    assert_eq!(guess_rule("Acme", Some("Acme Software Inc."), &l), None);
+    assert!(guess("Software", Some("Acme Software Inc."), &l).is_empty());
     // Biến thể pháp nhân của thư mục khi publisher rút rỗng.
     let l = all_bases(vec![
         e("Company LLC", &["OtherApp", "Secrets"]),
@@ -486,6 +498,18 @@ fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
             ),
         ]
     );
+    // Như vậy ở mọi gốc, qua `guess_rule`.
+    let l = all_bases(vec![e("The Company", &["Company", "OtherApp"])]);
+    let rule = guess_rule("Company", Some("The Company"), &l).unwrap();
+    assert_eq!(
+        rule.files,
+        [
+            r"%APPDATA%\The Company\Company\",
+            r"%LOCALAPPDATA%\The Company\Company\",
+            r"%PROGRAMDATA%\The Company\Company\",
+        ]
+    );
+    assert_eq!(rule.registry, [r"HKCU\Software\The Company\Company"]);
     let l = roaming(vec![e("Acme Inc.", &["Acme Inc.", "Secrets"])]);
     assert_eq!(
         flat(&guess("Acme Inc.", Some("Acme Inc."), &l)),

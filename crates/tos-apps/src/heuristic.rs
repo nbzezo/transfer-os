@@ -15,7 +15,8 @@
 //!
 //! Một thư mục/khóa (cấp một) được chọn khi:
 //! 1. **Tên app**: dãy từ của nó bằng dãy từ của `DisplayName` (đã bỏ phiên bản, kiến trúc: `normalize_name`).
-//!    Thư mục mang **đúng tên hãng** không bao giờ được lấy nguyên, kể cả khi tên app trùng tên hãng.
+//!    Thư mục **có thể là của hãng** không bao giờ được lấy nguyên, kể cả khi tên app trùng: dãy từ (đã bỏ từ pháp
+//!    nhân) của nó là một đoạn liên tiếp của `Publisher` (`Acme` với `Acme Software Inc.`), hay chỉ gồm từ pháp nhân.
 //! 2. **Con của thư mục hãng**: thư mục cấp một là **hãng** (dãy từ bằng `Publisher`, hoặc là phần đầu của **cả**
 //!    `Publisher` lẫn `DisplayName`), và **con** của nó có tên là tên app, hoặc phần còn lại của tên app sau tên hãng
 //!    (`Mozilla\Firefox` cho `Mozilla Firefox`). Chỉ con đó được chọn. **Không bao giờ** chọn cả thư mục hãng: nó có thể
@@ -27,6 +28,10 @@
 //! nơi các mẫu `BLOCKED_KEYS` hiện có dưới `Software` của hive user (`tos-win::regkey`). Test đối chiếu `blocked_reason`
 //! trên Windows với các khóa đoán mẫu; danh sách chặn đổi thì bộ áp vẫn tự chặn khi ghi. Tên app chứa `*` không có quy tắc đoán (`display_match` là mẫu glob, không có
 //! cách thoát `*`).
+//!
+//! Đánh đổi có chủ ý (thận trọng): app cùng tên với hãng hay phần đầu tên hãng (`Notepad++` của `Notepad++ Team`,
+//! `Slack` của `Slack Technologies`) không được lấy nguyên thư mục cùng tên, vì thư mục đó có thể chứa dữ liệu app khác
+//! cùng hãng; chỉ con mang tên app được chọn. App phổ biến loại này cần quy tắc riêng trong `rules/apps/`.
 //!
 //! Hạn chế: không chuẩn hóa Unicode (NFC/NFD khác nhau), như `glob_match`; chữ hoa/thường theo `to_lowercase` của Rust.
 //!
@@ -229,6 +234,19 @@ impl App {
         strip_legal(t) == self.publisher.as_slice() || t == self.publisher_raw.as_slice()
     }
 
+    /// `t` **có thể** là thư mục hãng, nên không bao giờ được lấy nguyên: (khi có publisher) dãy từ đã bỏ pháp nhân
+    /// của nó là một đoạn liên tiếp của publisher gốc (`Acme` với `Acme Software Inc.`), hay chỉ gồm từ pháp nhân
+    /// (`Company LLC`); hoặc [`App::is_publisher`].
+    fn brand_like(&self, t: &[String]) -> bool {
+        if self.publisher_raw.is_empty() {
+            return false;
+        }
+        let st = strip_legal(t);
+        st.is_empty()
+            || self.publisher_raw.windows(st.len()).any(|w| w == st)
+            || self.is_publisher(t)
+    }
+
     /// Dãy từ `t` là tên app.
     fn is_name(&self, t: &[String]) -> bool {
         usable(t) && usable(&self.name) && t == self.name.as_slice()
@@ -294,8 +312,8 @@ fn guess_where(
     for (base, entries) in bases {
         for e in entries.iter() {
             let t = tokens(&e.name);
-            // Thư mục mang tên hãng (kể cả khi tên app trùng tên hãng) không bao giờ được lấy nguyên.
-            if app.is_name(&t) && !app.is_publisher(&t) {
+            // Thư mục có thể là của hãng (kể cả khi tên app trùng) không bao giờ được lấy nguyên.
+            if app.is_name(&t) && !app.brand_like(&t) {
                 if !push(Guess {
                     base,
                     rel: vec![e.name.clone()],
