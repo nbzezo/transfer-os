@@ -403,20 +403,24 @@ pub enum PreCheck {
     Manual,
 }
 
+/// Lỗi dò (quá hạn, đọc khóa lỗi, mã `list` ngoài hai nhóm "thấy"/"không thấy") xét **trước**: dò lỗi thì không kết
+/// luận "đã có" dù một nửa kia thấy app.
 pub fn pre_check(probe: &ProbeResult, match_names: &[String]) -> PreCheck {
-    let list = probe
+    let Some(entries) = probe.entries.as_deref() else {
+        return PreCheck::Manual;
+    };
+    let seen = match probe
         .list_exit_code
-        .map(|c| code_group(WingetCommand::List, c));
-    let matched = probe
-        .entries
-        .as_deref()
-        .is_some_and(|es| es.iter().any(|e| entry_matches(e, match_names)));
-    if list == Some(CodeGroup::Success) || matched {
-        return PreCheck::AlreadyInstalled;
-    }
-    match (list, &probe.entries) {
-        (Some(CodeGroup::NotFound), Some(_)) => PreCheck::Install,
-        _ => PreCheck::Manual,
+        .map(|c| code_group(WingetCommand::List, c))
+    {
+        Some(CodeGroup::Success) => true,
+        Some(CodeGroup::NotFound) => false,
+        _ => return PreCheck::Manual,
+    };
+    if seen || entries.iter().any(|e| entry_matches(e, match_names)) {
+        PreCheck::AlreadyInstalled
+    } else {
+        PreCheck::Install
     }
 }
 
@@ -430,7 +434,8 @@ pub enum ManifestScope {
     User,
 }
 
-/// Một mục installer của manifest V, phần cần cho (f).
+/// Một mục installer của manifest V, phần cần cho (f). Bộ đọc YAML phải áp giá trị kế thừa từ gốc manifest (`Scope`,
+/// `ProductCode`, `AppsAndFeaturesEntries` khai ở gốc) vào từng installer **trước** khi dựng kiểu này.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManifestInstaller {
     pub scope: Option<ManifestScope>,
@@ -454,9 +459,10 @@ pub fn read_manifest_codes(yaml: &[u8]) -> Option<ManifestCodes> {
     None
 }
 
-/// Mã của các installer khớp scope `Machine` và kiến trúc `arch` đã cài. `None` (⇒ (f) không đạt) khi: quá
-/// [`MAX_MANIFEST_INSTALLERS`] mục; không installer nào khớp; installer khớp không khai mã; hay nhiều installer khớp mà
-/// khai mã khác nhau.
+/// Mã của các installer khớp scope `Machine` và kiến trúc `arch` đã cài. Khớp nghĩa là **đã khai và bằng**: installer
+/// không khai scope hay kiến trúc, hoặc không biết kiến trúc đã cài, không chứng minh được gì nên không khớp. `None`
+/// (⇒ (f) không đạt) khi: quá [`MAX_MANIFEST_INSTALLERS`] mục; không installer nào khớp; installer khớp không khai mã; hay
+/// nhiều installer khớp mà khai mã khác nhau.
 pub fn machine_codes(manifest: &ManifestCodes, arch: Option<Arch>) -> Option<Vec<String>> {
     if manifest.installers.len() > MAX_MANIFEST_INSTALLERS {
         return None;
@@ -464,12 +470,8 @@ pub fn machine_codes(manifest: &ManifestCodes, arch: Option<Arch>) -> Option<Vec
     let mut sets: Vec<Vec<String>> = manifest
         .installers
         .iter()
-        .filter(|i| i.scope != Some(ManifestScope::User))
-        .filter(|i| match (i.arch, arch) {
-            (Some(a), Some(b)) => a == b,
-            (None, _) => true,
-            (Some(_), None) => false,
-        })
+        .filter(|i| i.scope == Some(ManifestScope::Machine))
+        .filter(|i| i.arch.is_some() && i.arch == arch)
         .map(|i| {
             let mut c: Vec<String> = i.product_codes.iter().map(|s| s.to_lowercase()).collect();
             c.sort();
@@ -519,7 +521,8 @@ pub enum Decision {
     Failed,
 }
 
-/// Điều kiện (c)–(f) trên ảnh sau cài (`list` đã thấy). Trả mục mới khi đạt cả (a)–(f) và scope `Machine`.
+/// Điều kiện (a), (d)–(f) trên ảnh sau cài. Trả mục mới khi đạt và scope `Machine`. **Tiền điều kiện** (người gọi bảo
+/// đảm): (b) `facts.before` lấy từ lần dò trả [`PreCheck::Install`]; (c) `list` sau cài thấy app ([`decide`] kiểm).
 pub fn proof_of_install(facts: &InstallFacts, after: &[UninstallEntry]) -> Option<UninstallEntry> {
     if !facts.scope.is_machine() || !facts.verified || facts.match_names.is_empty() {
         return None;
@@ -773,6 +776,15 @@ pub fn install_app(
     let mut attempt = 1;
     loop {
         let exit = runner.run(&args, RUN_TIMEOUT);
+        if exit.is_none() {
+            // Dòng 1: runner đã dừng cây tiến trình và chờ Installer rảnh; dò thêm không đổi kết quả.
+            return report(
+                AppOutcome::Uncertain,
+                attempt,
+                None,
+                "Quá thời gian chờ khi cài: kiểm tra app trên máy mới.",
+            );
+        }
         let after = probe(runner, &req.winget_id, scope);
         match decide(exit, &after, &facts) {
             Decision::Uncertain => {
@@ -852,13 +864,14 @@ pub fn undo_app(
     if !scope.is_machine() || installed.len() != 1 {
         return UndoDecision::Manual;
     }
+    // Chờ Installer rảnh **trước** khi chụp và kiểm danh tính: không gỡ theo kết quả kiểm đã cũ.
+    runner.wait_installer_idle(MSI_IDLE_WAIT);
     let current = runner.uninstall_entries(cmd_scope);
     match undo_decision(scope, installed, match_names, current.as_deref()) {
         UndoDecision::Uninstall { product_code } => {
             let Ok(args) = uninstall_args(&product_code, cmd_scope) else {
                 return UndoDecision::Manual;
             };
-            runner.wait_installer_idle(MSI_IDLE_WAIT);
             let exit = runner.run(&args, RUN_TIMEOUT);
             let after = runner.uninstall_entries(cmd_scope);
             after_uninstall(exit, &installed[0], after.as_deref())
