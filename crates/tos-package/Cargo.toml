@@ -9,11 +9,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes-gcm-siv = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+argon2 = { version = "0.5", default-features = false, features = ["zeroize"] }
 blake3 = "1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
 tos-model = { version = "0.1.0", path = "../tos-model" }
+unicode-normalization = "0.1"
+zeroize = "1"
 zstd = { version = "0.13", features = ["zstdmt"] }
 
 [dev-dependencies]
