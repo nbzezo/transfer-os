@@ -17,8 +17,8 @@
     "Khóa bí mật của chữ ký số nằm trong USB token, không chép được và không cần chép."
   ],
   "post": [
-    "Cài lại Token Manager và plugin ký số của nhà cung cấp (thường có sẵn trên ổ ảo hiện ra khi cắm token).",
-    "Cắm token, nhập PIN và thử ký trên cổng dịch vụ công hoặc thuế điện tử."
+    "Cài lại Token Manager, driver và plugin ký số của nhà cung cấp (thường có sẵn trên ổ ảo hiện ra khi cắm token).",
+    "Cắm token và thử ký trên cổng dịch vụ công hoặc thuế điện tử; nếu token hỏng hoặc mất, liên hệ nhà cung cấp chữ ký số để xin cấp lại chứng thư."
   ],
   "source": "tos"
 }
