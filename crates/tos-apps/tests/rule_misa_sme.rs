@@ -39,9 +39,9 @@ fn file_is_valid() {
 }
 
 #[test]
-fn matches_real_display_names_only() {
+fn matches_assumed_display_names_only() {
     let set = RuleSet::load(&rules_dir()).unwrap();
-    // Tên hiển thị của các bản MISA SME.NET.
+    // Tên hiển thị của các bản MISA SME.NET. Tên giả định từ nguồn phụ, chờ thử máy thật; thay bằng tên trong khóa Uninstall khi có.
     for name in ["MISA SME.NET 2015", "MISA SME.NET 2012", "MISA SME 2023"] {
         assert_eq!(
             set.match_app(name).map(|r| r.name.as_str()),

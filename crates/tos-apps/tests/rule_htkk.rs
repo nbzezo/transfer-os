@@ -39,9 +39,9 @@ fn file_is_valid() {
 }
 
 #[test]
-fn matches_real_display_names_only() {
+fn matches_assumed_display_names_only() {
     let set = RuleSet::load(&rules_dir()).unwrap();
-    // Tên hiển thị chưa xác nhận trên máy thật: khớp mọi tên chứa HTKK.
+    // Tên hiển thị chưa xác nhận trên máy thật: khớp mọi tên chứa HTKK. Tên giả định từ nguồn phụ, chờ thử máy thật; thay bằng tên trong khóa Uninstall khi có.
     for name in ["HTKK", "HTKK 5.2.5", "Phần mềm HTKK"] {
         assert_eq!(
             set.match_app(name).map(|r| r.name.as_str()),

@@ -11,10 +11,10 @@
   "registry": [],
   "sensitive": false,
   "notes": [
-    "EVKey không cần cài đặt; cài đặt nằm trong file setting.ini cạnh file EVKey64.exe. Bản giải nén tay không có trong danh sách app đã cài nên không tự nhận ra."
+    "EVKey không cần cài đặt; cài đặt nằm trong file setting.ini cùng thư mục với file EVKey đang chạy (EVKey64.exe hoặc EVKey32.exe). Bản giải nén tay không có trong danh sách app đã cài nên không tự nhận ra."
   ],
   "post": [
-    "Chép file setting.ini từ thư mục EVKey trên máy cũ sang cạnh file EVKey64.exe trên máy mới, rồi mở lại EVKey."
+    "Đóng EVKey trên cả hai máy, chép file setting.ini nằm cùng thư mục với file EVKey đang dùng trên máy cũ sang cùng thư mục với file EVKey trên máy mới, rồi mở lại EVKey."
   ],
   "source": "tos"
 }

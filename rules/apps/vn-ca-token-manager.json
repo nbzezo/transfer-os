@@ -3,7 +3,8 @@
   "category": "Security",
   "display_match": [
     "Viettel Token Manager*",
-    "VNPT-CA*",
+    "VNPT-CA Token Manager*",
+    "VNPT-CA Plugin*",
     "VNPT CAMS Token Manager*",
     "BkavCA Token Manager*",
     "FPT-CA Token Manager*"

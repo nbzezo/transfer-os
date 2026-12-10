@@ -110,11 +110,16 @@ fn guidance_only_rule_needs_post() {
     r.notes = vec!["Dữ liệu nằm trong token.".into()];
     r.license = Some("Cần đăng ký lại giấy phép.".into());
     assert!(r.validate().is_err());
+    // post trắng không phải hướng dẫn.
+    r.post = vec!["   ".into()];
+    assert!(r.validate().is_err());
     r.post = vec!["Cắm token và cài lại Token Manager.".into()];
     r.validate().unwrap();
     let t = r.resolve(&[], None).unwrap();
     assert!(t.files.is_empty() && t.registry.is_empty());
     assert_eq!(t.post, ["Cắm token và cài lại Token Manager."]);
+    assert_eq!(t.notes, ["Dữ liệu nằm trong token."]);
+    assert_eq!(t.license.as_deref(), Some("Cần đăng ký lại giấy phép."));
 }
 
 #[test]

@@ -61,6 +61,7 @@ fn matches_real_display_names_only() {
     for name in [
         "SafeNet Authentication Client 10.8",
         "VNPT SmartCA",
+        "VNPT-CA eSign Client",
         "Viettel Pay",
     ] {
         assert_ne!(
