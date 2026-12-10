@@ -55,6 +55,11 @@ pub trait SourceEnv: Send + Sync {
     fn user_token(&self, user: &Sid) -> Option<UserToken>;
     /// Chữ ổ hệ thống của máy này: không ghi gói lên đó.
     fn system_drive(&self) -> Option<char>;
+    /// Ổ `letter` là ổ cắm ngoài (bus USB/SD hay tháo rời; máy thật dò như `tos-cli`:
+    /// `tos_win::disk::volumes` + `is_external`). `None`: không biết, không cảnh báo.
+    fn drive_external(&self, _letter: char) -> Option<bool> {
+        None
+    }
     /// Kiểm ổ ghi gói của `export_to` (máy cũ chỉ được đọc). Chỉ test tắt (thư mục tạm nằm trên ổ
     /// hệ thống).
     fn guard_export(&self) -> bool {
@@ -202,10 +207,11 @@ impl Source {
         Ok(prep)
     }
 
-    /// Kiểm ổ ghi gói (máy cũ chỉ được đọc) theo bản quét hiện có.
-    pub fn check_export_dir(&self, dir: &Path) -> Result<(), IpcError> {
+    /// Kiểm ổ ghi gói (máy cũ chỉ được đọc) theo bản quét hiện có. `Ok(Some(..))`: được ghi
+    /// nhưng nên đổi ổ (lời cảnh báo).
+    pub fn check_export_dir(&self, dir: &Path) -> Result<Option<String>, IpcError> {
         if !self.env.guard_export() {
-            return Ok(());
+            return Ok(None);
         }
         let st = lock(&self.state);
         let drives = st
@@ -215,21 +221,21 @@ impl Source {
             .unwrap_or_default();
         let abs =
             std::path::absolute(dir).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-        export_drive_ok(
-            core_src::drive_letter(&abs),
-            self.env.system_drive(),
-            &drives,
-        )
+        let letter = core_src::drive_letter(&abs);
+        let external = letter.and_then(|l| self.env.drive_external(l));
+        export_drive_ok(letter, self.env.system_drive(), &drives, external)
     }
 }
 
 /// Ổ ghi gói: phải có chữ ổ, không phải ổ hệ thống, không chứa dữ liệu đang chuyển (ổ đang chụp
-/// VSS còn làm phình vùng shadow).
+/// VSS còn làm phình vùng shadow). Ổ cố định khác (`external = Some(false)`) thì được nhưng cảnh
+/// báo (ADR 0018): không chặn vì ổ cứng rời USB cũng hay báo `DRIVE_FIXED`.
 pub(crate) fn export_drive_ok(
     letter: Option<char>,
     system: Option<char>,
     sources: &BTreeSet<char>,
-) -> Result<(), IpcError> {
+    external: Option<bool>,
+) -> Result<Option<String>, IpcError> {
     let pick = "Hãy cắm ổ cứng rời và chọn thư mục trên ổ đó.";
     let bad = |m: String| Err(err(ErrorCode::BadRequest, m));
     let Some(letter) = letter else {
@@ -245,7 +251,11 @@ pub(crate) fn export_drive_ok(
             "Không ghi gói lên ổ {letter}: ổ này chứa dữ liệu đang chuyển. {pick}"
         ));
     }
-    Ok(())
+    Ok((external == Some(false)).then(|| {
+        format!(
+            "Ổ {letter}: là ổ trong của máy cũ; gói sẽ nằm lại trên máy này. Nên dùng ổ cứng rời."
+        )
+    }))
 }
 
 /// Lời nhắn của quét/đóng gói: cảnh báo → `Event::Warning`, thông tin → nhật ký.
@@ -651,6 +661,14 @@ impl SourceEnv for RealSource {
             .ok()
             .and_then(|d| core_src::drive_letter(Path::new(&d)))
     }
+    fn drive_external(&self, letter: char) -> Option<bool> {
+        let vols = tos_win::disk::volumes()
+            .inspect_err(|e| tracing::warn!(error = %e, "không dò được loại ổ"))
+            .ok()?;
+        vols.into_iter()
+            .find(|v| v.letter == letter)
+            .map(|v| v.is_external())
+    }
 }
 
 #[cfg(test)]
@@ -674,18 +692,33 @@ mod tests {
     #[test]
     fn export_drive_rules() {
         let src: BTreeSet<char> = ['C', 'D'].into();
-        let code = |r: Result<(), IpcError>| r.unwrap_err().code;
+        let code = |r: Result<Option<String>, IpcError>| r.unwrap_err().code;
+        let usb = Some(true);
         assert_eq!(
-            code(export_drive_ok(Some('C'), Some('C'), &src)),
+            code(export_drive_ok(Some('C'), Some('C'), &src, usb)),
             ErrorCode::BadRequest
         );
-        let e = export_drive_ok(Some('D'), Some('C'), &src).unwrap_err();
+        let e = export_drive_ok(Some('D'), Some('C'), &src, usb).unwrap_err();
         assert!(e.message.contains("dữ liệu đang chuyển"), "{e:?}");
         assert_eq!(
-            code(export_drive_ok(None, Some('C'), &src)),
+            code(export_drive_ok(None, Some('C'), &src, usb)),
             ErrorCode::BadRequest
         );
-        assert!(export_drive_ok(Some('E'), Some('C'), &src).is_ok());
+        assert_eq!(
+            export_drive_ok(Some('E'), Some('C'), &src, usb).unwrap(),
+            None
+        );
+        // ADR 0018: ổ cố định khác ổ hệ thống và ổ đang chụp → được, kèm cảnh báo.
+        assert_eq!(
+            export_drive_ok(Some('E'), Some('C'), &src, Some(false))
+                .unwrap()
+                .as_deref(),
+            Some("Ổ E: là ổ trong của máy cũ; gói sẽ nằm lại trên máy này. Nên dùng ổ cứng rời.")
+        );
+        assert_eq!(
+            export_drive_ok(Some('E'), Some('C'), &src, None).unwrap(),
+            None
+        );
     }
 
     #[test]

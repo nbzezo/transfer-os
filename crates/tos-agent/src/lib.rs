@@ -58,7 +58,7 @@ pub trait Machine: Send + Sync + 'static {
 }
 
 /// Nơi agent giải luồng của mục cài đặt ra file cho applier phiên user (ADR 0010 mục 6; máy thật:
-/// `tos_core::win::Staging`, mở một lần khi agent khởi động).
+/// `tos_core::win::Staging`, mở lười qua [`LazyStaging`]).
 pub trait StageArea: Send + Sync {
     /// Giải các luồng của `item` cho task `task_id` của `user`. Lỗi → đã dọn, không gửi task.
     fn stage(
@@ -68,6 +68,62 @@ pub trait StageArea: Send + Sync {
         item: &Item,
         data: &mut dyn ItemData,
     ) -> Result<Box<dyn StagedFiles>, ModelError>;
+}
+
+/// Hàm mở staging của [`LazyStaging`]: nhận journal đang mở của lần áp (= quyền áp độc quyền của
+/// máy, ADR 0018), máy thật gọi `tos_core::win::Staging::open` (dọn run cũ, tạo run mới).
+pub type OpenStaging =
+    Box<dyn Fn(&FileJournal) -> Result<Arc<dyn StageArea>, ModelError> + Send + Sync>;
+
+/// Staging mở lười (ADR 0018): không mở lúc agent khởi động mà ở lần giải luồng đầu tiên của một
+/// lần áp, khi journal đã mở. Mỗi lần áp mở nhiều nhất một lần; `Start` mới (kể cả tiếp lần dở)
+/// bỏ staging của lần trước ([`Self::reset`]) nên lần sau mở lại, dọn run cũ (của agent khác đã
+/// áp xen giữa, hay của chính lần trước) và tạo run mới. Mở lỗi thì nhớ lỗi tới hết lần áp, các mục
+/// có dữ liệu đi kèm sau đó đi như khi không có staging. Lệnh không áp (`Hello`, `Scan`,
+/// `ExportTo`, `Pair`, `TargetInfo`, `Preflight`, `ImportFrom`, `SetPlan`, `Rollback`) không chạm
+/// `staging\`.
+pub struct LazyStaging {
+    open: OpenStaging,
+    /// `None`: chưa mở; `Some(None)`: đã thử và lỗi.
+    opened: Mutex<Option<Option<Arc<dyn StageArea>>>>,
+}
+
+impl LazyStaging {
+    pub fn new(
+        open: impl Fn(&FileJournal) -> Result<Arc<dyn StageArea>, ModelError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            open: Box::new(open),
+            opened: Mutex::new(None),
+        }
+    }
+
+    /// Lần áp mới: bỏ staging (và lỗi đã nhớ) của lần trước. Run cũ không còn task nào (lần trước
+    /// đã xong); lần mở sau dọn nó.
+    fn reset(&self) {
+        let old = lock(&self.opened).take();
+        drop(old); // ngoài khóa: `Drop` của staging thật còn thử dọn lần cuối
+    }
+
+    /// Staging của lần áp này, mở ở lần gọi đầu khi `journal` đang mở. Journal chưa mở (không đang áp)
+    /// thì không mở, không nhớ gì: `None`.
+    fn get(&self, journal: &Mutex<Option<FileJournal>>) -> Option<Arc<dyn StageArea>> {
+        let mut opened = lock(&self.opened);
+        if let Some(area) = &*opened {
+            return area.clone();
+        }
+        let j = lock(journal);
+        let j = j.as_ref()?;
+        let area = match (self.open)(j) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!(error = %e, "không mở được staging");
+                None
+            }
+        };
+        *opened = Some(area.clone());
+        area
+    }
 }
 
 /// File staging của một task. **Bỏ giá trị là dọn** (mọi đường kết thúc task).
@@ -481,7 +537,7 @@ pub struct Agent {
     /// User của tiến trình GUI (SID từ token của client pipe, ADR 0003): mục user của tài khoản
     /// đích này được áp trong phiên GUI; của tài khoản khác thành việc làm tay.
     gui_user: Option<Sid>,
-    staging: Option<Arc<dyn StageArea>>,
+    staging: Option<Arc<LazyStaging>>,
     /// Vai của lần `pair` gần nhất.
     role: Option<Role>,
     /// Máy nguồn đã ghép đôi: `TargetInfo` máy đích gửi (ADR 0011 mục 3).
@@ -631,7 +687,7 @@ impl Agent {
 
     /// Phiên GUI: user của client pipe và nơi giải luồng cho applier phiên user (ADR 0010 mục 6).
     /// Không đặt thì mục user thành việc làm tay.
-    pub fn set_session(&mut self, gui_user: Option<Sid>, staging: Option<Arc<dyn StageArea>>) {
+    pub fn set_session(&mut self, gui_user: Option<Sid>, staging: Option<Arc<LazyStaging>>) {
         self.gui_user = gui_user;
         self.staging = staging;
     }
@@ -745,8 +801,11 @@ impl Agent {
             return Err(failed("Bản agent này chưa xuất gói được."));
         };
         let root = PathBuf::from(dir);
-        src.check_export_dir(&root)?;
+        let warning = src.check_export_dir(&root)?;
         let prep = src.take_for_send()?;
+        if let Some(message) = warning {
+            (self.emit)(Event::Warning { message });
+        }
         let ctrl = Arc::new(Control::default());
         let cx = self.source_ctx(src, ctrl.clone());
         let done = Arc::new(AtomicBool::new(false));
@@ -1249,6 +1308,10 @@ impl Agent {
             gui_user: self.gui_user.clone(),
             staging: self.staging.clone(),
         };
+        // Staging theo lần áp (ADR 0018 mục 2): lần áp này mở lại khi cần.
+        if let Some(s) = &self.staging {
+            s.reset();
+        }
         self.accepted = true;
         self.stage = Stage::Applying;
         self.spawn(move |ctrl| apply_job(ctx, &root, &id, manifest, job, ctrl));
@@ -1570,7 +1633,7 @@ struct Ctx {
     reports: PathBuf,
     tasks: Arc<Mutex<Tasks>>,
     gui_user: Option<Sid>,
-    staging: Option<Arc<dyn StageArea>>,
+    staging: Option<Arc<LazyStaging>>,
 }
 
 /// Áp gói trên luồng riêng. Kết thúc (kể cả khi dừng hay lỗi) bằng `Event::Finished`.
@@ -1730,8 +1793,12 @@ fn user_item<S: tos_package::PackageSource>(
         t.next - 1
     };
     let has_streams = matches!(&item.kind, ItemKind::Setting(s) if !s.streams.is_empty());
-    let staged = match (&ctx.staging, has_streams) {
-        (Some(area), true) => match reader.item_data(item.id) {
+    // Staging mở lười ở mục có luồng đầu tiên của lần áp (ADR 0018).
+    let area = has_streams
+        .then(|| ctx.staging.as_ref()?.get(&ctx.journal))
+        .flatten();
+    let staged = match area {
+        Some(area) => match reader.item_data(item.id) {
             Some(mut data) => match area.stage(task_id, user, item, &mut data) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -1742,7 +1809,7 @@ fn user_item<S: tos_package::PackageSource>(
             // Gói không có dữ liệu luồng: applier không thấy dữ liệu → làm tay (ADR 0010 mục 1).
             None => None,
         },
-        _ => None,
+        None => None,
     };
     let stream_files = staged.as_ref().map(|s| s.files()).unwrap_or_default();
     let (tx, rx) = mpsc::channel();
