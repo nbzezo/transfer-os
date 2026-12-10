@@ -6,10 +6,12 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 
 use tos_model::{Item, ItemData, ItemKind, Manifest, ModelError, SCHEMA_VERSION};
+use zeroize::Zeroizing;
 
+use crate::crypt::{seal_chunk, seal_manifest};
 use crate::{
-    CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, PackageIndex, PackageSink, Segment,
-    chunk_name, validate,
+    CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, PackageIndex, PackageKey, PackageSink,
+    Segment, chunk_name, validate,
 };
 
 /// Mức zstd. Đổi mức (hoặc phiên bản zstd) làm blob khác băm → lần tiếp tục sau đó gửi lại hết.
@@ -34,12 +36,39 @@ pub fn write_package<D: ItemData>(
     write_with(manifest, open, sink, CHUNK_SIZE as usize)
 }
 
+/// Như `write_package` nhưng mã hóa mọi khối và `manifest.json` bằng `key` (ADR 0015): nén →
+/// mã hóa → băm; `index.json` ghi rõ, manifest mã hóa gắn băm index. `key` phải được suy cho đúng
+/// `manifest.package_id`, khác thì từ chối trước khi đọc gì.
+pub fn write_package_encrypted<D: ItemData>(
+    manifest: &Manifest,
+    open: impl FnMut(&Item) -> Result<D, ModelError>,
+    sink: &mut (impl PackageSink + Send),
+    key: &PackageKey,
+) -> Result<PackageIndex, ModelError> {
+    write_core(manifest, open, sink, CHUNK_SIZE as usize, Some(key))
+}
+
 pub(crate) fn write_with<D: ItemData>(
+    manifest: &Manifest,
+    open: impl FnMut(&Item) -> Result<D, ModelError>,
+    sink: &mut (impl PackageSink + Send),
+    chunk_size: usize,
+) -> Result<PackageIndex, ModelError> {
+    write_core(manifest, open, sink, chunk_size, None)
+}
+
+pub(crate) fn write_core<D: ItemData>(
     manifest: &Manifest,
     mut open: impl FnMut(&Item) -> Result<D, ModelError>,
     sink: &mut (impl PackageSink + Send),
     chunk_size: usize,
+    key: Option<&PackageKey>,
 ) -> Result<PackageIndex, ModelError> {
+    if let Some(key) = key
+        && !key.package_id().eq_ignore_ascii_case(&manifest.package_id)
+    {
+        return Err(ModelError::Other("khóa mã hóa không thuộc gói này".into()));
+    }
     // Hỏng manifest (đường dẫn, trùng id...) thì dừng trước khi đọc file nào.
     let mut index = PackageIndex {
         package_id: manifest.package_id.clone(),
@@ -65,7 +94,7 @@ pub(crate) fn write_with<D: ItemData>(
             }
             Ok(())
         });
-        let mut packer = Packer::new(chunk_size, tx)?;
+        let mut packer = Packer::new(chunk_size, tx, key)?;
         let packed = manifest.items.iter().try_for_each(|item| match &item.kind {
             ItemKind::File(f) => {
                 let streams = std::iter::once((None, f.size)).chain(
@@ -94,21 +123,37 @@ pub(crate) fn write_with<D: ItemData>(
     packed?;
     debug_assert!(validate(manifest, &index).is_ok());
 
-    sink.put(INDEX, &to_json(&index)?)?;
-    sink.put(MANIFEST, &to_json(manifest)?)?;
+    let index_json = to_json(&index)?;
+    sink.put(INDEX, &index_json)?;
+    // Blob thừa của lần trước phải được dọn trước khi có manifest (ADR 0015 mục 7). Gói mã hóa:
+    // mọi lỗi, kể cả `Unsupported`, là lỗi ghi; gói rõ giữ hành vi cũ với sink không dọn được.
+    match sink.prune(&index) {
+        Err(e) if key.is_none() && e.kind() == io::ErrorKind::Unsupported => {}
+        r => r?,
+    }
+    let manifest_json = Zeroizing::new(to_json(manifest)?);
+    match key {
+        Some(key) => sink.put(MANIFEST, &seal_manifest(key, &index_json, &manifest_json)?)?,
+        None => sink.put(MANIFEST, &manifest_json)?,
+    }
     sink.finish()?;
     Ok(index)
 }
 
-struct Packer {
+struct Packer<'k> {
     buf: Vec<u8>,
     chunk_size: usize,
     zstd: zstd::bulk::Compressor<'static>,
     tx: SyncSender<Blob>,
+    key: Option<&'k PackageKey>,
 }
 
-impl Packer {
-    fn new(chunk_size: usize, tx: SyncSender<Blob>) -> io::Result<Self> {
+impl<'k> Packer<'k> {
+    fn new(
+        chunk_size: usize,
+        tx: SyncSender<Blob>,
+        key: Option<&'k PackageKey>,
+    ) -> io::Result<Self> {
         // Một lõi nén không theo kịp 1 GbE khi máy bận (đo ở ADR 0004); chừa lõi cho đọc và gửi.
         let workers = thread::available_parallelism().map_or(1, |n| n.get() / 2);
         let zstd = compressor(workers as u32)?;
@@ -117,6 +162,7 @@ impl Packer {
             chunk_size,
             zstd,
             tx,
+            key,
         })
     }
 
@@ -163,7 +209,7 @@ impl Packer {
         Ok(())
     }
 
-    /// Nén, băm và chuyển khối đang gom sang luồng gửi.
+    /// Nén, (mã hóa,) băm và chuyển khối đang gom sang luồng gửi.
     fn flush(&mut self, index: &mut PackageIndex) -> Result<(), ModelError> {
         if self.buf.is_empty() {
             return Ok(());
@@ -172,7 +218,12 @@ impl Packer {
         if n > MAX_CHUNK {
             return Err(ModelError::Other("dữ liệu quá lớn cho một gói".into()));
         }
-        let stored = self.zstd.compress(&self.buf)?;
+        let frame = self.zstd.compress(&self.buf)?;
+        // Nén trước, mã hóa sau; băm trong index là băm blob đã lưu (ADR 0015 mục 3).
+        let stored = match self.key {
+            Some(key) => seal_chunk(key, n, self.buf.len() as u64, &frame)?,
+            None => frame,
+        };
         let hash = blake3::hash(&stored).to_hex().to_string();
         index.chunks.push(ChunkInfo {
             n,
