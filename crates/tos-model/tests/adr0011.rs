@@ -102,6 +102,8 @@ fn app(id: u64, components: &[u64], winget: Option<&str>, strategy: AppStrategy)
 fn manifest() -> Manifest {
     Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: PKG.into(),
         created_unix: 1_765_000_000,
         source: MachineInfo {

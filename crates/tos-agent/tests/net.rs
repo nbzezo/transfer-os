@@ -113,6 +113,8 @@ fn next(l: &Lab) -> Event {
 fn manifest() -> Manifest {
     Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: PKG.into(),
         created_unix: 0,
         source: MachineInfo {
@@ -197,6 +199,7 @@ fn pairs_receives_package_then_locks_cancel_pair() {
                 source,
                 total_items,
                 total_bytes,
+                ..
             } => break (package_id, source.hostname, total_items, total_bytes),
             ev => panic!("{ev:?}"),
         }
@@ -451,7 +454,7 @@ fn source_agent_sends_narrowed_package_to_target_agent() {
         ErrorCode::BadRequest
     );
     call(&s, Call::SetPlan { plan: plan.clone() }).unwrap();
-    call(&s, Call::Start).unwrap();
+    call(&s, Call::Start(None)).unwrap();
     assert_eq!(
         call(&s, Call::SetPlan { plan: plan.clone() })
             .unwrap_err()

@@ -558,6 +558,8 @@ pub fn prepare(
     add_settings(gathered, &profiles, snapshot.as_ref(), &mut scan, notes)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id,
         created_unix: unix_now(),
         source: tos_win::system::machine_info()?,

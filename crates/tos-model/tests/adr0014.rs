@@ -90,6 +90,8 @@ fn app() -> AppRecord {
 fn manifest(items: Vec<Item>, apps: Vec<AppRecord>) -> Manifest {
     Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: "7c1e0a52d9f04b1c".into(),
         created_unix: 1_765_000_000,
         source: MachineInfo {

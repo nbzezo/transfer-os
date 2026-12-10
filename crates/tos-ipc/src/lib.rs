@@ -72,12 +72,25 @@ pub enum Call {
     /// Máy nguồn: ghi gói ra thư mục (ổ rời) thay vì gửi qua mạng.
     ExportTo {
         dir: String,
+        /// Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_dir: Option<String>,
+        /// Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        presync: bool,
     },
     /// Máy đích: đọc gói từ thư mục (ổ rời).
     ImportFrom {
         dir: String,
+        /// Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong
+        /// `manifest.base` cạnh `dir` (cùng thư mục cha).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_dir: Option<String>,
     },
-    Start,
+    /// Máy nguồn: gửi gói qua mạng; máy đích: bắt đầu áp. Trên dây `params` có thể thiếu hoặc `null` (= `None`,
+    /// gói đầy đủ, như trước ADR 0016). Tùy chọn chỉ dành cho máy nguồn; máy đích nhận `Some` khác mặc định →
+    /// `BadRequest`.
+    Start(#[serde(default)] Option<StartOptions>),
     Pause,
     Resume,
     Cancel,
@@ -102,6 +115,19 @@ pub enum Call {
         task_id: u64,
         outcome: UserTaskOutcome,
     },
+}
+
+/// Tùy chọn gửi qua mạng của máy nguồn (ADR 0016 mục 7). Đặt ở `Start`, không ở `SetPlan`: mã gói nền chỉ biết sau
+/// khi ghép đôi (`TargetInfo::base_candidates` theo thông điệp `info` của máy đích), còn `Plan` là lựa chọn nội dung,
+/// dùng cả ở máy đích.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartOptions {
+    /// Mã gói nền ở máy đích (một `BaseCandidate::package_id`): gửi gói tăng dần. `None` = gói đầy đủ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Gửi trước (ADR 0016 mục 5). Không cùng bật với `base` (agent trả `BadRequest`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presync: bool,
 }
 
 /// Việc phải chạy trong phiên user (ổ mạng, máy in mạng, Credential Manager, chứng chỉ...).
@@ -318,6 +344,20 @@ pub struct TargetInfo {
     pub profiles_drive: char,
     /// Ổ journal: bản gốc của file bị ghi đè được sao lưu vào đây.
     pub journal_drive: char,
+    /// Gói gửi trước máy đích đang giữ, dùng làm gói nền được (ADR 0016 mục 6): gói đủ, `presync`, **mã hóa**, chưa
+    /// áp hoặc đã hoàn tác. Trên máy nguồn: chỉ khi kết nối đã ghép bằng mã 6 số. Thiếu trong JSON = rỗng.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_candidates: Vec<BaseCandidate>,
+}
+
+/// Một gói gửi trước dùng làm gói nền được (ADR 0016 mục 6).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct BaseCandidate {
+    pub package_id: String,
+    /// Như `Manifest::created_unix`.
+    pub created_unix: i64,
+    /// Tên máy nguồn ghi lúc nhận (`state.json`), chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+    pub source_hostname: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -347,6 +387,14 @@ pub enum ErrorCode {
     InvalidState,
     Cancelled,
     Failed,
+    /// Gói tăng dần mà không có gói nền (thiếu thư mục, thiếu blob, khối nền mất). ADR 0016;
+    /// `ModelError::BaseMissing`, `UnlockError::BaseMissing`.
+    BaseMissing,
+    /// Gói nền có mà không đúng gói tăng dần tham chiếu (băm khác, khối nền bị sửa). ADR 0016;
+    /// `ModelError::BaseMismatch`, `UnlockError::BaseMismatch`.
+    BaseMismatch,
+    /// Gói nền đang áp hoặc đã áp trên máy đích: không làm gói nền được (ADR 0016 mục 5).
+    BaseAlreadyApplied,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -392,8 +440,15 @@ pub enum Event {
         /// `Manifest::source` của gói.
         source: MachineInfo,
         total_items: u64,
-        /// Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.
+        /// Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest: byte **sẽ áp**, gồm cả phần mượn
+        /// gói nền (ADR 0016 mục 7).
         total_bytes: u64,
+        /// Mã gói nền khi gói là gói tăng dần (`Manifest::base`). Thiếu = gói đầy đủ.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        /// Gói gửi trước (`Manifest::presync`): GUI hiện màn chờ, không mở bước chọn/áp (ADR 0016 mục 5).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        presync: bool,
     },
     /// Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).
     PackageSent {

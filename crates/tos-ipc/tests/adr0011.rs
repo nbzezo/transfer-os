@@ -41,6 +41,8 @@ fn adr_samples_decode_and_round_trip() {
             source: machine(),
             total_items: 48_211,
             total_bytes: 91_834_773_504,
+            base: None,
+            presync: false,
         })
     );
     let get = decode(GET).unwrap();
@@ -77,6 +79,8 @@ fn manifest_reply_debug_hides_secrets() {
     const SECRET: &str = "test-password";
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: "7c1e0a52d9f04b1c".into(),
         created_unix: 0,
         source: machine(),
