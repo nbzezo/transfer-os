@@ -130,7 +130,8 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 
 Ánh xạ: lỗi mang mã riêng (`Fail`) giữ mã đó; nếu không, dò chuỗi nguyên nhân: `tos_transport::Error::Timeout` hoặc
 `io::ErrorKind::TimedOut` → 8; `ModelError::InvalidPackage` hoặc `tos_transport::Error::HashMismatch` → 9; còn lại 1.
-Chỗ đang bọc lỗi gói hỏng thành `Fail(1)` trong `target.rs` (mã gói trong manifest khác thư mục) chuyển sang mã 9 ở PR
+Mã 7 do P6-2c gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu: `tos-package` (#88) trả sai mật khẩu dưới dạng
+`ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Chỗ đang bọc lỗi gói hỏng thành `Fail(1)` trong `target.rs` (mã gói trong manifest khác thư mục) chuyển sang mã 9 ở PR
 sau C-4 phần 3a.
 
 ### 8. Mã gói
