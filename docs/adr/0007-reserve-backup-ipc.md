@@ -51,6 +51,17 @@ Kết quả: applier phiên user cần lưu bản gốc dạng file thì không 
    phiên đó (user chưa đăng nhập) thì rollback dừng, báo "cần đăng nhập user X", giữ journal ở trạng thái chưa xong;
    **không bao giờ** chạy thay bằng quyền admin. Bản sao lưu giữ nguyên tới khi rollback kết thúc bền (như
    `FileJournal` hiện tại: `finish` giữ mọi file sao lưu).
+
+   **Bước lỗi không dừng cả rollback** (lead chính chốt 2026-12-10, khớp ADR 0014 mục 2.4). Một bước hoàn tác lỗi
+   (kể cả "cần đăng nhập user X" ở trên) không chặn các bước khác: dữ liệu, cài đặt, app không phụ thuộc thứ hỏng
+   vẫn phải gỡ được; dừng ngay để máy đích nửa vời nhiều hơn. Cụ thể:
+   1. Chạy theo thứ tự ngược journal. Bước lỗi **không** bị xóa khỏi journal, nên chạy lại rollback được: mọi
+      `undo` lặp lại được, bước đã xong chạy lại là no-op.
+   2. `DirCreated` khi hoàn tác chỉ xóa thư mục **rỗng**, không bao giờ xóa đệ quy, để một bước file con lỗi không
+      kéo theo xóa cả thư mục còn file.
+   3. `UndoBlocked { keep }` (ADR 0014 mục 2.4) là ngoại lệ có chủ đích: bản ghi file cũ hơn dưới `keep` thì bỏ qua.
+   4. Kết quả cuối báo "hoàn tác chưa xong" kèm đủ danh sách bước lỗi và lý do từng bước; journal giữ nguyên tới khi
+      mọi bước xong. `ProfileCreated` giữ như ADR 0009.
 8. **Dọn file thừa**: lúc `UserTaskDone`, file đã giữ chỗ mà chưa niêm phong bị agent xóa. Agent sập giữa chừng thì
    file rỗng hoặc dở còn lại trong `backups/`, chỉ admin đọc được, và bị dọn cùng thư mục journal.
 9. **Phía GUI** (`apps/gui/src-tauri`, P3-6): một `IpcJournal` cài trait `Journal` của `tos-model`:
