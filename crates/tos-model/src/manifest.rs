@@ -9,7 +9,8 @@ use crate::LogicalPath;
 /// 2: mục cài đặt có luồng dữ liệu trong gói (`SettingItem::streams`, ADR 0010).
 /// 3: trường mới của `AppRecord` (ADR 0013; ADR 0014 dùng chung số này). Bản cũ phải từ chối gói 3, không âm thầm
 /// bỏ `blocks`/`sensitive` (`AppRecord` không `deny_unknown_fields`).
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: `Manifest::base`, `Manifest::presync` và đoạn mượn khối của gói nền trong index (ADR 0016).
+pub const SCHEMA_VERSION: u32 = 4;
 /// Bản cũ nhất bên đọc còn nhận (1: nội dung file của cài đặt nằm trong payload dạng base64).
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 /// Trần payload JSON (tuần tự hóa gọn) của một `SettingItem`, áp cho manifest bản ≥ 2.
@@ -28,6 +29,25 @@ pub struct Manifest {
     pub users: Vec<UserProfile>,
     pub items: Vec<Item>,
     pub apps: Vec<AppRecord>,
+    /// Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường. Chỉ bản ≥ 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<BaseRef>,
+    /// Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5). Chỉ bản ≥ 4; không cùng
+    /// bật với `base`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presync: bool,
+}
+
+/// Gói nền mà gói tăng dần mượn khối (ADR 0016 mục 2). Cả hai băm là blake3 hex **chữ thường** trên byte blob đúng
+/// như lưu; đổi gói nền (kể cả chỉ manifest) thì bên đọc báo không khớp.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct BaseRef {
+    /// Mã gói nền (cùng dạng `package_id`), khác mã gói này kể cả khi so không phân biệt hoa thường.
+    pub package_id: String,
+    /// blake3 của `index.json` của gói nền (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).
+    pub index_blake3: String,
+    /// blake3 của `manifest.json` của gói nền (gói mã hóa: bản mã).
+    pub manifest_blake3: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]

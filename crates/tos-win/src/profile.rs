@@ -217,7 +217,7 @@ fn expand(s: &str, vars: &[(&str, String)]) -> String {
 }
 
 /// "MÁY\tên" hoặc "DOMAIN\tên".
-fn lookup_account(sid: &str) -> Result<String> {
+pub(crate) fn lookup_account(sid: &str) -> Result<String> {
     let mut psid = PSID::default();
     // SAFETY: HSTRING is NUL-terminated and alive for the call; `psid` is an out-pointer.
     unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &mut psid) }

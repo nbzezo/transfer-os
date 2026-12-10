@@ -616,6 +616,8 @@ mod tests {
         };
         let manifest = Manifest {
             schema_version: SCHEMA_VERSION,
+            base: None,
+            presync: false,
             package_id: id.into(),
             created_unix: 0,
             source: MachineInfo {

@@ -16,6 +16,7 @@ use tos_model::{Manifest, ModelError};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::base::{BaseInput, read_base_meta};
 use crate::read::{get_meta, parse, read_plain};
 use crate::{
     CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, PackageIndex, PackageSource, chunk_name, validate,
@@ -489,17 +490,18 @@ fn load_index(source: &mut impl PackageSource) -> Result<(Vec<u8>, PackageIndex)
     Ok((bytes, index))
 }
 
-/// Gói mã hóa: manifest + index đã xác thực bằng `key`, cho `PackageReader::open_encrypted`.
-pub(crate) fn open_encrypted_parts(
-    source: &mut impl PackageSource,
+/// Manifest mã hóa `blob` (byte vừa đọc) của gói có `index` (đã qua bước 1), giải mã bằng khóa đã có: header,
+/// khóa đúng gói, `check`, thẻ GCM với AAD gắn băm `index_bytes`. Chưa `validate`.
+pub(crate) fn open_core(
+    index_bytes: &[u8],
+    index: &PackageIndex,
+    blob: &mut [u8],
     key: &PackageKey,
-) -> Result<(Manifest, PackageIndex, ReadKey), ModelError> {
-    let (index_bytes, index) = load_index(source)?;
-    let mut blob = get_meta(source, MANIFEST)?;
-    if !is_encrypted_blob(&blob) {
+) -> Result<Manifest, ModelError> {
+    if !is_encrypted_blob(blob) {
         return Err(ModelError::InvalidPackage("gói không mã hóa".into()));
     }
-    let h = manifest_header(&blob, &index.package_id).map_err(ModelError::InvalidPackage)?;
+    let h = manifest_header(blob, &index.package_id).map_err(ModelError::InvalidPackage)?;
     if !key.package_id.eq_ignore_ascii_case(&index.package_id) {
         return Err(ModelError::InvalidPackage(
             "khóa không thuộc gói này".into(),
@@ -508,10 +510,58 @@ pub(crate) fn open_encrypted_parts(
     if !same_key_info(&h, &key.info) {
         return Err(ModelError::InvalidPackage(WRONG_PASSWORD.into()));
     }
-    let read_key = key.read_key();
-    let manifest = decrypt_manifest(&read_key, &index_bytes, &mut blob)?;
-    validate(&manifest, &index)?;
-    Ok((manifest, index, read_key))
+    decrypt_manifest(&key.read_key(), index_bytes, blob)
+}
+
+/// Gói mã hóa: manifest + index đã xác thực bằng `key`, cho `PackageReader::open_encrypted`.
+pub(crate) fn open_encrypted_parts(
+    source: &mut impl PackageSource,
+    key: &PackageKey,
+) -> Result<(Manifest, PackageIndex, ReadKey), ModelError> {
+    let (index_bytes, index) = load_index(source)?;
+    let mut blob = get_meta(source, MANIFEST)?;
+    let manifest = open_core(&index_bytes, &index, &mut blob, key)?;
+    validate(&manifest, &index, None)?;
+    Ok((manifest, index, key.read_key()))
+}
+
+/// Phần của gói tăng dần mã hóa đã mở cho `PackageReader::open_encrypted_with_base`.
+pub(crate) struct EncryptedWithBase {
+    pub(crate) manifest: Manifest,
+    pub(crate) index: PackageIndex,
+    pub(crate) key: ReadKey,
+    pub(crate) base_index: PackageIndex,
+    pub(crate) base_key: ReadKey,
+}
+
+/// Gói tăng dần mã hóa + gói nền mã hóa, đủ hai bước (ADR 0016 mục 4): bước 1 trên index → giải mã manifest
+/// bằng `key` → đọc gói nền (mỗi blob một lần) và giải mã bằng `base_key` → so băm với `manifest.base` →
+/// `validate` với index nền. Xác thực lại từ byte vừa đọc, không dựa vào lần `unlock_with_base` trước đó.
+pub(crate) fn open_encrypted_parts_with_base(
+    source: &mut impl PackageSource,
+    key: &PackageKey,
+    base_source: &mut impl PackageSource,
+    base_key: &PackageKey,
+) -> Result<EncryptedWithBase, ModelError> {
+    let (index_bytes, index) = load_index(source)?;
+    let mut blob = get_meta(source, MANIFEST)?;
+    let manifest = open_core(&index_bytes, &index, &mut blob, key)?;
+    let Some(r) = manifest.base.clone() else {
+        return Err(ModelError::InvalidPackage(
+            "gói không phải gói tăng dần".into(),
+        ));
+    };
+    let base = BaseInput::open_with_key(base_source, base_key)?;
+    base.matches(&r)?;
+    validate(&manifest, &index, Some(base.index()))?;
+    let (base_index, _) = base.into_parts();
+    Ok(EncryptedWithBase {
+        manifest,
+        index,
+        key: key.read_key(),
+        base_index,
+        base_key: base_key.read_key(),
+    })
 }
 
 /// Gói rõ hay mã hóa, chỉ đọc `manifest.json`. Chỉ để giao diện biết có phải hỏi mật khẩu:
@@ -549,6 +599,12 @@ pub enum UnlockError {
     Corrupt(String),
     #[error("lỗi nhập/xuất: {0}")]
     Io(#[from] io::Error),
+    /// Như `ModelError::BaseMissing` (ADR 0016): làn C ánh xạ sang `ErrorCode::BaseMissing`.
+    #[error("thiếu gói nền: {0}")]
+    BaseMissing(String),
+    /// Như `ModelError::BaseMismatch`: ánh xạ sang `ErrorCode::BaseMismatch`.
+    #[error("gói nền không khớp với gói tăng dần: {0}")]
+    BaseMismatch(String),
 }
 
 impl From<ModelError> for UnlockError {
@@ -556,6 +612,8 @@ impl From<ModelError> for UnlockError {
         match e {
             ModelError::Io(e) => Self::Io(e),
             ModelError::InvalidPackage(why) => Self::Corrupt(why),
+            ModelError::BaseMissing(why) => Self::BaseMissing(why),
+            ModelError::BaseMismatch(why) => Self::BaseMismatch(why),
             other => Self::Corrupt(other.to_string()),
         }
     }
@@ -564,23 +622,74 @@ impl From<ModelError> for UnlockError {
 /// Mở khóa gói mã hóa (ADR 0015 mục 6). Thành công = manifest và index đã được xác thực và
 /// hợp lệ. Thứ tự: index → header manifest (magic, tham số, salt theo `index.package_id`; chưa
 /// chạy Argon2) → Argon2 → `check` → giải mã manifest với AAD gắn băm index → `validate`.
+///
+/// Gói tăng dần (manifest có `base`) → `BaseMissing`: dùng `unlock_with_base`.
 pub fn unlock(
     source: &mut impl PackageSource,
     password: &Password,
 ) -> Result<PackageKey, UnlockError> {
     let (index_bytes, index) = load_index(source)?;
     let mut blob = get_meta(source, MANIFEST)?;
-    if !is_encrypted_blob(&blob) {
+    let (key, manifest) = unlock_core(&index_bytes, &index, &mut blob, password)?;
+    validate(&manifest, &index, None)?;
+    Ok(key)
+}
+
+/// Lõi của `unlock` trên byte đã đọc: header manifest (chưa chạy Argon2) → Argon2 → `check` → giải mã. Chưa
+/// `validate`.
+pub(crate) fn unlock_core(
+    index_bytes: &[u8],
+    index: &PackageIndex,
+    blob: &mut [u8],
+    password: &Password,
+) -> Result<(PackageKey, Manifest), UnlockError> {
+    if !is_encrypted_blob(blob) {
         return Err(UnlockError::NotEncrypted);
     }
-    let h = manifest_header(&blob, &index.package_id).map_err(UnlockError::Corrupt)?;
+    let h = manifest_header(blob, &index.package_id).map_err(UnlockError::Corrupt)?;
     let key = PackageKey::derive_with(password, &index.package_id, KdfParams::from_header(&h))?;
     if !same_key_info(&h, &key.info) {
         return Err(UnlockError::WrongPassword);
     }
-    let manifest = decrypt_manifest(&key.read_key(), &index_bytes, &mut blob)?;
-    validate(&manifest, &index)?;
-    Ok(key)
+    let manifest = decrypt_manifest(&key.read_key(), index_bytes, blob)?;
+    Ok((key, manifest))
+}
+
+/// Khóa của gói tăng dần và của gói nền (`unlock_with_base`). Không `Debug` lộ khóa: `PackageKey` tự ẩn.
+#[derive(Debug)]
+pub struct UnlockedWithBase {
+    pub key: PackageKey,
+    pub base_key: PackageKey,
+}
+
+/// Mở khóa gói tăng dần mã hóa và gói nền của nó bằng **một** mật khẩu (ADR 0016 mục 4: Argon2id hai lần, salt
+/// theo từng mã gói). Thành công = cả hai manifest đã xác thực, gói nền đúng là gói `manifest.base` tham chiếu
+/// (`BaseMismatch` nếu không), mọi đoạn mượn hợp lệ theo index nền. Gói nền không mã hóa → `Corrupt` (trộn).
+pub fn unlock_with_base(
+    source: &mut impl PackageSource,
+    base_source: &mut impl PackageSource,
+    password: &Password,
+) -> Result<UnlockedWithBase, UnlockError> {
+    let (index_bytes, index) = load_index(source)?;
+    let mut blob = get_meta(source, MANIFEST)?;
+    let (key, manifest) = unlock_core(&index_bytes, &index, &mut blob, password)?;
+    let Some(r) = &manifest.base else {
+        return Err(UnlockError::Corrupt("gói không phải gói tăng dần".into()));
+    };
+    let base = match BaseInput::open_encrypted(base_source, password) {
+        Err(UnlockError::NotEncrypted) => {
+            return Err(UnlockError::Corrupt(
+                "gói tăng dần mã hóa nhưng gói nền không mã hóa".into(),
+            ));
+        }
+        r => r?,
+    };
+    base.matches(r)?;
+    validate(&manifest, &index, Some(base.index()))?;
+    let (_, Some(base_key)) = base.into_parts() else {
+        unreachable!("BaseInput::open_encrypted luôn giữ khóa gói nền");
+    };
+    Ok(UnlockedWithBase { key, base_key })
 }
 
 /// Kết quả `check_complete`.
@@ -627,8 +736,7 @@ pub fn check_complete(
     }
     let h =
         manifest_header(&manifest_blob, &index.package_id).map_err(ModelError::InvalidPackage)?;
-    let mut info = [0; 60];
-    info.copy_from_slice(&h[KEY_INFO]);
+    let info = key_info(&h);
     check_chunks(source, &index, |c, blob| {
         let bad = |why: &str| ModelError::InvalidPackage(format!("khối {} {why}", c.n));
         let ch = chunk_header(blob, &info).map_err(bad)?;
@@ -638,6 +746,157 @@ pub fn check_complete(
         Ok(())
     })?;
     Ok(Completeness::ReceivedUnverified)
+}
+
+/// `check_complete` cho gói tăng dần (ADR 0016 mục 4): khối của chính gói kiểm như `check_complete`, và **mọi khối
+/// nền được đoạn mượn tham chiếu** (mỗi khối một lần) có mặt trong `base_source`, đúng cỡ và băm theo index nền
+/// (băm lại byte thật), trước khi gói được báo sẵn sàng.
+///
+/// - Gói rõ: gói nền mở như `BaseInput::open`, so băm hai blob nền với `manifest.base`, `validate` đủ hai bước →
+///   `Verified`.
+/// - Gói mã hóa (không có mật khẩu): kiểm bước 1 hai index, header manifest nền (tham số, salt theo mã gói nền),
+///   header từng khối nền đúng thông tin khóa của manifest nền và `raw_len`. Chưa so được `manifest.base` (manifest
+///   mã hóa) → `ReceivedUnverified`; phần đó để `unlock_with_base`.
+///
+/// Thiếu `index.json`/`manifest.json` hay khối nền → `BaseMissing`; khối nền sai cỡ/băm hoặc sai header →
+/// `BaseMismatch`. Gói rõ không phải gói tăng dần → lỗi; gói mã hóa thì chỉ `unlock_with_base` biết được.
+pub fn check_complete_with_base(
+    source: &mut impl PackageSource,
+    base_source: &mut impl PackageSource,
+    package_id: &str,
+) -> Result<Completeness, ModelError> {
+    let manifest_blob = match get_meta(source, MANIFEST) {
+        Err(ModelError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ModelError::InvalidPackage("chưa có manifest.json".into()));
+        }
+        r => r?,
+    };
+    let not_incremental = || ModelError::InvalidPackage("gói không phải gói tăng dần".into());
+    if !is_encrypted_blob(&manifest_blob) {
+        let manifest: Manifest = parse(&manifest_blob, MANIFEST)?;
+        let index: PackageIndex = parse(&get_meta(source, INDEX)?, INDEX)?;
+        if !manifest.package_id.eq_ignore_ascii_case(package_id) {
+            return Err(ModelError::InvalidPackage("manifest thuộc gói khác".into()));
+        }
+        let r = manifest.base.clone().ok_or_else(not_incremental)?;
+        // Gói nền mã hóa → lỗi "gói nền đã mã hóa" của `BaseInput::open` (trộn, ADR 0016 mục 4).
+        let base = BaseInput::open(base_source)?;
+        base.matches(&r)?;
+        validate(&manifest, &index, Some(base.index()))?;
+        let plain_only = |c: &ChunkInfo, blob: &[u8]| {
+            if is_encrypted_blob(blob) {
+                return Err(format!(
+                    "khối {} có mã hóa nhưng gói này không mã hóa (lẫn khối của gói khác)",
+                    c.n
+                ));
+            }
+            Ok(())
+        };
+        check_chunks(source, &index, |c, b| {
+            plain_only(c, b).map_err(ModelError::InvalidPackage)
+        })?;
+        check_borrowed(base_source, &index, base.index(), plain_only)?;
+        return Ok(Completeness::Verified);
+    }
+
+    let (_, index) = load_index(source)?;
+    if !index.package_id.eq_ignore_ascii_case(package_id) {
+        return Err(ModelError::InvalidPackage("index thuộc gói khác".into()));
+    }
+    let h =
+        manifest_header(&manifest_blob, &index.package_id).map_err(ModelError::InvalidPackage)?;
+    // Bước 1 không biết manifest có `base` không; gói không có đoạn mượn nào vẫn có thể là gói tăng dần
+    // (không file nào giữ nguyên), nên vẫn đòi gói nền hợp lệ.
+    let meta = read_base_meta(base_source)?;
+    if !is_encrypted_blob(&meta.manifest_blob) {
+        return Err(ModelError::InvalidPackage(
+            "gói tăng dần mã hóa nhưng gói nền không mã hóa".into(),
+        ));
+    }
+    if meta
+        .index
+        .package_id
+        .eq_ignore_ascii_case(&index.package_id)
+    {
+        return Err(ModelError::BaseMismatch(
+            "gói nền trùng mã gói tăng dần".into(),
+        ));
+    }
+    let bh = manifest_header(&meta.manifest_blob, &meta.index.package_id)
+        .map_err(|why| ModelError::BaseMismatch(format!("gói nền: {why}")))?;
+    let headers_match = |info: [u8; 60]| {
+        move |c: &ChunkInfo, blob: &[u8]| {
+            let ch = chunk_header(blob, &info).map_err(|why| format!("khối {} {why}", c.n))?;
+            if raw_len(&ch) != c.raw_size {
+                return Err(format!("khối {} có header sai kích thước gốc", c.n));
+            }
+            Ok(())
+        }
+    };
+    let own = headers_match(key_info(&h));
+    check_chunks(source, &index, |c, b| {
+        own(c, b).map_err(ModelError::InvalidPackage)
+    })?;
+    check_borrowed(
+        base_source,
+        &index,
+        &meta.index,
+        headers_match(key_info(&bh)),
+    )?;
+    Ok(Completeness::ReceivedUnverified)
+}
+
+fn key_info(h: &[u8; HEADER_LEN]) -> [u8; 60] {
+    let mut info = [0; 60];
+    info.copy_from_slice(&h[KEY_INFO]);
+    info
+}
+
+/// Mỗi khối nền mà đoạn mượn của `index` tham chiếu (một lần mỗi khối): có trong `base_index`, đoạn nằm trong
+/// khối, blob có mặt trong `base_source` (thiếu → `BaseMissing`), đúng cỡ và băm rồi `extra` (sai → `BaseMismatch`).
+fn check_borrowed(
+    base_source: &mut impl PackageSource,
+    index: &PackageIndex,
+    base_index: &PackageIndex,
+    extra: impl Fn(&ChunkInfo, &[u8]) -> Result<(), String>,
+) -> Result<(), ModelError> {
+    let infos: std::collections::BTreeMap<u32, &ChunkInfo> =
+        base_index.chunks.iter().map(|c| (c.n, c)).collect();
+    let mut wanted = std::collections::BTreeSet::new();
+    for s in index.segments.iter().filter(|s| s.base) {
+        let Some(c) = infos.get(&s.chunk) else {
+            return Err(ModelError::InvalidPackage(format!(
+                "đoạn mượn khối {} không có trong gói nền",
+                s.chunk
+            )));
+        };
+        if !s
+            .offset
+            .checked_add(s.len)
+            .is_some_and(|end| end <= c.raw_size)
+        {
+            return Err(ModelError::InvalidPackage(format!(
+                "đoạn mượn vượt giới hạn khối nền {}",
+                s.chunk
+            )));
+        }
+        wanted.insert(s.chunk);
+    }
+    for n in wanted {
+        let c = infos[&n];
+        let name = chunk_name(n);
+        let blob = match base_source.get(&name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ModelError::BaseMissing(format!("thiếu khối nền {name}")));
+            }
+            r => r?,
+        };
+        if !stored_matches(c, &blob) {
+            return Err(ModelError::BaseMismatch(format!("khối nền {n} sai băm")));
+        }
+        extra(c, &blob).map_err(|why| ModelError::BaseMismatch(format!("gói nền: {why}")))?;
+    }
+    Ok(())
 }
 
 /// Mọi khối index nhắc tới có mặt, đúng cỡ và băm (băm lại byte thật), rồi `extra`.

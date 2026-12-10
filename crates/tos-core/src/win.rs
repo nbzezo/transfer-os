@@ -357,7 +357,10 @@ pub struct Staging {
 impl Staging {
     /// Mở `data_dir\staging` (cần admin), xóa mọi run cũ (lần agent chạy trước), tạo run mới.
     /// Lỗi dọn run cũ chỉ ghi log: không chặn lần chạy này.
-    pub fn open(data_dir: &Path) -> Result<Self, ModelError> {
+    ///
+    /// `_apply`: journal đang mở của lần áp này, tức đang giữ quyền áp độc quyền của máy (ADR 0018):
+    /// tiến trình khác không thể đang áp nên không có run nào của nó đang dùng bị dọn mất.
+    pub fn open(data_dir: &Path, _apply: &crate::FileJournal) -> Result<Self, ModelError> {
         let root = staging::StagingRoot::open(data_dir)?;
         for e in root.cleanup_stale() {
             tracing::warn!(error = %e, "stale staging not removed");
@@ -859,7 +862,8 @@ mod tests {
         let old = tmp.path().join("staging").join("cu").join("1");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("0"), "cũ").unwrap();
-        let st = Staging::open(tmp.path()).unwrap();
+        let journal = crate::FileJournal::resume(&tmp.path().join("journal")).unwrap();
+        let st = Staging::open(tmp.path(), &journal).unwrap();
         assert!(
             !tmp.path().join("staging").join("cu").exists(),
             "run cũ bị xóa"

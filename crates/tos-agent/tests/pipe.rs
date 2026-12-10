@@ -109,6 +109,8 @@ fn large_manifest_and_plan_cross_the_pipe() {
     let sid = || Sid(OLD.into());
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: ID.into(),
         created_unix: 0,
         source: MachineInfo {
@@ -192,6 +194,8 @@ fn large_manifest_and_plan_cross_the_pipe() {
         2,
         Call::ImportFrom {
             dir: usb.join(ID).to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
         },
     );
     ok(&r);

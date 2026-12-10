@@ -34,6 +34,14 @@ pub enum ModelError {
     /// các bản ghi file cũ hơn nằm dưới `keep`, mọi bản ghi khác vẫn hoàn tác (ADR 0014 mục 2.4).
     #[error("{reason}")]
     UndoBlocked { reason: String, keep: Vec<PathBuf> },
+    /// Gói tăng dần cần gói nền mà bên gọi không đưa, hoặc không tìm thấy `index.json`/`manifest.json` của gói nền
+    /// (ADR 0016 mục 4). Làn C ánh xạ sang `ErrorCode::BaseMissing`. Nội dung: lý do cố định hoặc mã gói.
+    #[error("thiếu gói nền: {0}")]
+    BaseMissing(String),
+    /// Gói nền có mà không đúng gói tăng dần tham chiếu (sai băm `index.json`/`manifest.json`, sai mã gói, hoặc
+    /// gói nền lại là gói tăng dần). Ánh xạ sang `ErrorCode::BaseMismatch`.
+    #[error("gói nền không khớp với gói tăng dần: {0}")]
+    BaseMismatch(String),
 }
 
 /// `u64` ghi dạng chuỗi thập phân trong JSON (số > 2^53 mất chính xác trong JavaScript).

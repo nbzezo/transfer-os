@@ -408,7 +408,7 @@ fn remove_tree(parent: &File, child: &Child, shown: &Path, depth: usize, errors:
 /// Đặt nguyên văn chủ sở hữu (nếu `sddl` có) và DACL được bảo vệ lên handle (mở với
 /// `WRITE_DAC`, và `WRITE_OWNER` nếu có chủ sở hữu). Không lan xuống con: mọi con trong staging
 /// đều có DACL riêng gắn lúc tạo.
-fn set_protected(f: &File, sddl: &str) -> Result<()> {
+pub(crate) fn set_protected(f: &File, sddl: &str) -> Result<()> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: HSTRING is NUL-terminated and alive; `sd` receives a LocalAlloc'd descriptor.
     unsafe {
