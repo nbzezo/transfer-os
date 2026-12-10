@@ -2,18 +2,35 @@
   "name": "Vivaldi",
   "category": "Browser",
   "display_match": [
-    "*Vivaldi*"
+    "Vivaldi"
   ],
   "always": false,
   "winget_id": "Vivaldi.Vivaldi",
   "files": [
     "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Bookmarks",
-    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Preferences"
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Preferences",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\History",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\History-journal",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\History-wal",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Favicons",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Favicons-journal",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Favicons-wal",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Top Sites",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Top Sites-journal",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\Default\\Top Sites-wal"
   ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Vivaldi"
-  ],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "stop_processes": [
+    "vivaldi.exe"
+  ],
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền: chúng được mã hóa gắn với máy cũ.",
+    "Chỉ chép hồ sơ chính (dấu trang, lịch sử, cài đặt); tiện ích và hồ sơ phụ có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật đồng bộ tài khoản Vivaldi trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Vivaldi, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
 }

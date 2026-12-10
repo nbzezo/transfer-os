@@ -2,20 +2,35 @@
   "name": "Microsoft Edge",
   "category": "Browser",
   "display_match": [
-    "*Microsoft Edge*"
+    "Microsoft Edge"
   ],
   "always": false,
   "winget_id": "Microsoft.Edge",
   "files": [
     "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Bookmarks",
-    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Preferences"
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Preferences",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\History",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\History-journal",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\History-wal",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Favicons",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Favicons-journal",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Favicons-wal",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Top Sites",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Top Sites-journal",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Top Sites-wal"
   ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\Edge"
-  ],
+  "registry": [],
   "sensitive": false,
-  "notes": [
-    "Không chép mật khẩu/cookie: mã hóa gắn với máy cũ. Hướng dẫn người dùng bật đồng bộ tài khoản trình duyệt (xem P4-8)."
+  "stop_processes": [
+    "msedge.exe"
   ],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền: chúng được mã hóa gắn với máy cũ.",
+    "Chỉ chép hồ sơ chính (dấu trang, lịch sử, cài đặt); tiện ích và hồ sơ phụ có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật đồng bộ tài khoản Microsoft trong Edge trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Edge, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
 }

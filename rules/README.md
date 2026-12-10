@@ -34,7 +34,10 @@
   và phải chuyển bằng chức năng sao lưu của chính app). Khi đó bắt buộc có `post`; GUI hiện `notes`/`post`/`license`.
 - `notes`, `post`: tối đa 8 câu; mỗi câu của `notes`, `post`, `license` có chữ, tối đa 500 ký tự.
 - `source`: `"tos"` cho quy tắc tự viết; script nhập không bao giờ ghi đè quy tắc `"tos"`.
-- **Không** đưa vào `files` các file Chromium mã hóa gắn máy: `Login Data`, `Local State`, `Cookies`, `Web Data`.
+- **Không** đưa vào `files` mật khẩu, cookie, phiên, dữ liệu tự điền và khóa của chúng (`tos_apps::browser::NEVER_COPY`:
+  `Login Data`, `Local State`, `Cookies`, `Web Data`, `key4.db`, `logins.json`...). Quy tắc trình duyệt (P4-8) chỉ liệt kê
+  file trong `CHROMIUM_FILES` của hồ sơ `Default` (Opera: `Opera Stable`), không thư mục; Firefox là quy tắc chỉ hướng dẫn,
+  hồ sơ Firefox và danh sách tiện ích do `tos_apps::browser` giải. `crates/tos-apps/tests/browser.rs` kiểm điều này.
 - Trường lạ bị từ chối; trường mới đều có mặc định nên file cũ vẫn hợp lệ.
 
 Engine (`tos_apps::rules`): `RuleSet::load` đọc thư mục, `match_app(tên hiển thị)` chọn quy tắc, `by_name` tra theo `name`,

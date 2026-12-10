@@ -1,4 +1,4 @@
-//! Test cho quy tắc `rules/apps/coc-coc.json` (P4-7), theo mẫu `rule_winrar.rs`.
+//! Test cho quy tắc `rules/apps/coc-coc.json` (P4-8), theo mẫu `rule_winrar.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ fn file_is_valid() {
 #[test]
 fn matches_real_display_names_only() {
     let set = RuleSet::load(&rules_dir()).unwrap();
-    // Tên hiển thị thật (manifest winget CocCoc.CocCoc: PackageName "Cốc Cốc"), cả hoa thường có dấu.
+    // Tên hiển thị thật (manifest winget CocCoc.CocCoc: PackageName \"Cốc Cốc\"), cả hoa thường có dấu.
     for name in ["Cốc Cốc", "CỐC CỐC", "Coc Coc"] {
         assert_eq!(
             set.match_app(name).map(|r| r.name.as_str()),
@@ -49,7 +49,7 @@ fn matches_real_display_names_only() {
             "{name}"
         );
     }
-    // App khác có tên gần giống không được khớp quy tắc này.
+    // App khác có tên gần giống (bản khác dùng thư mục dữ liệu khác) không được khớp quy tắc này.
     for name in ["Cốc Cốc Từ điển", "Google Chrome", "Microsoft Edge"] {
         assert_ne!(
             set.match_app(name).map(|r| r.name.as_str()),
@@ -63,32 +63,35 @@ fn matches_real_display_names_only() {
 fn resolves_for_one_user() {
     let t = this_rule().resolve(&[user()], None).unwrap();
     let sid = Sid(USER.into());
-    assert_eq!(
-        t.files,
-        [
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    r"AppData\Local\CocCoc\Browser\User Data\Default\Bookmarks"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone()),
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    r"AppData\Local\CocCoc\Browser\User Data\Default\Preferences"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone()),
-            },
-        ]
-    );
+    let want: Vec<FileTarget> = [
+        "Bookmarks",
+        "Preferences",
+        "History",
+        "History-journal",
+        "History-wal",
+        "Favicons",
+        "Favicons-journal",
+        "Favicons-wal",
+        "Top Sites",
+        "Top Sites-journal",
+        "Top Sites-wal",
+    ]
+    .into_iter()
+    .map(|f| FileTarget {
+        path: LogicalPath::new(
+            PathRoot::Profile(sid.clone()),
+            format!(r"AppData\Local\CocCoc\Browser\User Data\Default\{f}"),
+        )
+        .unwrap(),
+        is_dir: false,
+        owner: Some(sid.clone()),
+    })
+    .collect();
+    assert_eq!(t.files, want);
     assert!(t.excludes.is_empty());
     assert!(t.registry.is_empty());
     assert!(!t.sensitive);
-    assert!(t.stop_processes.is_empty());
-    assert!(!t.post.is_empty());
+    assert_eq!(t.stop_processes, [] as [&str; 0]);
+    // Không chép mật khẩu: luôn có hướng dẫn đồng bộ/xuất nhập.
+    assert!(t.post.iter().any(|p| p.contains("mật khẩu")));
 }
