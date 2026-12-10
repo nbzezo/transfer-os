@@ -1,0 +1,20 @@
+{
+  "name": "MISA SME",
+  "category": "Business",
+  "display_match": [
+    "MISA SME*"
+  ],
+  "always": false,
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "Dữ liệu kế toán nằm trong SQL Server của MISA, không chép thẳng file được."
+  ],
+  "license": "Cần đăng ký lại giấy phép sử dụng MISA trên máy mới.",
+  "post": [
+    "Trên máy cũ: mở MISA, chọn Tệp → Sao chép phần mềm sang máy khác (hoặc Sao lưu dữ liệu) và giữ file tạo ra.",
+    "Trên máy mới: cài MISA SME cùng phiên bản với máy cũ, rồi Tệp → Mở dữ liệu sao chép (hoặc Phục hồi dữ liệu)."
+  ],
+  "source": "tos"
+}

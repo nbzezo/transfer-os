@@ -45,10 +45,9 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::marker::PhantomData;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 use tos_model::{
@@ -69,10 +68,7 @@ use windows::Win32::Security::{
     GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OBJECT_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
-use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
-};
+use windows::Win32::Storage::FileSystem::{DELETE, READ_CONTROL, WRITE_DAC, WRITE_OWNER};
 use windows::Win32::System::Registry::{
     HKEY, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
     KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_FORCE_RESTORE,
@@ -85,10 +81,11 @@ use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS};
 
+use crate::hive_copy::HiveCopy;
 use crate::settings::common::check_sid;
 use crate::settings::env::rewrite_paths;
 use crate::settings::hive::UserHives;
-use crate::{Ctx, LocalMem, Result, TempDir, WinError};
+use crate::{Ctx, LocalMem, Result, WinError};
 
 /// `Applier::name()` và `JournalEntry::owner`.
 pub const NAME: &str = "registry";
@@ -1199,7 +1196,7 @@ pub struct SourceHive {
     /// `HKEY_USERS\<SID>_Classes` (đích của liên kết `Software\Classes`), khi user đang đăng nhập.
     classes: Option<RegKey>,
     hive: RegHive,
-    _temp: Option<TempDir>,
+    _temp: Option<HiveCopy>,
 }
 
 impl SourceHive {
@@ -1232,21 +1229,9 @@ impl SourceHive {
             });
         }
         let ntuser = Path::new(&user.profile_dir).join("NTUSER.DAT");
-        // Cùng tiền tố với `profile::UserHive` để phần dọn thư mục mồ côi ở đó dọn luôn.
-        let temp = TempDir::new("tos-hive")?;
-        let copy = temp.0.join("NTUSER.DAT");
-        copy_raw(&ntuser, &copy)?;
-        for ext in [".LOG1", ".LOG2"] {
-            let mut log = ntuser.as_os_str().to_owned();
-            log.push(ext);
-            let mut dest = copy.as_os_str().to_owned();
-            dest.push(ext);
-            match copy_raw(Path::new(&log), Path::new(&dest)) {
-                Err(WinError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-                other => other?,
-            }
-        }
-        let root = RegKey::load_app_key_with_flags(&copy, winreg::enums::KEY_READ, 0)
+        // Cùng chỗ chép với `profile::UserHive` (ADR 0018 mục 4).
+        let temp = HiveCopy::of(&ntuser)?;
+        let root = RegKey::load_app_key_with_flags(temp.hive_path(), winreg::enums::KEY_READ, 0)
             .ctx(format!("nạp hive {}", ntuser.display()))?;
         Ok(Self {
             root,
@@ -1270,20 +1255,6 @@ impl SourceHive {
     pub fn hive(&self) -> &RegHive {
         &self.hive
     }
-}
-
-/// Chép file đang bị khóa ghi (hive đang nạp không có, nhưng log có thể bị mở) bằng
-/// `FILE_FLAG_BACKUP_SEMANTICS` (qua ACL khi có `SeBackupPrivilege`). Giống `profile::copy_raw`.
-fn copy_raw(src: &Path, dest: &Path) -> Result<()> {
-    let mut from = OpenOptions::new()
-        .read(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(src)
-        .ctx(format!("mở {}", src.display()))?;
-    let mut to = File::create_new(dest).ctx(format!("tạo {}", dest.display()))?;
-    io::copy(&mut from, &mut to).ctx(format!("chép {}", src.display()))?;
-    Ok(())
 }
 
 /// Kết quả thu một cây khóa: các khóa (khóa gốc trước, rồi từng khóa con theo chiều sâu) và
@@ -1911,6 +1882,7 @@ impl Applier for RegistryApplier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TempDir;
     use crate::settings::common::testing::{RecJournal, TestKey};
     use crate::settings::hive::FakeHive;
     use std::collections::BTreeMap;

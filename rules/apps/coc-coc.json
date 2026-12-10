@@ -1,0 +1,23 @@
+{
+  "name": "Coc Coc",
+  "category": "Browser",
+  "display_match": [
+    "Cốc Cốc",
+    "Coc Coc"
+  ],
+  "always": false,
+  "winget_id": "CocCoc.CocCoc",
+  "files": [
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Bookmarks",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Preferences"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "Không chép mật khẩu, cookie: chúng được mã hóa gắn với máy cũ. Bật đồng bộ tài khoản Cốc Cốc để mang mật khẩu sang."
+  ],
+  "post": [
+    "Đăng nhập tài khoản Cốc Cốc và bật đồng bộ nếu cần mật khẩu đã lưu."
+  ],
+  "source": "tos"
+}
