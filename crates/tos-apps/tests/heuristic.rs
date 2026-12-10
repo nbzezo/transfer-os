@@ -455,6 +455,37 @@ fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
     assert!(guess("Company", Some("The Company"), &l).is_empty());
     let l = all_bases(vec![e("The Company", &["OtherApp"])]);
     assert!(guess("The Company", Some("The Company"), &l).is_empty());
+    // Biến thể pháp nhân của thư mục khi publisher rút rỗng.
+    let l = all_bases(vec![
+        e("Company LLC", &["OtherApp", "Secrets"]),
+        e("Company Inc.", &["OtherApp"]),
+    ]);
+    assert!(guess("Company LLC", Some("Company"), &l).is_empty());
+    assert_eq!(guess_rule("Company LLC", Some("Company"), &l), None);
+    assert!(guess("Company Inc.", Some("The Company"), &l).is_empty());
+    assert_eq!(guess_rule("Company Inc.", Some("The Company"), &l), None);
+    // Con mang tên app dưới các thư mục hãng đó vẫn được chọn.
+    let l = roaming(vec![
+        e("Company", &["Company", "OtherApp"]),
+        e("The Company", &["Company"]),
+        e("Company LLC", &["Company"]),
+    ]);
+    assert_eq!(
+        flat(&guess("Company", Some("The Company"), &l)),
+        [
+            (Base::Roaming, r"Company\Company".into(), Via::BrandChild),
+            (
+                Base::Roaming,
+                r"The Company\Company".into(),
+                Via::BrandChild
+            ),
+            (
+                Base::Roaming,
+                r"Company LLC\Company".into(),
+                Via::BrandChild
+            ),
+        ]
+    );
     let l = roaming(vec![e("Acme Inc.", &["Acme Inc.", "Secrets"])]);
     assert_eq!(
         flat(&guess("Acme Inc.", Some("Acme Inc."), &l)),

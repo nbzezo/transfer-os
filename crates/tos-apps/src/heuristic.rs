@@ -216,14 +216,15 @@ impl App {
 
     /// `t` là tên hãng (publisher), so sau khi bỏ từ pháp nhân ở **cả hai** phía: thư mục `Acme Inc.` là thư mục của
     /// hãng `Acme`, `Acme LLC` hay `Acme Inc.`; hoặc bằng nguyên từ publisher. Publisher chỉ gồm từ pháp nhân
-    /// (`Company`, `The Company`) rút thành rỗng: khi đó mọi `t` là một đoạn liên tiếp của publisher gốc đều là thư mục
-    /// hãng (không lấy nguyên, chỉ xét con mang tên app).
+    /// (`Company`, `The Company`) rút thành rỗng: khi đó mọi `t` là một đoạn liên tiếp của publisher gốc, hay cũng chỉ
+    /// gồm từ pháp nhân (`Company LLC`), đều là thư mục hãng (không lấy nguyên, chỉ xét con mang tên app).
     fn is_publisher(&self, t: &[String]) -> bool {
         if t.is_empty() || self.publisher_raw.is_empty() {
             return false;
         }
         if self.publisher.is_empty() {
-            return self.publisher_raw.windows(t.len()).any(|w| w == t);
+            return strip_legal(t).is_empty()
+                || self.publisher_raw.windows(t.len()).any(|w| w == t);
         }
         strip_legal(t) == self.publisher.as_slice() || t == self.publisher_raw.as_slice()
     }
