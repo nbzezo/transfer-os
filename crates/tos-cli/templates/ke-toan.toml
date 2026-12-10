@@ -1,0 +1,8 @@
+# Phòng Kế toán: chuyển mọi user; trên máy mới bỏ qua file đã có (không ghi đè sổ sách đang dùng).
+# Máy cũ:  tos-cli run --config ke-toan.toml --role source
+# Máy mới: tos-cli run --config ke-toan.toml --role target --summary-json C:\IT\ket-qua.json
+version = 1
+base = "chung.toml"
+
+[target]
+on_conflict = "skip"

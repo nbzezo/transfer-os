@@ -1,0 +1,301 @@
+//! Test `tos-cli run` (P6-5, ADR 0017) không cần admin: máy cũ/máy mới là thư mục tạm.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tos_cli::config::Role;
+use tos_cli::run::{RunArgs, run};
+use tos_cli::target::test_target;
+use tos_cli::{EXIT_ERROR, EXIT_USAGE, Env, TestMachine, exit_code};
+use tos_core::TargetUser;
+use tos_model::{Sid, UserProfile};
+
+struct Lab {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    /// Thư mục gói (ổ rời).
+    usb: PathBuf,
+    machine: TestMachine,
+}
+
+fn lab() -> Lab {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (src, dst, usb) = (
+        root.join("src").join("olduser"),
+        root.join("dst").join("newuser"),
+        root.join("usb"),
+    );
+    for (rel, data) in [
+        (r"Documents\a.txt", "tài liệu"),
+        (r"Desktop\b.txt", "desktop"),
+    ] {
+        let p = src.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+    fs::create_dir_all(dst.join("Documents")).unwrap();
+    fs::create_dir_all(&usb).unwrap();
+    let (sid, _) = tos_core::win::current_user().unwrap();
+    let drive = root.to_str().unwrap().chars().next().unwrap();
+    let machine = TestMachine {
+        source_users: vec![UserProfile {
+            sid: sid.clone(),
+            account: r"MAY-CU\olduser".into(),
+            profile_dir: src.to_string_lossy().into_owned(),
+            is_domain: false,
+        }],
+        target: test_target(
+            vec![TargetUser {
+                account: r"MAY-MOI\newuser".into(),
+                sid: Sid(sid.0),
+                profile_dir: Some(dst.to_string_lossy().into_owned()),
+            }],
+            drive.to_ascii_uppercase(),
+        ),
+        vss: false,
+        stop_after: None,
+        collectors: vec![],
+        appliers: vec![],
+        cloud: vec![],
+    };
+    Lab {
+        _tmp: tmp,
+        root,
+        usb,
+        machine,
+    }
+}
+
+/// `Env` thử mà mọi câu hỏi bàn phím đều làm test hỏng: chạy không người không được hỏi.
+fn env(lab: &Lab, data: &str) -> Env {
+    Env {
+        data_dir: lab.root.join(data),
+        test: Some(lab.machine.clone()),
+        ask: Box::new(|q| panic!("không được hỏi bàn phím: {q}")),
+        warn: Box::new(|_| {}),
+        log: Box::new(|_| {}),
+    }
+}
+
+/// File cấu hình cho cả hai máy, `extra` nối vào cuối.
+fn config(lab: &Lab, extra: &str) -> PathBuf {
+    let p = lab.root.join("ke-toan.toml");
+    let body = format!(
+        "version = 1\nunattended = true\n[source]\nmode = \"export\"\nto = '{usb}'\n\
+         [target]\nmode = \"import\"\nfrom = '{usb}'\n[target.user_map]\nolduser = \"newuser\"\n\
+         [report]\ndir = '{rep}'\n{extra}",
+        usb = lab.usb.display(),
+        rep = lab.root.join("it-bao-cao").display(),
+    );
+    fs::write(&p, body).unwrap();
+    p
+}
+
+fn args(cfg: &Path, role: Role) -> RunArgs {
+    RunArgs {
+        config: cfg.to_path_buf(),
+        role: Some(role),
+        ..RunArgs::default()
+    }
+}
+
+fn no_ready() -> impl FnMut(std::net::SocketAddr) {
+    |_| panic!("không nghe mạng")
+}
+
+fn all_paths(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p.clone());
+            }
+            out.insert(p);
+        }
+    }
+    out
+}
+
+const SUMMARY_KEYS: [&str; 10] = [
+    "exit_code",
+    "items_failed",
+    "items_ok",
+    "items_skipped",
+    "manual_tasks",
+    "mode",
+    "package_id",
+    "report_path",
+    "role",
+    "version",
+];
+
+fn read_summary(p: &Path) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys, SUMMARY_KEYS,
+        "chỉ các trường tóm tắt, không manifest/payload"
+    );
+    v
+}
+
+/// Máy cũ xuất theo file cấu hình, máy mới nhập không người: không hỏi, tóm tắt và báo cáo đúng chỗ.
+#[test]
+fn unattended_export_then_import_with_summary_and_report_copy() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    let mut a = args(&cfg, Role::Source);
+    a.summary_json = Some("tom-tat.json".into());
+    run(&mut env(&lab, "src-data"), &a, &mut no_ready()).unwrap();
+
+    let pkgs: Vec<PathBuf> = fs::read_dir(&lab.usb)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(pkgs.len(), 1, "chỉ thư mục gói trong ổ rời: {pkgs:?}");
+    let id = pkgs[0].file_name().unwrap().to_str().unwrap().to_string();
+    let s = read_summary(&pkgs[0].join("tom-tat.json"));
+    assert_eq!(s["exit_code"], 0);
+    assert_eq!(s["role"], "source");
+    assert_eq!(s["mode"], "export");
+    assert_eq!(s["package_id"], id.as_str());
+    assert!(s["items_ok"].is_null(), "máy cũ không có báo cáo áp");
+    assert!(
+        !lab.root.join("src-data").exists(),
+        "máy cũ không ghi dữ liệu"
+    );
+
+    let summary = lab.root.join("ket-qua.json");
+    let mut a = args(&cfg, Role::Target);
+    a.summary_json = Some(summary.clone());
+    run(&mut env(&lab, "dst-data"), &a, &mut no_ready()).unwrap();
+    assert_eq!(
+        fs::read_to_string(lab.root.join(r"dst\newuser\Documents\a.txt")).unwrap(),
+        "tài liệu"
+    );
+    let s = read_summary(&summary);
+    assert_eq!(s["exit_code"], 0);
+    assert_eq!(s["role"], "target");
+    assert_eq!(s["mode"], "import");
+    assert_eq!(s["package_id"], id.as_str());
+    assert!(s["items_ok"].as_u64().unwrap() > 0);
+    assert_eq!(s["items_failed"], 0);
+    assert!(s["report_path"].as_str().unwrap().ends_with("report.html"));
+    for f in ["report.json", "report.html"] {
+        assert!(
+            lab.root.join("it-bao-cao").join(&id).join(f).is_file(),
+            "{f}"
+        );
+    }
+}
+
+/// Lệnh lỗi vẫn ghi tóm tắt ở máy mới, kèm mã thoát.
+#[test]
+fn failed_import_still_writes_summary() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    let summary = lab.root.join("ket-qua.json");
+    let mut a = args(&cfg, Role::Target);
+    a.summary_json = Some(summary.clone());
+    let e = run(&mut env(&lab, "dst-data"), &a, &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_ERROR, "ổ rời chưa có gói: {e:#}");
+    let s = read_summary(&summary);
+    assert_eq!(s["exit_code"], EXIT_ERROR);
+    assert!(s["package_id"].is_null());
+}
+
+/// `--dry-run` ở máy cũ chỉ quét: không tạo gì trong ổ rời, không ghi dữ liệu.
+#[test]
+fn dry_run_source_writes_nothing() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    let before = all_paths(&lab.root);
+    let mut a = args(&cfg, Role::Source);
+    a.dry_run = true;
+    run(&mut env(&lab, "src-data"), &a, &mut no_ready()).unwrap();
+    assert_eq!(all_paths(&lab.root), before);
+
+    let mut a = args(&cfg, Role::Target);
+    a.dry_run = true;
+    let e = run(&mut env(&lab, "dst-data"), &a, &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE);
+    assert_eq!(all_paths(&lab.root), before);
+}
+
+/// Tổ hợp `--summary-json` sai bị từ chối trước khi làm gì (mã 2).
+#[test]
+fn bad_summary_json_combinations_are_usage_errors() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    let before = all_paths(&lab.root);
+    let cases: Vec<(Role, PathBuf, bool)> = vec![
+        // Máy cũ: không nhận đường dẫn (có thể nằm trên ổ của máy cũ).
+        (Role::Source, lab.root.join("x.json"), false),
+        (Role::Source, PathBuf::from(r"..\x.json"), false),
+        (Role::Source, PathBuf::from("manifest.json"), false),
+        (Role::Source, PathBuf::from("INDEX.JSON"), false),
+        (Role::Source, PathBuf::from("tom-tat.txt"), false),
+        // Luồng phụ NTFS của manifest.json.
+        (Role::Source, PathBuf::from("manifest.json:x.json"), false),
+        // Không đi cùng --dry-run.
+        (Role::Target, lab.root.join("x.json"), true),
+    ];
+    for (role, p, dry) in cases {
+        let mut a = args(&cfg, role);
+        a.summary_json = Some(p.clone());
+        a.dry_run = dry;
+        let e = run(&mut env(&lab, "data"), &a, &mut no_ready()).unwrap_err();
+        assert_eq!(exit_code(&e), EXIT_USAGE, "{p:?}: {e:#}");
+    }
+    // Không đi cùng send.
+    let send = lab.root.join("send.toml");
+    fs::write(
+        &send,
+        "version = 1\nrole = \"source\"\n[source]\nmode = \"send\"\nto = \"127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let mut a = args(&send, Role::Source);
+    a.summary_json = Some("x.json".into());
+    let e = run(&mut env(&lab, "data"), &a, &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE, "{e:#}");
+    let mut after = all_paths(&lab.root);
+    after.remove(&send);
+    assert_eq!(after, before, "không ghi gì");
+}
+
+/// Lỗi cấu hình: mã 2, thông báo tiếng Việt có tên file và dòng; không làm gì.
+#[test]
+fn config_errors_exit_2() {
+    let lab = lab();
+    let cfg = config(&lab, "[package]\nencrypt = true\n");
+    let e = run(
+        &mut env(&lab, "data"),
+        &args(&cfg, Role::Source),
+        &mut no_ready(),
+    )
+    .unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE);
+    let msg = format!("{e:#}");
+    assert!(msg.contains("ke-toan.toml, dòng 14"), "{msg}");
+    assert!(msg.contains("chưa hỗ trợ mã hóa gói"), "{msg}");
+    assert_eq!(fs::read_dir(&lab.usb).unwrap().count(), 0);
+}
+
+/// Chạy không người thay câu hỏi bàn phím bằng "không" (không đọc stdin, không treo).
+#[test]
+fn unattended_never_reads_keyboard() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    // `env` gốc làm hỏng test nếu bị hỏi. Lệnh lỗi (chưa có gói) nhưng `ask` đã được thay.
+    let mut e = env(&lab, "data");
+    let _ = run(&mut e, &args(&cfg, Role::Target), &mut no_ready());
+    assert!(
+        !(e.ask)("Bắt đầu chép vào máy này?"),
+        "câu hỏi khi không người = không"
+    );
+}

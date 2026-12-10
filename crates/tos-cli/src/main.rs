@@ -1,9 +1,10 @@
 //! Công cụ dòng lệnh: scan, export, import, send, receive, rollback, accept, report. Làn C.
 //!
-//! Chạy trực tiếp bằng quyền admin (Phase 1, chưa qua agent). Mã thoát: 0 xong, 1 lỗi,
-//! 2 sai tham số, 3 thiếu quyền admin, 4 kiểm tra trước không đạt / còn lần chuyển dở,
-//! 5 người dùng từ chối, 6 chép xong nhưng có mục lỗi (máy cũ: có file đọc lỗi bị bỏ qua),
-//! 130 bấm Ctrl+C.
+//! Chạy trực tiếp bằng quyền admin (Phase 1, chưa qua agent). Mã thoát (ADR 0017): 0 xong, 1 lỗi,
+//! 2 sai tham số hoặc file cấu hình, 3 thiếu quyền admin, 4 kiểm tra trước không đạt / còn lần
+//! chuyển dở, 5 người dùng từ chối, 6 chép xong nhưng có mục lỗi (máy cũ: có file đọc lỗi bị bỏ
+//! qua), 7 mật khẩu gói, 8 hết thời gian chờ, 9 gói hỏng, 10 cần người trả lời khi chạy không
+//! người, 130 bấm Ctrl+C.
 //!
 //! Nhật ký: máy mới ghi `%ProgramData%\TransferOS\logs\tos.log`; máy cũ chỉ được đọc nên `scan`,
 //! `send` chỉ in ra màn hình, `export` ghi `tos-export.log` trong thư mục gói trên ổ rời.
@@ -14,6 +15,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use tos_cli::config::Role;
+use tos_cli::run::RunArgs;
 use tos_cli::target::ApplyOpts;
 use tos_cli::{
     EXIT_CANCELLED, EXIT_NOT_ADMIN, Env, ask_stdin, cancel_cleanup, exit_code, fail, source, target,
@@ -92,6 +95,24 @@ enum Cmd {
     Report {
         #[arg(long)]
         package: Option<String>,
+    },
+    /// Cho IT: chạy export/send/import/receive theo file cấu hình TOML (mẫu trong `templates\`).
+    Run {
+        /// File cấu hình, ví dụ `--config templates\ke-toan.toml`.
+        #[arg(long)]
+        config: PathBuf,
+        /// Máy này là máy cũ (source) hay máy mới (target); ghi đè `role` trong file.
+        #[arg(long, value_enum)]
+        role: Option<Role>,
+        /// Không hỏi, không chờ bàn phím: câu cần người trả lời thành mã thoát 10.
+        #[arg(long)]
+        non_interactive: bool,
+        /// Kiểm file cấu hình và quét máy cũ, không ghi gì.
+        #[arg(long)]
+        dry_run: bool,
+        /// Ghi tóm tắt kết quả dạng JSON (máy cũ: chỉ tên file, ghi trong thư mục gói).
+        #[arg(long)]
+        summary_json: Option<PathBuf>,
     },
 }
 
@@ -197,6 +218,23 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Rollback { yes } => target::rollback(&mut env, yes),
         Cmd::Accept => target::accept(&mut env),
         Cmd::Report { package } => target::report(&mut env, package.as_deref()),
+        Cmd::Run {
+            config,
+            role,
+            non_interactive,
+            dry_run,
+            summary_json,
+        } => tos_cli::run::run(
+            &mut env,
+            &RunArgs {
+                config,
+                role,
+                non_interactive,
+                dry_run,
+                summary_json,
+            },
+            &mut print_addresses,
+        ),
     }
 }
 

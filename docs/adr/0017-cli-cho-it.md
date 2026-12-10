@@ -1,0 +1,165 @@
+# ADR 0017 — CLI cho IT (P6-5): file cấu hình, mẫu phòng ban, chạy không người, mã thoát
+
+Trạng thái: đề xuất · 2026-12-10 · làn C (chỉ nội bộ `tos-cli`) · người duyệt: Lead-P6 · phản biện: Codex (chỉ đọc) ·
+liên quan: ADR 0004 (ghép đôi), ADR 0008 (che bí mật), ADR 0015 (mã hóa gói, mục 2 và 7)
+
+## Bối cảnh
+
+IT cần chạy chuyển máy hàng loạt bằng script (Intune, GPO, file .bat) với cùng một bộ lựa chọn cho cả phòng ban, không
+có người ngồi trả lời câu hỏi, và đọc kết quả bằng mã thoát. `tos-cli` hiện chỉ có lệnh con với cờ, hỏi y/n trên bàn
+phím và có mã thoát 0–6, 130.
+
+ADR này không đổi hợp đồng: không đụng `tos-model`, `tos-ipc`, `tos-package`, schema. Mọi thứ nằm trong `tos-cli`.
+
+## Quyết định
+
+### 1. Lệnh `run`
+
+```
+tos-cli run --config <file.toml> [--role source|target] [--non-interactive] [--dry-run] [--summary-json <file>]
+```
+
+- Đọc file cấu hình rồi chạy đúng một việc: `export` | `send` (máy cũ) hoặc `import` | `receive` (máy mới), qua đúng
+  hàm của lệnh con tương ứng (không có đường chạy thứ hai). Lệnh con cũ giữ nguyên.
+- `--role` ghi đè `role` trong file, để một mẫu phòng ban có cả `[source]` lẫn `[target]` dùng cho cả hai máy.
+- `--non-interactive` ghi đè `unattended = false` trong file (chỉ bật, không tắt được bằng cờ).
+
+### 2. Định dạng file (TOML, `version = 1`)
+
+```toml
+version = 1
+base = "chung.toml"        # tùy chọn, một cấp, tương đối với thư mục của file này
+role = "target"            # source | target
+unattended = true
+
+[source]
+mode = "export"            # export | send
+to = 'E:\'                 # export: thư mục; send: "ip:cổng" hoặc tên máy
+users = ["an", "binh"]     # bỏ trống = mọi user
+# retry_minutes = 10       # chỉ với send
+# resume = "<mã gói>"      # chỉ với send: gửi tiếp lần trước
+
+[target]
+mode = "import"            # import | receive
+from = 'E:\'
+# package = "<mã gói>"     # chỉ với import, khi thư mục có nhiều gói
+# port = 47820             # chỉ với receive
+on_conflict = "keep-both"  # keep-both | overwrite | skip
+[target.user_map]
+an = "an.nguyen"
+
+[package]
+encrypt = false            # true: chưa hỗ trợ (mục 5)
+
+# [cloud]                  # chưa hỗ trợ ở máy mới (mục 5); máy cũ bỏ qua
+[report]
+dir = 'C:\IT\bao-cao'      # máy mới: chép report.json/report.html vào <dir>\<mã gói>\
+```
+
+- Khóa lạ ở mọi cấp → lỗi (bắt gõ sai). `version` khác 1 → lỗi. Khóa không thuộc chế độ đã chọn (ví dụ
+  `retry_minutes` với `export`, `from`/`package` với `receive`, `port` với `import`) → lỗi, không lặng lẽ bỏ qua.
+- `base`: đọc file nền, rồi trộn file này lên trên (bảng trộn từng khóa, giá trị khác thay hẳn, mảng thay hẳn,
+  `user_map` gộp theo tên). File nền không được có `base` (một cấp, không vòng). Mỗi file được kiểm khóa lạ, khóa mật
+  khẩu và bảng chưa hỗ trợ riêng để báo đúng file, đúng dòng; `encrypt` xét theo giá trị cuối sau khi trộn.
+- Đường dẫn tương đối trong `to`/`from`/`report.dir` giữ nguyên nghĩa của lệnh con (theo thư mục làm việc); mẫu nên
+  dùng đường dẫn tuyệt đối.
+- Mẫu phòng ban: thư mục `templates\` cạnh exe; repo kèm `crates/tos-cli/templates/` gồm `chung.toml` và hai mẫu
+  phòng ban dùng `base`, không chứa dữ liệu thật. Test đọc đúng các file đó.
+
+### 3. Thông báo lỗi cấu hình
+
+Tiếng Việt, gồm tên file, dòng, cột, tên khóa (đầy đủ, ví dụ `target.on_conflict`) và giá trị được phép nếu là kiểu liệt
+kê (danh sách cố định theo khóa, không đọc từ lỗi của thư viện vì lỗi đó chứa giá trị). **Không trích giá trị** người
+dùng ghi, không nối nguyên văn lỗi của thư viện TOML (theo tinh thần ADR 0008: giá trị có thể là đường dẫn hay tên
+user); tên user trong `user_map` là dữ liệu nên lỗi ở đó chỉ nêu `target.user_map`. Lỗi kiểm nghĩa sau khi trộn (thiếu
+khóa, mạng khi không người...) không có dòng/cột. Mã thoát 2.
+
+### 4. Chạy không người
+
+- Không đọc bàn phím: câu hỏi y/n nào cũng thành "không", in câu hỏi ra stderr kèm "đang chạy không người", và lệnh kết
+  thúc mã **10** (thay cho mã 5). Không bao giờ chờ stdin.
+- File cấu hình là sự đồng ý chép (`yes = true`) ở máy mới; dòng in ra ghi "đồng ý theo file cấu hình".
+- `send`/`receive` + không người → lỗi cấu hình mã 2: ghép đôi mạng cần người so mã 6 số (ADR 0004). Không thêm cách
+  bỏ qua mã.
+
+### 5. Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua)
+
+- `[package] encrypt = true` và mọi khóa mật khẩu: tới P6-2c (ADR 0015 mục 7). Khóa `password` ở bất kỳ đâu bị từ
+  chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong `[cloud]`, `[report]` và khi là tên
+  user trong `user_map`). P6-5 **không** đọc `TOS_PACKAGE_PASSWORD`; P6-2c
+  đọc qua hàm bọc `take_env_var_at_startup` của `tos-win` và thêm `password_file`.
+- `[cloud]` trên máy mới: tới khi P6-3 (`tos_transport::cloud`) gộp. Máy cũ: bỏ qua (Lead-P6, quyết định 5).
+- `[apps]`: tới khi ADR 0013 gộp; sau đó theo ghi chú Lead-P4 (`default = "suggested"`, `[apps.choose]`).
+- `--dry-run` ở máy mới: cần dừng sau kiểm tra trước, trước khi mở journal — sửa `target.rs`, làm sau khi C-4 phần 3a
+  gộp. `--dry-run` ở máy cũ = `scan` với cùng danh sách user (không ghi gì).
+
+### 6. `--summary-json`
+
+File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình mã 2, khi chưa biết vai trò máy):
+`{"version":1,"exit_code","role","mode","package_id","items_ok","items_failed","items_skipped","manual_tasks","report_path"}`
+(số đếm và đường dẫn có thể `null`). Không chứa manifest, payload, nội dung báo cáo hay mật khẩu.
+
+- Không đi cùng `send` hay `--dry-run` (mã 2).
+- Máy mới: đường dẫn bất kỳ. Số đếm lấy từ báo cáo do chính lần chạy này ghi (`started_unix` không sớm hơn lúc bắt
+  đầu; `import` còn phải đúng mã gói tính theo quy tắc của `import --from`); không có thì để `null`, không lấy báo cáo
+  của lần khác.
+- Máy cũ (chỉ đọc): chỉ nhận **tên file** gồm chữ, số, `.`, `_`, `-`, đuôi `.json` (không thư mục, không `:` của
+  luồng phụ NTFS), khác tên các file của gói. Ghi vào thư mục gói trên ổ rời (`<to>\<mã gói>\`) bằng tạo mới
+  (`create_new`, không đi theo file có sẵn). Gói được nhận ra là gói **đóng xong trong lần chạy này** (có
+  `manifest.json` sau lệnh mà trước lệnh chưa có). Thư mục gói phải là thư mục thật (không junction/symlink) và, sau khi
+  giải mọi liên kết trên đường dẫn, không nằm trên ổ hệ thống. Không thỏa → không ghi, in cảnh báo (lệnh đã lỗi) hoặc
+  mã 1 (lệnh đã xong): không bao giờ ghi lên ổ của máy cũ. Còn khe kiểm-rồi-ghi (người có quyền ghi ổ rời đổi thư mục
+  thành liên kết giữa hai bước); chấp nhận vì `export` có cùng giả định về ổ đích.
+
+### 7. Mã thoát (giữ mã cũ, thêm mới; áp cho mọi lệnh)
+
+| Mã | Nghĩa |
+|---|---|
+| 0 | xong |
+| 1 | lỗi khác |
+| 2 | sai tham số hoặc file cấu hình, hoặc lựa chọn chưa hỗ trợ |
+| 3 | thiếu quyền admin |
+| 4 | kiểm tra trước không đạt / còn lần chuyển dở (chưa đổi gì) |
+| 5 | người dùng từ chối |
+| 6 | xong nhưng có mục lỗi |
+| 7 | cần mật khẩu / sai mật khẩu (dành cho P6-2c) |
+| 8 | hết thời gian chờ (mạng; đồng bộ đám mây sau P6-3) |
+| 9 | gói hỏng hoặc không hợp lệ |
+| 10 | cần người trả lời nhưng đang chạy không người |
+| 130 | Ctrl+C |
+
+Ánh xạ: lỗi mang mã riêng (`Fail`) giữ mã đó; nếu không, dò chuỗi nguyên nhân: `tos_transport::Error::Timeout` hoặc
+`io::ErrorKind::TimedOut` → 8; `ModelError::InvalidPackage` hoặc `tos_transport::Error::HashMismatch` → 9; còn lại 1.
+Chỗ đang bọc lỗi gói hỏng thành `Fail(1)` trong `target.rs` (mã gói trong manifest khác thư mục) chuyển sang mã 9 ở PR
+sau C-4 phần 3a.
+
+### 8. Mã gói
+
+`new_package_id`: 16 byte từ `getrandom` (nguồn ngẫu nhiên của hệ điều hành), 32 ký tự hex thường (ADR 0015 mục 2 giao
+làn C). Không lùi về băm thời gian. PR này giữ chữ ký `-> String` (nơi gọi nằm trong `source.rs`, đang chờ C-4 phần 3a)
+nên lỗi nguồn ngẫu nhiên — trên Windows (`ProcessPrng`) không xảy ra trong thực tế — là panic (mã 101); PR sau C-4
+phần 3a đổi sang `Result` để thành lỗi mã 1.
+
+## Hệ quả
+
+- Thêm phụ thuộc vào `tos-cli`: `toml` 1 (không bật `display`), `serde` (derive), `getrandom` 0.4 — đều đã có trong
+  `Cargo.lock` của workspace; `Cargo.lock` đổi (ngoài làn, ghi trong PR).
+- Mã 8, 9 mới có thể xuất hiện ở lệnh con cũ trước kia trả 1. Script cũ chỉ so `!= 0` không bị ảnh hưởng.
+
+## Phương án đã loại
+
+- JSON/YAML cho file cấu hình: JSON không có chú thích; YAML có nhiều cách hiểu ngầm. TOML đã quen với IT Windows
+  (giống INI) và có thư viện thuần Rust.
+- Nhiều cấp `base`: khó đoán giá trị cuối; một cấp đủ cho "chung + phòng ban".
+- Cho phép mạng không người bằng mã ghép đôi cố định trong file: phá ADR 0004 (mã là bí mật dùng một lần).
+
+## Phản biện (Codex, chỉ đọc, 2026-12-10)
+
+Đã sửa: (1) danh sách giá trị được phép đọc từ lỗi serde có thể lộ giá trị → danh sách cố định; (2) file tóm tắt ở máy
+cũ có thể đi qua junction về ổ hệ thống → kiểm thư mục thật, giải liên kết, `create_new`; (3) tóm tắt máy mới có thể lấy
+báo cáo của lần khác → lọc theo `started_unix` và mã gói; (4) khóa của chế độ khác bị lặng lẽ bỏ qua → lỗi; (5)
+`encrypt = true` ở file nền chặn cả khi file chính ghi `false` → xét giá trị cuối; (6) `password` trong `[cloud]`,
+`[report]`, `user_map` lọt → từ chối; (7) tên `manifest.json:x.json` (luồng phụ NTFS) → giới hạn ký tự; (8) tên user
+trong `user_map` lộ trong lỗi kiểu → chỉ nêu `target.user_map`. Giữ nguyên, ghi rõ ở trên: panic khi không có nguồn
+ngẫu nhiên (mục 8), không ghi tóm tắt khi lỗi cấu hình (mục 6), lỗi kiểm nghĩa không có dòng/cột và inline table chỉ
+báo tên bảng (mục 3).
