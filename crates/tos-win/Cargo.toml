@@ -53,13 +53,15 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
-    # VARIANT (kết quả WMI) cần cả Ole.
+    # VARIANT (kết quả WMI; chỉ số tập hợp, tham số rỗng của COM Task Scheduler P5-3) cần cả Ole.
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RestartManager",
     "Win32_System_SystemInformation",
+    # Scheduled task của app (P5-3, ADR 0014 mục 4): COM `ITaskService`.
+    "Win32_System_TaskScheduler",
     "Win32_System_Threading",
     "Win32_System_Time",
     # Đường dự phòng WMI `Win32_ShadowCopy` (ADR 0002, P4-12).
