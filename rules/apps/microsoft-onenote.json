@@ -6,14 +6,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.Office",
-  "files": [
-    "%APPDATA%\\Microsoft\\OneNote\\",
-    "%LOCALAPPDATA%\\Microsoft\\OneNote\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\OneNote"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Microsoft OneNote: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Sổ ghi chép trên OneDrive tự đồng bộ sau khi đăng nhập; sổ lưu trên máy thì chép thư mục sổ (.one) sang máy mới rồi mở bằng OneNote."
+  ],
+  "source": "tos"
 }

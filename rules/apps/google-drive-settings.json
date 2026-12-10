@@ -8,11 +8,14 @@
   ],
   "always": false,
   "winget_id": "Google.GoogleDrive",
-  "files": [
-    "%LOCALAPPDATA%\\Google\\DriveFS\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Google Drive Settings: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Cài Google Drive trên máy mới và đăng nhập; tệp tự đồng bộ lại."
+  ],
+  "source": "tos"
 }

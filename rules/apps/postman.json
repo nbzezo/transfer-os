@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "Postman.Postman",
-  "files": [
-    "%APPDATA%\\Postman\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Postman: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Đăng nhập Postman để đồng bộ; collection chưa đồng bộ thì Export trên máy cũ rồi Import."
+  ],
+  "source": "tos"
 }

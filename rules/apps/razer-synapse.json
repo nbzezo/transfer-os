@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "Razer.Synapse3",
-  "files": [
-    "%LOCALAPPDATA%\\Razer\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Razer"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Razer Synapse: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở Razer Synapse trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+  ],
+  "source": "tos"
 }

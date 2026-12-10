@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "SlackTechnologies.Slack",
-  "files": [
-    "%APPDATA%\\Slack\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Slack: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở Slack trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+  ],
+  "source": "tos"
 }

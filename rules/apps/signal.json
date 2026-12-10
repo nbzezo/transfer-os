@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "OpenWhisperSystems.Signal",
-  "files": [
-    "%APPDATA%\\Signal\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép Signal: khóa cơ sở dữ liệu tin nhắn mã hóa gắn với máy cũ."
+  ],
+  "post": [
+    "Cài Signal trên máy mới và liên kết lại với điện thoại bằng mã QR."
+  ],
+  "source": "tos"
 }

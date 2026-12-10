@@ -14,11 +14,14 @@
   ],
   "always": false,
   "winget_id": "JetBrains.IntelliJIDEA.Community",
-  "files": [
-    "%APPDATA%\\JetBrains\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép thư mục JetBrains: kho mật khẩu (c.kdbx) mã hóa gắn máy cũ và token tài khoản."
+  ],
+  "post": [
+    "Bật Backup and Sync trong IDE JetBrains, hoặc dùng File → Manage IDE Settings → Export Settings trên máy cũ rồi Import trên máy mới; nhập lại mật khẩu đã lưu."
+  ],
+  "source": "tos"
 }

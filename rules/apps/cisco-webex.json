@@ -7,13 +7,14 @@
   ],
   "always": false,
   "winget_id": "Cisco.WebexTeams",
-  "files": [
-    "%LOCALAPPDATA%\\WebEx\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\WebEx"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Cisco WebEx: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở Cisco WebEx trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+  ],
+  "source": "tos"
 }

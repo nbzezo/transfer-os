@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "GOG.Galaxy",
-  "files": [
-    "%LOCALAPPDATA%\\GOG.com\\Galaxy\\Configuration\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\GOG.com"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu GOG Galaxy: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở GOG Galaxy trên máy mới và đăng nhập lại tài khoản; dữ liệu đồng bộ từ máy chủ."
+  ],
+  "source": "tos"
 }

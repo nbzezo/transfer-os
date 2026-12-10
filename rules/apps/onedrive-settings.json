@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.OneDrive",
-  "files": [
-    "%LOCALAPPDATA%\\Microsoft\\OneDrive\\settings\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\OneDrive"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu OneDrive Settings: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Đăng nhập OneDrive trên máy mới; tệp tự đồng bộ lại."
+  ],
+  "source": "tos"
 }

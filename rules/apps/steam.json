@@ -6,14 +6,14 @@
   ],
   "always": false,
   "winget_id": "Valve.Steam",
-  "files": [
-    "%PROGRAMFILES(X86)%\\Steam\\config\\",
-    "%PROGRAMFILES(X86)%\\Steam\\userdata\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Valve\\Steam"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Steam: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Đăng nhập Steam trên máy mới; game cài lại từ thư viện, lưu game đồng bộ qua Steam Cloud."
+  ],
+  "source": "tos"
 }

@@ -7,10 +7,13 @@
   "always": false,
   "winget_id": "WireGuard.WireGuard",
   "files": [],
-  "registry": [
-    "HKCU\\SOFTWARE\\WireGuard"
-  ],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép WireGuard: cấu hình đường hầm mã hóa gắn với máy cũ."
+  ],
+  "post": [
+    "Trên máy cũ dùng Export tunnels to zip, chép tệp zip sang máy mới rồi Import; xóa tệp zip sau khi nhập vì nó chứa khóa riêng."
+  ],
+  "source": "tos"
 }

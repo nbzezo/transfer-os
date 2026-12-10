@@ -7,11 +7,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.SQLServerManagementStudio",
-  "files": [
-    "%APPDATA%\\Microsoft\\SQL Server Management Studio\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép thư mục SSMS: mật khẩu kết nối đã lưu mã hóa gắn máy cũ."
+  ],
+  "post": [
+    "Trên máy cũ: View → Registered Servers → Export; trên máy mới Import. Nhập lại mật khẩu khi kết nối."
+  ],
+  "source": "tos"
 }

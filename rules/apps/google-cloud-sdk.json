@@ -8,10 +8,17 @@
   "always": false,
   "winget_id": "Google.CloudSDK",
   "files": [
-    "%APPDATA%\\gcloud\\"
+    "%APPDATA%\\gcloud\\configurations\\",
+    "%APPDATA%\\gcloud\\active_config",
+    "%APPDATA%\\gcloud\\credentials.db",
+    "%APPDATA%\\gcloud\\access_tokens.db",
+    "%APPDATA%\\gcloud\\legacy_credentials\\",
+    "%APPDATA%\\gcloud\\application_default_credentials.json"
   ],
   "registry": [],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa token Google Cloud: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }
