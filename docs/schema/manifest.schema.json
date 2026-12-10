@@ -67,6 +67,36 @@
         "size"
       ]
     },
+    "AppBlock": {
+      "description": "Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.",
+      "oneOf": [
+        {
+          "description": "Có driver hoặc service kernel/file system.",
+          "type": "string",
+          "const": "driver"
+        },
+        {
+          "description": "Antivirus/tường lửa của hãng thứ ba.",
+          "type": "string",
+          "const": "antivirus"
+        },
+        {
+          "description": "Bản quyền gắn phần cứng/máy.",
+          "type": "string",
+          "const": "machine_license"
+        },
+        {
+          "description": "Thành phần hệ thống.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "Gói Store/MSIX: không chép nguyên khối được.",
+          "type": "string",
+          "const": "packaged"
+        }
+      ]
+    },
     "AppId": {
       "type": "integer",
       "format": "uint64",
@@ -75,8 +105,33 @@
     "AppRecord": {
       "type": "object",
       "properties": {
+        "arch": {
+          "description": "Kiến trúc của bản cài trên máy nguồn (nhánh khóa Uninstall, tên gói Appx); tầng B tinh chỉnh theo PE.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Arch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocks": {
+          "description": "Lý do không chuyển tự động được, dạng mã; `reasons` vẫn là câu cho người đọc.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppBlock"
+          }
+        },
         "components": {
           "description": "Thư mục, khóa registry, cài đặt thuộc app này (người dùng tích từng mục).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemId"
+          }
+        },
+        "guessed": {
+          "description": "Tập con của `components` do heuristic đoán: máy nguồn mặc định không tích.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ItemId"
@@ -98,6 +153,13 @@
         "name": {
           "type": "string"
         },
+        "notes": {
+          "description": "Ghi chú của quy tắc cho người dùng (tiếng Việt); máy đích chép thành việc làm tay.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "publisher": {
           "type": [
             "string",
@@ -109,6 +171,31 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "rule": {
+          "description": "`AppRule::name` của quy tắc đã khớp. Máy đích tra quy tắc trong bộ quy tắc của chính nó theo tên này.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):\napp `Reinstall` thành việc làm tay, không tự đoán scope.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InstallScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sensitive": {
+          "description": "Tập con của `components` lấy từ quy tắc `sensitive` (khóa SSH, token): mặc định không tích.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemId"
           }
         },
         "sources": {
@@ -134,6 +221,17 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "winget_match": {
+          "description": "Cách tìm ra `winget_id`. `None` với `winget_id` có = không biết (gói cũ): coi như độ tin cậy thấp.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WingetMatch"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -264,6 +362,40 @@
         "created_ft",
         "modified_ft",
         "alt_streams"
+      ]
+    },
+    "InstallScope": {
+      "description": "App cài cho cả máy hay trong hồ sơ một user. Tag kề: `{\"type\":\"machine\"}`, `{\"type\":\"user\",\"user\":\"S-…\"}`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "machine"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Cài trong hồ sơ của user nguồn này.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "user"
+            },
+            "user": {
+              "$ref": "#/$defs/Sid"
+            }
+          },
+          "required": [
+            "type",
+            "user"
+          ]
+        }
       ]
     },
     "Item": {
@@ -867,6 +999,49 @@
         "account",
         "profile_dir",
         "is_domain"
+      ]
+    },
+    "WingetHow": {
+      "oneOf": [
+        {
+          "description": "`winget export` trên máy nguồn khớp app với catalog nguồn `winget` (không chứng minh cài bằng winget).",
+          "type": "string",
+          "const": "catalog"
+        },
+        {
+          "description": "`winget_id` trong quy tắc `rules/apps`.",
+          "type": "string",
+          "const": "rule"
+        },
+        {
+          "description": "Bảng `rules/winget-map.json`.",
+          "type": "string",
+          "const": "map"
+        },
+        {
+          "description": "Tìm mờ theo tên/hãng; luôn < `WINGET_CONFIDENT`.",
+          "type": "string",
+          "const": "fuzzy"
+        }
+      ]
+    },
+    "WingetMatch": {
+      "type": "object",
+      "properties": {
+        "confidence": {
+          "description": "0–100.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "how": {
+          "$ref": "#/$defs/WingetHow"
+        }
+      },
+      "required": [
+        "how",
+        "confidence"
       ]
     }
   }

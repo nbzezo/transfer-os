@@ -45,6 +45,45 @@ pub struct Report {
     pub finished_unix: i64,
     pub results: Vec<ItemResult>,
     pub manual_tasks: Vec<ManualTask>,
+    /// Kết quả từng app có trong Plan (ADR 0013 mục 2). Thiếu trong JSON = rỗng (báo cáo cũ).
+    #[serde(default)]
+    pub apps: Vec<AppResult>,
+}
+
+/// Kết quả một app trên máy đích (ADR 0013 mục 2).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct AppResult {
+    pub app: AppId,
+    pub name: String,
+    pub outcome: AppOutcome,
+    /// Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.
+    pub message: Option<String>,
+    /// Mã thoát winget của lần chạy cuối (HRESULT); `None` nếu không chạy.
+    pub exit_code: Option<i32>,
+    /// Số lần chạy `winget install`.
+    pub attempts: u32,
+    /// Hoàn tác sẽ tự gỡ bản cài này (journal có `AppInstalled` với danh tính bản cài).
+    #[serde(default)]
+    pub reversible: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppOutcome {
+    /// winget trả thành công và hậu kiểm thấy app (tự hoàn tác được hay không: `AppResult::reversible`).
+    Installed,
+    /// Như `Installed` nhưng cần khởi động lại; cài đặt của app vẫn được chép.
+    InstalledRebootRequired,
+    /// Máy đích đã có app (cùng scope) trước khi chuyển: không cài, hoàn tác không gỡ.
+    AlreadyInstalled,
+    /// Lỗi không thử lại được hoặc hết lượt thử; hậu kiểm thấy chưa cài.
+    Failed,
+    /// Không xác định được đã cài hay chưa (quá hạn, hủy, hậu kiểm lỗi): việc làm tay, không thử lại, không tự gỡ.
+    Uncertain,
+    /// `ManualOnly`, `Red`, scope không biết, hoặc không chạy được winget: việc làm tay.
+    Manual,
+    /// Người dùng đặt `Skip`.
+    Skipped,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -136,4 +175,6 @@ pub enum CheckCode {
     MachineAcl,
     /// Sẽ tạo hồ sơ cho tài khoản đích chưa đăng nhập lần nào.
     ProfileCreate,
+    /// Có app cài lại mà máy đích không chạy được winget trong ngữ cảnh cần (ADR 0013 mục 5).
+    Winget,
 }

@@ -3,6 +3,14 @@
   "title": "Report",
   "type": "object",
   "properties": {
+    "apps": {
+      "description": "Kết quả từng app có trong Plan (ADR 0013 mục 2). Thiếu trong JSON = rỗng (báo cáo cũ).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AppResult"
+      }
+    },
     "finished_unix": {
       "type": "integer",
       "format": "int64"
@@ -39,6 +47,92 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "AppOutcome": {
+      "oneOf": [
+        {
+          "description": "winget trả thành công và hậu kiểm thấy app (tự hoàn tác được hay không: `AppResult::reversible`).",
+          "type": "string",
+          "const": "installed"
+        },
+        {
+          "description": "Như `Installed` nhưng cần khởi động lại; cài đặt của app vẫn được chép.",
+          "type": "string",
+          "const": "installed_reboot_required"
+        },
+        {
+          "description": "Máy đích đã có app (cùng scope) trước khi chuyển: không cài, hoàn tác không gỡ.",
+          "type": "string",
+          "const": "already_installed"
+        },
+        {
+          "description": "Lỗi không thử lại được hoặc hết lượt thử; hậu kiểm thấy chưa cài.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Không xác định được đã cài hay chưa (quá hạn, hủy, hậu kiểm lỗi): việc làm tay, không thử lại, không tự gỡ.",
+          "type": "string",
+          "const": "uncertain"
+        },
+        {
+          "description": "`ManualOnly`, `Red`, scope không biết, hoặc không chạy được winget: việc làm tay.",
+          "type": "string",
+          "const": "manual"
+        },
+        {
+          "description": "Người dùng đặt `Skip`.",
+          "type": "string",
+          "const": "skipped"
+        }
+      ]
+    },
+    "AppResult": {
+      "description": "Kết quả một app trên máy đích (ADR 0013 mục 2).",
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/AppId"
+        },
+        "attempts": {
+          "description": "Số lần chạy `winget install`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "exit_code": {
+          "description": "Mã thoát winget của lần chạy cuối (HRESULT); `None` nếu không chạy.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "message": {
+          "description": "Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/AppOutcome"
+        },
+        "reversible": {
+          "description": "Hoàn tác sẽ tự gỡ bản cài này (journal có `AppInstalled` với danh tính bản cài).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "app",
+        "name",
+        "outcome",
+        "attempts"
+      ]
     },
     "ItemId": {
       "description": "Số thứ tự trong manifest (luôn < 2^53, JavaScript đọc đúng).",

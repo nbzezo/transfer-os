@@ -1350,6 +1350,14 @@ mod tests {
             reasons: vec![],
             strategy: AppStrategy::Reinstall,
             components: vec![],
+            scope: None,
+            arch: None,
+            winget_match: None,
+            rule: None,
+            guessed: vec![],
+            sensitive: vec![],
+            blocks: vec![],
+            notes: vec![],
         }
     }
 

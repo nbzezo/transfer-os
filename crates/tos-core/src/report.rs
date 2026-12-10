@@ -171,6 +171,7 @@ mod tests {
                 detail: "quét mã QR".into(),
                 app: None,
             }],
+            apps: vec![],
         };
         let dir = tempfile::tempdir().unwrap();
         write_report(dir.path(), &report, &manifest).unwrap();

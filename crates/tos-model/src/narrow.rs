@@ -81,6 +81,8 @@ impl Manifest {
                     let mut a = a.clone();
                     a.strategy = strategy;
                     a.components.retain(|id| keep.contains(id));
+                    a.guessed.retain(|id| keep.contains(id));
+                    a.sensitive.retain(|id| keep.contains(id));
                     Some(a)
                 }
             })

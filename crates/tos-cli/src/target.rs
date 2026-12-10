@@ -414,6 +414,7 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         finished_unix: unix_now(),
         results,
         manual_tasks,
+        apps: vec![],
     };
     let report_dir = env.reports_dir().join(&manifest.package_id);
     tos_core::write_report(&report_dir, &report, &manifest)?;

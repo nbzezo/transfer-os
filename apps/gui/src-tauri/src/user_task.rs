@@ -39,6 +39,11 @@ pub fn run(
             stream_files,
         } => apply(item, data_file.is_some(), stream_files, me, tables, journal),
         UserOp::Undo { entry } => undo(entry, me, tables),
+        // ADR 0013 mục 4.7: chạy winget trong phiên user là việc của P4-10. Tới đó trả `WingetUnavailable`, agent để
+        // app thành việc làm tay.
+        UserOp::Winget { .. } => UserTaskOutcome::WingetUnavailable {
+            message: "Bản Transfer OS này chưa cài được ứng dụng trong phiên người dùng.".into(),
+        },
     }
 }
 
@@ -632,6 +637,29 @@ pub(crate) mod tests {
             collector: "vpn".into(),
         };
         assert!(message(run(&op, &me(), &t, &mut Steps::default())).contains("hỗ trợ thu"));
+    }
+
+    /// ADR 0013 mục 4.7: tới P4-10, mọi việc winget trả `WingetUnavailable` (app thành việc làm tay), không chạy gì.
+    #[test]
+    fn winget_is_unavailable_until_p4_10() {
+        let t = Tables {
+            appliers: vec![],
+            collectors: vec![],
+        };
+        for action in [tos_ipc::WingetAction::Probe, tos_ipc::WingetAction::Install] {
+            let op = UserOp::Winget {
+                app: tos_model::AppId(1),
+                winget_id: "Zoom.Zoom".into(),
+                action,
+            };
+            let mut journal = Steps::default();
+            let UserTaskOutcome::WingetUnavailable { message } = run(&op, &me(), &t, &mut journal)
+            else {
+                panic!("expected WingetUnavailable");
+            };
+            assert!(message.contains("chưa cài được ứng dụng"), "{message}");
+            assert!(journal.0.is_empty(), "không ghi journal");
+        }
     }
 
     #[test]
