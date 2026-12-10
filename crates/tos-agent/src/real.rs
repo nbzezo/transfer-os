@@ -18,10 +18,13 @@ use tos_transport::net::{
     CancelHandle, DEFAULT_PORT, EventKind, advertise, discover_with, space_check,
 };
 use tos_transport::{NetReceiver, NetSender};
+use tos_win::WinError;
 use tos_win::firewall::InboundRule;
+use tos_win::user_backup::{UserBackups, is_in_use};
 
 use crate::{
-    Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea, StagedFiles,
+    BackupError, Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea,
+    StagedFiles, UserBackupArea,
 };
 
 pub struct WinMachine {
@@ -112,6 +115,56 @@ impl StagedFiles for tos_core::win::Staged {
                 path: path.clone(),
             })
             .collect()
+    }
+}
+
+/// File sao lưu thật cho việc phiên user (ADR 0007 mục 5, 6, 8): `UserBackups` (làn W) trên
+/// `<journal>/backup`. Mở lại mỗi lần: thư mục chỉ có khi journal đã mở (agent kiểm trước khi giữ
+/// chỗ). Agent giữ nguyên văn đường dẫn `reserve` trả cho `seal`/`remove` (`UserBackups` so
+/// nguyên văn với thư mục của nó).
+pub struct JournalBackups {
+    dir: PathBuf,
+}
+
+impl JournalBackups {
+    pub fn new(journal_dir: &Path) -> Self {
+        let dir = tos_core::FileJournal::backup_dir(journal_dir);
+        Self {
+            dir: std::path::absolute(&dir).unwrap_or(dir),
+        }
+    }
+
+    fn open(&self) -> Result<UserBackups, WinError> {
+        UserBackups::open(&self.dir)
+    }
+}
+
+impl UserBackupArea for JournalBackups {
+    fn reserve(&self, task_id: u64, user: &tos_model::Sid) -> Result<PathBuf, BackupError> {
+        self.open()
+            .and_then(|b| b.reserve(task_id, user))
+            .map_err(backup_error)
+    }
+
+    fn seal(&self, path: &Path, user: &tos_model::Sid) -> Result<(), BackupError> {
+        self.open()
+            .and_then(|b| b.seal(path, user))
+            .map_err(backup_error)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), String> {
+        self.open()
+            .and_then(|b| b.remove(path))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Còn handle mở (GUI chưa đóng file) → `InUse` để agent trả `InvalidState` (ADR 0007 mục 6).
+fn backup_error(e: WinError) -> BackupError {
+    if is_in_use(&e) {
+        BackupError::InUse
+    } else {
+        BackupError::Other(e.to_string())
     }
 }
 
@@ -589,5 +642,52 @@ mod resolve_tests {
         assert_eq!(resolve("::1").unwrap().port(), p);
         assert!(resolve("127.0.0.1:47821").unwrap().ip().is_loopback());
         assert!(resolve("khong-co-may-nay.invalid").is_err());
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use tos_model::Sid;
+
+    fn user() -> Sid {
+        Sid("S-1-5-21-1-2-3-1001".into())
+    }
+
+    /// Journal chưa mở (chưa có `backup/`): lỗi thường, không phải `InUse`, không tạo gì.
+    #[test]
+    fn missing_backup_dir_is_plain_error() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = d.path().join("journal");
+        let b = JournalBackups::new(&journal);
+        assert!(matches!(b.reserve(1, &user()), Err(BackupError::Other(_))));
+        let path = journal.join("backup").join("u-1-0000000000000000");
+        assert!(matches!(b.seal(&path, &user()), Err(BackupError::Other(_))));
+        assert!(b.remove(&path).is_err());
+        assert!(!journal.exists());
+    }
+
+    /// Đủ vòng trên thư mục thật của `FileJournal` (chỉ admin): giữ chỗ → còn handle mở thì
+    /// `InUse` → đóng thì niêm phong, lặp lại được → file chưa niêm phong xóa được, xóa lại vẫn Ok.
+    #[test]
+    #[ignore = "cần admin, chạy ở bước CI admin"]
+    fn agent_admin_reserve_seal_remove_on_journal_backup_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = d.path().join("journal");
+        let _j = tos_core::FileJournal::resume(&journal).unwrap();
+        let b = JournalBackups::new(&journal);
+        let a = b.reserve(7, &user()).unwrap();
+        assert_eq!(a.parent(), Some(b.dir.as_path()));
+        assert!(a.is_file());
+        let held = fs::File::open(&a).unwrap();
+        assert!(matches!(b.seal(&a, &user()), Err(BackupError::InUse)));
+        drop(held);
+        b.seal(&a, &user()).unwrap();
+        b.seal(&a, &user()).unwrap();
+        let c = b.reserve(7, &user()).unwrap();
+        b.remove(&c).unwrap();
+        assert!(!c.exists());
+        b.remove(&c).unwrap();
+        assert!(a.is_file(), "file đã niêm phong còn nguyên");
     }
 }

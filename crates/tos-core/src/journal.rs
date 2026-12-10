@@ -204,6 +204,12 @@ impl FileJournal {
     /// dòng hỏng ở giữa file là lỗi vì không thể là ghi dở. Dòng là một đối tượng JSON đầy đủ
     /// mà không giải mã được (bước do bản mới hơn ghi) luôn là lỗi, kể cả ở cuối (ADR 0009 mục 4).
     /// Trên Windows khóa thư mục bằng `WinFs` (xem [`Self::resume_with`]); nơi khác không có ACL.
+    /// Thư mục sao lưu của journal ở `dir` (`<journal>/backup`), chỉ admin. Agent giữ chỗ file
+    /// sao lưu cho việc phiên user trong đó (ADR 0007 mục 5).
+    pub fn backup_dir(dir: &Path) -> PathBuf {
+        dir.join(BACKUP_DIR)
+    }
+
     pub fn resume(dir: &Path) -> Result<Self, ModelError> {
         #[cfg(windows)]
         return Self::resume_with(dir, &crate::win::WinFs);

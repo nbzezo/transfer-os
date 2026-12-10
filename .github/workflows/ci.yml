@@ -94,6 +94,9 @@ jobs:
         run: cargo test -p tos-core -- --ignored --nocapture win_fs_
       - name: tos-cli admin tests
         run: cargo test -p tos-cli -- --ignored --nocapture vss_ firewall_
+      # Giữ chỗ/niêm phong file sao lưu việc phiên user trong `<journal>/backup` (chỉ admin).
+      - name: tos-agent admin tests
+        run: cargo test -p tos-agent -- --ignored --test-threads=1 agent_admin_
 
   # Spike Phase 0 có Cargo workspace riêng (gốc exclude "spikes"), nên `cargo test` ở gốc không chạy tới.
   spikes:
