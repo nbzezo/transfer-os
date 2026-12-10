@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import { App } from "./App";
+import { uiStateStore } from "./ipc";
+import { initUiState } from "./uiState.ts";
 
 type Appearance = { glass: boolean; accent: string | null };
 
@@ -31,8 +33,13 @@ function show(a: Appearance) {
   else root.style.removeProperty("--accent");
 }
 
-// Render even if the appearance call fails: defaults in tokens.css still work.
-applyAppearance().finally(() =>
+// Release build inside Tauri: no browser context menu (its Refresh would reload the page, and a reload is not a
+// user path; the browser keys are off in src-tauri). The dev build keeps it for DevTools.
+if (isTauri() && !import.meta.env.DEV) document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Render even if the appearance call fails: defaults in tokens.css still work. Screen state first: screens read
+// it while rendering (role, open package), also after a reload.
+Promise.allSettled([applyAppearance(), initUiState(uiStateStore)]).finally(() =>
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <App />

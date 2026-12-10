@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Transfer OS",
         "width": 1100,
         "height": 720,

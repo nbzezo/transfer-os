@@ -7,10 +7,8 @@ import { Panel } from "../../ui/Panel";
 import { machineLink } from "../chao-mung/role";
 import { onPackage, packageManifest, packageReady } from "../dang-nhan/package";
 import { forgetScan } from "../quet/scan";
+import { setUiState } from "../../uiState.ts";
 import "./style.css";
-
-/** Where the Done screen finds the finished transfer's package id (survives a reload). */
-export const PACKAGE_KEY = "tos.package_id";
 
 /**
  * What the progress is for (ADR 0011 mục 3). `send`: the old machine packs and sends (or writes to the drive)
@@ -58,7 +56,7 @@ function Transfer({ mode }: { mode: Mode }) {
       forgetScan(); // choosing again means a new scan and a new package (ADR 0011 mục 1)
       setSent(true);
     } else if (e.event === "finished" && mode === "apply") {
-      sessionStorage.setItem(PACKAGE_KEY, e.data.package_id);
+      setUiState({ finished_package: e.data.package_id }); // for Hoàn tất, also after a reload
       go("hoan-tat");
     }
   });

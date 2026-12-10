@@ -9,6 +9,25 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K>
 export type Call = DistributiveOmit<Request, "id">;
 export type Method = Call["method"];
 
+/**
+ * Screen state that survives a webview reload (ADR 0011 mục 2): role, link, drive folder, open and finished
+ * package. Kept in the memory of the src-tauri process (`src-tauri/src/ui_state.rs`), never in browser storage
+ * (ADR 0018 mục 1). Field names match the Rust struct.
+ */
+export type UiState = {
+  role?: "source" | "target";
+  link?: "network" | "drive";
+  drive_dir?: string;
+  package?: string;
+  finished_package?: string;
+};
+
+export interface UiStateStore {
+  get(): Promise<UiState>;
+  /** Replace the whole state. */
+  set(state: UiState): Promise<void>;
+}
+
 export interface Backend {
   /** Resolves with the reply, rejects with `IpcFailure`. */
   call(c: Call): Promise<Reply>;
