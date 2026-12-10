@@ -466,6 +466,10 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
       case "journal_record":
       case "user_task_done":
         return { type: "ok" };
+      // Contract of #126; the agent answers like this until P6-1b (b), and the GUI does not call them yet.
+      case "unlock":
+      case "list_received":
+        return fail("bad_request", "Bản này chưa mở được gói mã hóa nhận qua mạng.");
     }
   }
 

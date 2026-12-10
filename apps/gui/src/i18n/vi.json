@@ -178,6 +178,7 @@
     "send": "Gửi sang máy mới",
     "export": "Ghi ra ổ rời",
     "baseCandidates": "Máy mới đang giữ bản gửi trước từ {name} (ngày {date}). Bản này chưa gửi riêng phần thay đổi qua mạng được, nên sẽ gửi cả gói.",
+    "baseCandidatesNoName": "Máy mới đang giữ một bản gửi trước (ngày {date}). Bản này chưa gửi riêng phần thay đổi qua mạng được, nên sẽ gửi cả gói.",
     "conflict": "Khi tệp đã có trên máy này",
     "conflictPolicy": {
       "keep_both": "Giữ cả hai (đổi tên tệp mới)",

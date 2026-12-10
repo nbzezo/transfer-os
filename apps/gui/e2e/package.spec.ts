@@ -32,6 +32,28 @@ async function importFromDrive(page: Page, setup?: string) {
   await button(page, vi.common.continue).click();
 }
 
+const HELD = 1796083200;
+const HELD_DAY = new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" }).format(
+  new Date(HELD * 1000),
+);
+
+/** Old machine paired over the network, on Chọn; the new machine holds one pre-sync from `host` (may be ""). */
+async function oldPairedChoosing(page: Page, host: string) {
+  await page.goto("/#/chao-mung");
+  await mock(
+    page,
+    `setBaseCandidates([{ package_id: "b1", created_unix: ${HELD}, source_hostname: ${JSON.stringify(host)} }])`,
+  );
+  await pick(page, vi.welcome.old);
+  await button(page, vi.common.continue).click();
+  await pick(page, "DESKTOP-MOI");
+  await button(page, vi.connect.match).click();
+  await expect(page).toHaveURL(/#\/quet$/);
+  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
+  await button(page, vi.common.continue).click();
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+}
+
 /** Every console line of the page, to check that no password reaches it. */
 function consoleLines(page: Page) {
   const lines: string[] = [];
@@ -200,27 +222,10 @@ test("6b. pre-sync on the drive is encrypted by default and sends presync", asyn
 test("7. over the network: held pre-syncs are shown, but no encryption, pre-sync or hand-over choice yet", async ({
   page,
 }) => {
-  await page.goto("/#/chao-mung");
-  await mock(
-    page,
-    'setBaseCandidates([{ package_id: "b1", created_unix: 1796083200, source_hostname: "LAPTOP-KETOAN" }])',
-  );
-  await pick(page, vi.welcome.old);
-  await button(page, vi.common.continue).click();
-  await pick(page, "DESKTOP-MOI");
-  await button(page, vi.connect.match).click();
-  await expect(page).toHaveURL(/#\/quet$/);
-  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
-  await button(page, vi.common.continue).click();
-  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
-
+  await oldPairedChoosing(page, "LAPTOP-KETOAN");
   const note = page.locator(".select__base");
   await expect(note).toContainText("LAPTOP-KETOAN");
-  await expect(note).toContainText(
-    new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" }).format(
-      new Date(1796083200 * 1000),
-    ),
-  );
+  await expect(note).toContainText(HELD_DAY);
   await expect(page.locator('input[type="password"]')).toHaveCount(0);
   await expect(
     page.getByRole("radio", { name: new RegExp(vi.export.kindDesc.presync.replace(/[()]/g, "\\$&")) }),
@@ -229,6 +234,11 @@ test("7. over the network: held pre-syncs are shown, but no encryption, pre-sync
   await button(page, vi.select.send).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page).toHaveURL(/#\/dang-gui$/);
+});
+
+test("7b. a held pre-sync whose sender the new machine has not read yet is shown without a name", async ({ page }) => {
+  await oldPairedChoosing(page, "");
+  await expect(page.locator(".select__base")).toHaveText(vi.select.baseCandidatesNoName.replace("{date}", HELD_DAY));
 });
 
 test("8. the password reaches neither storage, the URL, the page nor the console", async ({ page }) => {

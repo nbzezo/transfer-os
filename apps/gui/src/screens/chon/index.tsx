@@ -519,7 +519,10 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       >
         {heldBase && (
           <p className="select__base muted" role="note">
-            {t("select.baseCandidates", { name: heldBase.source_hostname, date: formatDate(heldBase.created_unix) })}
+            {heldBase.source_hostname
+              ? t("select.baseCandidates", { name: heldBase.source_hostname, date: formatDate(heldBase.created_unix) })
+              : // Empty until the new machine has opened it (#126); the name from the base manifest comes with P6-1b.
+                t("select.baseCandidatesNoName", { date: formatDate(heldBase.created_unix) })}
           </p>
         )}
         <div className="select__toolbar">
