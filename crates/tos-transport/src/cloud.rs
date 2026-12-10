@@ -82,11 +82,12 @@ pub fn is_placeholder(attributes: u32) -> bool {
 }
 
 /// Lỗi đọc đến từ Cloud Files (`ERROR_CLOUD_FILE_*` trong `winerror.h`: dịch vụ đồng bộ không chạy,
-/// mất mạng, hết giờ tải...). Liệt kê đúng từng mã: dải 358–475 có lẫn mã không thuộc Cloud Files.
+/// mất mạng, hết giờ tải, chưa tải về được...). Liệt kê đúng từng mã theo `winerror.h` (SDK
+/// 10.0.26100): dải 358–523 có lẫn mã không thuộc Cloud Files.
 pub fn is_cloud_file_error(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
-        Some(358 | 362..=366 | 374 | 375 | 377..=383 | 386..=398 | 404 | 426 | 434 | 475)
+        Some(358 | 362..=366 | 374 | 375 | 377..=383 | 386..=398 | 404 | 426 | 434 | 475 | 523)
     )
 }
 

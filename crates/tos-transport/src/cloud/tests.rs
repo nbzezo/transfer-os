@@ -934,18 +934,18 @@ fn placeholder_attributes_and_cloud_errors() {
     // ERROR_CLOUD_FILE_*: SYNC_ROOT_METADATA_CORRUPT, PROVIDER_NOT_RUNNING, ...CHECKSUM_MISMATCH,
     // TOO_MANY_PROPERTY_BLOBS, NOT_IN_SYNC, VALIDATION_FAILED, AUTHENTICATION_FAILED,
     // NETWORK_UNAVAILABLE, REQUEST_CANCELED, PROVIDER_TERMINATED, REQUEST_TIMEOUT,
-    // DEHYDRATION_DISALLOWED, US_MESSAGE_TIMEOUT.
+    // DEHYDRATION_DISALLOWED, US_MESSAGE_TIMEOUT, HYDRATION_NOT_AVAILABLE.
     for code in [
-        358, 362, 366, 374, 377, 383, 386, 388, 398, 404, 426, 434, 475,
+        358, 362, 366, 374, 377, 383, 386, 388, 398, 404, 426, 434, 475, 523,
     ] {
         assert!(
             is_cloud_file_error(&io::Error::from_raw_os_error(code)),
             "{code}"
         );
     }
-    // Không phải Cloud Files, kể cả các khe trong dải 358–475.
+    // Không phải Cloud Files, kể cả các khe trong dải 358–523.
     for code in [
-        2, 5, 32, 359, 361, 367, 373, 376, 384, 385, 399, 400, 401, 476,
+        2, 5, 32, 359, 361, 367, 373, 376, 384, 385, 399, 400, 401, 476, 522, 524,
     ] {
         assert!(
             !is_cloud_file_error(&io::Error::from_raw_os_error(code)),
@@ -955,6 +955,12 @@ fn placeholder_attributes_and_cloud_errors() {
     assert!(!is_cloud_file_error(&io::Error::other("x")));
     let p = unreadable("chunks/000003.zst", &io::Error::from_raw_os_error(362));
     assert!(p.to_string().contains("dịch vụ đồng bộ không chạy"), "{p}");
+    // Chưa tải về được (523): chờ tiếp với lý do "không tải được từ đám mây", không phải hỏng.
+    let p = unreadable("chunks/000001.zst", &io::Error::from_raw_os_error(523));
+    assert!(
+        matches!(p, Pending::Unreadable { cloud: true, .. }),
+        "{p:?}"
+    );
     let p = unreadable(".", &io::Error::from_raw_os_error(388));
     assert!(p.to_string().contains("không tải được thư mục gói"), "{p}");
 }
