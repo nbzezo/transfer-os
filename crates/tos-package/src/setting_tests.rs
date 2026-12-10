@@ -6,7 +6,7 @@ use std::io::Read;
 
 use tos_model::*;
 
-use super::{Data, Files, Mem, bytes, package, write};
+use super::{Data, Files, Mem, bytes, package, set_version, write};
 use crate::write::write_with;
 use crate::*;
 
@@ -160,9 +160,13 @@ fn declared_setting_stream_without_segments_fails_on_read() {
     let mut mem = Mem::default();
     write(&m, &data, &mut mem, 256).unwrap();
     let mut index: PackageIndex = serde_json::from_slice(&mem.blobs[INDEX]).unwrap();
-    index.segments.retain(|s| s.item != SETTING); // validate chấp nhận: mục không nằm trong gói
+    index.segments.retain(|s| s.item != SETTING);
     mem.blobs
         .insert(INDEX.into(), serde_json::to_vec(&index).unwrap());
+    // Bản 4 từ chối ngay khi mở (ADR 0016 mục 3); bản 1–3: mục không nằm trong gói, lỗi khi đọc.
+    let err = PackageReader::open(mem.clone()).err().unwrap();
+    assert!(err.to_string().contains("thiếu dữ liệu"), "{err}");
+    set_version(&mut mem, 3);
     let err = read_stream(&mem, SETTING, Some("file")).unwrap_err();
     assert!(err.contains("không chứa dữ liệu"), "{err}");
     // Luồng rỗng không cần đoạn nào.
@@ -171,13 +175,19 @@ fn declared_setting_stream_without_segments_fails_on_read() {
 
 #[test]
 fn writer_only_writes_current_schema_version() {
-    // Writer chỉ ghi bản hiện tại (3 từ ADR 0013): bản 1 và 2 đều bị từ chối.
-    for v in [1, 2] {
+    // Writer chỉ ghi bản hiện tại (4 từ ADR 0016): bản 1–3 và bản sau đều bị từ chối.
+    assert_eq!(SCHEMA_VERSION, 4);
+    for v in [1, 2, 3, 5] {
         let (mut m, data) = package_with_setting(vec![]);
         m.schema_version = v;
         let err = write(&m, &data, &mut Mem::default(), 256).unwrap_err();
-        assert!(err.to_string().contains("bản 3"), "{err}");
+        assert!(err.to_string().contains("bản 4"), "{err}");
     }
+    let (m, data) = package_with_setting(vec![]);
+    let mut mem = Mem::default();
+    write(&m, &data, &mut mem, 256).unwrap();
+    let written: Manifest = serde_json::from_slice(&mem.blobs[MANIFEST]).unwrap();
+    assert_eq!(written.schema_version, 4);
 }
 
 /// Gói bản 1 do bản cũ ghi: nội dung font nằm trong payload dạng base64 (> 64 KiB), không có luồng.
@@ -229,13 +239,13 @@ fn check(
     streams: Vec<SettingStream>,
 ) -> Result<(), String> {
     let m = manifest_with(version, setting_item(SETTING, payload, streams));
-    validate(&m, &empty_index(&m)).map_err(|e| e.to_string())
+    validate(&m, &empty_index(&m), None).map_err(|e| e.to_string())
 }
 
 #[test]
-fn validate_accepts_versions_1_to_3_only() {
-    // 2: gói trước ADR 0013 (thiếu trường app mới) vẫn đọc được; 3: ADR 0013.
-    assert_eq!((MIN_SCHEMA_VERSION, SCHEMA_VERSION), (1, 3));
+fn validate_accepts_versions_1_to_4_only() {
+    // 2: gói trước ADR 0013 (thiếu trường app mới) vẫn đọc được; 3: ADR 0013; 4: ADR 0016.
+    assert_eq!((MIN_SCHEMA_VERSION, SCHEMA_VERSION), (1, 4));
     for v in MIN_SCHEMA_VERSION..=SCHEMA_VERSION {
         check(v, serde_json::json!({}), vec![]).unwrap();
     }
@@ -303,8 +313,8 @@ fn validate_payload_cap_applies_from_version_2() {
         MAX_SETTING_PAYLOAD
     );
     let over = serde_json::json!({ "d": "x".repeat(MAX_SETTING_PAYLOAD - 7) });
-    // Trần áp cho mọi bản ≥ 2 (gồm 3 của ADR 0013).
-    for v in [2, 3] {
+    // Trần áp cho mọi bản ≥ 2 (gồm 3 của ADR 0013, 4 của ADR 0016).
+    for v in [2, 3, 4] {
         check(v, at_cap.clone(), vec![]).unwrap();
         let err = check(v, over.clone(), vec![]).unwrap_err();
         assert!(err.contains("quá lớn") && !err.contains("xxx"), "{err}");
@@ -326,7 +336,7 @@ fn version_2_manifest_with_old_app_still_validates() {
     let old: Manifest = serde_json::from_value(v).unwrap();
     assert_eq!(old.schema_version, 2);
     assert!(old.apps[0].scope.is_none() && old.apps[0].winget_match.is_none());
-    validate(&old, &empty_index(&old)).unwrap();
+    validate(&old, &empty_index(&old), None).unwrap();
 }
 
 #[test]
@@ -343,6 +353,7 @@ fn seg(stream: Option<&str>, offset: u64, len: u64, file_offset: u64) -> Segment
         offset,
         len,
         file_offset,
+        base: false,
     }
 }
 
@@ -369,10 +380,11 @@ fn validate_checks_setting_segments_like_file_segments() {
     validate(
         &m,
         &index(vec![seg(Some("file"), 0, 4, 0), seg(Some("file"), 4, 6, 4)]),
+        None,
     )
     .unwrap();
     // Luồng không có đoạn nào: mục không nằm trong gói (hợp lệ, lỗi khi đọc).
-    validate(&m, &index(vec![])).unwrap();
+    validate(&m, &index(vec![]), None).unwrap();
 
     let bad = [
         vec![seg(Some("file"), 0, 9, 0)], // thiếu 1 byte
@@ -383,7 +395,7 @@ fn validate_checks_setting_segments_like_file_segments() {
         vec![seg(Some("khac"), 0, 10, 0)], // luồng không khai báo
     ];
     for (i, segs) in bad.into_iter().enumerate() {
-        assert!(validate(&m, &index(segs)).is_err(), "case {i}");
+        assert!(validate(&m, &index(segs), None).is_err(), "case {i}");
     }
 }
 

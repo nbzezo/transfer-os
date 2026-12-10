@@ -59,6 +59,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RestartManager",
+    # Service của app (P5-2): EnumServicesStatusExW, QueryServiceConfig2W, CreateServiceW...
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     # Scheduled task của app (P5-3, ADR 0014 mục 4): COM `ITaskService`.
     "Win32_System_TaskScheduler",

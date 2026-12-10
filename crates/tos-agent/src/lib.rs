@@ -21,14 +21,14 @@ use tos_core::{
 };
 use tos_ipc::{
     Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind, PROTOCOL_VERSION, Phase,
-    Progress, Reply, Request, Response, Role, StreamFile, TargetInfo, UnpairReason, UserOp,
-    UserTaskOutcome,
+    Progress, Reply, Request, Response, Role, Secret, StartOptions, StreamFile, TargetInfo,
+    UnpairReason, UserOp, UserTaskOutcome,
 };
 use tos_model::{
     Applier, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal, JournalAction,
     JournalEntry, Manifest, ModelError, Plan, Report, RunContext, Sid,
 };
-use tos_package::PackageReader;
+use tos_package::{Completeness, Encryption, PackageKey, PackageReader, Password, UnlockError};
 use tos_transport::FileSink;
 use tos_transport::file::{FileSource, check_package_id};
 
@@ -58,7 +58,7 @@ pub trait Machine: Send + Sync + 'static {
 }
 
 /// Nơi agent giải luồng của mục cài đặt ra file cho applier phiên user (ADR 0010 mục 6; máy thật:
-/// `tos_core::win::Staging`, mở một lần khi agent khởi động).
+/// `tos_core::win::Staging`, mở lười qua [`LazyStaging`]).
 pub trait StageArea: Send + Sync {
     /// Giải các luồng của `item` cho task `task_id` của `user`. Lỗi → đã dọn, không gửi task.
     fn stage(
@@ -68,6 +68,62 @@ pub trait StageArea: Send + Sync {
         item: &Item,
         data: &mut dyn ItemData,
     ) -> Result<Box<dyn StagedFiles>, ModelError>;
+}
+
+/// Hàm mở staging của [`LazyStaging`]: nhận journal đang mở của lần áp (= quyền áp độc quyền của
+/// máy, ADR 0018), máy thật gọi `tos_core::win::Staging::open` (dọn run cũ, tạo run mới).
+pub type OpenStaging =
+    Box<dyn Fn(&FileJournal) -> Result<Arc<dyn StageArea>, ModelError> + Send + Sync>;
+
+/// Staging mở lười (ADR 0018): không mở lúc agent khởi động mà ở lần giải luồng đầu tiên của một
+/// lần áp, khi journal đã mở. Mỗi lần áp mở nhiều nhất một lần; `Start` mới (kể cả tiếp lần dở)
+/// bỏ staging của lần trước ([`Self::reset`]) nên lần sau mở lại, dọn run cũ (của agent khác đã
+/// áp xen giữa, hay của chính lần trước) và tạo run mới. Mở lỗi thì nhớ lỗi tới hết lần áp, các mục
+/// có dữ liệu đi kèm sau đó đi như khi không có staging. Lệnh không áp (`Hello`, `Scan`,
+/// `ExportTo`, `Pair`, `TargetInfo`, `Preflight`, `ImportFrom`, `SetPlan`, `Rollback`) không chạm
+/// `staging\`.
+pub struct LazyStaging {
+    open: OpenStaging,
+    /// `None`: chưa mở; `Some(None)`: đã thử và lỗi.
+    opened: Mutex<Option<Option<Arc<dyn StageArea>>>>,
+}
+
+impl LazyStaging {
+    pub fn new(
+        open: impl Fn(&FileJournal) -> Result<Arc<dyn StageArea>, ModelError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            open: Box::new(open),
+            opened: Mutex::new(None),
+        }
+    }
+
+    /// Lần áp mới: bỏ staging (và lỗi đã nhớ) của lần trước. Run cũ không còn task nào (lần trước
+    /// đã xong); lần mở sau dọn nó.
+    fn reset(&self) {
+        let old = lock(&self.opened).take();
+        drop(old); // ngoài khóa: `Drop` của staging thật còn thử dọn lần cuối
+    }
+
+    /// Staging của lần áp này, mở ở lần gọi đầu khi `journal` đang mở. Journal chưa mở (không đang áp)
+    /// thì không mở, không nhớ gì: `None`.
+    fn get(&self, journal: &Mutex<Option<FileJournal>>) -> Option<Arc<dyn StageArea>> {
+        let mut opened = lock(&self.opened);
+        if let Some(area) = &*opened {
+            return area.clone();
+        }
+        let j = lock(journal);
+        let j = j.as_ref()?;
+        let area = match (self.open)(j) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!(error = %e, "không mở được staging");
+                None
+            }
+        };
+        *opened = Some(area.clone());
+        area
+    }
 }
 
 /// File staging của một task. **Bỏ giá trị là dọn** (mọi đường kết thúc task).
@@ -467,6 +523,11 @@ pub struct Agent {
     /// Gói đã đọc bằng `import_from`: thư mục chứa và mã gói.
     package: Option<(PathBuf, String)>,
     manifest: Option<Manifest>,
+    /// Khóa của gói đang mở khi gói mã hóa (ADR 0015); `None` = gói rõ. Thay cùng lúc với `package`/`manifest`.
+    package_key: Option<Arc<PackageKey>>,
+    /// Số lần `import_from` sai mật khẩu theo mã gói (viết thường) trong tiến trình agent này (mỗi kết nối pipe
+    /// một tiến trình). Đủ `MAX_UNLOCK_FAILURES` → từ chối trước khi đọc gói.
+    unlock_failures: BTreeMap<String, u32>,
     plan: Option<Plan>,
     pair: PairState,
     generation: u64,
@@ -481,7 +542,7 @@ pub struct Agent {
     /// User của tiến trình GUI (SID từ token của client pipe, ADR 0003): mục user của tài khoản
     /// đích này được áp trong phiên GUI; của tài khoản khác thành việc làm tay.
     gui_user: Option<Sid>,
-    staging: Option<Arc<dyn StageArea>>,
+    staging: Option<Arc<LazyStaging>>,
     /// Vai của lần `pair` gần nhất.
     role: Option<Role>,
     /// Máy nguồn đã ghép đôi: `TargetInfo` máy đích gửi (ADR 0011 mục 3).
@@ -512,6 +573,16 @@ pub fn allowed_while_busy(call: &Call) -> bool {
             | Call::GetManifest { .. }
     )
 }
+
+/// Tùy chọn của ADR 0016 mà agent chưa cài (P6-1b).
+const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước hay chuyển tăng dần.";
+
+/// Số lần sai mật khẩu cho một gói trước khi agent thôi thử (như `tos-cli`, ADR 0015 mục 7). Chỉ chặn đoán qua
+/// pipe trong một phiên; kẻ có ổ vẫn thử offline được (Argon2 làm chậm).
+const MAX_UNLOCK_FAILURES: u32 = 3;
+const PASSWORD_REQUIRED: &str = "Gói này đã mã hóa; nhập mật khẩu để mở.";
+const TOO_MANY_WRONG: &str =
+    "Đã nhập sai mật khẩu 3 lần cho gói này; đóng rồi mở lại Transfer OS để thử tiếp.";
 
 fn err(code: ErrorCode, message: impl Into<String>) -> IpcError {
     IpcError {
@@ -557,6 +628,8 @@ impl Agent {
             greeted: false,
             package: None,
             manifest: None,
+            package_key: None,
+            unlock_failures: BTreeMap::new(),
             plan: None,
             pair: PairState::Idle,
             generation: 0,
@@ -631,7 +704,7 @@ impl Agent {
 
     /// Phiên GUI: user của client pipe và nơi giải luồng cho applier phiên user (ADR 0010 mục 6).
     /// Không đặt thì mục user thành việc làm tay.
-    pub fn set_session(&mut self, gui_user: Option<Sid>, staging: Option<Arc<dyn StageArea>>) {
+    pub fn set_session(&mut self, gui_user: Option<Sid>, staging: Option<Arc<LazyStaging>>) {
         self.gui_user = gui_user;
         self.staging = staging;
     }
@@ -707,7 +780,7 @@ impl Agent {
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
         let handle = std::thread::spawn(move || {
-            let reply = match source::scan(&cx, users, source::new_package_id()) {
+            let reply = match source::scan(&cx, users) {
                 Ok(m) => Response::Ok {
                     id,
                     result: Reply::Manifest(Box::new(m)),
@@ -738,21 +811,30 @@ impl Agent {
         }
     }
 
-    /// `export_to` (máy nguồn): kiểm ổ, thu gói về lựa chọn, ghi trên luồng riêng.
+    /// `export_to` (máy nguồn): kiểm mật khẩu và ổ, thu gói về lựa chọn, ghi trên luồng riêng. `password` có → gói
+    /// mã hóa (ADR 0015 mục 7); mật khẩu ngắn → `BadRequest` trước khi tiêu lần quét.
     #[cfg(windows)]
-    fn export_to(&mut self, dir: &str) -> Result<Reply, IpcError> {
+    fn export_to(&mut self, dir: &str, password: Option<Secret>) -> Result<Reply, IpcError> {
         let Some(src) = &self.source else {
             return Err(failed("Bản agent này chưa xuất gói được."));
         };
+        // `Password::new` xóa bản sao vừa tạo; `Secret` tự xóa khi drop.
+        let password = password
+            .map(|s| Password::new(s.expose().to_owned()))
+            .transpose()
+            .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         let root = PathBuf::from(dir);
-        src.check_export_dir(&root)?;
+        let warning = src.check_export_dir(&root)?;
         let prep = src.take_for_send()?;
+        if let Some(message) = warning {
+            (self.emit)(Event::Warning { message });
+        }
         let ctrl = Arc::new(Control::default());
         let cx = self.source_ctx(src, ctrl.clone());
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
         let handle = std::thread::spawn(move || {
-            source::export(&cx, prep, &root);
+            source::export(&cx, prep, &root, password);
             finished.store(true, Ordering::Release);
         });
         self.job = Some(Running { ctrl, done, handle });
@@ -760,13 +842,13 @@ impl Agent {
     }
 
     #[cfg(not(windows))]
-    fn export_to(&mut self, _dir: &str) -> Result<Reply, IpcError> {
+    fn export_to(&mut self, _dir: &str, _password: Option<Secret>) -> Result<Reply, IpcError> {
         Err(failed("Bản agent này chưa xuất gói được."))
     }
 
     /// `start` của máy nguồn: thu gói về lựa chọn rồi giao cho kết nối đã ghép (ADR 0011 mục 1).
     #[cfg(windows)]
-    fn source_start(&mut self) -> Result<Reply, IpcError> {
+    fn source_start(&mut self, password: Option<Secret>) -> Result<Reply, IpcError> {
         if self.role != Some(Role::Source) || self.pair != PairState::Paired {
             return Err(invalid(
                 "Chưa ghép đôi với máy mới; ghép đôi trước, hoặc xuất gói ra ổ rời.",
@@ -775,21 +857,27 @@ impl Agent {
         let Some(src) = &self.source else {
             return Err(failed("Bản agent này chưa gửi gói được."));
         };
+        // Như `export_to`: mật khẩu ngắn → `BadRequest` trước khi tiêu lần quét.
+        let password = password
+            .map(|s| Password::new(s.expose().to_owned()))
+            .transpose()
+            .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+        let encrypted = password.is_some();
         let prep = src.take_for_send()?;
         let id = prep.manifest.package_id.clone();
         let ctrl = Arc::new(Control::default());
-        let order = source::send_order(prep, self.emit.clone(), ctrl.clone());
+        let order = source::send_order(prep, self.emit.clone(), ctrl.clone(), password);
         if let Err(e) = self.pairing.send(self.generation, order) {
             lock(&src.state).stage = source::Stage::Done;
             return Err(failed(e));
         }
         self.send_ctrl = Some(ctrl);
-        tracing::info!(package = %id, "sending package");
+        tracing::info!(package = %id, encrypted, "sending package");
         Ok(Reply::Ok)
     }
 
     #[cfg(not(windows))]
-    fn source_start(&mut self) -> Result<Reply, IpcError> {
+    fn source_start(&mut self, _password: Option<Secret>) -> Result<Reply, IpcError> {
         Err(failed("Bản agent này chưa gửi gói được."))
     }
 
@@ -887,13 +975,33 @@ impl Agent {
                 None => Err(invalid("Chưa ghép đôi với máy mới.")),
             },
             Call::TargetInfo => self.target_info(),
-            Call::ImportFrom { dir } => {
-                let ready = self.import_from(Path::new(&dir))?;
+            // Gói tăng dần, gửi trước (ADR 0016): agent cài ở P6-1b; tới đó từ chối rõ, không lặng lẽ bỏ qua.
+            Call::ImportFrom {
+                base_dir: Some(_), ..
+            } => Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET)),
+            Call::ImportFrom { dir, password, .. } => {
+                let ready = self.import_from(Path::new(&dir), password.as_ref())?;
                 self.deferred.push(ready);
                 Ok(Reply::Ok)
             }
-            Call::Start if self.source_active() => self.source_start(),
-            Call::Start => self.start(),
+            // ADR 0015 mục 7: máy đích không dùng mật khẩu ở `start` (mở khóa ở `import_from`).
+            Call::Start(Some(StartOptions {
+                password: Some(_), ..
+            })) if !self.source_active() => Err(err(
+                ErrorCode::BadRequest,
+                "Máy mới không nhận mật khẩu khi bắt đầu áp; mật khẩu nhập lúc mở gói.",
+            )),
+            // Máy nguồn, gói đầy đủ: mật khẩu (nếu có) chỉ dùng để mã hóa ở máy này (ADR 0015 mục 1, 7).
+            Call::Start(Some(StartOptions {
+                base: None,
+                presync: false,
+                password,
+            })) if self.source_active() => self.source_start(password),
+            Call::Start(Some(o)) if o != StartOptions::default() => {
+                Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET))
+            }
+            Call::Start(_) if self.source_active() => self.source_start(None),
+            Call::Start(_) => self.start(),
             // Gửi qua mạng chạy ở phía mạng (không phải việc của agent): dừng = hủy kết nối.
             Call::Cancel if self.job.is_none() && self.source_sending() => {
                 let _ = self.cancel_pairing(self.generation);
@@ -947,7 +1055,13 @@ impl Agent {
             }
             // `scan` trả lời trễ, xử lý ở `handle`.
             Call::Scan { .. } => Err(failed("Lệnh quét đi đường khác.")),
-            Call::ExportTo { dir } => self.export_to(&dir),
+            Call::ExportTo {
+                dir,
+                base_dir: None,
+                presync: false,
+                password,
+            } => self.export_to(&dir, password),
+            Call::ExportTo { .. } => Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET)),
             Call::GetManifest { package_id } => self.get_manifest(&package_id),
         }
     }
@@ -1069,8 +1183,15 @@ impl Agent {
             }
             // Gói đã nằm trên máy này (phía mạng đã kiểm trước khi trả `done`); GUI đi tiếp bằng
             // `get_manifest`/`set_plan`/`preflight`/`start`.
-            PairingEvent::Received { dir } => match self.import_from(&dir) {
+            PairingEvent::Received { dir } => match self.import_from(&dir, None) {
                 Ok(ready) => ready,
+                // ADR 0015 mục 1: P6-2 không hỏi mật khẩu cho gói nhận qua mạng.
+                Err(e) if e.code == ErrorCode::PasswordRequired => Event::Warning {
+                    message:
+                        "Đã nhận gói nhưng gói đã mã hóa; bản này chưa mở được gói mã hóa nhận qua \
+                              mạng."
+                            .into(),
+                },
                 Err(e) => Event::Warning {
                     message: format!("Đã nhận gói nhưng không mở được: {}", e.message),
                 },
@@ -1096,8 +1217,12 @@ impl Agent {
 
     /// Mở gói ở `dir` (ổ rời hoặc `incoming`): kiểm như khi nhận qua mạng (ADR 0011 mục 2: manifest
     /// và index hợp lệ, đúng mã, đủ khối đúng băm), **lưu** gói đang mở rồi trả `PackageReady` để
-    /// phát. Đang có gói mở mà chưa `start` → thay gói. Lỗi → giữ nguyên gói đang mở.
-    fn import_from(&mut self, dir: &Path) -> Result<Event, IpcError> {
+    /// phát. Đang có gói mở mà chưa `start` → thay gói. Lỗi → giữ nguyên gói đang mở (cả khóa).
+    ///
+    /// Gói mã hóa (ADR 0015 mục 7): không có `password` → `PasswordRequired`; sai → `WrongPassword` (câu chung
+    /// của ADR, không nói phần nào sai); sai đủ `MAX_UNLOCK_FAILURES` lần cho cùng mã gói → `InvalidState` ngay,
+    /// không đọc gói, không chạy Argon2. Gói rõ thì bỏ qua `password` (`encrypted = false` để GUI hiện rõ).
+    fn import_from(&mut self, dir: &Path, password: Option<&Secret>) -> Result<Event, IpcError> {
         let id = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -1107,29 +1232,88 @@ impl Agent {
         let root = dir
             .parent()
             .ok_or_else(|| err(ErrorCode::BadRequest, "Thư mục gói không hợp lệ."))?;
-        let source = FileSource::open(root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+        let tries = id.to_ascii_lowercase();
+        if password.is_some()
+            && self
+                .unlock_failures
+                .get(&tries)
+                .is_some_and(|n| *n >= MAX_UNLOCK_FAILURES)
+        {
+            return Err(invalid(TOO_MANY_WRONG));
+        }
+        let mut source = FileSource::open(root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+        // Chỉ để hỏi mật khẩu sớm, trước khi băm lại cả gói; không phải căn cứ an ninh (gói có thể bị tráo sau
+        // lần đọc này). Lỗi ở đây để bước kiểm đủ bên dưới báo.
+        if password.is_none()
+            && matches!(
+                tos_package::encryption(&mut source),
+                Ok(Encryption::Encrypted { .. })
+            )
+        {
+            return Err(err(ErrorCode::PasswordRequired, PASSWORD_REQUIRED));
+        }
         // Thư mục gói đã có (kiểm ở trên): `create` chỉ đọc `received.jsonl` để kiểm khối.
-        FileSink::create(root, &id)
+        let complete = FileSink::create(root, &id)
             .map_err(|e| failed(format!("Mở gói: {e}")))?
             .verify()
             .map_err(|e| failed(format!("Gói {id} chưa đủ hoặc hỏng: {e}")))?;
-        let (manifest, _) =
-            PackageReader::open(source).map_err(|e| failed(format!("Đọc gói: {e}")))?;
+        let (manifest, key) = match complete {
+            Completeness::Verified => {
+                let (m, _) =
+                    PackageReader::open(source).map_err(|e| failed(format!("Đọc gói: {e}")))?;
+                (m, None)
+            }
+            Completeness::ReceivedUnverified => {
+                let Some(secret) = password else {
+                    return Err(err(ErrorCode::PasswordRequired, PASSWORD_REQUIRED));
+                };
+                let key = match tos_package::unlock(
+                    &mut source,
+                    &Password::for_unlock(secret.expose().to_owned()),
+                ) {
+                    Ok(key) => key,
+                    Err(UnlockError::WrongPassword) => {
+                        let n = self.unlock_failures.entry(tries).or_default();
+                        *n = (*n + 1).min(MAX_UNLOCK_FAILURES);
+                        return Err(err(
+                            ErrorCode::WrongPassword,
+                            UnlockError::WrongPassword.to_string(),
+                        ));
+                    }
+                    Err(UnlockError::BaseMissing(why)) => {
+                        return Err(err(ErrorCode::BaseMissing, format!("Gói {id}: {why}")));
+                    }
+                    Err(UnlockError::BaseMismatch(why)) => {
+                        return Err(err(ErrorCode::BaseMismatch, format!("Gói {id}: {why}")));
+                    }
+                    Err(e) => return Err(failed(format!("Mở gói {id}: {e}"))),
+                };
+                let (m, _) = PackageReader::open_encrypted(source, &key)
+                    .map_err(|e| failed(format!("Đọc gói: {e}")))?;
+                self.unlock_failures.remove(&tries);
+                (m, Some(Arc::new(key)))
+            }
+        };
         if manifest.package_id != id {
             return Err(failed(format!(
                 "Gói {id} mang mã khác trong manifest; gói hỏng hoặc bị sửa."
             )));
         }
+        let encrypted = key.is_some();
         let ready = Event::PackageReady {
             package_id: id.clone(),
             source: manifest.source.clone(),
             total_items: manifest.items.len() as u64,
             total_bytes: package_bytes(&manifest),
+            base: manifest.base.as_ref().map(|b| b.package_id.clone()),
+            presync: manifest.presync,
+            encrypted,
         };
-        // ADR 0008: chỉ log mã gói, số mục, số byte.
-        tracing::info!(package = %id, items = manifest.items.len(), "package opened");
+        // ADR 0008: chỉ log mã gói, số mục, có mã hóa không.
+        tracing::info!(package = %id, items = manifest.items.len(), encrypted, "package opened");
         self.package = Some((root.to_path_buf(), id));
         self.manifest = Some(manifest);
+        self.package_key = key;
         self.plan = None;
         self.accepted = true;
         self.stage = Stage::Opened;
@@ -1240,6 +1424,7 @@ impl Agent {
         *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
         // 4. Nhận việc, chạy trên luồng riêng.
         let manifest = self.manifest.clone().expect("đã kiểm ở replan");
+        let key = self.package_key.clone();
         let ctx = Ctx {
             machine: self.machine.clone(),
             emit: self.emit.clone(),
@@ -1249,9 +1434,13 @@ impl Agent {
             gui_user: self.gui_user.clone(),
             staging: self.staging.clone(),
         };
+        // Staging theo lần áp (ADR 0018 mục 2): lần áp này mở lại khi cần.
+        if let Some(s) = &self.staging {
+            s.reset();
+        }
         self.accepted = true;
         self.stage = Stage::Applying;
-        self.spawn(move |ctrl| apply_job(ctx, &root, &id, manifest, job, ctrl));
+        self.spawn(move |ctrl| apply_job(ctx, &root, &id, key, manifest, job, ctrl));
         Ok(Reply::Ok)
     }
 
@@ -1524,6 +1713,8 @@ pub fn target_info(machine: &dyn Machine, journal_dir: &Path) -> Result<TargetIn
         program_data_drive: letter("ProgramData", &t.program_data)?,
         profiles_drive: letter("thư mục hồ sơ", &t.profiles_dir)?,
         journal_drive: t.journal_drive.to_ascii_uppercase(),
+        // Danh sách gói gửi trước dùng làm nền được: P6-1b (`state.json`, ADR 0016 mục 5–6).
+        base_candidates: vec![],
     })
 }
 
@@ -1570,11 +1761,23 @@ struct Ctx {
     reports: PathBuf,
     tasks: Arc<Mutex<Tasks>>,
     gui_user: Option<Sid>,
-    staging: Option<Arc<dyn StageArea>>,
+    staging: Option<Arc<LazyStaging>>,
 }
 
 /// Áp gói trên luồng riêng. Kết thúc (kể cả khi dừng hay lỗi) bằng `Event::Finished`.
-fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl: &Control) {
+///
+/// Mở lại gói đúng chế độ lúc nhập (`key` có → chỉ gói mã hóa bằng khóa đó; không → chỉ gói rõ) và đòi manifest
+/// trùng manifest đã lập kế hoạch: gói bị tráo hay sửa sau `import_from` → không áp mục nào. Manifest mã hóa gắn
+/// băm index (ADR 0015 mục 3) nên cùng manifest cũng là cùng index.
+fn apply_job(
+    ctx: Ctx,
+    root: &Path,
+    id: &str,
+    key: Option<Arc<PackageKey>>,
+    manifest: Manifest,
+    job: Job,
+    ctrl: &Control,
+) {
     let finish = |emit: &Emit| {
         emit(Event::Finished {
             package_id: id.to_string(),
@@ -1582,9 +1785,22 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
     };
     let reader = FileSource::open(root, id)
         .map_err(|e| e.to_string())
-        .and_then(|s| PackageReader::open(s).map_err(|e| e.to_string()));
+        .and_then(|s| {
+            match &key {
+                Some(key) => PackageReader::open_encrypted(s, key),
+                None => PackageReader::open(s),
+            }
+            .map_err(|e| e.to_string())
+        })
+        .and_then(|(m, r)| {
+            if m == manifest {
+                Ok(r)
+            } else {
+                Err("gói trên ổ đã đổi sau khi nhập; nhập lại gói rồi chọn lại".into())
+            }
+        });
     let mut reader = match reader {
-        Ok((_, r)) => r,
+        Ok(r) => r,
         Err(e) => {
             (ctx.emit)(Event::Warning {
                 message: format!("Không đọc được gói: {e}"),
@@ -1730,8 +1946,12 @@ fn user_item<S: tos_package::PackageSource>(
         t.next - 1
     };
     let has_streams = matches!(&item.kind, ItemKind::Setting(s) if !s.streams.is_empty());
-    let staged = match (&ctx.staging, has_streams) {
-        (Some(area), true) => match reader.item_data(item.id) {
+    // Staging mở lười ở mục có luồng đầu tiên của lần áp (ADR 0018).
+    let area = has_streams
+        .then(|| ctx.staging.as_ref()?.get(&ctx.journal))
+        .flatten();
+    let staged = match area {
+        Some(area) => match reader.item_data(item.id) {
             Some(mut data) => match area.stage(task_id, user, item, &mut data) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -1742,7 +1962,7 @@ fn user_item<S: tos_package::PackageSource>(
             // Gói không có dữ liệu luồng: applier không thấy dữ liệu → làm tay (ADR 0010 mục 1).
             None => None,
         },
-        _ => None,
+        None => None,
     };
     let stream_files = staged.as_ref().map(|s| s.files()).unwrap_or_default();
     let (tx, rx) = mpsc::channel();

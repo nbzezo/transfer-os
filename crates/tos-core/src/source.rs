@@ -14,7 +14,7 @@ use tos_model::{
     Collected, Collector, Item, ItemData, ItemId, ItemKind, LogicalPath, Manifest, ModelError,
     PathRoot, RunContext, SCHEMA_VERSION, UserProfile,
 };
-use tos_package::{PackageIndex, PackageSink, write_package};
+use tos_package::{PackageIndex, PackageKey, PackageSink, write_package, write_package_encrypted};
 use tos_win::backup::FileSource;
 use tos_win::onedrive::{PendingUploads, ScanLimits};
 use tos_win::profile::{self, KnownFolder};
@@ -558,6 +558,8 @@ pub fn prepare(
     add_settings(gathered, &profiles, snapshot.as_ref(), &mut scan, notes)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id,
         created_unix: unix_now(),
         source: tos_win::system::machine_info()?,
@@ -693,10 +695,12 @@ pub enum PackError {
 }
 
 /// Đóng gói `prep` vào `sink`. `on_open(item, n, total)`: trước khi mở dữ liệu của `item`, mục
-/// thứ `n` trong `total` mục có dữ liệu.
+/// thứ `n` trong `total` mục có dữ liệu. `key` có → gói mã hóa (ADR 0015; `key` suy cho đúng mã gói của
+/// `prep`, `sink` phải cài `prune`).
 pub fn pack(
     prep: &Prepared,
     sink: &mut (impl PackageSink + Send),
+    key: Option<&PackageKey>,
     on_open: &mut dyn FnMut(&Item, usize, usize),
 ) -> Result<PackageIndex, PackError> {
     let total = prep.paths.len() + prep.streams.len();
@@ -739,7 +743,11 @@ pub fn pack(
             bad: &bad,
         })
     };
-    write_package(&prep.manifest, open, sink).map_err(|e| match bad.get() {
+    let written = match key {
+        Some(key) => write_package_encrypted(&prep.manifest, open, sink, key),
+        None => write_package(&prep.manifest, open, sink),
+    };
+    written.map_err(|e| match bad.get() {
         Some(id) => PackError::Unreadable(id, e),
         None => PackError::Other(e),
     })
@@ -979,7 +987,10 @@ mod tests {
         assert_eq!(dropped[0].stream, "wallpaper");
         assert_eq!(prep.total_bytes, 10);
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), &mut |i, _, _| opened.push(i.id)).unwrap();
+        pack(&prep, &mut Mem::default(), None, &mut |i, _, _| {
+            opened.push(i.id)
+        })
+        .unwrap();
         assert_eq!(opened.len(), 2, "chỉ còn hai file");
 
         let file = |name: &str| {
@@ -1014,7 +1025,10 @@ mod tests {
                 .all(|i| !matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with("b.txt")))
         );
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), &mut |i, _, _| opened.push(i.id)).unwrap();
+        pack(&prep, &mut Mem::default(), None, &mut |i, _, _| {
+            opened.push(i.id)
+        })
+        .unwrap();
         assert_eq!(opened, [a]);
         plan.selected.push(ItemId(999));
         assert!(prep.narrow(&plan).is_err());
@@ -1069,14 +1083,15 @@ mod tests {
         assert_eq!(files, 2);
 
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), &mut |_, n, t| {
+        pack(&prep, &mut Mem::default(), None, &mut |_, n, t| {
             opened.push((n, t))
         })
         .unwrap();
         assert_eq!(opened, [(1, 2), (2, 2)]);
 
         fs::remove_file(docs.join("a.txt")).unwrap();
-        let Err(PackError::Unreadable(id, _)) = pack(&prep, &mut Mem::default(), &mut |_, _, _| {})
+        let Err(PackError::Unreadable(id, _)) =
+            pack(&prep, &mut Mem::default(), None, &mut |_, _, _| {})
         else {
             panic!("phải báo mục đọc lỗi")
         };
@@ -1087,7 +1102,7 @@ mod tests {
         );
         assert_eq!(prep.unreadable, [r"Documents\a.txt"]);
         assert!(prep.drop_unreadable(id, "x").is_none(), "đã bỏ");
-        pack(&prep, &mut Mem::default(), &mut |_, _, _| {}).unwrap();
+        pack(&prep, &mut Mem::default(), None, &mut |_, _, _| {}).unwrap();
         prep.finish(&mut notes);
     }
 }

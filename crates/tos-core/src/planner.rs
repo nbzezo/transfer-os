@@ -960,6 +960,8 @@ mod tests {
         let p = || PathRoot::Profile(Sid(OLD.into()));
         let manifest = Manifest {
             schema_version: SCHEMA_VERSION,
+            base: None,
+            presync: false,
             package_id: "abc".into(),
             created_unix: 0,
             source: machine(19045, Arch::X64),
