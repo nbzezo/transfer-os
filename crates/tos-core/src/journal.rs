@@ -309,21 +309,24 @@ impl FileJournal {
                 k.held += 1;
                 continue;
             }
-            for path in undo_step(appliers, i, entry, &mut failures) {
-                kept.push(Kept {
-                    path,
-                    step: i,
-                    held: 0,
-                });
+            if let Some((reason, keep)) = undo_step(appliers, i, entry, &mut failures) {
+                for path in keep {
+                    kept.push(Kept {
+                        path,
+                        step: i,
+                        reason: reason.clone(),
+                        held: 0,
+                    });
+                }
             }
         }
         for k in kept.iter().filter(|k| k.held > 0) {
             failures.push(format!(
-                "giữ {} mục trong {} vì thư mục còn được dùng (bước {}); gỡ kẹt rồi chạy lại hoàn \
-                 tác",
+                "giữ {} mục trong {} vì bước {} chưa hoàn tác được: {}; gỡ kẹt rồi chạy lại hoàn tác",
                 k.held,
                 k.path.display(),
-                k.step
+                k.step,
+                k.reason
             ));
         }
         if failures.is_empty() {
@@ -382,8 +385,9 @@ impl FileJournal {
 /// Thư mục bị giữ vì một bước trả `UndoBlocked` (ADR 0014 mục 2.4).
 struct Kept {
     path: PathBuf,
-    /// Bước đã trả `keep` này.
+    /// Bước đã trả `keep` này và lý do của nó.
     step: usize,
+    reason: String,
     /// Số bản ghi file cũ hơn không hoàn tác vì nằm dưới `path`.
     held: usize,
 }
@@ -432,32 +436,33 @@ fn is_within(path: &Path, keep: &Path) -> bool {
     p.starts_with(&k)
 }
 
-/// Hoàn tác một bước; lỗi thì thêm vào `failures`. Trả `keep` nếu bước bị chặn (`UndoBlocked`).
+/// Hoàn tác một bước; lỗi thì thêm vào `failures`. Bước bị chặn (`UndoBlocked`) thì trả lý do và
+/// `keep`.
 fn undo_step(
     appliers: &[&dyn Applier],
     i: usize,
     entry: &JournalEntry,
     failures: &mut Vec<String>,
-) -> Vec<PathBuf> {
+) -> Option<(String, Vec<PathBuf>)> {
     let Some(applier) = appliers.iter().find(|a| a.name() == entry.owner) else {
         failures.push(format!(
             "bước {i}: không có bộ áp dụng \"{}\" để hoàn tác",
             entry.owner
         ));
-        return Vec::new();
+        return None;
     };
     match applier.undo(entry) {
-        Ok(()) => Vec::new(),
+        Ok(()) => None,
         // Khớp trước khi đổi lỗi thành chuỗi (ADR 0014 mục 2.4).
         Err(ModelError::UndoBlocked { reason, keep }) => {
             tracing::warn!(step = i, owner = %entry.owner, "undo blocked");
             failures.push(format!("bước {i}: {reason}"));
-            keep
+            Some((reason, keep))
         }
         Err(e) => {
             tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
             failures.push(format!("bước {i}: {e}"));
-            Vec::new()
+            None
         }
     }
 }
@@ -964,9 +969,11 @@ mod tests {
         assert_eq!(*svc.undone.borrow(), ["B", "A"], "Setting khác vẫn chạy");
         assert_eq!(failures.len(), 2, "{failures:?}");
         assert_eq!(failures[0], "bước 5: dịch vụ A còn chạy");
-        assert!(
-            failures[1].starts_with(r"giữ 3 mục trong c:\app vì thư mục còn được dùng (bước 5)"),
-            "{failures:?}"
+        // Lệch đã chấp nhận (phiên điều phối, 2026-12-10): một dòng mỗi `keep`, ghi đủ đường dẫn
+        // keep, số mục bị giữ và lý do.
+        assert_eq!(
+            failures[1],
+            r"giữ 3 mục trong c:\app vì bước 5 chưa hoàn tác được: dịch vụ A còn chạy; gỡ kẹt rồi chạy lại hoàn tác"
         );
 
         // Journal giữ nguyên; hết kẹt thì chạy lại hoàn tác hết và lưu trữ.
@@ -975,7 +982,19 @@ mod tests {
         rec.undone.borrow_mut().clear();
         svc.blocked.borrow_mut().clear();
         assert!(j.rollback(&[&rec, &svc]).unwrap().is_empty());
-        assert_eq!(rec.undone.borrow().len(), 6);
+        // Điều kiện của lead chính (#110): bản ghi bị giữ vẫn nằm trong journal và được hoàn tác
+        // khi chạy lại sau khi gỡ nguyên nhân.
+        assert_eq!(
+            *rec.undone.borrow(),
+            [
+                r"C:\App\new.log",
+                r"C:\Other\d.txt",
+                r"C:\App2\c.exe",
+                r"\\?\C:\APP\lib\b.dll",
+                r"C:\App\a.exe",
+                r"C:\App",
+            ]
+        );
         assert_eq!(FileJournal::resume(d.path()).unwrap().entries().len(), 0);
     }
 
