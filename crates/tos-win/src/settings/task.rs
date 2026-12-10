@@ -71,8 +71,8 @@ use windows::core::{BSTR, HRESULT, HSTRING, Interface, PWSTR};
 
 use super::common::check_sid;
 use super::guard::{
-    ResolvedArg, elevated_args_ok, is_interpreter, is_pe, join_args, long_path_name,
-    looks_like_path, normalize_path_with, points_into_args_with, points_into_path_with, split_args,
+    ResolvedArg, elevated_args_ok, is_interpreter, is_pe, join_args, looks_like_path,
+    normalize_path_with, points_into_args_with, points_into_path_with, split_args,
 };
 use crate::{Ctx, WinError};
 
@@ -1086,8 +1086,6 @@ trait TaskStore {
     fn is_pe_file(&self, path: &Path) -> bool;
     /// `path` là thư mục thật, mọi cấp từ gốc ổ không phải liên kết (`nofollow`).
     fn is_plain_dir(&self, path: &Path) -> bool;
-    /// Tên dài (`GetLongPathNameW`) của một đường dẫn có thật; không có/lỗi → `None`.
-    fn long_path(&self, path: &str) -> Option<String>;
 }
 
 /// Định nghĩa task chưa đăng ký (`ITaskDefinition`).
@@ -1253,26 +1251,24 @@ fn action_points_into(
     e: &ExecAction,
     install_dir: &str,
     env: &dyn Fn(&str) -> Option<String>,
-    long: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    let check = |s: &str| points_into_path_with(s, install_dir, env, long);
+    let check = |s: &str| points_into_path_with(s, install_dir, env);
     (!e.path.trim().is_empty() && check(&e.path))
         || (!e.working_dir.trim().is_empty() && check(&e.working_dir))
-        || points_into_args_with(&e.arguments, install_dir, env, long)
+        || points_into_args_with(&e.arguments, install_dir, env)
 }
 
 /// Phần chung của hoàn tác bản ghi task và bản ghi bảo vệ: mọi lỗi → `Blocked` giữ thư mục cài.
-struct UndoCheck<'a, S> {
-    store: &'a S,
+struct UndoCheck<'a> {
     path: &'a str,
     keep: PathBuf,
     install_dir: &'a str,
 }
 
-impl<'a, S: TaskStore> UndoCheck<'a, S> {
-    fn new(store: &'a S, path: &'a str, install_dir: &'a str) -> Result<Self, TaskError> {
+impl<'a> UndoCheck<'a> {
+    fn new(path: &'a str, install_dir: &'a str) -> Result<Self, TaskError> {
         check_task_path(path)?;
-        normalize_path_with(install_dir, &system_env, &|p| store.long_path(p))
+        normalize_path_with(install_dir, &system_env)
             .filter(|c| c.len() >= 2)
             .ok_or_else(|| {
                 failed(format!(
@@ -1280,7 +1276,6 @@ impl<'a, S: TaskStore> UndoCheck<'a, S> {
                 ))
             })?;
         Ok(Self {
-            store,
             path,
             keep: PathBuf::from(install_dir),
             install_dir,
@@ -1318,11 +1313,10 @@ impl<'a, S: TaskStore> UndoCheck<'a, S> {
     /// một hành động `Exec` trỏ vào.
     fn uses_install_dir(&self, ex: &ExistingTask) -> bool {
         ex.total != ex.exec.len()
-            || ex.exec.iter().any(|e| {
-                action_points_into(e, self.install_dir, &system_env, &|p| {
-                    self.store.long_path(p)
-                })
-            })
+            || ex
+                .exec
+                .iter()
+                .any(|e| action_points_into(e, self.install_dir, &system_env))
     }
 }
 
@@ -1614,7 +1608,7 @@ fn undo_with<S: TaskStore>(store: &S, u: &TaskUndo) -> Result<(), TaskError> {
     match u {
         TaskUndo::Task(t) => {
             check_marker(&t.marker)?;
-            let c = UndoCheck::new(store, &t.path, &t.install_dir)?;
+            let c = UndoCheck::new(&t.path, &t.install_dir)?;
             let Some(ex) = c.check("mở", store.get(&t.path))? else {
                 return Ok(());
             };
@@ -1631,7 +1625,7 @@ fn undo_with<S: TaskStore>(store: &S, u: &TaskUndo) -> Result<(), TaskError> {
             }
         }
         TaskUndo::Guard(g) => {
-            let c = UndoCheck::new(store, &g.guard, &g.install_dir)?;
+            let c = UndoCheck::new(&g.guard, &g.install_dir)?;
             if let Some(ex) = c.check("mở", store.get(&g.guard))?
                 && c.uses_install_dir(&ex)
             {
@@ -1961,10 +1955,6 @@ impl TaskStore for ComTaskStore {
 
     fn is_plain_dir(&self, path: &Path) -> bool {
         matches!(Self::stat(path), Some(crate::nofollow::Stat::Dir(_)))
-    }
-
-    fn long_path(&self, path: &str) -> Option<String> {
-        long_path_name(path)
     }
 }
 
@@ -2594,8 +2584,6 @@ mod tests {
         running: bool,
         /// Thao tác COM lỗi (`get`, `set_enabled`, `stop`, `delete`).
         fail: Option<&'static str>,
-        /// Tên dài (`GetLongPathNameW`) theo đường dẫn chữ thường.
-        longs: BTreeMap<String, String>,
         def: FakeDef,
         warning: Option<HRESULT>,
         registered: RefCell<Vec<Reg>>,
@@ -2614,7 +2602,6 @@ mod tests {
                 race: false,
                 running: false,
                 fail: None,
-                longs: BTreeMap::new(),
                 def: FakeDef {
                     principal: RawPrincipal {
                         user_id: SRC.into(),
@@ -2770,9 +2757,6 @@ mod tests {
         }
         fn is_plain_dir(&self, _path: &Path) -> bool {
             self.plain_dir
-        }
-        fn long_path(&self, path: &str) -> Option<String> {
-            self.longs.get(&path.to_lowercase()).cloned()
         }
     }
 
@@ -3415,18 +3399,16 @@ mod tests {
         }
     }
 
-    /// Chỉ đọc: header PE và tên dài trên file hệ thống có thật.
+    /// Chỉ đọc: header PE trên file hệ thống có thật. (Phần tên dài `GetLongPathNameW` đã bỏ cùng
+    /// việc mở rộng tên 8.3: W0 mặc định chặn, đường dẫn có `~` không ở dạng thường.)
     #[test]
-    fn real_pe_and_long_path() {
+    fn real_pe_file() {
         let sysroot = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
         let store = ComTaskStore::connect().unwrap();
         let cmd = PathBuf::from(&sysroot).join(r"System32\cmd.exe");
         assert!(store.is_pe_file(&cmd));
         assert!(!store.is_pe_file(&PathBuf::from(&sysroot).join(r"System32\drivers\etc\hosts")));
         assert!(!store.is_pe_file(&PathBuf::from(&sysroot).join(r"System32\khong-co.exe")));
-        let long = store.long_path(&sysroot.to_uppercase()).unwrap();
-        assert!(long.eq_ignore_ascii_case(&sysroot), "{long}");
-        assert_eq!(store.long_path(r"C:\khong-co-thu-muc-nay\x"), None);
     }
 
     /// Đăng ký, bật rồi hoàn tác một task thật trong `\TransferOS-test\`, chạy bằng user hiện tại.
