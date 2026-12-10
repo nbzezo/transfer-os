@@ -19,6 +19,7 @@
 compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối tiến trình 32-bit.");
 
 pub mod access;
+pub mod apps;
 pub mod backup;
 pub mod disk;
 pub mod firewall;
