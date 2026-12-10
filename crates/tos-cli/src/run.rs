@@ -16,8 +16,7 @@ use tos_model::{ItemStatus, Report};
 
 use crate::config::{self, Job, Role, RunConfig};
 use crate::{
-    EXIT_DECLINED, EXIT_ERROR, EXIT_NEEDS_HUMAN, EXIT_USAGE, Env, Fail, exit_code, fail, source,
-    target,
+    EXIT_DECLINED, EXIT_ERROR, EXIT_NEEDS_HUMAN, EXIT_USAGE, Env, exit_code, fail, source, target,
 };
 
 /// Tham số của `tos-cli run`.
@@ -76,7 +75,7 @@ pub fn run(env: &mut Env, args: &RunArgs, ready: &mut dyn FnMut(SocketAddr)) -> 
         env.ask = Box::new(move |q| {
             flag.store(true, Ordering::SeqCst);
             eprintln!(
-                "Đang chạy tự động, không ai trả lời câu hỏi \"{q}\": tos-cli coi là \"không\"."
+                "Đang chạy tự động nên không ai trả lời câu hỏi \"{q}\"; tos-cli coi như trả lời \"không\"."
             );
             false
         });
@@ -129,15 +128,18 @@ pub fn run(env: &mut Env, args: &RunArgs, ready: &mut dyn FnMut(SocketAddr)) -> 
     }
 }
 
-/// Đang chạy không người mà lệnh dừng vì câu hỏi bị trả lời "không" → mã 10 thay cho mã 5.
+/// Đang chạy không người mà lệnh dừng vì câu hỏi bị trả lời "không" → mã 10 thay cho mã 5. Lời
+/// khuyên tách khỏi lý do gốc: lý do gốc nằm riêng một dòng "Lý do: …".
 fn needs_human(e: anyhow::Error, asked: bool) -> anyhow::Error {
     if asked && exit_code(&e) == EXIT_DECLINED {
-        e.context(Fail {
-            code: EXIT_NEEDS_HUMAN,
-            msg: "đang chạy tự động nên không ai trả lời được câu hỏi của tos-cli; chạy lại bằng tay \
-                  (bỏ --non-interactive và unattended = true)"
-                .into(),
-        })
+        fail(
+            EXIT_NEEDS_HUMAN,
+            format!(
+                "tos-cli cần hỏi người dùng nhưng đang chạy tự động nên đã dừng; chưa thay đổi gì \
+                 trên máy này. Muốn trả lời câu hỏi thì chạy lại bằng tay (bỏ --non-interactive và \
+                 unattended = true).\nLý do: {e:#}"
+            ),
+        )
     } else {
         e
     }
@@ -212,9 +214,9 @@ fn summary_out(cfg: &RunConfig, args: &RunArgs) -> Result<Option<SummaryOut>> {
                 })),
                 _ => Err(fail(
                     EXIT_USAGE,
-                    "trên máy cũ, --summary-json chỉ nhận tên file (ví dụ tom-tat.json: chữ, số, dấu \
-                     chấm, gạch nối; khác manifest.json, index.json), không nhận đường dẫn. File sẽ nằm \
-                     trong thư mục gói trên ổ rời",
+                    "trên máy cũ, --summary-json chỉ nhận tên file, không nhận đường dẫn (ví dụ \
+                     tom-tat.json; chỉ dùng chữ, số, dấu chấm, gạch nối; không trùng manifest.json, \
+                     index.json). File được ghi vào thư mục gói trên ổ rời.",
                 )),
             }
         }

@@ -140,7 +140,7 @@ fn pack(
     sink: &mut (impl PackageSink + Send),
 ) -> std::result::Result<PackageIndex, PackError> {
     let mut last = Instant::now();
-    source::pack(prep, sink, &mut |_, n, total| {
+    source::pack(prep, sink, None, &mut |_, n, total| {
         if last.elapsed() >= Duration::from_secs(2) {
             last = Instant::now();
             println!("  đã đọc {n}/{total} file");

@@ -16,7 +16,7 @@ use crate::write::write_core;
 use crate::*;
 
 /// Mật khẩu thử, sinh mới mỗi lần chạy test (không có mật khẩu cố định trong mã).
-fn pw_str() -> &'static str {
+pub(super) fn pw_str() -> &'static str {
     use std::hash::{BuildHasher, Hasher};
     static PW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PW.get_or_init(|| {
@@ -32,7 +32,7 @@ fn pw_str() -> &'static str {
 }
 
 /// Mật khẩu sai: khác `pw_str()`, cũng sinh lúc chạy.
-fn wrong_pw_str() -> String {
+pub(super) fn wrong_pw_str() -> String {
     format!("{}-sai", pw_str())
 }
 
@@ -41,19 +41,19 @@ const SECRET: &str = "test-secret-payload";
 const CHUNK: usize = 256;
 const ID: &str = "goi-thu";
 
-fn pw() -> Password {
+pub(super) fn pw() -> Password {
     Password::new(pw_str().into()).unwrap()
 }
 
-fn unlock_pw(s: &str) -> Password {
+pub(super) fn unlock_pw(s: &str) -> Password {
     Password::for_unlock(s.into())
 }
 
-fn key_for(id: &str) -> PackageKey {
+pub(super) fn key_for(id: &str) -> PackageKey {
     PackageKey::derive_for_test(&pw(), id)
 }
 
-fn argon2_runs() -> usize {
+pub(super) fn argon2_runs() -> usize {
     ARGON2_RUNS.with(|n| n.get())
 }
 
@@ -96,7 +96,14 @@ fn write_enc(
     sink: &mut Mem,
     key: &PackageKey,
 ) -> Result<PackageIndex, ModelError> {
-    write_core(m, |item| Ok(Data(files, item.id)), sink, CHUNK, Some(key))
+    write_core(
+        m,
+        |item| Ok(Data(files, item.id)),
+        sink,
+        CHUNK,
+        Some(key),
+        None,
+    )
 }
 
 fn encrypted(m: &Manifest, files: &Files) -> Mem {
@@ -350,7 +357,7 @@ fn edited_index_is_rejected_even_when_still_valid() {
     for s in &mut index.segments {
         s.item = ItemId(3 - s.item.0);
     }
-    validate(&m, &index).unwrap();
+    validate(&m, &index, None).unwrap();
     let mut b = mem.clone();
     set_index(&mut b, &index, None);
     assert!(is_corrupt(unlock(&mut b.clone(), &pw())));
@@ -929,7 +936,15 @@ fn writer_prunes_once_after_index_and_before_manifest() {
             calls: vec![],
             prune_fails: false,
         };
-        write_core(&m, |it| Ok(Data(&files, it.id)), &mut sink, CHUNK, key).unwrap();
+        write_core(
+            &m,
+            |it| Ok(Data(&files, it.id)),
+            &mut sink,
+            CHUNK,
+            key,
+            None,
+        )
+        .unwrap();
         let tail = &sink.calls[sink.calls.len() - 4..];
         assert_eq!(
             tail,
@@ -947,9 +962,16 @@ fn writer_prunes_once_after_index_and_before_manifest() {
             calls: vec![],
             prune_fails: true,
         };
-        let err = write_core(&m, |it| Ok(Data(&files, it.id)), &mut sink, CHUNK, key)
-            .unwrap_err()
-            .to_string();
+        let err = write_core(
+            &m,
+            |it| Ok(Data(&files, it.id)),
+            &mut sink,
+            CHUNK,
+            key,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("đĩa lỗi khi dọn"), "{err}");
         assert_eq!(sink.calls.last().map(String::as_str), Some("prune"));
         assert!(
@@ -970,6 +992,7 @@ fn default_prune_is_unsupported_and_fatal_only_for_encrypted_packages() {
         &mut NoPrune(&mut mem),
         CHUNK,
         Some(&key_for(ID)),
+        None,
     )
     .unwrap_err();
     assert!(
@@ -984,6 +1007,7 @@ fn default_prune_is_unsupported_and_fatal_only_for_encrypted_packages() {
         |it| Ok(Data(&files, it.id)),
         &mut NoPrune(&mut mem),
         CHUNK,
+        None,
         None,
     )
     .unwrap();

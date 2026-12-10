@@ -11,6 +11,8 @@ use crate::*;
 
 #[path = "crypt_tests.rs"]
 mod crypt_tests;
+#[path = "incremental_tests.rs"]
+mod incremental_tests;
 #[path = "narrow_tests.rs"]
 mod narrow_tests;
 #[path = "setting_tests.rs"]
@@ -126,6 +128,8 @@ fn package(files: Vec<FileSpec>) -> (Manifest, Files) {
     }
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: "goi-thu".into(),
         created_unix: 0,
         source: MachineInfo {
@@ -299,11 +303,24 @@ fn missing_data_for_an_item_is_an_error_not_an_empty_file() {
     let mut mem = Mem::default();
     write(&m, &data, &mut mem, 256).unwrap();
     let mut index: PackageIndex = serde_json::from_slice(&mem.blobs[INDEX]).unwrap();
-    index.segments.clear(); // validate chấp nhận: mục không nằm trong gói
+    index.segments.clear();
     mem.blobs
         .insert(INDEX.into(), serde_json::to_vec(&index).unwrap());
+    // Bản 4 (ADR 0016 mục 3): gói phải phủ mọi luồng cỡ > 0, thiếu đoạn bị từ chối ngay khi mở.
+    let err = PackageReader::open(mem.clone()).err().unwrap();
+    assert!(err.to_string().contains("thiếu dữ liệu"), "{err}");
+    // Bản 1–3: mục không có đoạn = không nằm trong gói; mở được, đọc mục đó thì lỗi.
+    set_version(&mut mem, 3);
     let (_, mut reader) = PackageReader::open(mem).unwrap();
     assert!(reader.item_data(ItemId(1)).unwrap().stream(None).is_err());
+}
+
+/// Ghi lại `manifest.json` (rõ) của gói trong `mem` với `schema_version` khác.
+fn set_version(mem: &mut Mem, v: u32) {
+    let mut m: Manifest = serde_json::from_slice(&mem.blobs[MANIFEST]).unwrap();
+    m.schema_version = v;
+    mem.blobs
+        .insert(MANIFEST.into(), serde_json::to_vec(&m).unwrap());
 }
 
 /// Nén cùng dữ liệu bằng bộ nén của writer với 1, 2, 4 luồng: phải ra cùng byte.
@@ -432,7 +449,7 @@ proptest! {
         let (m, data) = package(files);
         let mut mem = Mem::default();
         let index = write(&m, &data, &mut mem, chunk).unwrap();
-        validate(&m, &index).unwrap();
+        validate(&m, &index, None).unwrap();
         prop_assert!(index.chunks.iter().all(|c| c.raw_size as usize <= chunk && c.raw_size > 0));
         assert_reads_back(&mem, &m, &data);
     }

@@ -243,6 +243,8 @@ fn new_file_with_parents_ads_times_and_acl() {
             .all(|en| en.user == Some(Sid(DST.into())))
     );
 
+    // Journal đang mở giữ quyền áp độc quyền (ADR 0018): đóng rồi mới hoàn tác.
+    drop(j);
     assert!(rollback(&e).is_empty());
     assert!(snapshot(&e).is_empty());
 }

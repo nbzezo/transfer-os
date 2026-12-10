@@ -866,6 +866,8 @@ fn package_written_by_file_sink_opens_after_wait() {
     let root = tmpdir("cloud-sink");
     let manifest = tos_model::Manifest {
         schema_version: tos_model::SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: ID.into(),
         created_unix: 0,
         source: tos_model::MachineInfo {

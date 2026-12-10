@@ -42,6 +42,8 @@ fn meta_of(
 ) -> Vec<(String, Vec<u8>)> {
     let manifest = tos_model::Manifest {
         schema_version: tos_model::SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: id.into(),
         created_unix: 0,
         source: tos_model::MachineInfo {

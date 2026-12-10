@@ -112,6 +112,8 @@ impl Manifest {
 
         Ok(Manifest {
             schema_version: self.schema_version,
+            base: self.base.clone(),
+            presync: self.presync,
             package_id: self.package_id.clone(),
             created_unix: self.created_unix,
             source: self.source.clone(),
