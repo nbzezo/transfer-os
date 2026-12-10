@@ -66,9 +66,9 @@ fn system_component_is_left_out_of_manifest() {
     assert!(!c.in_manifest);
     assert_eq!((c.tier, c.strategy), (Tier::Yellow, AppStrategy::Skip));
     assert_eq!(c.reasons, [block_reason(AppBlock::System)]);
-    // Có thêm lý do Đỏ: Đỏ thắng, vẫn vào manifest để người dùng biết phải cài tay.
+    // Có thêm lý do Đỏ: mức vẫn Đỏ, nhưng vẫn không vào manifest (ADR 0013 mục 1).
     let red = classify(&input(false, None, &[AppBlock::System, AppBlock::Driver]));
-    assert!(red.in_manifest);
+    assert!(!red.in_manifest);
     assert_eq!(
         (red.tier, red.strategy),
         (Tier::Red, AppStrategy::ManualOnly)
@@ -152,23 +152,38 @@ fn everything_else_is_yellow() {
     );
 }
 
-/// Khác kiến trúc: không cài lại tự động, không Xanh (kể cả có quy tắc).
+/// Khác kiến trúc không đổi mức hay chiến lược (planner phía đích kiểm); chỉ thêm cảnh báo khi đề xuất chép nguyên khối.
 #[test]
-fn arch_mismatch_is_yellow() {
-    let mut i = input(true, wm(WingetHow::Catalog, 100), &[]);
-    i.arch = Some(Arch::X64);
-    i.target_arch = Some(Arch::Arm64);
-    let c = classify(&i);
-    assert_eq!((c.tier, c.strategy), (Tier::Yellow, AppStrategy::CopyWhole));
-    assert!(c.reasons.iter().any(|r| r.contains("kiến trúc")));
-    // Không khẳng định chép được: máy mới kiểm lại.
-    assert!(!c.reasons.iter().any(|r| r == "Chỉ chép nguyên khối được."));
-    assert!(c.reasons.last().unwrap().contains("máy mới sẽ kiểm lại"));
-    // Cùng kiến trúc, hoặc chưa biết máy đích: không lệch.
-    i.target_arch = Some(Arch::X64);
-    assert_eq!(classify(&i).strategy, AppStrategy::Reinstall);
-    i.target_arch = None;
-    assert_eq!(classify(&i).strategy, AppStrategy::Reinstall);
+fn arch_mismatch_only_warns_for_copy_whole() {
+    let mismatched = |mut i: ClassifyInput| {
+        i.arch = Some(Arch::X64);
+        i.target_arch = Some(Arch::Arm64);
+        classify(&i)
+    };
+    // Winget tin cậy: vẫn Xanh, `Reinstall` (winget tự chọn bản đúng kiến trúc), không câu kiến trúc.
+    let c = mismatched(input(false, wm(WingetHow::Catalog, 100), &[]));
+    assert_eq!((c.tier, c.strategy), (Tier::Green, AppStrategy::Reinstall));
+    assert!(!c.reasons.iter().any(|r| r.contains("kiến trúc")));
+    // Có quy tắc, không mã: vẫn Xanh, `CopyWhole`, có cảnh báo, không khẳng định chép được.
+    for (rule, tier) in [(true, Tier::Green), (false, Tier::Yellow)] {
+        let c = mismatched(input(rule, None, &[]));
+        assert_eq!(
+            (c.tier, c.strategy),
+            (tier, AppStrategy::CopyWhole),
+            "{rule}"
+        );
+        assert!(
+            c.reasons
+                .iter()
+                .any(|r| r == "Bản cài khác kiến trúc máy mới.")
+        );
+        assert!(!c.reasons.iter().any(|r| r == "Chỉ chép nguyên khối được."));
+        assert!(c.reasons.last().unwrap().contains("máy mới sẽ kiểm lại"));
+    }
+    // Bị cấm chép nguyên khối: không cần câu kiến trúc.
+    let c = mismatched(input(false, None, &[AppBlock::Packaged]));
+    assert_eq!(c.strategy, AppStrategy::ManualOnly);
+    assert!(!c.reasons.iter().any(|r| r.contains("kiến trúc")));
 }
 
 #[test]
@@ -314,11 +329,20 @@ fn every_result_passes_check_apps_and_plan_rules() {
                         target_arch,
                     };
                     let c = classify(&i);
+                    let ctx = format!("{blocks:?} {winget:?} {rule} {arch:?}/{target_arch:?}");
+                    // Mọi app có `System` bị bỏ, kể cả Đỏ.
+                    assert_eq!(c.in_manifest, !blocks.contains(&AppBlock::System), "{ctx}");
                     if !c.in_manifest {
-                        assert!(blocks.contains(&AppBlock::System) && !forces_red(&blocks));
                         continue;
                     }
-                    let ctx = format!("{blocks:?} {winget:?} {rule} {arch:?}/{target_arch:?}");
+                    // Lệch kiến trúc không chặn `Reinstall`.
+                    if !forces_red(&blocks) && winget.as_ref().is_some_and(winget_confident) {
+                        assert_eq!(
+                            (c.tier, c.strategy),
+                            (Tier::Green, AppStrategy::Reinstall),
+                            "{ctx}"
+                        );
+                    }
                     // Luật cưỡng chế Plan ở máy đích.
                     if c.strategy == AppStrategy::Reinstall {
                         assert!(i.winget.is_some(), "{ctx}");
