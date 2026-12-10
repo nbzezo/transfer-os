@@ -74,17 +74,41 @@ export type Request = {
   | {
       method: "export_to";
       params: {
+        /**
+         * Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.
+         */
+        base_dir?: string | null;
         dir: string;
+        /**
+         * Mật khẩu mã hóa gói (ADR 0015 mục 7). `None` = gói **không** mã hóa: GUI chỉ gửi `None` khi người dùng đã
+         * chọn rõ "Không mã hóa gói". Ngắn hơn 8 ký tự → `BadRequest`.
+         */
+        password?: string | null;
+        /**
+         * Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.
+         */
+        presync?: boolean;
       };
     }
   | {
       method: "import_from";
       params: {
+        /**
+         * Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong
+         * `manifest.base` cạnh `dir` (cùng thư mục cha).
+         */
+        base_dir?: string | null;
         dir: string;
+        /**
+         * Mật khẩu mở gói mã hóa (ADR 0015 mục 7). Gói mã hóa mà `None` → `PasswordRequired`; sai →
+         * `WrongPassword`. Gói không mã hóa thì bỏ qua (`PackageReady::encrypted = false`).
+         */
+        password?: string | null;
       };
     }
   | {
       method: "start";
+      params: StartOptions | null;
     }
   | {
       method: "pause";
@@ -174,6 +198,31 @@ export type JournalAction =
       undo: unknown;
     }
   | {
+      scope: InstallScope;
+      type: "app_install_started";
+      winget_id: string;
+    }
+  | {
+      /**
+       * Rỗng (journal cũ) = không có danh tính: hoàn tác không gỡ.
+       */
+      installed?: UninstallEntry[];
+      /**
+       * Tiêu chí khớp app lúc cài (mẫu `display_match` của quy tắc hoặc tên chuẩn hóa). Hoàn tác dùng tiêu chí này,
+       * không dùng bộ quy tắc lúc hoàn tác. Rỗng (journal cũ) = hoàn tác không gỡ.
+       */
+      match_names?: string[];
+      /**
+       * App cài cho cả máy hay trong hồ sơ một user. Tag kề: `{"type":"machine"}`, `{"type":"user","user":"S-…"}`.
+       */
+      scope?:
+        | {
+            type: "machine";
+          }
+        | {
+            type: "user";
+            user: Sid;
+          };
       type: "app_installed";
       winget_id: string;
     }
@@ -200,23 +249,36 @@ export type RegHive =
     };
 export type RegView = "native" | "wow64_32";
 export type SettingKind =
-  | "wifi_profile"
-  | "printer"
-  | "mapped_drive"
-  | "env_var"
-  | "personalization"
-  | "regional"
-  | "power_plan"
-  | "font"
-  | "hosts"
-  | "proxy"
-  | "vpn"
-  | "certificate"
-  | "credential"
+  | (
+      | "wifi_profile"
+      | "printer"
+      | "mapped_drive"
+      | "env_var"
+      | "personalization"
+      | "regional"
+      | "power_plan"
+      | "font"
+      | "hosts"
+      | "proxy"
+      | "vpn"
+      | "certificate"
+      | "credential"
+    )
   | "service"
   | "scheduled_task"
   | "shortcut"
   | "class_registration";
+/**
+ * App cài cho cả máy hay trong hồ sơ một user. Tag kề: `{"type":"machine"}`, `{"type":"user","user":"S-…"}`.
+ */
+export type InstallScope =
+  | {
+      type: "machine";
+    }
+  | {
+      type: "user";
+      user: Sid;
+    };
 export type UserTaskOutcome =
   | {
       type: "collected";
@@ -234,6 +296,30 @@ export type UserTaskOutcome =
       value: {
         message: string;
       };
+    }
+  | {
+      type: "winget_ran";
+      value: {
+        exit_code?: number | null;
+        timed_out: boolean;
+      };
+    }
+  | {
+      type: "winget_probe";
+      value: {
+        entries?: UninstallEntry[] | null;
+        list_exit_code?: number | null;
+      };
+    }
+  | {
+      type: "winget_unavailable";
+      value: {
+        message: string;
+      };
+    }
+  | {
+      type: "launched";
+      value: LaunchOutcome;
     };
 export type ItemKind =
   | ({
@@ -306,6 +392,21 @@ export type RegData =
       };
     };
 export type ItemStatus = ("done" | "skipped" | "failed") | "manual";
+/**
+ * Kết quả chạy thử exe chính trong phiên user đích (ADR 0014 mục 9). Đạt = `Running` hoặc `Exited { code: 0 }`.
+ */
+export type LaunchOutcome =
+  | {
+      status: "running";
+    }
+  | {
+      code: number;
+      status: "exited";
+    }
+  | {
+      status: "start_failed";
+      win32: number;
+    };
 export type Reply =
   | {
       type: "ok";
@@ -342,9 +443,24 @@ export type Reply =
       type: "target_info";
       value: TargetInfo;
     };
+export type Arch = "x64" | "arm64" | "x86";
+/**
+ * Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.
+ */
+export type AppBlock = "driver" | "antivirus" | "machine_license" | "system" | "packaged" | "install_dir_unmapped";
 export type AppSource = "uninstall_key" | "msi" | "appx" | "winget" | "program_files";
 export type Tier = "green" | "yellow" | "red";
-export type Arch = "x64" | "arm64" | "x86";
+export type WingetHow = "catalog" | "rule" | "map" | "fuzzy";
+export type AppOutcome =
+  | "installed"
+  | "installed_reboot_required"
+  | "already_installed"
+  | "failed"
+  | "uncertain"
+  | "manual"
+  | "skipped"
+  | "copied"
+  | "copied_partly";
 /**
  * Mã kiểm tra (bảng ở ADR 0009 mục 1). Thêm mã là đổi hợp đồng.
  */
@@ -356,12 +472,21 @@ export type CheckCode =
   | "wholesale"
   | "antivirus"
   | "machine_acl"
-  | "profile_create";
+  | "profile_create"
+  | "winget"
+  | "copy_blocked";
 /**
  * Thứ tự khai báo là thứ tự sắp xếp: nặng trước.
  */
 export type CheckSeverity = "info" | "error" | "warning" | "ok";
-export type ErrorCode = ("bad_request" | "protocol_mismatch" | "cancelled" | "failed") | "invalid_state";
+export type ErrorCode =
+  | ("bad_request" | "protocol_mismatch" | "cancelled" | "failed")
+  | "invalid_state"
+  | "base_missing"
+  | "base_mismatch"
+  | "base_already_applied"
+  | "password_required"
+  | "wrong_password";
 export type Event =
   | {
       data: {
@@ -415,10 +540,24 @@ export type Event =
     }
   | {
       data: {
+        /**
+         * Mã gói nền khi gói là gói tăng dần (`Manifest::base`). Thiếu = gói đầy đủ.
+         */
+        base?: string | null;
+        /**
+         * Gói đã mở bằng mật khẩu (ADR 0015). Luôn ghi, kể cả `false`: màn nhập hiện rõ "Gói đã mã hóa" / "Gói KHÔNG
+         * mã hóa" (mã hóa không xác thực người tạo gói, ADR 0015 mục 1). Thiếu trong JSON (agent cũ) = `false`.
+         */
+        encrypted?: boolean;
         package_id: string;
+        /**
+         * Gói gửi trước (`Manifest::presync`): GUI hiện màn chờ, không mở bước chọn/áp (ADR 0016 mục 5).
+         */
+        presync?: boolean;
         source: MachineInfo1;
         /**
-         * Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.
+         * Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest: byte **sẽ áp**, gồm cả phần mượn
+         * gói nền (ADR 0016 mục 7).
          */
         total_bytes: number;
         total_items: number;
@@ -430,6 +569,13 @@ export type Event =
         package_id: string;
       };
       event: "package_sent";
+    }
+  | {
+      data: {
+        app: AppId;
+        state: AppState;
+      };
+      event: "app";
     };
 export type LinkKind = ("ethernet" | "wifi" | "other") | "cable";
 /**
@@ -441,6 +587,12 @@ export type UserOp =
       op: "collect";
     }
   | {
+      /**
+       * Ngữ cảnh tầng B do agent dựng (ADR 0014 mục 2.2, 9); chỉ có với mục `shortcut`/`class_registration` của
+       * user. GUI đặt `ApplyContext.{package_id, run_id, app_files, install_dir}` đúng từ đây, không tự suy ra.
+       * Thiếu = rỗng (applier tầng B khi đó trả `Failed`).
+       */
+      app?: AppApplyContext | null;
       data_file?: string | null;
       item: Item;
       op: "apply";
@@ -453,9 +605,43 @@ export type UserOp =
   | {
       entry: JournalEntry;
       op: "undo";
+    }
+  | {
+      action: WingetAction;
+      app: AppId;
+      op: "winget";
+      winget_id: string;
+    }
+  | {
+      app: AppId;
+      exe: string;
+      op: "launch_check";
+      timeout_secs: number;
     };
+/**
+ * Việc winget trong phiên user (ADR 0013 mục 4.7).
+ */
+export type WingetAction = "install" | "probe";
 export type UnpairReason = "peer_cancelled" | "connection_lost";
 export type Phase = "scanning" | "snapshot" | "transferring" | "installing" | "applying" | "verifying" | "rolling_back";
+/**
+ * Trạng thái một app trên máy đích (ADR 0013 mục 3).
+ */
+export type AppState =
+  | {
+      attempt: number;
+      state: "installing";
+    }
+  | {
+      state: "applying";
+    }
+  | {
+      state: "checking";
+    }
+  | {
+      outcome: AppOutcome;
+      state: "done";
+    };
 
 /**
  * Lựa chọn của người dùng. Máy nguồn: nội dung gói (`selected`, `apps`); máy đích: ánh xạ user,
@@ -470,6 +656,10 @@ export interface Plan {
 }
 export interface AppChoice {
   app: AppId;
+  /**
+   * Chạy thử exe chính sau khi chép nguyên khối (ADR 0014 mục 9). Thiếu trong JSON = bật.
+   */
+  launch_check?: boolean;
   strategy: AppStrategy;
 }
 export interface UserMapping {
@@ -478,6 +668,26 @@ export interface UserMapping {
    * Tài khoản trên máy đích; tạo hồ sơ nếu chưa có.
    */
   target_account: string;
+}
+/**
+ * Tùy chọn gửi qua mạng của máy nguồn (ADR 0016 mục 7). Đặt ở `Start`, không ở `SetPlan`: mã gói nền chỉ biết sau
+ * khi ghép đôi (`TargetInfo::base_candidates` theo thông điệp `info` của máy đích), còn `Plan` là lựa chọn nội dung,
+ * dùng cả ở máy đích.
+ */
+export interface StartOptions {
+  /**
+   * Mã gói nền ở máy đích (một `BaseCandidate::package_id`): gửi gói tăng dần. `None` = gói đầy đủ.
+   */
+  base?: string | null;
+  /**
+   * Mật khẩu mã hóa gói gửi qua mạng (ADR 0015 mục 1, 7): chỉ máy nguồn dùng để mã hóa, **không bao giờ đi qua dây**
+   * (giao thức `tos-transport` không mang `Secret`). Máy đích nhận `start` có `password` → `BadRequest`.
+   */
+  password?: string | null;
+  /**
+   * Gửi trước (ADR 0016 mục 5). Không cùng bật với `base` (agent trả `BadRequest`).
+   */
+  presync?: boolean;
 }
 export interface JournalEntry {
   action: JournalAction;
@@ -489,6 +699,23 @@ export interface JournalEntry {
    * User đích bị ảnh hưởng (hoàn tác chạy trong phiên của họ nếu là việc phiên user).
    */
   user?: Sid | null;
+}
+/**
+ * Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật, nhưng là dữ liệu riêng
+ * (danh sách app): `Debug` chỉ in thời điểm ghi (mục 9).
+ */
+export interface UninstallEntry {
+  display_name: string;
+  display_version?: string | null;
+  install_location?: string | null;
+  /**
+   * Đường dẫn khóa đầy đủ, ví dụ `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID}`.
+   */
+  key: string;
+  /**
+   * Thời điểm ghi khóa cuối (FILETIME). Chuỗi số trong JSON (vượt 2^53).
+   */
+  last_write: string;
 }
 /**
  * Một mục do collector tìm thấy; `tos-core` gán `ItemId`, nhóm và `context` của collector.
@@ -623,29 +850,78 @@ export interface ItemResult {
  */
 export interface Manifest {
   apps: AppRecord[];
+  /**
+   * Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường. Chỉ bản ≥ 4.
+   */
+  base?: BaseRef | null;
   created_unix: number;
   items: Item[];
   /**
    * Ngẫu nhiên, hex; dùng để nối lại khi đứt và để hoàn tác đúng lần chuyển.
    */
   package_id: string;
+  /**
+   * Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5). Chỉ bản ≥ 4; không cùng
+   * bật với `base`.
+   */
+  presync?: boolean;
   schema_version: number;
   source: MachineInfo;
   users: UserProfile[];
 }
 export interface AppRecord {
   /**
+   * Kiến trúc của bản cài trên máy nguồn (nhánh khóa Uninstall, tên gói Appx); tầng B tinh chỉnh theo PE.
+   */
+  arch?: Arch | null;
+  /**
+   * Lý do không chuyển tự động được, dạng mã; `reasons` vẫn là câu cho người đọc.
+   */
+  blocks?: AppBlock[];
+  /**
    * Thư mục, khóa registry, cài đặt thuộc app này (người dùng tích từng mục).
    */
   components: ItemId[];
+  /**
+   * Tập con của `components` do heuristic đoán: máy nguồn mặc định không tích.
+   */
+  guessed?: ItemId[];
   id: AppId;
   install_dir?: LogicalPath | null;
+  install_tree?: InstallTree;
+  /**
+   * Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử (ADR 0014 mục 9).
+   */
+  main_exe?: LogicalPath | null;
   name: string;
+  /**
+   * Ghi chú của quy tắc cho người dùng (tiếng Việt); máy đích chép thành việc làm tay.
+   */
+  notes?: string[];
   publisher?: string | null;
   /**
    * Lý do xếp hạng, tiếng Việt, hiển thị cho người dùng.
    */
   reasons: string[];
+  /**
+   * `AppRule::name` của quy tắc đã khớp. Máy đích tra quy tắc trong bộ quy tắc của chính nó theo tên này.
+   */
+  rule?: string | null;
+  /**
+   * Mã winget của runtime app tầng B cần (VC++ redist, .NET Desktop Runtime, Java, WebView2). Tối đa
+   * `MAX_APP_RUNTIMES`, không trùng, mỗi mã đúng dạng mã winget. Máy đích chỉ cài mã có trong bảng tin cậy của chính
+   * nó (ADR 0014 mục 9). Thiếu trong JSON = rỗng.
+   */
+  runtimes?: string[];
+  /**
+   * Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):
+   * app `Reinstall` thành việc làm tay, không tự đoán scope.
+   */
+  scope?: InstallScope | null;
+  /**
+   * Tập con của `components` lấy từ quy tắc `sensitive` (khóa SSH, token): mặc định không tích.
+   */
+  sensitive?: ItemId[];
   sources: AppSource[];
   /**
    * Cách đề xuất; người dùng đổi được trong Plan.
@@ -654,6 +930,43 @@ export interface AppRecord {
   tier: Tier;
   version?: string | null;
   winget_id?: string | null;
+  /**
+   * Cách tìm ra `winget_id`. `None` với `winget_id` có = không biết (gói cũ): coi như độ tin cậy thấp.
+   */
+  winget_match?: WingetMatch | null;
+}
+/**
+ * Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng ADR 0014 mục 8).
+ * `files == 0` (kể cả gói cũ thiếu trường) = app không chép nguyên khối được.
+ */
+export interface InstallTree {
+  dirs: number;
+  files: number;
+}
+export interface WingetMatch {
+  /**
+   * 0–100.
+   */
+  confidence: number;
+  how: WingetHow;
+}
+/**
+ * Gói nền mà gói tăng dần mượn khối (ADR 0016 mục 2). Cả hai băm là blake3 hex **chữ thường** trên byte blob đúng
+ * như lưu; đổi gói nền (kể cả chỉ manifest) thì bên đọc báo không khớp.
+ */
+export interface BaseRef {
+  /**
+   * blake3 của `index.json` của gói nền (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).
+   */
+  index_blake3: string;
+  /**
+   * blake3 của `manifest.json` của gói nền (gói mã hóa: bản mã).
+   */
+  manifest_blake3: string;
+  /**
+   * Mã gói nền (cùng dạng `package_id`), khác mã gói này kể cả khi so không phân biệt hoa thường.
+   */
+  package_id: string;
 }
 export interface Item {
   /**
@@ -705,11 +1018,44 @@ export interface UserProfile {
   sid: Sid;
 }
 export interface Report {
+  /**
+   * Kết quả từng app có trong Plan (ADR 0013 mục 2). Thiếu trong JSON = rỗng (báo cáo cũ).
+   */
+  apps?: AppResult[];
   finished_unix: number;
   manual_tasks: ManualTask[];
   package_id: string;
   results: ItemResult[];
   started_unix: number;
+}
+/**
+ * Kết quả một app trên máy đích (ADR 0013 mục 2).
+ */
+export interface AppResult {
+  app: AppId;
+  /**
+   * Số lần chạy `winget install`.
+   */
+  attempts: number;
+  /**
+   * Mã thoát winget của lần chạy cuối (HRESULT); `None` nếu không chạy.
+   */
+  exit_code?: number | null;
+  /**
+   * Kết quả chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9). `None` = không chạy thử.
+   * Không đổi `outcome`.
+   */
+  launch?: LaunchOutcome | null;
+  /**
+   * Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.
+   */
+  message?: string | null;
+  name: string;
+  outcome: AppOutcome;
+  /**
+   * Hoàn tác sẽ tự gỡ bản cài này (journal có `AppInstalled` với danh tính bản cài).
+   */
+  reversible?: boolean;
 }
 export interface ManualTask {
   app?: AppId | null;
@@ -754,6 +1100,11 @@ export interface Check {
  */
 export interface TargetInfo {
   /**
+   * Gói gửi trước máy đích đang giữ, dùng làm gói nền được (ADR 0016 mục 6): gói đủ, `presync`, **mã hóa**, chưa
+   * áp hoặc đã hoàn tác. Trên máy nguồn: chỉ khi kết nối đã ghép bằng mã 6 số. Thiếu trong JSON = rỗng.
+   */
+  base_candidates?: BaseCandidate[];
+  /**
    * Ổ cố định cục bộ có chữ ổ (không gồm ổ mạng, ổ CD).
    */
   drives: DriveSpace[];
@@ -771,6 +1122,20 @@ export interface TargetInfo {
    */
   program_files_drive: string;
   program_files_x86_drive: string;
+}
+/**
+ * Một gói gửi trước dùng làm gói nền được (ADR 0016 mục 6).
+ */
+export interface BaseCandidate {
+  /**
+   * Như `Manifest::created_unix`.
+   */
+  created_unix: number;
+  package_id: string;
+  /**
+   * Tên máy nguồn ghi lúc nhận (`state.json`), chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+   */
+  source_hostname: string;
 }
 export interface DriveSpace {
   /**
@@ -793,6 +1158,22 @@ export interface IpcError {
    * Tiếng Việt, hiển thị được cho người dùng.
    */
   message: string;
+}
+/**
+ * Ngữ cảnh áp mục tầng B trong phiên user (ADR 0014 mục 9); mục user luôn pha `Create`. Agent là bên tin cậy của pipe;
+ * GUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.
+ */
+export interface AppApplyContext {
+  /**
+   * Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.
+   */
+  app_files: string[];
+  /**
+   * Như `ApplyContext::install_dir`.
+   */
+  install_dir: string;
+  package_id: string;
+  run_id: string;
 }
 /**
  * File tạm chứa một luồng của mục cài đặt cho applier phiên user (ADR 0010 mục 6).
