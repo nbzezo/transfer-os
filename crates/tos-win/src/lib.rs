@@ -35,6 +35,7 @@ pub mod regkey;
 pub mod settings;
 pub mod staging;
 pub mod system;
+pub mod user_backup;
 pub mod vss;
 pub mod walk;
 mod wlan;
