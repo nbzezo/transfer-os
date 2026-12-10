@@ -7,13 +7,15 @@
 //! thường. Mọi mục sinh ra từ quy tắc đoán vào `AppRecord::guessed`: máy nguồn mặc định không tích, GUI ghi "đoán"
 //! (ADR 0013 mục 1). Nối vào luồng dựng manifest là việc của làn C.
 //!
-//! Khớp theo **dãy từ nguyên vẹn**, không khớp chuỗi con, không ghép từ: tên được tách thành từ (chữ, số, dấu kết hợp,
-//! `+`, `#`; chữ thường) rồi so cả dãy. Vì vậy `Git` không khớp `GitHub`, `Zoom` không khớp `ZoomIt`, `Visual Studio
-//! Code` không khớp `Code`, `Notepad` không khớp `Notepad++`, `Foo Bar` không khớp `FooBar`. Tên app và tên thư mục
-//! giữ đủ mọi từ; chỉ `Publisher` bỏ hậu tố pháp nhân ([`LEGAL_SUFFIXES`]: `Inc.`, `LLC`, `Công ty Cổ phần`…).
+//! Khớp theo **dãy từ nguyên vẹn**, không khớp chuỗi con, không ghép từ: tên được tách thành từ ở khoảng trắng và
+//! [`SEPARATORS`] (mọi ký tự khác thuộc từ, kể cả `.`, `+`, `#`, dấu kết hợp; chữ thường) rồi so cả dãy. Vì vậy `Git`
+//! không khớp `GitHub`, `Zoom` không khớp `ZoomIt`, `Visual Studio Code` không khớp `Code`, `Notepad` không khớp
+//! `Notepad++`, `.NET` không khớp `NET`, `Foo Bar` không khớp `FooBar`. Tên app và tên thư mục giữ đủ mọi từ; chỉ
+//! `Publisher` bỏ từ pháp nhân ở đầu và cuối ([`LEGAL_SUFFIXES`]: `The`, `Inc.`, `LLC`, `Công ty Cổ phần`…).
 //!
 //! Một thư mục/khóa (cấp một) được chọn khi:
 //! 1. **Tên app**: dãy từ của nó bằng dãy từ của `DisplayName` (đã bỏ phiên bản, kiến trúc: `normalize_name`).
+//!    Thư mục mang **đúng tên hãng** không bao giờ được lấy nguyên, kể cả khi tên app trùng tên hãng.
 //! 2. **Con của thư mục hãng**: thư mục cấp một là **hãng** (dãy từ bằng `Publisher`, hoặc là phần đầu của **cả**
 //!    `Publisher` lẫn `DisplayName`), và **con** của nó có tên là tên app, hoặc phần còn lại của tên app sau tên hãng
 //!    (`Mozilla\Firefox` cho `Mozilla Firefox`). Chỉ con đó được chọn. **Không bao giờ** chọn cả thư mục hãng: nó có thể
@@ -21,14 +23,16 @@
 //!
 //! Không bao giờ chọn: tên có tổng dưới [`MIN_KEY_CHARS`] ký tự chữ; tên mà dãy từ ghép lại nằm trong
 //! [`EXCLUDED_NAMES`] (`Microsoft`, `Windows`, `Packages`, `Temp`, `Programs`, `Classes`, `Policies`, `Wow6432Node`…), ở
-//! cả hai cấp. Mọi mẫu `BLOCKED_KEYS` dưới `Software` của hive user (`tos-win::regkey`) đều nằm dưới `Software\Classes`,
-//! `Software\Policies` hay `Software\Microsoft`, nên không khóa đoán nào chạm tới (test đối chiếu `blocked_reason` trên
-//! Windows); bộ áp vẫn tự chặn khi ghi. Tên app chứa `*` không có quy tắc đoán (`display_match` là mẫu glob, không có
+//! cả hai cấp, nên khóa đoán không bao giờ nằm dưới `Software\Classes`, `Software\Policies` hay `Software\Microsoft` —
+//! nơi các mẫu `BLOCKED_KEYS` hiện có dưới `Software` của hive user (`tos-win::regkey`). Test đối chiếu `blocked_reason`
+//! trên Windows với các khóa đoán mẫu; danh sách chặn đổi thì bộ áp vẫn tự chặn khi ghi. Tên app chứa `*` không có quy tắc đoán (`display_match` là mẫu glob, không có
 //! cách thoát `*`).
 //!
 //! Hạn chế: không chuẩn hóa Unicode (NFC/NFD khác nhau), như `glob_match`; chữ hoa/thường theo `to_lowercase` của Rust.
 //!
 //! Không đọc máy, không log tên app hay tên thư mục (ADR 0013 mục 9).
+
+use std::collections::HashSet;
 
 use crate::rules::AppRule;
 use crate::scan::normalize_name;
@@ -146,33 +150,46 @@ pub struct Guess {
     pub via: Via,
 }
 
-fn is_word_char(c: char) -> bool {
-    // Dấu kết hợp (U+0300–U+036F) thuộc từ: chữ Việt dạng NFD không bị cắt đôi.
-    c.is_alphanumeric() || matches!(c, '+' | '#' | '\u{300}'..='\u{36f}')
+/// Dấu tách từ (ngoài khoảng trắng). Mọi ký tự khác thuộc từ, kể cả `.`, `+`, `#` và dấu kết hợp: `.NET` khác `NET`,
+/// `Notepad++` khác `Notepad`, chữ Việt dạng NFD không bị cắt đôi.
+pub const SEPARATORS: &[char] = &[
+    '-', '_', ',', ';', ':', '(', ')', '[', ']', '{', '}', '/', '\\', '|', '"', '!', '?',
+];
+
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || SEPARATORS.contains(&c)
 }
 
 /// Tách thành từ chữ thường. Giữ mọi từ (không bỏ từ nào).
 pub fn tokens(s: &str) -> Vec<String> {
     s.to_lowercase()
-        .split(|c: char| !is_word_char(c))
+        .split(is_separator)
         .filter(|t| !t.is_empty())
         .map(str::to_string)
         .collect()
 }
 
-/// Từ của `Publisher`, đã bỏ [`LEGAL_SUFFIXES`].
+fn legal(t: &str) -> bool {
+    LEGAL_SUFFIXES.contains(&t.trim_end_matches('.'))
+}
+
+/// Từ của `Publisher`, đã bỏ các từ pháp nhân ([`LEGAL_SUFFIXES`]) ở **đầu** và **cuối** (`The …`, `Công ty Cổ phần …`,
+/// `… Inc.`, `… Co., Ltd.`); từ pháp nhân nằm giữa tên hãng được giữ. Dấu `.` cuối của từ còn lại bị bỏ.
 pub fn publisher_tokens(s: &str) -> Vec<String> {
-    tokens(s)
-        .into_iter()
-        .filter(|t| !LEGAL_SUFFIXES.contains(&t.as_str()))
+    let t = tokens(s);
+    let start = t.iter().position(|w| !legal(w)).unwrap_or(t.len());
+    let end = t.iter().rposition(|w| !legal(w)).map_or(start, |i| i + 1);
+    t[start..end.max(start)]
+        .iter()
+        .map(|w| w.trim_end_matches('.').to_string())
         .collect()
 }
 
-/// Dãy từ dùng được để so: đủ dài, không bị loại.
+/// Dãy từ dùng được để so: đủ chữ/số, không bị loại (so loại trên phần chữ/số ghép lại, nên `Microsoft.` hay
+/// `Wow6432Node` cũng bị loại).
 fn usable(t: &[String]) -> bool {
-    let key = t.concat();
-    key.chars().filter(|c| c.is_alphanumeric()).count() >= MIN_KEY_CHARS
-        && !EXCLUDED_NAMES.contains(&key.as_str())
+    let key: String = t.concat().chars().filter(|c| c.is_alphanumeric()).collect();
+    key.chars().count() >= MIN_KEY_CHARS && !EXCLUDED_NAMES.contains(&key.as_str())
 }
 
 fn proper_prefix(long: &[String], short: &[String]) -> bool {
@@ -192,6 +209,11 @@ impl App {
         }
     }
 
+    /// `t` là đúng tên hãng (publisher).
+    fn is_publisher(&self, t: &[String]) -> bool {
+        !self.publisher.is_empty() && t == self.publisher.as_slice()
+    }
+
     /// Dãy từ `t` là tên app.
     fn is_name(&self, t: &[String]) -> bool {
         usable(t) && usable(&self.name) && t == self.name.as_slice()
@@ -202,7 +224,7 @@ impl App {
         if !usable(t) {
             return None;
         }
-        let is_publisher = !self.publisher.is_empty() && t == self.publisher.as_slice();
+        let is_publisher = self.is_publisher(t);
         let prefix_of_both = proper_prefix(&self.publisher, t) && proper_prefix(&self.name, t);
         if !is_publisher && !prefix_of_both {
             return None;
@@ -223,29 +245,30 @@ impl App {
 /// Mục đoán cho app `display_name` (`publisher` nếu có), theo thứ tự gốc `Roaming`, `Local`, `ProgramData`,
 /// `HkcuSoftware` rồi thứ tự trong `listing`; không trùng (không phân biệt hoa thường); tối đa [`MAX_GUESSES`].
 pub fn guess(display_name: &str, publisher: Option<&str>, listing: &Listing) -> Vec<Guess> {
-    guess_up_to(display_name, publisher, listing, MAX_GUESSES)
+    guess_where(display_name, publisher, listing, |_| true)
 }
 
-fn guess_up_to(
+/// Như [`guess`] nhưng chỉ nhận mục qua `accept`; dừng ngay khi đủ [`MAX_GUESSES`] mục được nhận.
+fn guess_where(
     display_name: &str,
     publisher: Option<&str>,
     listing: &Listing,
-    cap: usize,
+    accept: impl Fn(&Guess) -> bool,
 ) -> Vec<Guess> {
     let app = App::new(display_name, publisher);
     let mut out: Vec<Guess> = Vec::new();
+    let mut seen: HashSet<(Base, Vec<String>)> = HashSet::new();
+    // Trả `false` khi đã đủ.
     let mut push = |g: Guess| {
-        let dup = out.iter().any(|o| {
-            o.base == g.base
-                && o.rel.len() == g.rel.len()
-                && o.rel
-                    .iter()
-                    .zip(&g.rel)
-                    .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
-        });
-        if !dup && out.len() < cap {
+        if out.len() >= MAX_GUESSES {
+            return false;
+        }
+        let key = (g.base, g.rel.iter().map(|r| r.to_lowercase()).collect());
+        if !seen.contains(&key) && accept(&g) {
+            seen.insert(key);
             out.push(g);
         }
+        out.len() < MAX_GUESSES
     };
     let bases = [
         (Base::Roaming, &listing.roaming),
@@ -256,24 +279,29 @@ fn guess_up_to(
     for (base, entries) in bases {
         for e in entries.iter() {
             let t = tokens(&e.name);
-            if app.is_name(&t) {
-                push(Guess {
+            // Thư mục mang tên hãng (kể cả khi tên app trùng tên hãng) không bao giờ được lấy nguyên.
+            if app.is_name(&t) && !app.is_publisher(&t) {
+                if !push(Guess {
                     base,
                     rel: vec![e.name.clone()],
                     via: Via::Name,
-                });
+                }) {
+                    return out;
+                }
                 continue;
             }
             let Some(rest) = app.brand_rest(&t) else {
                 continue;
             };
             for c in &e.children {
-                if app.is_child(&tokens(c), rest) {
-                    push(Guess {
+                if app.is_child(&tokens(c), rest)
+                    && !push(Guess {
                         base,
                         rel: vec![e.name.clone(), c.clone()],
                         via: Via::BrandChild,
-                    });
+                    })
+                {
+                    return out;
                 }
             }
         }
@@ -325,32 +353,28 @@ pub fn guess_rule(
     if name.contains('*') {
         return None;
     }
-    let mut files = Vec::new();
-    let mut registry = Vec::new();
-    for g in guess_up_to(name, publisher, listing, usize::MAX) {
-        if files.len() + registry.len() >= MAX_GUESSES {
-            break;
-        }
+    let valid = |g: &Guess| {
         if g.rel
             .iter()
             .any(|r| r.trim().is_empty() || r.contains('\\'))
         {
-            continue;
+            return false;
         }
-        let text = rule_text(&g);
-        let key = g.base == Base::HkcuSoftware;
-        let one = if key {
-            rule_with(name, vec![], vec![text.clone()])
+        let text = rule_text(g);
+        let one = if g.base == Base::HkcuSoftware {
+            rule_with(name, vec![], vec![text])
         } else {
-            rule_with(name, vec![text.clone()], vec![])
+            rule_with(name, vec![text], vec![])
         };
-        if one.validate().is_err() {
-            continue;
-        }
-        if key {
-            registry.push(text);
+        one.validate().is_ok()
+    };
+    let mut files = Vec::new();
+    let mut registry = Vec::new();
+    for g in guess_where(name, publisher, listing, valid) {
+        if g.base == Base::HkcuSoftware {
+            registry.push(rule_text(&g));
         } else {
-            files.push(text);
+            files.push(rule_text(&g));
         }
     }
     let rule = rule_with(name, files, registry);

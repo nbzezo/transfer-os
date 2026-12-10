@@ -426,3 +426,61 @@ fn display_name_with_star_has_no_guess_rule() {
     assert!(set.match_app("Acme Star").is_some());
     assert!(set.match_app("Acme Star Pro").is_none());
 }
+
+/// App trùng tên hãng: thư mục hãng vẫn không bị lấy nguyên, ở mọi gốc.
+#[test]
+fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
+    let l = all_bases(vec![e("Acme", &["OtherApp", "Common", "Secrets"])]);
+    assert!(guess("Acme", Some("Acme Inc."), &l).is_empty());
+    assert!(guess("Acme", Some("Acme"), &l).is_empty());
+    assert_eq!(guess_rule("Acme", Some("Acme Inc."), &l), None);
+    // Không publisher thì thư mục `Acme` là tên app (không có bằng chứng đó là thư mục hãng).
+    assert_eq!(guess("Acme", None, &l).len(), 4);
+    // Con mang tên app dưới thư mục hãng thì lấy.
+    let l = roaming(vec![e("Acme", &["Acme", "Common"])]);
+    assert_eq!(
+        flat(&guess("Acme", Some("Acme Inc."), &l)),
+        [(Base::Roaming, r"Acme\Acme".into(), Via::BrandChild)]
+    );
+}
+
+#[test]
+fn punctuation_inside_a_word_is_meaningful() {
+    let l = roaming(vec![e("NET", &[]), e("dotnet", &[])]);
+    assert!(guess(".NET", None, &l).is_empty());
+    let l = roaming(vec![e(".NET", &[])]);
+    assert!(guess("NET", None, &l).is_empty());
+    assert_eq!(
+        flat(&guess(".NET", None, &l)),
+        [(Base::Roaming, ".NET".into(), Via::Name)]
+    );
+    // Tên bị loại vẫn bị loại khi có dấu (`Microsoft.`).
+    let l = roaming(vec![e("Microsoft.", &[])]);
+    assert!(guess("Microsoft.", None, &l).is_empty());
+}
+
+#[test]
+fn legal_words_are_dropped_only_at_the_ends_of_the_publisher() {
+    assert_eq!(
+        publisher_tokens("Acme Co Labs, Inc."),
+        ["acme", "co", "labs"]
+    );
+    assert_eq!(
+        publisher_tokens("The Bank of the West Ltd."),
+        ["bank", "of", "the", "west"]
+    );
+    assert_eq!(publisher_tokens("Inc."), Vec::<String>::new());
+    // Thư mục hãng có từ pháp nhân ở giữa không bị nhầm với hãng ngắn hơn.
+    let l = roaming(vec![
+        e("Acme Labs", &["Writer"]),
+        e("Acme Co Labs", &["Writer"]),
+    ]);
+    assert_eq!(
+        flat(&guess("Writer", Some("Acme Co Labs, Inc."), &l)),
+        [(
+            Base::Roaming,
+            r"Acme Co Labs\Writer".into(),
+            Via::BrandChild
+        )]
+    );
+}
