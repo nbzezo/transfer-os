@@ -30,6 +30,12 @@ Kế hoạch đầy đủ: `docs/KE-HOACH.md`. Đọc mục "Phase & task" để
    ```
 3. "Xong" = CI xanh + tiêu chí trong `docs/KE-HOACH.md` đạt bằng kiểm tra tự động. Báo cáo tự khai không được tính.
 4. Chỉ lead (phiên Claude chính) gộp vào `main`.
+5. Xóa worktree (`git worktree remove`, xóa thư mục trong `.claude/worktrees/`, công cụ dọn worktree của app):
+   - Trước khi xóa, tra danh sách phiên (`list_sessions`) để tìm phiên đang dùng worktree đó (thư mục làm việc
+     hoặc nhánh trùng). Có phiên còn sống thì nhắn phiên ấy và chờ trả lời đồng ý; không xóa khi chưa có trả lời.
+   - Chỉ xóa worktree của làn hoặc phase mình quản lý; worktree của lead khác thì nhờ lead đó xóa.
+   - Kiểm không còn thay đổi chưa commit và nhánh đã đẩy lên remote; không xóa nhánh.
+   - Dọn thư mục build (`target/`, `node_modules/`) thì không cần hỏi, nhưng không đụng worktree đang có phiên chạy `cargo`.
 
 ## Báo cáo tiến độ (agent PM)
 
