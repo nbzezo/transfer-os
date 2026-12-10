@@ -43,6 +43,7 @@ fn adr_samples_decode_and_round_trip() {
             total_bytes: 91_834_773_504,
             base: None,
             presync: false,
+            encrypted: false,
         })
     );
     let get = decode(GET).unwrap();

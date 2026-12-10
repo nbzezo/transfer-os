@@ -12,7 +12,7 @@ use tos_model::{
     LogicalPath, MachineInfo, PathRoot, SCHEMA_VERSION, SettingItem, SettingKind, UserMapping,
     UserProfile,
 };
-use tos_package::write_package;
+use tos_package::{is_encrypted_blob, write_package, write_package_encrypted};
 use tos_transport::FileSink;
 
 use super::*;
@@ -331,6 +331,16 @@ fn write_test_package_with(root: &Path, extra: Vec<Item>) -> PathBuf {
 
 /// Gói thử mang mã `id`, trong `<root>\usb\<id>`.
 fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
+    write_package_keyed(root, id, extra, None)
+}
+
+/// Như [`write_package_as`]; `key` có → gói mã hóa (ADR 0015).
+fn write_package_keyed(
+    root: &Path,
+    id: &str,
+    extra: Vec<Item>,
+    key: Option<&PackageKey>,
+) -> PathBuf {
     let p = || PathRoot::Profile(Sid(OLD.into()));
     let item = |id, kind| Item {
         id: ItemId(id),
@@ -382,7 +392,12 @@ fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
     };
     let usb = root.join("usb");
     let mut sink = FileSink::create(&usb, id).unwrap();
-    write_package(&manifest, |_| Ok(Mem(CONTENT.to_vec())), &mut sink).unwrap();
+    let data = |_: &Item| Ok(Mem(CONTENT.to_vec()));
+    match key {
+        Some(key) => write_package_encrypted(&manifest, data, &mut sink, key),
+        None => write_package(&manifest, data, &mut sink),
+    }
+    .unwrap();
     usb.join(id)
 }
 
@@ -407,6 +422,7 @@ fn load(l: &mut Lab, account: &str) {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     ok(
@@ -613,10 +629,12 @@ fn every_call() -> Vec<Call> {
             dir: "x".into(),
             base_dir: None,
             presync: false,
+            password: None,
         },
         Call::ImportFrom {
             dir: "x".into(),
             base_dir: None,
+            password: None,
         },
         Call::Start(None),
         Call::Pause,
@@ -956,6 +974,7 @@ fn start_stops_on_profile_read_error() {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     ok(
@@ -1018,23 +1037,28 @@ fn incremental_options_are_refused_until_implemented() {
             dir: "x".into(),
             base_dir: Some("y".into()),
             presync: false,
+            password: None,
         },
         Call::ExportTo {
             dir: "x".into(),
             base_dir: None,
             presync: true,
+            password: None,
         },
         Call::ImportFrom {
             dir: "x".into(),
             base_dir: Some("y".into()),
+            password: None,
         },
         Call::Start(Some(tos_ipc::StartOptions {
             base: Some("goi-nen".into()),
             presync: false,
+            password: None,
         })),
         Call::Start(Some(tos_ipc::StartOptions {
             base: None,
             presync: true,
+            password: None,
         })),
     ] {
         let e = fails(&mut l.agent, call);
@@ -1056,7 +1080,8 @@ fn source_side_calls_fail_clearly() {
             Call::ExportTo {
                 dir: "x".into(),
                 base_dir: None,
-                presync: false
+                presync: false,
+                password: None,
             }
         )
         .code,
@@ -1068,6 +1093,7 @@ fn source_side_calls_fail_clearly() {
             Call::ImportFrom {
                 dir: r"C:\khong\CON".into(),
                 base_dir: None,
+                password: None,
             }
         )
         .code,
@@ -1307,6 +1333,7 @@ fn settings_go_through_applier_table_and_roll_back() {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
@@ -1363,6 +1390,7 @@ fn import(l: &mut Lab, dir: &Path) -> Response {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     )
 }
@@ -1400,6 +1428,7 @@ fn import_from_emits_package_ready_and_replaces_package() {
             call: Call::ImportFrom {
                 dir: a.to_string_lossy().into_owned(),
                 base_dir: None,
+                password: None,
             },
         })
         .unwrap();
@@ -1414,8 +1443,9 @@ fn import_from_emits_package_ready_and_replaces_package() {
             total_bytes,
             base,
             presync,
+            encrypted,
         } => {
-            assert_eq!((base, presync), (None, false));
+            assert_eq!((base, presync, encrypted), (None, false, false));
             assert_eq!(package_id, PKG);
             assert_eq!(source, machine_info(19045));
             assert_eq!(total_items, 2);
@@ -1624,6 +1654,7 @@ fn start_with_user_items(l: &mut Lab) {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
@@ -1801,6 +1832,7 @@ fn user_items_cancel_other_user_and_staging_errors() {
             Call::ImportFrom {
                 dir: dir.to_string_lossy().into_owned(),
                 base_dir: None,
+                password: None,
             },
         );
         let mut plan = test_plan("an");
@@ -1982,7 +2014,8 @@ fn source_scan_choose_and_export() {
             Call::ExportTo {
                 dir: "x".into(),
                 base_dir: None,
-                presync: false
+                presync: false,
+                password: None,
             }
         )
         .code,
@@ -2083,6 +2116,7 @@ fn source_scan_choose_and_export() {
             dir: out.to_string_lossy().into_owned(),
             base_dir: None,
             presync: false,
+            password: None,
         },
     );
     let evs = until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2123,9 +2157,14 @@ fn source_scan_choose_and_export() {
 
 /// Đợi tới sự kiện thỏa `stop`; trả mọi sự kiện đã thấy.
 fn until(l: &mut Lab, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    until_within(l, Duration::from_secs(30), stop)
+}
+
+/// Như [`until`], chờ mỗi sự kiện tối đa `wait` (Argon2 64 MiB ở bản dev chạy trước sự kiện đầu tiên).
+fn until_within(l: &mut Lab, wait: Duration, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
     let mut seen = Vec::new();
     loop {
-        let e = l.events.recv_timeout(Duration::from_secs(30)).unwrap();
+        let e = l.events.recv_timeout(wait).unwrap();
         let end = stop(&e);
         seen.push(e);
         if end {
@@ -2310,6 +2349,7 @@ fn source_scan_released_on_every_path() {
             dir: l.root.join("usb-xuat").to_string_lossy().into_owned(),
             base_dir: None,
             presync: false,
+            password: None,
         },
     );
     until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2919,6 +2959,7 @@ fn staging_opens_once_and_only_for_apply_with_streams() {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
@@ -2961,6 +3002,7 @@ fn apply_without_streams_and_rollback_leave_staging_alone() {
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
@@ -3012,6 +3054,7 @@ fn source_calls_leave_staging_alone() {
             dir: out.to_string_lossy().into_owned(),
             base_dir: None,
             presync: false,
+            password: None,
         },
     );
     until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -3055,6 +3098,7 @@ fn second_agent(l: &Lab, stage: &FakeStage, root: &Path) -> (Agent, mpsc::Receiv
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
             base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
@@ -3198,4 +3242,391 @@ fn staging_reopens_for_each_apply() {
     };
     let x = r.results.iter().find(|x| x.id == ItemId(3)).unwrap();
     assert_eq!(x.status, ItemStatus::Done, "{:?}", x.message);
+}
+
+// ---- Mật khẩu gói qua IPC (ADR 0015 mục 7, P6-2b) --------------------------------------------
+
+/// Mật khẩu thử sinh lúc chạy: không có mật khẩu hằng số trong mã (ADR 0015).
+fn test_password() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let a = RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("thu-{a:016x}")
+}
+
+fn key_for(password: &str, id: &str) -> PackageKey {
+    PackageKey::derive(&Password::new(password.to_owned()).unwrap(), id).unwrap()
+}
+
+fn import_with(l: &mut Lab, dir: &Path, password: Option<&str>) -> Response {
+    send(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: password.map(|p| Secret::new(p.to_owned())),
+        },
+    )
+}
+
+fn error_of(r: Response) -> IpcError {
+    match r {
+        Response::Err { error, .. } => error,
+        Response::Ok { result, .. } => panic!("không lỗi: {result:?}"),
+    }
+}
+
+/// `{:?}` của mọi lời trả lời và sự kiện không chứa mật khẩu nào (ADR 0008, ADR 0015 mục 2).
+fn assert_hidden(texts: &[String], secrets: &[&str]) {
+    for t in texts {
+        for s in secrets {
+            assert!(!t.contains(s), "lộ mật khẩu: {t}");
+        }
+    }
+}
+
+/// Gói mã hóa: không mật khẩu → `PasswordRequired` (không `PackageReady`); sai → `WrongPassword` đúng câu của
+/// ADR; sai 3 lần → `InvalidState` trước khi đọc gói (kể cả mật khẩu đúng, kể cả đổi hoa/thường mã gói).
+#[test]
+fn encrypted_import_needs_password_and_stops_after_three_wrong() {
+    let mut l = lab();
+    let pw = test_password();
+    let wrong = format!("{pw}-sai");
+    let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key_for(&pw, PKG)));
+    let mut seen = Vec::new();
+
+    let r = import_with(&mut l, &dir, None);
+    seen.push(format!("{r:?}"));
+    let e = error_of(r);
+    assert_eq!(e.code, ErrorCode::PasswordRequired, "{e:?}");
+    l.agent.after_reply();
+    assert!(l.events.try_recv().is_err(), "chưa có PackageReady");
+
+    for _ in 0..3 {
+        let r = import_with(&mut l, &dir, Some(&wrong));
+        seen.push(format!("{r:?}"));
+        let e = error_of(r);
+        assert_eq!(e.code, ErrorCode::WrongPassword);
+        assert_eq!(
+            e.message,
+            "Mật khẩu không đúng, hoặc thông tin khóa trong gói bị hỏng."
+        );
+    }
+    l.agent.after_reply();
+    assert!(l.events.try_recv().is_err());
+
+    // Lần thứ tư: từ chối trước khi đọc gói (thư mục đã dời đi, vẫn `InvalidState`), kể cả mật khẩu đúng.
+    let moved = l.root.join("usb-doi");
+    fs::rename(dir.parent().unwrap(), &moved).unwrap();
+    for d in [dir.clone(), dir.with_file_name(PKG.to_ascii_uppercase())] {
+        let r = import_with(&mut l, &d, Some(&pw));
+        seen.push(format!("{r:?}"));
+        let e = error_of(r);
+        assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+        assert!(e.message.contains("sai mật khẩu 3 lần"), "{e:?}");
+    }
+    // Không mật khẩu vẫn chỉ hỏi mật khẩu (không phải lần thử).
+    fs::rename(&moved, dir.parent().unwrap()).unwrap();
+    assert_eq!(
+        error_of(import_with(&mut l, &dir, None)).code,
+        ErrorCode::PasswordRequired
+    );
+    assert!(manifest_of(&mut l, PKG).is_err(), "chưa mở gói nào");
+    assert_hidden(&seen, &[&pw, &wrong]);
+}
+
+/// Nhập gói mã hóa đúng mật khẩu: lỗi trước đó giữ gói đang mở; thành công → `PackageReady { encrypted }`,
+/// thay gói và khóa cùng lúc; áp đọc gói bằng khóa đó tới `Done`.
+#[test]
+fn encrypted_import_replaces_package_and_applies() {
+    let mut l = lab();
+    load(&mut l, "an");
+    l.agent.after_reply();
+    let _ = until(&mut l, |e| matches!(e, Event::PackageReady { .. }));
+    let pw = test_password();
+    let id = "goi-ma-hoa";
+    let dir = write_package_keyed(&l.root, id, vec![], Some(&key_for(&pw, id)));
+
+    let e = error_of(import_with(&mut l, &dir, Some(&format!("{pw}-sai"))));
+    assert_eq!(e.code, ErrorCode::WrongPassword);
+    assert!(manifest_of(&mut l, PKG).is_ok(), "lỗi giữ gói đang mở");
+
+    let r = import_with(&mut l, &dir, Some(&pw));
+    assert!(matches!(r, Response::Ok { .. }), "{r:?}");
+    l.agent.after_reply();
+    let mut seen = vec![format!("{r:?}")];
+    match l.events.try_recv().unwrap() {
+        Event::PackageReady {
+            package_id,
+            encrypted,
+            ..
+        } => assert_eq!((package_id.as_str(), encrypted), (id, true)),
+        e => panic!("{e:?}"),
+    }
+    assert!(manifest_of(&mut l, PKG).is_err(), "đã thay gói");
+    assert_eq!(manifest_of(&mut l, id).unwrap().items.len(), 2);
+
+    let mut plan = test_plan("an");
+    plan.package_id = id.into();
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    seen.extend(evs.iter().map(|e| format!("{e:?}")));
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        fs::read(l.profile.join(r"Documents\a.txt")).unwrap(),
+        CONTENT
+    );
+    assert_hidden(&seen, &[&pw]);
+}
+
+/// Gói rõ mà GUI gửi mật khẩu: vẫn mở, `encrypted = false` để GUI hiện "Gói KHÔNG mã hóa".
+#[test]
+fn plain_import_with_password_reports_not_encrypted() {
+    let mut l = lab();
+    let dir = write_test_package(&l.root);
+    let r = import_with(&mut l, &dir, Some(&test_password()));
+    assert!(matches!(r, Response::Ok { .. }), "{r:?}");
+    l.agent.after_reply();
+    assert!(matches!(
+        l.events.try_recv().unwrap(),
+        Event::PackageReady {
+            encrypted: false,
+            ..
+        }
+    ));
+}
+
+/// Gói bị tráo sau `import_from` (thành gói rõ cùng mã, hoặc bản mã hóa khác cùng khóa): `start` không áp mục
+/// nào, báo nhập lại.
+#[test]
+fn swapped_package_after_import_is_not_applied() {
+    let pw = test_password();
+    let key = key_for(&pw, PKG);
+    for swap in ["rõ", "bản khác"] {
+        let mut l = lab();
+        let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key));
+        assert!(matches!(
+            import_with(&mut l, &dir, Some(&pw)),
+            Response::Ok { .. }
+        ));
+        ok(
+            &mut l.agent,
+            Call::SetPlan {
+                plan: test_plan("an"),
+            },
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        match swap {
+            "rõ" => write_package_as(&l.root, PKG, vec![]),
+            _ => write_package_keyed(&l.root, PKG, vec![wallpaper(3)], Some(&key)),
+        };
+        ok(&mut l.agent, Call::Start(None));
+        let evs = until_finished(&mut l);
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::Warning { message } if message.contains("Không đọc được gói"))),
+            "{swap}: {evs:?}"
+        );
+        assert!(!l.profile.join("Documents").exists(), "{swap}: đã áp");
+    }
+}
+
+/// Gói mã hóa nhận qua mạng: P6-2 không hỏi mật khẩu (ADR 0015 mục 1) → cảnh báo, không `PackageReady`.
+#[test]
+fn encrypted_package_received_over_network_is_not_opened() {
+    let mut l = lab();
+    let pw = test_password();
+    let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key_for(&pw, PKG)));
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(g, PairingEvent::Received { dir }));
+    match l.events.try_recv().unwrap() {
+        Event::Warning { message } => assert!(message.contains("đã mã hóa"), "{message}"),
+        e => panic!("{e:?}"),
+    }
+    assert!(manifest_of(&mut l, PKG).is_err());
+}
+
+/// Máy nguồn: mã gói 32 hex ngẫu nhiên; `export_to` mật khẩu ngắn → `BadRequest`, lần quét còn nguyên; có mật
+/// khẩu → gói trên ổ mã hóa (manifest là bản mã, chỉ mở được bằng mật khẩu đó).
+#[test]
+fn source_export_with_password_writes_encrypted_package() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let m = scan_done(&mut l, &replies);
+    assert!(
+        m.package_id.len() == 32
+            && m.package_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{}",
+        m.package_id
+    );
+    let a = m
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with("a.txt")))
+        .unwrap()
+        .id;
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: vec![a],
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let pw = test_password();
+    let out = l.root.join("usb-nguon");
+    let export = |password: &str| Call::ExportTo {
+        dir: out.to_string_lossy().into_owned(),
+        base_dir: None,
+        presync: false,
+        password: Some(Secret::new(password.to_owned())),
+    };
+    let short: String = pw.chars().take(7).collect();
+    let e = fails(&mut l.agent, export(&short));
+    assert_eq!(e.code, ErrorCode::BadRequest, "{e:?}");
+    assert!(!e.message.contains(&short));
+
+    // Bỏ sự kiện của bước quét (cảnh báo thu trong phiên).
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(&pw));
+    let evs = until_within(&mut l, Duration::from_secs(300), |e| {
+        matches!(e, Event::PackageSent { .. } | Event::Warning { .. })
+    });
+    assert!(
+        matches!(evs.last(), Some(Event::PackageSent { package_id }) if package_id == &m.package_id),
+        "{evs:?}"
+    );
+    assert_hidden(
+        &evs.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+        &[&pw],
+    );
+    let manifest = fs::read(out.join(&m.package_id).join("manifest.json")).unwrap();
+    assert!(is_encrypted_blob(&manifest));
+    assert_eq!(
+        FileSink::create(&out, &m.package_id)
+            .unwrap()
+            .verify()
+            .unwrap(),
+        Completeness::ReceivedUnverified
+    );
+    let mut src = FileSource::open(&out, &m.package_id).unwrap();
+    assert!(PackageReader::open(FileSource::open(&out, &m.package_id).unwrap()).is_err());
+    let key = tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap();
+    let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
+    let ids: Vec<ItemId> = got.items.iter().map(|i| i.id).collect();
+    assert_eq!(ids, [a]);
+}
+
+/// ADR 0015 mục 7: máy đích nhận `start` có mật khẩu → `BadRequest` (mở khóa ở `import_from`), lời báo không chứa
+/// mật khẩu, không áp gì.
+#[test]
+fn target_start_with_password_is_refused() {
+    let pw = test_password();
+    let mut l = lab();
+    load(&mut l, "an");
+    let e = fails(
+        &mut l.agent,
+        Call::Start(Some(StartOptions {
+            password: Some(Secret::new(pw.clone())),
+            ..StartOptions::default()
+        })),
+    );
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(
+        e.message.contains("lúc mở gói") && !e.message.contains(&pw),
+        "{e:?}"
+    );
+    assert!(!l.profile.join("Documents").exists());
+}
+
+/// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi chưa có `prune`
+/// (như `NetSink` tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
+/// và ghi được gói chỉ mở bằng mật khẩu đó. Mật khẩu ngắn → `BadRequest`, lần quét còn nguyên.
+#[test]
+fn source_network_send_with_password_encrypts() {
+    let pw = test_password();
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let m = scan_done(&mut l, &replies);
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some("may-moi".into()),
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(
+        g,
+        PairingEvent::Paired {
+            peer: "may-moi".into()
+        }
+    ));
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: m.items.iter().map(|i| i.id).collect(),
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let start = |password: &str| {
+        Call::Start(Some(StartOptions {
+            password: Some(Secret::new(password.to_owned())),
+            ..StartOptions::default()
+        }))
+    };
+    let short: String = pw.chars().take(7).collect();
+    let e = fails(&mut l.agent, start(&short));
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(!e.message.contains(&short));
+    ok(&mut l.agent, start(&pw));
+    assert!(l.agent.source_sending());
+
+    let mut order = l
+        .pairing
+        .1
+        .lock()
+        .unwrap()
+        .take()
+        .expect("đã giao việc gửi");
+    let puts = Arc::new(AtomicUsize::new(0));
+    match (order.pack)(&mut CountSink(puts.clone())) {
+        Err(SendError::Fatal(m)) => {
+            assert!(m.contains("mã hóa qua mạng") && !m.contains(&pw), "{m}")
+        }
+        Err(SendError::Sink(e)) => panic!("thử lại mãi: {e}"),
+        r => panic!("{:?}", r.is_ok()),
+    }
+    assert!(puts.load(Ordering::SeqCst) > 0, "đã ghi khối mã hóa");
+
+    let out = l.root.join("nhan");
+    let mut sink = FileSink::create(&out, &m.package_id).unwrap();
+    assert!((order.pack)(&mut sink).is_ok());
+    let blob = fs::read(out.join(&m.package_id).join("manifest.json")).unwrap();
+    assert!(is_encrypted_blob(&blob));
+    let mut src = FileSource::open(&out, &m.package_id).unwrap();
+    let key = tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap();
+    let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
+    assert_eq!(got.items.len(), m.items.len());
 }
