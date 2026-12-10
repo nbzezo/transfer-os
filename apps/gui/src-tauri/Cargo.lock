@@ -3814,6 +3814,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tos-model",
+ "zeroize",
 ]
 
 [[package]]
