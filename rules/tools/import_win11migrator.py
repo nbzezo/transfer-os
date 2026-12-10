@@ -33,7 +33,7 @@ WINGET_ID = re.compile(r"^[A-Za-z0-9_+\-]+(\.[A-Za-z0-9_+\-]+)+$")
 
 def dpapi_file(path: str) -> bool:
     """File trình duyệt gắn máy (theo tên cuối, không phân biệt hoa thường)."""
-    low = path.lower().rstrip("\\")
+    low = path.lower().replace("/", "\\").rstrip("\\")
     return low.endswith(tuple(b.lower() for b in DPAPI_BOUND))
 
 

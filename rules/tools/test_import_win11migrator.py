@@ -1,9 +1,12 @@
 """Test hành vi bộ lọc DPAPI của script nhập: python -m unittest rules/tools/test_import_win11migrator.py"""
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import import_win11migrator  # noqa: E402
 from import_win11migrator import dpapi_dir, dpapi_file  # noqa: E402
 
 
@@ -31,7 +34,43 @@ class DpapiFilter(unittest.TestCase):
     def test_browser_files_case_insensitive(self):
         self.assertTrue(dpapi_file("%LOCALAPPDATA%\\X\\User Data\\Default\\login data"))
         self.assertTrue(dpapi_file("%LOCALAPPDATA%\\X\\User Data\\Local State"))
+        self.assertTrue(dpapi_file("%LOCALAPPDATA%/X/User Data/Default/Cookies"))
         self.assertFalse(dpapi_file("%LOCALAPPDATA%\\X\\User Data\\Default\\Bookmarks"))
+
+
+class ImportRun(unittest.TestCase):
+    """Chạy main() trên danh mục giả, ghi vào thư mục tạm (không đụng rules/ của repo)."""
+
+    def test_filter_is_applied(self):
+        catalog = [
+            {"Name": "Windows Credential Manager", "Category": "System", "DisplayMatch": ["__always__"],
+             "Files": ["%LOCALAPPDATA%\\Microsoft\\Credentials\\"]},
+            {"Name": "Mixed App", "Category": "Other", "DisplayMatch": ["*Mixed App*"],
+             "Files": ["%APPDATA%\\Microsoft\\Protect\\", "%APPDATA%\\MixedApp\\"]},
+            {"Name": "Some Browser", "Category": "Browser", "DisplayMatch": ["*Some Browser*"],
+             "Files": ["%LOCALAPPDATA%\\SB\\User Data\\Default\\Login Data",
+                       "%LOCALAPPDATA%\\SB\\User Data\\Default\\Bookmarks"]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "src", Path(tmp) / "rules"
+            src.mkdir()
+            out.mkdir()
+            (src / "AppProfileCatalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+            (src / "WingetIdMap.json").write_text("{}", encoding="utf-8")
+            (src / "ExcludedApps.json").write_text("[]", encoding="utf-8")
+            saved = import_win11migrator.RULES
+            import_win11migrator.RULES = out
+            try:
+                import_win11migrator.main(src, "test")
+            finally:
+                import_win11migrator.RULES = saved
+            names = sorted(p.name for p in (out / "apps").glob("*.json"))
+            self.assertEqual(names, ["mixed-app.json", "some-browser.json"])
+            mixed = json.loads((out / "apps" / "mixed-app.json").read_text(encoding="utf-8"))
+            self.assertEqual(mixed["files"], ["%APPDATA%\\MixedApp\\"])
+            self.assertIn(import_win11migrator.DPAPI_DIRS_NOTE, mixed["notes"])
+            browser = json.loads((out / "apps" / "some-browser.json").read_text(encoding="utf-8"))
+            self.assertEqual(browser["files"], ["%LOCALAPPDATA%\\SB\\User Data\\Default\\Bookmarks"])
 
 
 if __name__ == "__main__":
