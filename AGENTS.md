@@ -52,7 +52,7 @@ Tiến độ dự án và các phiên nằm ở `docs/TIEN-DO.md`, chỉ agent *
 - Nới hoặc xóa test cho qua; `#[allow(...)]` để né clippy mà không ghi lý do một dòng.
 - Đọc chữ in ra của công cụ Windows (`netsh`, `schtasks`...) để quyết định: chữ bị dịch theo ngôn ngữ máy. Chỉ dùng mã thoát và file XML/JSON xuất ra.
 - Gọi `vssadmin`, `wmic`, `reg save HKLM\SAM|SECURITY` (bị Defender coi là dấu hiệu ransomware/đánh cắp).
-- Ghi lên máy nguồn. Máy nguồn chỉ được đọc.
+- Ghi lên máy nguồn. Máy nguồn chỉ được đọc. Ngoại lệ và việc mở trễ theo vai: ADR 0018; ngoại lệ mới phải sửa ADR đó.
 - Đưa mật khẩu, khóa, token thật vào mã, test hoặc log.
 - Ghi dạng serialize (`to_string`, `to_vec`, `Value::to_string`, `Display` của `Value`) của `Manifest`, `Item`,
   `Collected`, `SettingItem`, `payload`, `undo`, `JournalEntry`, `JournalAction`, `RegData` hay khung IPC mang chúng

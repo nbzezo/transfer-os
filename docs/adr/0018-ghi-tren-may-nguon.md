@@ -1,0 +1,179 @@
+# ADR 0018 — Ghi trên máy nguồn: ngoại lệ và mở trễ theo vai
+
+Trạng thái: đề xuất · 2026-12-10 · Lead-P6 (giao bởi lead chính; hai quyết định mục 1, 2 do người dùng chốt
+2026-12-10) · đụng luật `AGENTS.md` nên lead chính duyệt · mã: `crates/tos-agent`, `crates/tos-win`, `apps/gui/src-tauri`,
+`apps/gui/src`
+
+## Bối cảnh
+
+`AGENTS.md` cấm "ghi lên máy nguồn. Máy nguồn chỉ được đọc." Thực tế phần mềm vẫn ghi một số chỗ trên máy cũ, có chỗ
+cần thiết (bản chụp VSS, ADR 0002), có chỗ do mở sớm trước khi biết vai. Hai câu hỏi đã đưa người dùng (thư mục dữ liệu
+WebView2 của GUI, thư mục `staging` của tos-agent từ #67) được chốt ngày 2026-12-10. ADR này ghi hai quyết định đó và
+kết quả rà soát mọi chỗ agent, CLI, GUI và tos-win tạo/ghi trên máy nguồn (main 787c40a, chỉ đọc mã, bỏ mã test).
+
+"Máy nguồn" là máy đang ở vai gửi (`scan`, `export_to`, gửi qua mạng, `tos-cli scan/export/send`) **và** mọi bước chạy
+trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó máy có thể là máy cũ.
+
+## Quyết định
+
+### 1. WebView2: thư mục dữ liệu tạm riêng mỗi lần chạy (ngoại lệ hẹp duy nhất của GUI)
+
+- GUI đặt thư mục dữ liệu WebView2 bằng `WebviewWindowBuilder::data_directory` (Tauri 2), không dùng thư mục mặc định
+  `%LOCALAPPDATA%\com.transferos.gui\EBWebView`. Cửa sổ `main` **không** để `tauri.conf.json` tự tạo (`"create": false`):
+  tạo thư mục trước, rồi dựng `main` bằng builder trong `setup`. Không webview nào được dựng trước khi có thư mục.
+- Thư mục nằm trong `%TEMP%` của tài khoản đang chạy GUI, tên `tos-wv-<32 hex ngẫu nhiên>`, tạo mới bằng
+  `CreateDirectoryW` (thất bại nếu tên đã có; không mở lại thư mục có sẵn), DACL đặt lúc tạo: tài khoản đang chạy +
+  SYSTEM, không kế thừa từ cha, ACE kế thừa xuống file con. WebView2 chạy tiến trình sandbox (LowIL/AppContainer) và
+  Microsoft cảnh báo siết ACL thư mục dữ liệu có thể gây màn trắng hoặc lỗi khởi tạo: nếu kiểm trên Win11 cho thấy cần,
+  thêm đúng các ACE/nhãn integrity mà tài liệu WebView2 yêu cầu, không mở rộng hơn. Làn U kiểm trên máy thật và ghi kết
+  quả (cả ACL cuối cùng) trong PR.
+- Mỗi lần chạy giữ một file khóa `tos-wv-<hex>\.lock` mở độc quyền (không chia sẻ) suốt thời gian chạy, để lần chạy khác
+  biết thư mục còn chủ.
+- Khi thoát: trong `RunEvent::ExitRequested` chặn thoát (`prevent_exit`), đăng ký `BrowserProcessExited`
+  (`ICoreWebView2Environment5`) rồi đóng webview, **tiếp tục bơm sự kiện** tới khi tiến trình trình duyệt thoát hẳn (lúc
+  đó WebView2 nhả thư mục), rồi xóa thư mục và thoát. Hạn chờ 10 giây; quá hạn thì thoát, để thư mục cho lần dọn sau.
+- Dọn lúc khởi động: chỉ thư mục `tos-wv-*` trực tiếp trong `%TEMP%` của tài khoản đang chạy, **chủ sở hữu là SID của
+  tài khoản đó**, và mở độc quyền được `.lock` (không phiên nào đang dùng). Xóa bằng duyệt tương đối theo handle, không
+  theo reparse point (dùng `tos-win::nofollow`), không xóa lại theo chuỗi đường dẫn sau khi kiểm.
+- Áp cho cả bản cài và bản chạy thẳng từ USB (P6-6).
+- Đây là **ngoại lệ hẹp duy nhất** của GUI với luật máy nguồn: cache tạm của trình duyệt nhúng, không phải dữ liệu người
+  dùng, tự xóa.
+- Kèm theo: GUI không giữ trạng thái trong `sessionStorage` (vai, đường đi, thư mục ổ, mã gói đang lưu ở
+  `screens/chao-mung/role.ts`, `dang-chuyen/index.tsx`, `dang-nhan/package.ts`, `hoan-tat/index.tsx`): chuyển sang trạng
+  thái trong bộ nhớ JS, để thư mục WebView2 không chứa dữ liệu của lần chuyển. Không dùng `localStorage`, IndexedDB.
+
+### 2. Staging: tos-agent mở trễ theo vai
+
+- tos-agent **không** mở `staging` lúc khởi động (hôm nay `main.rs` gọi `Staging::open` trước khi biết vai: tạo
+  `staging\`, đặt lại owner/DACL, xóa run cũ nếu `%ProgramData%\TransferOS` đã có).
+- `Agent::role` hôm nay chỉ được gán trong `pair`; `ImportFrom` không gán vai; `SetPlan`/`Start` phân nhánh theo
+  `source_active()`. Nên không lấy "vai" làm điểm mở. Điểm mở là **lần dùng đầu tiên trong nhánh áp của máy đích**:
+  ngay trước lần `stage_user_item` đầu tiên của một lần áp (mục user có luồng, ADR 0010 mục 6). Lúc đó journal đã mở,
+  nên gốc `%ProgramData%\TransferOS` đã được tạo an toàn (bước tạo journal); `Staging::open` không phải tự tạo gốc và
+  không thất bại vì máy đích sạch. Lần áp không có mục user có luồng thì không mở staging.
+- Mở một lần cho mỗi tiến trình agent, giữ tới khi agent thoát. Không mở được thì như hôm nay: mục đó thành việc làm tay.
+- **Dọn run cũ** (`cleanup_stale`) chỉ khi đang giữ quyền áp độc quyền của máy: chỉ agent đang giữ journal mở cho lần áp
+  này mới được dọn. Làn C kiểm journal hiện có giữ khóa độc quyền toàn máy hay không (file `journal.jsonl` mở không
+  chia sẻ, hoặc mutex `Global\`); chưa có thì thêm khóa, để agent thứ hai (GUI đích thứ hai) không xóa run của agent
+  đang áp.
+- `Rollback` không cần staging (hoàn tác hiện tại không dùng). `Hello`, `Scan`, `ExportTo`, `Pair`, `TargetInfo`,
+  `Preflight`, `ImportFrom`, `SetPlan` không mở staging.
+
+### 3. Bảng rà soát
+
+| # | Chỗ ghi | Ai, lúc nào | Trên máy nguồn hôm nay | Quyết định |
+|---|---|---|---|---|
+| 1 | `%ProgramData%\TransferOS\staging\` (tạo, DACL, xóa run cũ) | agent, khởi động | Có, nếu `TransferOS\` đã có (máy từng làm đích); máy sạch thì không (`open_root` không tạo gốc) | **Mở trễ theo vai** (mục 2) |
+| 2 | `%LOCALAPPDATA%\com.transferos.gui\EBWebView` (+ Session Storage) | GUI/WebView2, khởi động | Có | **Ngoại lệ hẹp** (mục 1) |
+| 3 | Bản chụp VSS (vùng shadow trong System Volume Information) | agent: `Scan` (giữ tới khi gửi/xuất xong); CLI: `export`, `send` (`tos-cli scan` không chụp) | Có | **Ngoại lệ** (ADR 0002): cần để đọc file đang mở. Không bền (`VSS_CTX_BACKUP`), xóa khi xong; đường WMI có journal ShadowID đang tắt. Làn C xét chụp lúc `start`/`export_to` thay vì lúc `scan` để giữ bản chụp ngắn hơn (việc sau, không chặn). |
+| 4 | `%TEMP%\tos-hive-<pid>-<n>\NTUSER.DAT` (+ `.LOG1/.LOG2`): bản chép hive của user không đăng nhập để nạp bằng `RegLoadAppKeyW` | tos-win (`list_profiles`, collector cài đặt) qua agent, CLI: scan/export/send; **và trước khi biết vai**: `TargetInfo`, `Preflight` gọi `detect_target → list_profiles → UserHive::open` (GUI có thể gọi trước ghép đôi); kèm dọn bản chép sót | Có | **Ngoại lệ tạm**, kèm điều kiện (mục 4); về lâu dài **bỏ** bằng cách đọc hive offline thẳng từ bản chụp (làn W) |
+| 5 | Gói xuất ra thư mục (`chunks\`, `received.jsonl`, `*.tmp`, `tos-export.log`) | CLI, agent: export | Không, khi là ổ rời. Ổ hệ thống và ổ đang chụp bị chặn; **ổ trong khác** (ví dụ `D:`) CLI chỉ cảnh báo, agent không cảnh báo | **Giữ**, siết ổ trong (mục 5) |
+| 6 | Gói xuất vào thư mục OneDrive/Google Drive (P6-3, chưa nối ở máy nguồn) | agent, CLI: export qua đám mây | Chưa | **Ngoại lệ có điều kiện** (mục 6) |
+| 7 | MRU của hộp chọn thư mục (HKCU `ComDlg32`) | Windows, khi GUI mở hộp chọn | Có | **Ngoại lệ của hệ điều hành**: không tránh được khi dùng hộp chọn chuẩn; không chứa dữ liệu chuyển |
+| 8 | `%TEMP%\TransferOS-export` (`winget export`) | tos-apps, chưa nối vào agent/CLI | Chưa | **Bỏ** khi nối: ghi lên ổ đích của gói hoặc đọc qua stdout/ống, không ghi `%TEMP%` máy nguồn |
+| 9 | `incoming\`, luật tường lửa, quảng bá mDNS, `journal\`, `package.txt`, `reports\`, `logs\tos.log`, `state.json` (ADR 0016) | agent, CLI | Không: chỉ vai đích | Giữ |
+| 10 | Gửi qua mạng: ghim, mã ghép đôi | transport | Không: chỉ trong bộ nhớ | Giữ |
+| 11 | Privilege trên token, `AwakeGuard`, named pipe, UAC | agent, CLI, GUI | Không ghi đĩa | — |
+
+Log: agent không cài subscriber ghi file; GUI chỉ `eprintln`; tos-cli vai gửi chỉ in màn hình. Không có file log trên máy
+nguồn. Giữ như vậy: thêm log file cho vai gửi phải đặt trên ổ đích của gói hoặc qua ADR khác.
+
+### 4. Điều kiện cho bản chép hive (ngoại lệ tạm, mục 3 dòng 4)
+
+Hôm nay `TempDir::new` (`tos-win/src/lib.rs`) tạo `%TEMP%\tos-hive-<pid>-<n>` tên đoán được, quyền kế thừa từ `%TEMP%`,
+trong khi file chứa bí mật của user khác (hive HKCU). Cho tới khi có trình đọc hive offline:
+
+- Tên `tos-hive-<pid>-<32 hex ngẫu nhiên>`: giữ PID để cơ chế dọn hiện có (`remove_stale_copies` đọc PID trong tên)
+  vẫn nhận ra; phần ngẫu nhiên thay số đếm để tên không đoán trước được. Tạo mới (thất bại nếu đã có), không theo
+  reparse point.
+- DACL đặt lúc tạo thư mục: Administrators + SYSTEM, không kế thừa từ cha, ACE **kế thừa xuống file và thư mục con**
+  (OI|CI), để `NTUSER.DAT`, `.LOG1`, `.LOG2` do `copy_raw` (`File::create_new`) tạo ra nhận đúng DACL đó, không nhận DACL
+  mặc định của token. Agent và CLI vai nguồn chạy elevated nên đọc và `RegLoadAppKeyW` không bị ảnh hưởng; đây là ACL
+  của file, không đổi ACL khóa bên trong hive.
+- Xóa khi xong (Drop, như hôm nay). Dọn bản sót lúc chạy sau: PID trong tên không còn sống **hoặc** tiến trình mang PID đó
+  khởi động sau thời điểm tạo thư mục (PID bị dùng lại); chủ sở hữu thư mục phải là Administrators/tài khoản đang chạy;
+  xóa theo handle, không theo reparse point.
+- Không log đường dẫn hay nội dung hive.
+
+### 5. Ổ xuất gói: ổ trong khác
+
+- Agent làm như CLI: ổ xuất là ổ cố định trong máy (không phải ổ hệ thống, không phải ổ đang chụp) → `Event::Warning`
+  "Ổ <X> là ổ trong của máy cũ; gói sẽ nằm lại trên máy này. Nên dùng ổ cứng rời."
+- Không chặn hẳn: ổ cứng USB thường báo là ổ cố định (`DRIVE_FIXED`), chặn theo loại ổ sẽ chặn nhầm. Chặn theo bus
+  (USB/Thunderbolt so với SATA/NVMe trong) cần tos-win dò `BusType`; để việc sau (làn W) nếu thử thực tế cần.
+
+### 6. Xuất gói vào thư mục đồng bộ đám mây (P6-3, phía máy nguồn)
+
+Thư mục OneDrive/Google Drive nằm trên ổ của máy nguồn, nên xuất gói vào đó là ghi lên máy nguồn. Ngoại lệ có điều kiện,
+áp khi làn C/U nối P6-3 ở máy nguồn:
+
+- Chỉ vào thư mục đồng bộ người dùng chọn. Đường dẫn ghi **thực tế** phải giải được (canonicalize thành công) và nằm
+  trong một gốc đồng bộ; nhánh dự phòng so chuỗi của `sync_root_of_resolved` (khi không giải được) **không** đủ cho việc
+  ghi: không giải được thì từ chối. Kiểm ổ của `export_drive_ok` không áp cho đường này (thư mục đồng bộ thường nằm trên
+  ổ hệ thống).
+- Gói nằm trong thư mục con riêng `TransferOS\<mã gói>`. Thư mục `TransferOS\` đó, cùng gói cũ trong đó, bị loại khỏi
+  phần quét **trước khi quét và chụp VSS**, để gói không tự chép chính nó.
+- Mã hóa theo ADR 0015 mục 1: mặc định bật cho thư mục đồng bộ, người dùng tắt rõ ràng được, kèm cảnh báo ADR 0008. ADR
+  này không đổi chính sách đó. (Riêng gói gửi trước dùng làm gói nền qua mạng phải mã hóa theo ADR 0016 mục 6.)
+- Báo trước dung lượng sẽ chiếm trên ổ máy cũ. Máy nguồn không có cách biết máy đích đã nhận đủ (P6-3 chỉ chờ ở máy
+  đích): khi xuất xong, GUI nhắc người dùng xóa thư mục gói sau khi máy mới đã nhận; máy nguồn không tự xóa.
+
+### 7. `AGENTS.md`
+
+Dòng cấm "Ghi lên máy nguồn. Máy nguồn chỉ được đọc." thêm: "Ngoại lệ và việc mở trễ theo vai: ADR 0018." Ngoại lệ mới
+phải qua ADR sửa đổi ADR 0018.
+
+## Ảnh hưởng
+
+| Làn | Việc |
+|---|---|
+| U (`apps/gui`) | WebView2 thư mục tạm (mục 1), bỏ `sessionStorage`. PR riêng sau #94, phiên P6-6. |
+| C (`tos-agent`) | Staging mở trễ (mục 2); cảnh báo ổ trong (mục 5). PR riêng, phiên P6-5. Xuất vào thư mục đám mây (mục 6) khi nối P6-3. |
+| W (`tos-win`) | Bản chép hive theo mục 4 (tên ngẫu nhiên, DACL); về lâu dài đọc hive offline từ bản chụp. Dò `BusType` nếu cần. |
+| tos-apps | `winget export` không ghi `%TEMP%` máy nguồn khi nối (mục 3 dòng 8). |
+
+Không đổi hợp đồng `tos-model`, `tos-ipc`, schema.
+
+## Kiểm tra
+
+- Agent: test với máy giả: chạy `Hello`, `Scan`, `ExportTo`, `Pair`, `TargetInfo`, `Preflight`, `ImportFrom`, `SetPlan`
+  trên thư mục dữ liệu có sẵn `TransferOS\staging\` (có run cũ) → không tạo, không sửa, không xóa gì trong `staging\`;
+  lần áp có mục user có luồng mới mở staging, mở một lần; lần áp không có mục đó không mở.
+- Agent: agent thứ hai không giữ quyền áp không dọn run của agent đang áp.
+- Agent: xuất vào ổ cố định khác ổ hệ thống → có `Warning`.
+- tos-win: thư mục chép hive và cả ba file trong đó có DACL Administrators + SYSTEM (kiểm DACL của từng file), tên có
+  phần ngẫu nhiên, xóa sau Drop; bản sót của PID đã chết được dọn, của PID đang sống thì không.
+- GUI (làn U): không còn `%LOCALAPPDATA%\com.transferos.gui\EBWebView` sau khi chạy từ máy sạch; thư mục dữ liệu nằm
+  trong `%TEMP%\tos-wv-*` và bị xóa sau khi đóng app; giết tiến trình thì lần mở sau dọn; mở hai GUI cùng lúc không xóa
+  thư mục của nhau (kiểm bằng tay trên máy thật, ghi trong PR); không còn `sessionStorage` trong mã.
+
+## Hệ quả
+
+- Máy nguồn sạch (chưa từng làm đích) sau một lần chuyển chỉ còn: MRU hộp chọn thư mục (của hệ điều hành), và gói nếu
+  người dùng chọn xuất vào ổ trong hay thư mục đám mây (có cảnh báo/nhắc xóa).
+- Luật máy nguồn có danh sách ngoại lệ đóng; thêm ngoại lệ phải sửa ADR này.
+
+## Phương án đã loại
+
+- **WebView2 `incognito`** (InPrivate): WebView2 vẫn cần và tạo thư mục dữ liệu người dùng (UDF), chỉ không lưu phiên, nên không bỏ được việc ghi
+  vào `%LOCALAPPDATA%`; thư mục tạm riêng mỗi lần chạy kiểm soát được chỗ và việc xóa.
+- **Giữ staging mở lúc khởi động nhưng chỉ khi `TransferOS\` đã có**: vẫn sửa DACL và xóa run cũ trên máy từng làm đích
+  khi giờ nó là máy nguồn.
+- **Chặn hẳn ổ trong khi xuất**: chặn nhầm ổ USB báo `DRIVE_FIXED` (mục 5).
+
+## Phản biện
+
+Codex (`codex exec -s read-only`, 2026-12-10) nêu 11 điểm, sửa cả 11:
+
+1. Bảng sai thời điểm: `tos-cli scan` không chụp VSS; `TargetInfo`/`Preflight` chép hive trước khi biết vai → sửa dòng 3, 4.
+2. `Agent::role` không phản ánh vai đích (`ImportFrom` không gán vai) → điểm mở staging là lần `stage_user_item` đầu tiên.
+3. Máy đích sạch không có gốc `TransferOS` khi mở sớm → mở sau khi journal đã tạo gốc.
+4. Hai agent cùng dọn staging → chỉ agent giữ quyền áp độc quyền mới dọn; thêm khóa nếu journal chưa có.
+5. Cửa sổ `main` tự tạo từ `tauri.conf.json` dựng UDF mặc định trước → `"create": false`, dựng bằng builder.
+6. DACL hai ACE có thể làm hỏng sandbox WebView2 → thêm đúng ACE/nhãn tài liệu yêu cầu, kiểm trên Win11.
+7. Thiếu cơ chế chờ trình duyệt thoát → `prevent_exit`, `BrowserProcessExited`, bơm sự kiện, hạn 10 giây.
+8. Dọn `tos-wv-*` chưa an toàn → kiểm chủ sở hữu SID, file khóa từng lần chạy, xóa theo handle.
+9. Tên hive ngẫu nhiên phá cơ chế dọn theo PID → giữ PID kèm phần ngẫu nhiên, kiểm PID dùng lại.
+10. File hive không nhận DACL của thư mục → ACE kế thừa OI|CI.
+11. Mục 6 trái ADR 0015 (bắt buộc mã hóa) và tin nhánh so chuỗi → theo ADR 0015; đường ghi phải giải được; loại thư mục
+    gói khỏi phần quét trước khi chụp; không có xác nhận "đã nhận" cho máy nguồn.
