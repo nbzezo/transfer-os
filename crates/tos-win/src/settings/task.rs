@@ -38,7 +38,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -54,7 +53,7 @@ use windows::Win32::Foundation::{
     VARIANT_TRUE,
 };
 use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
-use windows::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_SHARE_READ, GetLongPathNameW};
+use windows::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_SHARE_READ};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -68,11 +67,14 @@ use windows::Win32::System::TaskScheduler::{
     TaskScheduler,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4};
-use windows::Win32::UI::Shell::CommandLineToArgvW;
 use windows::core::{BSTR, HRESULT, HSTRING, Interface, PWSTR};
 
 use super::common::check_sid;
-use crate::{Ctx, LocalMem, WinError};
+use super::guard::{
+    ResolvedArg, elevated_args_ok, is_interpreter, is_pe, join_args, long_path_name,
+    looks_like_path, normalize_path_with, points_into_args_with, points_into_path_with, split_args,
+};
+use crate::{Ctx, WinError};
 
 /// Số hành động tối đa của một task (giới hạn của Task Scheduler).
 const MAX_ACTIONS: usize = 32;
@@ -85,27 +87,6 @@ const MARKER_PREFIX: &str = "TransferOS:";
 
 /// Chờ task dừng khi hoàn tác (ADR 0014 mục 4).
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Trình thông dịch/host (ADR 0014 mục 2.2a): mã thật chạy là script hay tham số, nằm ngoài kiểm
-/// tra chương trình. So tên file không phần mở rộng, không phân biệt hoa thường; thêm mọi tên bắt
-/// đầu bằng `python` (gồm `pythonw`, `python3`...).
-const INTERPRETERS: &[&str] = &[
-    "rundll32",
-    "regsvr32",
-    "cmd",
-    "powershell",
-    "pwsh",
-    "wscript",
-    "cscript",
-    "mshta",
-    "msiexec",
-    "conhost",
-    "wsl",
-    "bash",
-    "node",
-    "java",
-    "javaw",
-];
 
 // ---- payload / undo (một chỗ, theo ADR 0014 mục 4 bản nháp) ----
 
@@ -530,73 +511,7 @@ fn parent_folders(path: &str) -> Vec<String> {
         .collect()
 }
 
-// ---- dòng lệnh (quy tắc `CommandLineToArgvW`) ----
-
-/// Tách chuỗi đối số theo đúng `CommandLineToArgvW` (gọi chính API, với tên chương trình giả đứng
-/// trước để quy tắc riêng của argv[0] không áp vào đối số đầu).
-pub fn split_args(args: &str) -> Vec<String> {
-    let line = HSTRING::from(format!("x {args}"));
-    let mut n = 0i32;
-    // SAFETY: `line` is NUL-terminated and alive for the call; `n` is an out-param.
-    let argv = unsafe { CommandLineToArgvW(&line, &mut n) };
-    if argv.is_null() {
-        return Vec::new();
-    }
-    let _free = LocalMem(argv.cast());
-    (1..n.max(0) as usize)
-        // SAFETY: `argv` holds `n` valid NUL-terminated strings until `_free` drops.
-        .map(|i| unsafe { (*argv.add(i)).to_string() }.unwrap_or_default())
-        .collect()
-}
-
-/// Một đối số theo quy tắc ngược của `CommandLineToArgvW` (ADR 0014 mục 2.1): rỗng → `""`; không
-/// có dấu cách, tab, `"` → giữ nguyên (`\` là ký tự thường); còn lại → bọc `"…"`, trong đó n dấu
-/// `\` đứng trước `"` thành 2n+1 dấu `\` rồi `"`, n dấu `\` ở cuối thành 2n dấu `\` trước ngoặc
-/// đóng, `\` khác giữ nguyên.
-pub fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                out.push(c);
-                backslashes = 0;
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
-}
-
-/// Ghép các đối số thành một chuỗi (ngược của [`split_args`]).
-pub fn join_args(args: &[String]) -> String {
-    args.iter()
-        .map(|a| quote_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Token trông như đường dẫn (ADR 0014 mục 2.1): chứa `:\`, `:/`, bắt đầu `\\` hoặc `//`, hoặc
-/// chứa `%`.
-fn looks_like_path(t: &str) -> bool {
-    t.contains(r":\")
-        || t.contains(":/")
-        || t.starts_with(r"\\")
-        || t.starts_with("//")
-        || t.contains('%')
-}
+// Dòng lệnh (`split_args`, `join_args`, `looks_like_path`): `guard.rs` (W0).
 
 // ---- quyết định thuần (dùng chung collector và applier) ----
 
@@ -798,22 +713,13 @@ fn norm_str(s: &str) -> String {
     s.trim_end_matches('\\').to_lowercase()
 }
 
-/// Tên chương trình là trình thông dịch/host (ADR 0014 mục 2.2a).
-fn is_interpreter(exe: &Path) -> bool {
-    let stem = exe
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    stem.starts_with("python") || INTERPRETERS.contains(&stem.as_str())
-}
-
 /// Token đối số từ chuỗi đối số của máy nguồn; token trông như đường dẫn mà không đổi được → `None`.
 fn tokens_of(
     args: &str,
     roots: &BTreeMap<PathRoot, String>,
     expand: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<ArgToken>> {
-    split_args(args)
+    split_args(args)?
         .into_iter()
         .map(|t| {
             let expanded = expand_env(&t, expand);
@@ -1334,114 +1240,25 @@ fn resolve_actions(p: &TaskPayload, ctx: &ApplyContext) -> Result<Vec<Resolved>,
 }
 
 /// Phần chạy quyền cao (ADR 0014 mục 2.2a): tài khoản máy, hoặc user với `run_level = highest`.
-fn runs_elevated(p: &TaskPayload) -> bool {
+pub(crate) fn runs_elevated(p: &TaskPayload) -> bool {
     p.principal.is_machine() || p.run_level == TaskRunLevel::Highest
 }
 
-/// Header PE: `MZ`, `e_lfanew` (offset `0x3C`) trỏ tới chữ ký `PE\0\0`.
-fn is_pe<R: Read + Seek>(f: &mut R) -> bool {
-    let mut dos = [0u8; 64];
-    if f.read_exact(&mut dos).is_err() || dos[..2] != *b"MZ" {
-        return false;
-    }
-    let offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
-    if !(4..=0x1000_0000).contains(&offset) {
-        return false;
-    }
-    let mut sig = [0u8; 4];
-    f.seek(SeekFrom::Start(offset.into())).is_ok()
-        && f.read_exact(&mut sig).is_ok()
-        && sig == *b"PE\0\0"
-}
+// ---- "trỏ vào thư mục cài" (ADR 0014 mục 2.4): hàm chung của `guard.rs` (W0) ----
 
-// ---- "trỏ vào thư mục cài" (ADR 0014 mục 2.4); thay bằng hàm chung ở `guard.rs` (W0) ----
-
-/// Đường dẫn thành các thành phần chữ thường, để so "trỏ vào thư mục cài". Thay bằng hàm chung ở
-/// `guard.rs` khi W0 có.
-///
-/// Giải biến môi trường bằng `env`, bỏ ngoặc kép bao ngoài, `/` → `\`, bỏ `\\?\` (`\\?\UNC\` →
-/// `\\`), mở rộng tên 8.3 bằng `long` từ tiền tố dài nhất có thật (phần chưa có giữ nguyên sau phần
-/// cha đã mở rộng). Không phải đường dẫn tuyệt đối (`X:\…` hoặc `\\máy\chia sẻ\…`), còn `%`, có
-/// đoạn `.`/`..` → `None` (không chuẩn hóa được).
-fn path_components(
-    raw: &str,
-    env: &dyn Fn(&str) -> Option<String>,
-    long: &dyn Fn(&str) -> Option<String>,
-) -> Option<Vec<String>> {
-    let p = clean_path(&expand_env(raw, env));
-    if p.contains('%') {
-        return None;
-    }
-    let p = if let Some(r) = p.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{r}")
-    } else if let Some(r) = p.strip_prefix(r"\\?\") {
-        r.to_string()
-    } else {
-        p
-    };
-    let b = p.as_bytes();
-    let unc = p.starts_with(r"\\");
-    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-    let parts: Vec<&str> = p.split('\\').filter(|s| !s.is_empty()).collect();
-    if (!unc && !drive) || (unc && parts.len() < 2) || parts.iter().any(|s| *s == "." || *s == "..")
-    {
-        return None;
-    }
-    let lead = if unc { r"\\" } else { "" };
-    let expanded = (1..=parts.len()).rev().find_map(|n| {
-        let head = format!("{lead}{}", parts[..n].join(r"\"));
-        let query = if drive && n == 1 {
-            format!(r"{head}\")
-        } else {
-            head
-        };
-        let l = long(&query)?;
-        let l = l.strip_prefix(r"\\?\").unwrap_or(&l).to_string();
-        Some(
-            std::iter::once(l.as_str())
-                .chain(parts[n..].iter().copied())
-                .collect::<Vec<_>>()
-                .join(r"\"),
-        )
-    });
-    let full = expanded.unwrap_or_else(|| parts.join(r"\"));
-    Some(
-        full.split('\\')
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-            .collect(),
-    )
-}
-
-/// `raw` trỏ vào (nằm dưới hoặc bằng) thư mục có thành phần `install`, so theo thành phần đường
-/// dẫn (`C:\App` không chứa `C:\App2`). Không chuẩn hóa được → `true` (không chứng minh được là
-/// không trỏ vào). Thay bằng hàm chung ở `guard.rs` (W0).
-fn points_into(
-    raw: &str,
-    install: &[String],
-    env: &dyn Fn(&str) -> Option<String>,
-    long: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    path_components(raw, env, long)
-        .is_none_or(|c| c.len() >= install.len() && c[..install.len()] == *install)
-}
-
-/// Một hành động `Exec` trên máy đích có trỏ vào thư mục cài: chương trình, thư mục làm việc, hay
-/// một đối số trông như đường dẫn (mục 2.1, hoặc có `\`). Đối số không trông như đường dẫn
-/// (`/q`, `-service`) không xét.
+/// Một hành động `Exec` trên máy đích có trỏ vào thư mục cài: chương trình, thư mục làm việc
+/// ([`points_into_path_with`], không tách), hay một đối số trông như đường dẫn hoặc có `\`
+/// ([`points_into_args_with`]). Đối số không trông như đường dẫn (`/q`, `-service`) không xét.
 fn action_points_into(
     e: &ExecAction,
-    install: &[String],
+    install_dir: &str,
     env: &dyn Fn(&str) -> Option<String>,
     long: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    let check = |s: &str| points_into(s, install, env, long);
+    let check = |s: &str| points_into_path_with(s, install_dir, env, long);
     (!e.path.trim().is_empty() && check(&e.path))
         || (!e.working_dir.trim().is_empty() && check(&e.working_dir))
-        || split_args(&e.arguments)
-            .iter()
-            .filter(|a| looks_like_path(a) || a.contains('\\'))
-            .any(|a| check(a))
+        || points_into_args_with(&e.arguments, install_dir, env, long)
 }
 
 /// Phần chung của hoàn tác bản ghi task và bản ghi bảo vệ: mọi lỗi → `Blocked` giữ thư mục cài.
@@ -1449,13 +1266,13 @@ struct UndoCheck<'a, S> {
     store: &'a S,
     path: &'a str,
     keep: PathBuf,
-    install: Vec<String>,
+    install_dir: &'a str,
 }
 
 impl<'a, S: TaskStore> UndoCheck<'a, S> {
-    fn new(store: &'a S, path: &'a str, install_dir: &str) -> Result<Self, TaskError> {
+    fn new(store: &'a S, path: &'a str, install_dir: &'a str) -> Result<Self, TaskError> {
         check_task_path(path)?;
-        let install = path_components(install_dir, &system_env, &|p| store.long_path(p))
+        normalize_path_with(install_dir, &system_env, &|p| store.long_path(p))
             .filter(|c| c.len() >= 2)
             .ok_or_else(|| {
                 failed(format!(
@@ -1466,7 +1283,7 @@ impl<'a, S: TaskStore> UndoCheck<'a, S> {
             store,
             path,
             keep: PathBuf::from(install_dir),
-            install,
+            install_dir,
         })
     }
 
@@ -1502,7 +1319,9 @@ impl<'a, S: TaskStore> UndoCheck<'a, S> {
     fn uses_install_dir(&self, ex: &ExistingTask) -> bool {
         ex.total != ex.exec.len()
             || ex.exec.iter().any(|e| {
-                action_points_into(e, &self.install, &system_env, &|p| self.store.long_path(p))
+                action_points_into(e, self.install_dir, &system_env, &|p| {
+                    self.store.long_path(p)
+                })
             })
     }
 }
@@ -1571,13 +1390,19 @@ fn apply_with<S: TaskStore>(
             );
         }
         let outside = p.actions.iter().zip(&resolved).any(|(a, r)| {
-            a.args.iter().zip(&r.args).any(|(t, s)| match t {
-                ArgToken::Path { .. } => !under(s, install, true),
-                ArgToken::Text { value } => looks_like_path(value),
-            }) || r
-                .dir
-                .as_ref()
-                .is_some_and(|d| !under(&d.to_string_lossy(), install, true))
+            let args: Vec<ResolvedArg<'_>> = a
+                .args
+                .iter()
+                .zip(&r.args)
+                .map(|(t, s)| match t {
+                    ArgToken::Path { .. } => ResolvedArg::Path(Path::new(s)),
+                    ArgToken::Text { value } => ResolvedArg::Text(value),
+                })
+                .collect();
+            elevated_args_ok(&args, &install_str).is_err()
+                || r.dir
+                    .as_ref()
+                    .is_some_and(|d| !under(&d.to_string_lossy(), install, true))
         });
         if outside {
             return manual(
@@ -2143,20 +1968,6 @@ impl TaskStore for ComTaskStore {
     }
 }
 
-/// `GetLongPathNameW`: tên dài của đường dẫn có thật; không có hoặc lỗi → `None`.
-fn long_path_name(path: &str) -> Option<String> {
-    let h = HSTRING::from(path);
-    // SAFETY: size query with no buffer; `h` is NUL-terminated and alive for the call.
-    let need = unsafe { GetLongPathNameW(&h, None) };
-    if need == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; need as usize];
-    // SAFETY: `buf` is a writable buffer whose length the wrapper passes as the size.
-    let got = unsafe { GetLongPathNameW(&h, Some(&mut buf)) } as usize;
-    (got != 0 && got < buf.len()).then(|| String::from_utf16_lossy(&buf[..got]))
-}
-
 struct ComTaskDef {
     def: ITaskDefinition,
 }
@@ -2491,75 +2302,7 @@ mod tests {
         }
     }
 
-    // ---- dòng lệnh ----
-
-    #[test]
-    fn args_split_matches_command_line_to_argv() {
-        assert!(split_args("").is_empty());
-        assert!(split_args("   ").is_empty());
-        assert_eq!(
-            split_args(r#"/a "b c" d\"e  f\\"#),
-            vec!["/a", "b c", r#"d"e"#, r"f\\"]
-        );
-        assert_eq!(
-            split_args(r#""C:\Program Files\x\\" -q"#),
-            vec![r"C:\Program Files\x\", "-q"]
-        );
-        assert_eq!(split_args(r#"a "" b"#), vec!["a", "", "b"]);
-    }
-
-    #[test]
-    fn args_split_build_split_roundtrip() {
-        let cases: Vec<Vec<&str>> = vec![
-            vec![],
-            vec!["/silent"],
-            vec!["a b"],
-            vec![""],
-            vec!["x", "", "y"],
-            vec![r"C:\Program Files\Acme\"],
-            vec![r#"say "hi""#],
-            vec![r"a\\b", r"c\"],
-            vec![r#"\""#, r#"\\""#],
-            vec![r"\\server\share\dir\", "--k=v w"],
-            vec!["tab\there", "line\nbreak"],
-            vec![r#"a\"b"#, r#""quoted""#, r"trailing\\"],
-            vec!["--name=Tiếng Việt", "%TEMP%"],
-            vec![r#"a\\\"b"#, r#"x y\\\""#, r"\\\"],
-        ];
-        for case in cases {
-            let args: Vec<String> = case.iter().map(|s| s.to_string()).collect();
-            let line = join_args(&args);
-            assert_eq!(split_args(&line), args, "dòng: {line}");
-            // Tách → dựng → tách cho ra đúng các đối số.
-            assert_eq!(split_args(&join_args(&split_args(&line))), args);
-        }
-    }
-
-    /// Các ca ADR 0014 mục 2.1 nêu tên, so đúng chuỗi dựng ra.
-    #[test]
-    fn quote_arg_follows_adr_rules() {
-        let cases = [
-            // Token rỗng → `""`.
-            ("", r#""""#),
-            // Không có dấu cách, tab, `"`: giữ nguyên, `\` là ký tự thường.
-            ("/silent", "/silent"),
-            (r"C:\a\b\", r"C:\a\b\"),
-            // Đường dẫn có dấu cách kết thúc bằng `\`: n dấu `\` cuối → 2n.
-            (r"C:\Program Files\Acme\", r#""C:\Program Files\Acme\\""#),
-            (r"C:\a b\\", r#""C:\a b\\\\""#),
-            // `"` sau n dấu `\` → 2n+1 dấu `\` rồi `"`.
-            (r#"a"b"#, r#""a\"b""#),
-            (r#"a\"b"#, r#""a\\\"b""#),
-            (r#"a\\\"b"#, r#""a\\\\\\\"b""#),
-            // `\` không đứng trước `"` giữ nguyên.
-            (r"a b\c", r#""a b\c""#),
-            ("tab\there", "\"tab\there\""),
-        ];
-        for (arg, want) in cases {
-            assert_eq!(quote_arg(arg), want, "{arg}");
-            assert_eq!(split_args(&quote_arg(arg)), vec![arg.to_string()], "{arg}");
-        }
-    }
+    // Tách/dựng dòng lệnh: test ở `guard.rs` (W0).
 
     #[test]
     fn tokens_map_paths_and_reject_unmappable_path_like_text() {
@@ -3169,7 +2912,7 @@ mod tests {
         let a = &reg[0].def.actions[0];
         assert_eq!(a.path, r#""C:\Program Files\Acme\update.exe""#);
         assert_eq!(
-            split_args(&a.arguments),
+            split_args(&a.arguments).unwrap(),
             vec![
                 "/silent",
                 r"C:\Program Files\Acme\conf dir\a.conf",
@@ -3317,36 +3060,6 @@ mod tests {
             path: LogicalPath::new(PathRoot::ProgramData, r"Acme\a.conf").unwrap(),
         }];
         assert_eq!(status(&p, &Fake::new(&l), &files).0, ItemStatus::Done);
-    }
-
-    #[test]
-    fn pe_header_is_checked() {
-        use std::io::Cursor;
-        let pe = |offset: u32, sig: &[u8]| {
-            let mut v = vec![0u8; 256];
-            v[..2].copy_from_slice(b"MZ");
-            v[60..64].copy_from_slice(&offset.to_le_bytes());
-            let o = offset as usize;
-            if o + sig.len() <= v.len() {
-                v[o..o + sig.len()].copy_from_slice(sig);
-            }
-            v
-        };
-        assert!(is_pe(&mut Cursor::new(pe(0x80, b"PE\0\0"))));
-        assert!(!is_pe(&mut Cursor::new(pe(0x80, b"NE\0\0"))));
-        // e_lfanew trỏ ra ngoài file, quá lớn, hoặc bằng 0.
-        assert!(!is_pe(&mut Cursor::new(pe(0x200, b""))));
-        assert!(!is_pe(&mut Cursor::new(pe(0xFFFF_FFF0, b""))));
-        assert!(!is_pe(&mut Cursor::new(pe(0, b""))));
-        let mut not_mz = pe(0x80, b"PE\0\0");
-        not_mz[0] = b'Z';
-        assert!(!is_pe(&mut Cursor::new(not_mz)));
-        assert!(!is_pe(&mut Cursor::new(b"MZ".to_vec())));
-        assert!(!is_pe(&mut Cursor::new(Vec::new())));
-        // Script đổi đuôi thành .exe.
-        assert!(!is_pe(&mut Cursor::new(
-            b"@echo off\r\nexit /b 0\r\n".repeat(8)
-        )));
     }
 
     #[test]
@@ -3685,57 +3398,7 @@ mod tests {
         })));
     }
 
-    // ---- "trỏ vào thư mục cài" ----
-
-    #[test]
-    fn points_into_normalizes_before_comparing() {
-        let env = |n: &str| (n == "ProgramFiles").then(|| r"C:\Program Files".to_string());
-        let longs = BTreeMap::from([
-            (r"c:\progra~1".to_string(), r"C:\Program Files".to_string()),
-            (
-                r"c:\progra~1\acme".to_string(),
-                r"C:\Program Files\Acme".to_string(),
-            ),
-        ]);
-        let long = |p: &str| longs.get(&p.to_lowercase()).cloned();
-        let install = path_components(r"C:\Program Files\Acme", &env, &long).unwrap();
-        let into = |s: &str| points_into(s, &install, &env, &long);
-        // Hoa/thường, ngoặc kép, `/`.
-        assert!(into(r"c:\PROGRAM FILES\acme\a.exe"));
-        assert!(into(r#""C:/Program Files/Acme/a.exe""#));
-        // Chính thư mục cài.
-        assert!(into(r"C:\Program Files\Acme"));
-        assert!(into(r"C:\Program Files\Acme\"));
-        // 8.3: phần có thật mở rộng; phần chưa có giữ sau phần cha đã mở rộng.
-        assert!(into(r"C:\PROGRA~1\Acme\a.exe"));
-        assert!(into(r"C:\PROGRA~1\ACME\chua-co\b.exe"));
-        // `\\?\`, `\\?\UNC\`.
-        assert!(into(r"\\?\C:\Program Files\Acme\a.exe"));
-        assert!(!into(r"\\?\UNC\srv\share\Acme\a.exe"));
-        // `%ProgramFiles%`.
-        assert!(into(r"%ProgramFiles%\Acme\a.exe"));
-        // So theo thành phần: `Acme` không chứa `Acme2`.
-        assert!(!into(r"C:\Program Files\Acme2\a.exe"));
-        assert!(!into(r"C:\Program Files\a.exe"));
-        assert!(!into(r"D:\Program Files\Acme\a.exe"));
-        // Không chuẩn hóa được → coi như có trỏ vào.
-        for bad in [
-            "a.exe",
-            r"Acme\a.exe",
-            r"%NOPE%\Acme\a.exe",
-            r"C:\Program Files\Other\..\Acme\a.exe",
-            r"C:\Program Files\.\Acme",
-            r"\\srv",
-            "",
-        ] {
-            assert!(into(bad), "{bad:?}");
-        }
-        // Thư mục cài viết dạng 8.3 cũng ra cùng thành phần.
-        assert_eq!(
-            path_components(r"c:\progra~1\acme", &env, &long),
-            Some(install.clone())
-        );
-    }
+    // "Trỏ vào thư mục cài": test ở `guard.rs` (W0).
 
     // ---- máy thật ----
 
