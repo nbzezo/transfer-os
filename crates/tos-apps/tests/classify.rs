@@ -401,5 +401,7 @@ fn manifest(apps: Vec<AppRecord>) -> Manifest {
         users: vec![],
         items: vec![],
         apps,
+        base: None,
+        presync: false,
     }
 }
