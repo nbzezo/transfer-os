@@ -7,7 +7,7 @@
 //!   [`target::report`].
 //!
 //! - IT ([`run`]): `tos-cli run --config <file.toml>` đọc [`config`] rồi gọi đúng một lệnh trên,
-//!   chạy được không người (ADR 0017).
+//!   chạy được không người (docs/CLI-IT.md).
 //!
 //! `main.rs` chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
 
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tos_core::TargetMachine;
 use tos_model::UserProfile;
 
-/// Mã thoát (ADR 0017 mục 7; 0 = xong).
+/// Mã thoát (docs/CLI-IT.md mục 7; 0 = xong).
 pub const EXIT_ERROR: i32 = 1;
 /// Sai tham số (clap cũng trả 2), file cấu hình sai, hoặc lựa chọn chưa hỗ trợ.
 pub const EXIT_USAGE: i32 = 2;
@@ -267,11 +267,16 @@ pub fn ask_stdin(question: &str) -> bool {
 
 /// Mã gói: 16 byte từ nguồn ngẫu nhiên của hệ điều hành, 32 ký tự hex thường (ADR 0015 mục 2).
 /// Mã gói nằm trong dữ liệu xác thực của gói mã hóa nên phải không đoán trước được.
-fn new_package_id() -> String {
+fn new_package_id() -> anyhow::Result<String> {
     let mut b = [0u8; 16];
-    // Windows: `ProcessPrng`, không lỗi trong thực tế. Không lùi về nguồn yếu hơn (ADR 0017 mục 8).
-    getrandom::fill(&mut b).expect("nguồn ngẫu nhiên của hệ điều hành không dùng được");
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    // Không lùi về nguồn yếu hơn (docs/CLI-IT.md mục 8).
+    getrandom::fill(&mut b).map_err(|_| {
+        fail(
+            EXIT_ERROR,
+            "không lấy được số ngẫu nhiên của hệ điều hành để tạo mã gói",
+        )
+    })?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 fn unix_now() -> i64 {
@@ -290,7 +295,7 @@ mod tests {
         assert!(same_name(r"may\an", r"MAY\AN"));
         assert!(!same_name(r"A\an", r"B\an"));
         assert!(!same_name("an", "anh"));
-        let (a, b) = (new_package_id(), new_package_id());
+        let (a, b) = (new_package_id().unwrap(), new_package_id().unwrap());
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
         tos_transport::file::check_package_id(&a).unwrap();
@@ -318,7 +323,7 @@ mod tests {
         assert_eq!(b.load(Ordering::SeqCst), 1, "không gỡ lần hai");
     }
 
-    /// ADR 0017 mục 7: mã thoát theo nguyên nhân trong chuỗi lỗi; `Fail` thắng.
+    /// docs/CLI-IT.md mục 7: mã thoát theo nguyên nhân trong chuỗi lỗi; `Fail` thắng.
     #[test]
     fn exit_codes_follow_cause() {
         use anyhow::Context;

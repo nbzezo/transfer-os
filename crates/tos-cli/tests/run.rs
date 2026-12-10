@@ -1,4 +1,4 @@
-//! Test `tos-cli run` (P6-5, ADR 0017) không cần admin: máy cũ/máy mới là thư mục tạm.
+//! Test `tos-cli run` (P6-5, docs/CLI-IT.md) không cần admin: máy cũ/máy mới là thư mục tạm.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -219,8 +219,99 @@ fn dry_run_source_writes_nothing() {
     a.dry_run = true;
     run(&mut env(&lab, "src-data"), &a, &mut no_ready()).unwrap();
     assert_eq!(all_paths(&lab.root), before);
+}
 
+/// Đóng gói thật vào ổ rời; trả mã gói.
+fn export_package(lab: &Lab, cfg: &Path) -> String {
+    let before: BTreeSet<PathBuf> = fs::read_dir(&lab.usb)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    run(
+        &mut env(lab, "src-data"),
+        &args(cfg, Role::Source),
+        &mut no_ready(),
+    )
+    .unwrap();
+    let mut new: Vec<PathBuf> = fs::read_dir(&lab.usb)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !before.contains(p))
+        .collect();
+    assert_eq!(new.len(), 1);
+    new.remove(0)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `--dry-run` ở máy mới: đọc gói và kiểm tra trước, không tạo journal, không ghi file nào trên
+/// máy đích (kể cả nhật ký), không hỏi.
+#[test]
+fn dry_run_import_writes_nothing_on_target() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    export_package(&lab, &cfg);
+    let before = all_paths(&lab.root);
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut e = env(&lab, "dst-data");
+    let l = logs.clone();
+    e.log = Box::new(move |f| l.lock().unwrap().push(f.map(Path::to_path_buf)));
     let mut a = args(&cfg, Role::Target);
+    a.dry_run = true;
+    run(&mut e, &a, &mut no_ready()).unwrap();
+    assert_eq!(all_paths(&lab.root), before, "không ghi gì");
+    assert!(
+        !lab.root.join("dst-data").exists(),
+        "không tạo journal, báo cáo"
+    );
+    assert_eq!(*logs.lock().unwrap(), [None], "nhật ký chỉ ra màn hình");
+}
+
+/// Chạy thử báo trước lần chuyển dở của gói khác (mã 4), vẫn không ghi gì.
+#[test]
+fn dry_run_import_reports_pending_transfer() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    export_package(&lab, &cfg);
+    run(
+        &mut env(&lab, "dst-data"),
+        &args(&cfg, Role::Target),
+        &mut no_ready(),
+    )
+    .unwrap();
+    let second = export_package(&lab, &cfg);
+    let cfg2 = lab.root.join("goi-hai.toml");
+    fs::write(
+        &cfg2,
+        format!("version = 1\nbase = \"ke-toan.toml\"\n[target]\npackage = \"{second}\"\n"),
+    )
+    .unwrap();
+    let before = all_paths(&lab.root);
+    let mut a = args(&cfg2, Role::Target);
+    a.dry_run = true;
+    let err = run(&mut env(&lab, "dst-data"), &a, &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_BLOCKED, "{err:#}");
+    assert!(format!("{err:#}").contains("chưa xong"), "{err:#}");
+    assert_eq!(all_paths(&lab.root), before);
+}
+
+/// `--dry-run` với `receive` bị từ chối trước khi nghe mạng (mã 2).
+#[test]
+fn dry_run_receive_is_refused() {
+    let lab = lab();
+    let p = lab.root.join("nhan.toml");
+    fs::write(
+        &p,
+        "version = 1\nrole = \"target\"\n[target]\nmode = \"receive\"\n",
+    )
+    .unwrap();
+    let before = all_paths(&lab.root);
+    let mut a = args(&p, Role::Target);
     a.dry_run = true;
     let e = run(&mut env(&lab, "dst-data"), &a, &mut no_ready()).unwrap_err();
     assert_eq!(exit_code(&e), EXIT_USAGE);

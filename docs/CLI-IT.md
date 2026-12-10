@@ -1,7 +1,8 @@
-# ADR 0017 — CLI cho IT (P6-5): file cấu hình, mẫu phòng ban, chạy không người, mã thoát
+# CLI cho IT (P6-5): file cấu hình, mẫu phòng ban, chạy không người, mã thoát
 
-Trạng thái: đề xuất · 2026-12-10 · làn C (chỉ nội bộ `tos-cli`) · người duyệt: Lead-P6 · phản biện: Codex (chỉ đọc) ·
-liên quan: ADR 0004 (ghép đôi), ADR 0008 (che bí mật), ADR 0015 (mã hóa gói, mục 2 và 7)
+Làn C · chỉ nội bộ `tos-cli`, không đổi hợp đồng (`tos-model`, `tos-ipc`, `tos-package`, `docs/schema`) nên không
+cần ADR (Lead-P6, 2026-12-10) · liên quan: ADR 0004 (ghép đôi), ADR 0008 (che bí mật), ADR 0015 (mã hóa gói, mục 2
+và 7) · phản biện thiết kế: Codex (chỉ đọc), cuối tài liệu.
 
 ## Bối cảnh
 
@@ -9,9 +10,7 @@ IT cần chạy chuyển máy hàng loạt bằng script (Intune, GPO, file .bat
 có người ngồi trả lời câu hỏi, và đọc kết quả bằng mã thoát. `tos-cli` hiện chỉ có lệnh con với cờ, hỏi y/n trên bàn
 phím và có mã thoát 0–6, 130.
 
-ADR này không đổi hợp đồng: không đụng `tos-model`, `tos-ipc`, `tos-package`, schema. Mọi thứ nằm trong `tos-cli`.
-
-## Quyết định
+## Thiết kế
 
 ### 1. Lệnh `run`
 
@@ -23,6 +22,12 @@ tos-cli run --config <file.toml> [--role source|target] [--non-interactive] [--d
   hàm của lệnh con tương ứng (không có đường chạy thứ hai). Lệnh con cũ giữ nguyên.
 - `--role` ghi đè `role` trong file, để một mẫu phòng ban có cả `[source]` lẫn `[target]` dùng cho cả hai máy.
 - `--non-interactive` ghi đè `unattended = false` trong file (chỉ bật, không tắt được bằng cờ).
+- `--dry-run` (chạy thử, không ghi gì):
+  - máy cũ, `export`: kiểm ổ ghi gói như `export` (không ổ hệ thống, không ổ chứa dữ liệu chuyển) rồi quét như
+    `scan`; `send`: như `scan`;
+  - máy mới, `import`: đọc gói, ánh xạ user, kiểm tra trước, báo còn lần chuyển dở của gói khác (chỉ đọc), rồi dừng
+    trước khi tạo thư mục journal, hỏi, tạo hồ sơ hay chép; nhật ký chỉ ra màn hình;
+  - máy mới, `receive`: mã 2 (nhận gói qua mạng là ghi lên máy).
 
 ### 2. Định dạng file (TOML, `version = 1`)
 
@@ -90,8 +95,6 @@ khóa, mạng khi không người...) không có dòng/cột. Mã thoát 2.
   đọc qua hàm bọc `take_env_var_at_startup` của `tos-win` và thêm `password_file`.
 - `[cloud]` trên máy mới: tới khi P6-3 (`tos_transport::cloud`) gộp. Máy cũ: bỏ qua (Lead-P6, quyết định 5).
 - `[apps]`: tới khi ADR 0013 gộp; sau đó theo ghi chú Lead-P4 (`default = "suggested"`, `[apps.choose]`).
-- `--dry-run` ở máy mới: cần dừng sau kiểm tra trước, trước khi mở journal — sửa `target.rs`, làm sau khi C-4 phần 3a
-  gộp. `--dry-run` ở máy cũ = `scan` với cùng danh sách user (không ghi gì).
 
 ### 6. `--summary-json`
 
@@ -131,20 +134,17 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 Ánh xạ: lỗi mang mã riêng (`Fail`) giữ mã đó; nếu không, dò chuỗi nguyên nhân: `tos_transport::Error::Timeout` hoặc
 `io::ErrorKind::TimedOut` → 8; `ModelError::InvalidPackage` hoặc `tos_transport::Error::HashMismatch` → 9; còn lại 1.
 Mã 7 do P6-2c gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu: `tos-package` (#88) trả sai mật khẩu dưới dạng
-`ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Chỗ đang bọc lỗi gói hỏng thành `Fail(1)` trong `target.rs` (mã gói trong manifest khác thư mục) chuyển sang mã 9 ở PR
-sau C-4 phần 3a.
+`ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Mã gói trong manifest khác tên thư mục (`target.rs`) → 9.
 
 ### 8. Mã gói
 
 `new_package_id`: 16 byte từ `getrandom` (nguồn ngẫu nhiên của hệ điều hành), 32 ký tự hex thường (ADR 0015 mục 2 giao
-làn C). Không lùi về băm thời gian. PR này giữ chữ ký `-> String` (nơi gọi nằm trong `source.rs`, đang chờ C-4 phần 3a)
-nên lỗi nguồn ngẫu nhiên — trên Windows (`ProcessPrng`) không xảy ra trong thực tế — là panic (mã 101); PR sau C-4
-phần 3a đổi sang `Result` để thành lỗi mã 1.
+làn C). Không lùi về băm thời gian; lỗi nguồn ngẫu nhiên → lỗi lệnh mã 1.
 
 ## Hệ quả
 
-- Thêm phụ thuộc vào `tos-cli`: `toml` 1 (không bật `display`), `serde` (derive), `getrandom` 0.4 — đều đã có trong
-  `Cargo.lock` của workspace; `Cargo.lock` đổi (ngoài làn, ghi trong PR).
+- Thêm phụ thuộc vào `tos-cli/Cargo.toml`: `toml` 1 (không bật `display`), `serde` (derive), `getrandom` 0.4 —
+  đều đã có trong `Cargo.lock` của workspace; `Cargo.lock` đổi (ngoài làn, ghi trong PR).
 - Mã 8, 9 mới có thể xuất hiện ở lệnh con cũ trước kia trả 1. Script cũ chỉ so `!= 0` không bị ảnh hưởng.
 
 ## Phương án đã loại
@@ -154,13 +154,13 @@ phần 3a đổi sang `Result` để thành lỗi mã 1.
 - Nhiều cấp `base`: khó đoán giá trị cuối; một cấp đủ cho "chung + phòng ban".
 - Cho phép mạng không người bằng mã ghép đôi cố định trong file: phá ADR 0004 (mã là bí mật dùng một lần).
 
-## Phản biện (Codex, chỉ đọc, 2026-12-10)
+## Phản biện thiết kế (Codex, chỉ đọc, 2026-12-10)
 
 Đã sửa: (1) danh sách giá trị được phép đọc từ lỗi serde có thể lộ giá trị → danh sách cố định; (2) file tóm tắt ở máy
 cũ có thể đi qua junction về ổ hệ thống → kiểm thư mục thật, giải liên kết, `create_new`; (3) tóm tắt máy mới có thể lấy
 báo cáo của lần khác → lọc theo `started_unix` và mã gói; (4) khóa của chế độ khác bị lặng lẽ bỏ qua → lỗi; (5)
 `encrypt = true` ở file nền chặn cả khi file chính ghi `false` → xét giá trị cuối; (6) `password` trong `[cloud]`,
 `[report]`, `user_map` lọt → từ chối; (7) tên `manifest.json:x.json` (luồng phụ NTFS) → giới hạn ký tự; (8) tên user
-trong `user_map` lộ trong lỗi kiểu → chỉ nêu `target.user_map`. Giữ nguyên, ghi rõ ở trên: panic khi không có nguồn
-ngẫu nhiên (mục 8), không ghi tóm tắt khi lỗi cấu hình (mục 6), lỗi kiểm nghĩa không có dòng/cột và inline table chỉ
-báo tên bảng (mục 3).
+trong `user_map` lộ trong lỗi kiểu → chỉ nêu `target.user_map`. (9) panic khi không có nguồn ngẫu nhiên → lỗi mã 1. Giữ nguyên, ghi rõ ở
+trên: không ghi tóm tắt khi lỗi cấu hình (mục 6), lỗi kiểm nghĩa không có dòng/cột và inline table chỉ báo tên bảng
+(mục 3).

@@ -1,4 +1,4 @@
-//! `tos-cli run --config <file.toml>`: chạy một lệnh theo file cấu hình, cho IT (P6-5, ADR 0017).
+//! `tos-cli run --config <file.toml>`: chạy một lệnh theo file cấu hình, cho IT (P6-5, docs/CLI-IT.md).
 //!
 //! Gọi đúng các hàm của lệnh con ([`source::export`], [`target::import`]...), không có đường chạy
 //! thứ hai. Chạy không người: không đọc bàn phím; câu hỏi nào cũng thành mã 10.
@@ -30,7 +30,7 @@ pub struct RunArgs {
     pub non_interactive: bool,
     /// Kiểm cấu hình và quét, không ghi gì.
     pub dry_run: bool,
-    /// File JSON tóm tắt kết quả (ADR 0017 mục 6).
+    /// File JSON tóm tắt kết quả (docs/CLI-IT.md).
     pub summary_json: Option<PathBuf>,
 }
 
@@ -63,11 +63,11 @@ pub fn run(env: &mut Env, args: &RunArgs, ready: &mut dyn FnMut(SocketAddr)) -> 
     let cfg = config::load(&args.config, args.role, args.non_interactive)
         .map_err(|e| fail(EXIT_USAGE, e.to_string()))?;
     let summary = summary_out(&cfg, args)?;
-    if args.dry_run && cfg.role == Role::Target {
+    if args.dry_run && matches!(cfg.job, Job::Receive { .. }) {
         return Err(fail(
             EXIT_USAGE,
-            "máy mới chưa hỗ trợ --dry-run. Bỏ --dry-run để chạy thật, hoặc chạy --dry-run trên máy \
-             cũ (--role source) để chỉ quét",
+            "chạy thử (--dry-run) trên máy mới chỉ dùng với `mode = \"import\"`: nhận gói qua mạng là \
+             ghi lên máy này",
         ));
     }
     let asked = Arc::new(AtomicBool::new(false));
@@ -150,7 +150,8 @@ fn dispatch(
     ready: &mut dyn FnMut(SocketAddr),
 ) -> Result<()> {
     match &cfg.job {
-        Job::Export { users, .. } | Job::Send { users, .. } if dry_run => source::scan(env, users),
+        Job::Export { to, users } if dry_run => source::export_check(env, to, users),
+        Job::Send { users, .. } if dry_run => source::scan(env, users),
         Job::Export { to, users } => source::export(env, to, users),
         Job::Send {
             to,
@@ -162,7 +163,13 @@ fn dispatch(
             from,
             package,
             opts,
-        } => target::import(env, from, package.as_deref(), opts),
+        } => {
+            let opts = target::ApplyOpts {
+                dry_run,
+                ..opts.clone()
+            };
+            target::import(env, from, package.as_deref(), &opts)
+        }
         Job::Receive { port, opts } => target::receive(
             env,
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, *port)),
@@ -172,7 +179,7 @@ fn dispatch(
     }
 }
 
-/// Kiểm `--summary-json` trước khi chạy (ADR 0017 mục 6).
+/// Kiểm `--summary-json` trước khi chạy (docs/CLI-IT.md).
 fn summary_out(cfg: &RunConfig, args: &RunArgs) -> Result<Option<SummaryOut>> {
     let Some(p) = &args.summary_json else {
         return Ok(None);
