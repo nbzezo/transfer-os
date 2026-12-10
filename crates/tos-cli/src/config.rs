@@ -1,8 +1,8 @@
-//! File cấu hình của `tos-cli run` cho IT (P6-5, docs/CLI-IT.md): TOML `version = 1`, một cấp `base`
+//! File cấu hình của `tos-cli run` cho IT (P6-5, ADR 0017): TOML `version = 1`, một cấp `base`
 //! để dùng chung giữa các mẫu phòng ban.
 //!
 //! Lỗi cấu hình báo tên file, dòng, cột và tên khóa bằng tiếng Việt, **không trích giá trị** người
-//! dùng ghi và không nối nguyên văn lỗi của thư viện TOML (docs/CLI-IT.md mục 3).
+//! dùng ghi và không nối nguyên văn lỗi của thư viện TOML (ADR 0017 mục 3).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -167,7 +167,7 @@ impl Job {
 #[derive(Clone, Debug)]
 pub struct RunConfig {
     pub role: Role,
-    /// Không hỏi, không chờ bàn phím (docs/CLI-IT.md mục 4).
+    /// Không hỏi, không chờ bàn phím (ADR 0017 mục 4).
     pub unattended: bool,
     pub job: Job,
     /// Máy mới: chép báo cáo vào `<dir>\<mã gói>\`.
@@ -317,7 +317,7 @@ fn check_version(path: &Path, src: &str, raw: &RawFile) -> Result<(), ConfigErro
     }
 }
 
-/// Khóa bí mật và lựa chọn chưa hỗ trợ: từ chối kèm vị trí (docs/CLI-IT.md mục 5).
+/// Khóa bí mật và lựa chọn chưa hỗ trợ: từ chối kèm vị trí (ADR 0017 mục 5).
 fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Result<(), ConfigError> {
     let passwords = [
         raw.password.as_ref(),
@@ -517,7 +517,7 @@ fn resolve(
                     Conflict::Overwrite => ConflictPolicy::Overwrite,
                     Conflict::Skip => ConflictPolicy::Skip,
                 },
-                // Chạy không người: file cấu hình là sự đồng ý chép (docs/CLI-IT.md mục 4).
+                // Chạy không người: file cấu hình là sự đồng ý chép (ADR 0017 mục 4).
                 yes: unattended,
                 // `run --dry-run` đặt sau khi đọc cấu hình.
                 dry_run: false,

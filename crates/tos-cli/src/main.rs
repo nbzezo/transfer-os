@@ -1,6 +1,6 @@
 //! Công cụ dòng lệnh: scan, export, import, send, receive, rollback, accept, report. Làn C.
 //!
-//! Chạy trực tiếp bằng quyền admin (Phase 1, chưa qua agent). Mã thoát (docs/CLI-IT.md): 0 xong, 1 lỗi,
+//! Chạy trực tiếp bằng quyền admin (Phase 1, chưa qua agent). Mã thoát (ADR 0017): 0 xong, 1 lỗi,
 //! 2 sai tham số hoặc file cấu hình, 3 thiếu quyền admin, 4 kiểm tra trước không đạt / còn lần
 //! chuyển dở, 5 người dùng từ chối, 6 chép xong nhưng có mục lỗi (máy cũ: có file đọc lỗi bị bỏ
 //! qua), 7 mật khẩu gói, 8 hết thời gian chờ, 9 gói hỏng, 10 cần người trả lời khi chạy không

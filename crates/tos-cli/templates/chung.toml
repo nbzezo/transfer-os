@@ -1,4 +1,4 @@
-# Cấu hình chung của công ty cho `tos-cli run` (docs/CLI-IT.md). Mẫu phòng ban ghi `base = "chung.toml"`
+# Cấu hình chung của công ty cho `tos-cli run` (ADR 0017). Mẫu phòng ban ghi `base = "chung.toml"`
 # rồi chỉ ghi phần khác. Không ghi mật khẩu trong file này.
 version = 1
 unattended = true

@@ -7,7 +7,7 @@
 //!   [`target::report`].
 //!
 //! - IT ([`run`]): `tos-cli run --config <file.toml>` đọc [`config`] rồi gọi đúng một lệnh trên,
-//!   chạy được không người (docs/CLI-IT.md).
+//!   chạy được không người (ADR 0017).
 //!
 //! `main.rs` chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
 
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tos_core::TargetMachine;
 use tos_model::UserProfile;
 
-/// Mã thoát (docs/CLI-IT.md mục 7; 0 = xong).
+/// Mã thoát (ADR 0017 mục 7; 0 = xong).
 pub const EXIT_ERROR: i32 = 1;
 /// Sai tham số (clap cũng trả 2), file cấu hình sai, hoặc lựa chọn chưa hỗ trợ.
 pub const EXIT_USAGE: i32 = 2;
@@ -269,7 +269,7 @@ pub fn ask_stdin(question: &str) -> bool {
 /// Mã gói nằm trong dữ liệu xác thực của gói mã hóa nên phải không đoán trước được.
 fn new_package_id() -> anyhow::Result<String> {
     let mut b = [0u8; 16];
-    // Không lùi về nguồn yếu hơn (docs/CLI-IT.md mục 8).
+    // Không lùi về nguồn yếu hơn (ADR 0017 mục 8).
     getrandom::fill(&mut b).map_err(|_| {
         fail(
             EXIT_ERROR,
@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(b.load(Ordering::SeqCst), 1, "không gỡ lần hai");
     }
 
-    /// docs/CLI-IT.md mục 7: mã thoát theo nguyên nhân trong chuỗi lỗi; `Fail` thắng.
+    /// ADR 0017 mục 7: mã thoát theo nguyên nhân trong chuỗi lỗi; `Fail` thắng.
     #[test]
     fn exit_codes_follow_cause() {
         use anyhow::Context;

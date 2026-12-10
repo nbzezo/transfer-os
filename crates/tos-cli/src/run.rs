@@ -1,4 +1,4 @@
-//! `tos-cli run --config <file.toml>`: chạy một lệnh theo file cấu hình, cho IT (P6-5, docs/CLI-IT.md).
+//! `tos-cli run --config <file.toml>`: chạy một lệnh theo file cấu hình, cho IT (P6-5, ADR 0017).
 //!
 //! Gọi đúng các hàm của lệnh con ([`source::export`], [`target::import`]...), không có đường chạy
 //! thứ hai. Chạy không người: không đọc bàn phím; câu hỏi nào cũng thành mã 10.
@@ -30,7 +30,7 @@ pub struct RunArgs {
     pub non_interactive: bool,
     /// Kiểm cấu hình và quét, không ghi gì.
     pub dry_run: bool,
-    /// File JSON tóm tắt kết quả (docs/CLI-IT.md).
+    /// File JSON tóm tắt kết quả (ADR 0017).
     pub summary_json: Option<PathBuf>,
 }
 
@@ -179,7 +179,7 @@ fn dispatch(
     }
 }
 
-/// Kiểm `--summary-json` trước khi chạy (docs/CLI-IT.md).
+/// Kiểm `--summary-json` trước khi chạy (ADR 0017).
 fn summary_out(cfg: &RunConfig, args: &RunArgs) -> Result<Option<SummaryOut>> {
     let Some(p) = &args.summary_json else {
         return Ok(None);

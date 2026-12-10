@@ -35,7 +35,7 @@ pub struct ApplyOpts {
     pub on_conflict: ConflictPolicy,
     /// Không hỏi lại trước khi chép.
     pub yes: bool,
-    /// Chạy thử (`run --dry-run`, docs/CLI-IT.md): đọc gói và kiểm tra trước rồi dừng; không tạo
+    /// Chạy thử (`run --dry-run`, ADR 0017): đọc gói và kiểm tra trước rồi dừng; không tạo
     /// journal, không ghi gì lên máy này (nhật ký chỉ ra màn hình). Chỉ dùng với `import`.
     pub dry_run: bool,
 }

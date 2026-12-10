@@ -1,8 +1,8 @@
-# CLI cho IT (P6-5): file cấu hình, mẫu phòng ban, chạy không người, mã thoát
+# ADR 0017 — CLI cho IT (P6-5): file cấu hình, mẫu phòng ban, chạy không người, mã thoát
 
-Làn C · chỉ nội bộ `tos-cli`, không đổi hợp đồng (`tos-model`, `tos-ipc`, `tos-package`, `docs/schema`) nên không
-cần ADR (Lead-P6, 2026-12-10) · liên quan: ADR 0004 (ghép đôi), ADR 0008 (che bí mật), ADR 0015 (mã hóa gói, mục 2
-và 7) · phản biện thiết kế: Codex (chỉ đọc), cuối tài liệu.
+Trạng thái: đã duyệt · 2026-12-10 · lead chính · làn C (chỉ nội bộ `tos-cli`, không đổi hợp đồng `tos-model`,
+`tos-ipc`, `tos-package`, `docs/schema`) · liên quan: ADR 0004 (ghép đôi), ADR 0008 (che bí mật), ADR 0015 (mã hóa gói,
+mục 2 và 7) · phản biện thiết kế: Codex (chỉ đọc), cuối tài liệu.
 
 ## Bối cảnh
 
@@ -93,6 +93,9 @@ khóa, mạng khi không người...) không có dòng/cột. Mã thoát 2.
   chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong `[cloud]`, `[report]` và khi là tên
   user trong `user_map`). P6-5 **không** đọc `TOS_PACKAGE_PASSWORD`; P6-2c
   đọc qua hàm bọc `take_env_var_at_startup` của `tos-win` và thêm `password_file`.
+- **Điều kiện cho P6-2c (lead chính nhắc, theo ADR 0015 mục 7):** mật khẩu gói không bao giờ lấy từ tham số dòng lệnh;
+  biến môi trường `TOS_PACKAGE_PASSWORD` được lấy ra rồi xóa ngay lúc khởi động bằng hàm bọc của `tos-win` (làn W),
+  không `unsafe` ngoài `tos-win`; file cấu hình vẫn từ chối mọi khóa `password`, chỉ được trỏ tới file mật khẩu.
 - `[cloud]` trên máy mới: tới khi P6-3 (`tos_transport::cloud`) gộp. Máy cũ: bỏ qua (Lead-P6, quyết định 5).
 - `[apps]`: tới khi ADR 0013 gộp; sau đó theo ghi chú Lead-P4 (`default = "suggested"`, `[apps.choose]`).
 
