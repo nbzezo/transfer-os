@@ -1,0 +1,130 @@
+name: release
+# Bản chạy thẳng từ USB (P6-6): tos.exe + tos-agent.exe + tos-cli.exe, x64. Cách dùng và cách thêm chứng chỉ:
+# docs/PHAT-HANH.md. Chỉ chạy tay (Actions > release > Run workflow) hoặc khi đẩy tag v*; không chạy trên PR
+# (build release cả workspace lẫn GUI mất nhiều phút). ci.yml chỉ kiểm cú pháp file này (job `workflows`).
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Chỉ ký khi repo có secret chứng chỉ. Không có thì bỏ qua ký, tên artifact và README ghi "CHƯA KÝ".
+      HAS_CERT: ${{ secrets.TOS_SIGN_PFX_BASE64 != '' && secrets.TOS_SIGN_PFX_PASSWORD != '' }}
+    defaults:
+      run:
+        shell: pwsh
+    # Job này cầm secret ký số: chỉ dùng action của GitHub (actions/*), ghim theo SHA commit (chú thích là tag
+    # lúc ghim); không action bên thứ ba, không cache (rust-cache, cache npm) để bản phát hành build sạch từ mã
+    # nguồn và không nhận lại cache do nhánh khác ghi. Rust lấy bằng rustup có sẵn trên runner.
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Rust stable (rustup của runner)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup thất bại (mã thoát $LASTEXITCODE)" }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw "rustup default thất bại (mã thoát $LASTEXITCODE)" }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - name: npm ci
+        working-directory: apps/gui
+        run: npm ci
+
+      - name: Build và gom exe (kiểm chỉ nạp DLL của Windows)
+        run: ./scripts/New-Portable.ps1 -Step Build -OutDir "$env:RUNNER_TEMP\portable"
+
+      - name: Tìm signtool
+        if: env.HAS_CERT == 'true'
+        run: |
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          if (-not $tool) { throw 'Không tìm thấy signtool.exe (Windows SDK)' }
+          "SIGNTOOL=$($tool.FullName)" | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      # PFX giải mã vào RUNNER_TEMP rồi nạp vào kho chứng chỉ của user chạy job; signtool chọn chứng chỉ theo
+      # thumbprint nên mật khẩu không nằm trên dòng lệnh. File PFX và chứng chỉ trong kho bị xóa sau bước, kể cả
+      # khi lỗi. Không in secret: GitHub tự che, thêm ::add-mask:: cho chắc.
+      - name: Ký số các exe
+        if: env.HAS_CERT == 'true'
+        env:
+          PFX_BASE64: ${{ secrets.TOS_SIGN_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.TOS_SIGN_PFX_PASSWORD }}
+          # Máy chủ đóng dấu thời gian RFC 3161 của nhà cung cấp chứng chỉ; đặt biến repo để đổi.
+          TIMESTAMP_URL: ${{ vars.TOS_SIGN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          Write-Output "::add-mask::$env:PFX_PASSWORD"
+          $pfx = Join-Path $env:RUNNER_TEMP ("sign-{0}.pfx" -f [guid]::NewGuid())
+          $store = [Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+          $cert = $null
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+            $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]'UserKeySet, PersistKeySet'
+            $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, $env:PFX_PASSWORD, $flags)
+            $store.Open('ReadWrite')
+            $store.Add($cert)
+            $exes = @(Get-ChildItem "$env:RUNNER_TEMP\portable\TransferOS-portable\*.exe" | ForEach-Object FullName)
+            if ($exes.Count -ne 3) { throw "Cần 3 exe, thấy $($exes.Count)" }
+            & $env:SIGNTOOL sign /fd sha256 /tr $env:TIMESTAMP_URL /td sha256 /s My /sha1 $cert.Thumbprint $exes
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign thất bại (mã thoát $LASTEXITCODE)" }
+          } finally {
+            if ($cert) {
+              $store.Remove($cert)
+              $cert.Dispose()
+            }
+            $store.Close()
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Kiểm chữ ký (signtool verify /pa)
+        if: env.HAS_CERT == 'true'
+        run: |
+          foreach ($exe in Get-ChildItem "$env:RUNNER_TEMP\portable\TransferOS-portable\*.exe") {
+            & $env:SIGNTOOL verify /pa /q $exe.FullName
+            if ($LASTEXITCODE -ne 0) { throw "$($exe.Name): chữ ký không hợp lệ (mã thoát $LASTEXITCODE)" }
+          }
+
+      - name: README-USB.txt, SHA256SUMS.txt, zip
+        id: pkg
+        run: ./scripts/New-Portable.ps1 -Step Package -OutDir "$env:RUNNER_TEMP\portable"
+
+      - name: Đối chiếu chữ ký, tag và phiên bản
+        env:
+          SIGNED: ${{ steps.pkg.outputs.signed }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ($env:HAS_CERT -eq 'true' -and $env:SIGNED -ne 'true') { throw 'Đã ký nhưng Windows không coi chữ ký là hợp lệ' }
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$env:VERSION") {
+            throw "Tag $env:REF_NAME không khớp phiên bản $env:VERSION (Cargo.toml, tauri.conf.json)"
+          }
+
+      # Artifact là thư mục gói; GitHub tự nén khi tải về (<tên>.zip).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ runner.temp }}/portable/TransferOS-portable
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Tóm tắt
+        env:
+          NAME: ${{ steps.pkg.outputs.name }}
+          SIGNED: ${{ steps.pkg.outputs.signed }}
+        run: |
+          $state = if ($env:SIGNED -eq 'true') { 'đã ký số' } else { '**BẢN CHƯA KÝ** (chưa có secret chứng chỉ)' }
+          "### $env:NAME`n`nTrạng thái: $state" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

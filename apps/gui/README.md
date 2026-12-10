@@ -43,6 +43,9 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
 
 - Bản phát hành phải build bằng `npm run tauri build` (bật feature `custom-protocol`). `cargo build --release` trong
   `src-tauri` thiếu feature đó nên exe sẽ tải giao diện từ `http://localhost:1420`.
+- Bản chạy thẳng từ USB: `scripts/New-Portable.ps1` hoặc workflow `release` (`docs/PHAT-HANH.md`).
+- Trước khi tạo cửa sổ, `tos.exe` hỏi phiên bản WebView2 Runtime (`src-tauri/src/webview2.rs`); thiếu thì hiện hộp
+  thoại tiếng Việt chỉ trang tải của Microsoft và thoát mã 3.
 - File ghi công bên thứ ba (lucide-react, ISC, và các thư viện npm/crate khác) sinh lúc đóng gói, chưa có trong repo.
 - Quyền cửa sổ (`src-tauri/capabilities/default.json`): `core:window:default`, `core:event:default`, 4 lệnh của
   thanh tiêu đề tự vẽ và `dialog:allow-open` (chọn thư mục ổ rời), không dùng cả `core:default`.
