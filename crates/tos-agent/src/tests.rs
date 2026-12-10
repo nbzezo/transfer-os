@@ -2753,9 +2753,14 @@ fn old_staging(l: &Lab) -> PathBuf {
 
 /// GUI trả `Applied Done` cho mọi việc phiên user tới khi lần áp xong; trả số việc.
 fn answer_user_tasks(l: &mut Lab) -> usize {
+    answer_tasks(&mut l.agent, &l.events)
+}
+
+/// Như [`answer_user_tasks`], cho agent bất kỳ (cả việc hoàn tác: trả `Undone`).
+fn answer_tasks(agent: &mut Agent, events: &mpsc::Receiver<Event>) -> usize {
     let mut n = 0;
     loop {
-        match l.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+        match events.recv_timeout(Duration::from_secs(30)).unwrap() {
             Event::UserTask {
                 task_id,
                 op: UserOp::Apply { item, .. },
@@ -2763,7 +2768,7 @@ fn answer_user_tasks(l: &mut Lab) -> usize {
             } => {
                 n += 1;
                 ok(
-                    &mut l.agent,
+                    agent,
                     Call::UserTaskDone {
                         task_id,
                         outcome: UserTaskOutcome::Applied(ItemResult {
@@ -2774,11 +2779,24 @@ fn answer_user_tasks(l: &mut Lab) -> usize {
                     },
                 );
             }
+            Event::UserTask {
+                task_id,
+                op: UserOp::Undo { .. },
+                ..
+            } => {
+                ok(
+                    agent,
+                    Call::UserTaskDone {
+                        task_id,
+                        outcome: UserTaskOutcome::Undone,
+                    },
+                );
+            }
             Event::Finished { .. } => break,
             _ => {}
         }
     }
-    while l.agent.is_busy() {
+    while agent.is_busy() {
         std::thread::sleep(Duration::from_millis(10));
     }
     n
@@ -2924,6 +2942,48 @@ fn source_calls_leave_staging_alone() {
     assert_eq!(tree(&root), before);
 }
 
+/// Agent thứ hai: cùng thư mục dữ liệu và máy, GUI của `NEW`, staging `stage` (mở là dọn `root`);
+/// đã nhập gói `PKG` có mục user 3 (có luồng), 4 và chọn chúng.
+fn second_agent(l: &Lab, stage: &FakeStage, root: &Path) -> (Agent, mpsc::Receiver<Event>) {
+    let (tx, events) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let mut second = Agent::new(
+        Config {
+            data_dir: l.root.join("data"),
+            elevated: true,
+        },
+        l.machine.clone(),
+        Box::new(FakePairing::default()),
+        Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        }),
+    );
+    ok(
+        &mut second,
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    );
+    second.set_session(Some(Sid(NEW.into())), stage.lazy(Some(root)));
+    let dir = write_test_package_with(
+        &l.root,
+        vec![
+            wallpaper(3),
+            setting(4, RunContext::User, SettingKind::Personalization, "Màu"),
+        ],
+    );
+    ok(
+        &mut second,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4)]);
+    ok(&mut second, Call::SetPlan { plan });
+    (second, events)
+}
+
 /// ADR 0018 (lead chính): agent thứ hai (GUI đích thứ hai) không giữ được quyền áp trong lúc agent
 /// thứ nhất đang áp: `Start` và `Rollback` của nó bị từ chối, nó không mở staging nên không dọn
 /// run của agent đang áp.
@@ -2946,47 +3006,11 @@ fn second_agent_does_not_clean_staging_of_applying_agent() {
     let staged = PathBuf::from(&stream_files[0].path);
     assert!(staged.starts_with(root.join("mot")) && staged.is_file());
 
-    // Agent thứ hai: cùng thư mục dữ liệu, GUI khác.
-    let (tx, _events) = mpsc::channel();
-    let tx = Mutex::new(tx);
-    let mut second = Agent::new(
-        Config {
-            data_dir: l.root.join("data"),
-            elevated: true,
-        },
-        l.machine.clone(),
-        Box::new(FakePairing::default()),
-        Arc::new(move |e| {
-            let _ = tx.lock().unwrap().send(e);
-        }),
-    );
-    ok(
-        &mut second,
-        Call::Hello {
-            protocol: PROTOCOL_VERSION,
-        },
-    );
     let other = FakeStage {
         dir: root.join("hai"),
         ..Default::default()
     };
-    second.set_session(Some(Sid(NEW.into())), other.lazy(Some(&root)));
-    let dir = write_test_package_with(
-        &l.root,
-        vec![
-            wallpaper(3),
-            setting(4, RunContext::User, SettingKind::Personalization, "Màu"),
-        ],
-    );
-    ok(
-        &mut second,
-        Call::ImportFrom {
-            dir: dir.to_string_lossy().into_owned(),
-        },
-    );
-    let mut plan = test_plan("an");
-    plan.selected.extend([ItemId(3), ItemId(4)]);
-    ok(&mut second, Call::SetPlan { plan });
+    let (mut second, _events) = second_agent(&l, &other, &root);
     let e = fails(&mut second, Call::Start);
     assert!(e.message.contains("đang có một lần chuyển"), "{e:?}");
     let e = fails(
@@ -3012,4 +3036,87 @@ fn second_agent_does_not_clean_staging_of_applying_agent() {
     );
     answer_user_tasks(&mut l);
     assert_eq!(first.opened(), 1);
+}
+
+/// ADR 0018 mục 2: staging theo lần áp, không theo tiến trình. A áp có mục luồng rồi nhả journal
+/// (hoàn tác) → agent thứ hai áp có mục luồng (mở staging là dọn run của A) → A áp lần nữa trong
+/// cùng tiến trình: mở lại staging (lần thứ hai), mục có luồng `Done`.
+#[test]
+fn staging_reopens_for_each_apply() {
+    let mut l = lab();
+    let root = l.root.join("data").join("staging");
+    fs::create_dir_all(&root).unwrap();
+    let first = FakeStage {
+        dir: root.join("mot"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), first.lazy(Some(&root)));
+    start_with_user_items(&mut l);
+    assert_eq!(answer_user_tasks(&mut l), 2);
+    assert_eq!(first.opened(), 1);
+    assert!(root.join("mot").is_dir(), "run của A");
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    answer_user_tasks(&mut l);
+
+    let other = FakeStage {
+        dir: root.join("hai"),
+        ..Default::default()
+    };
+    let (mut second, events) = second_agent(&l, &other, &root);
+    ok(&mut second, Call::Start);
+    assert_eq!(answer_tasks(&mut second, &events), 2);
+    assert_eq!(other.opened(), 1);
+    assert!(!root.join("mot").exists(), "B mở staging là dọn run của A");
+    ok(
+        &mut second,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    answer_tasks(&mut second, &events);
+    drop(second);
+
+    // A áp lần nữa trong cùng tiến trình (gói mới).
+    let dir = write_package_as(&l.root, "goi-hai", vec![wallpaper(3)]);
+    assert!(matches!(import(&mut l, &dir), Response::Ok { .. }));
+    let mut plan = test_plan("an");
+    plan.package_id = "goi-hai".into();
+    plan.selected.push(ItemId(3));
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start);
+    let (task, _, op) = next_user_task(&mut l);
+    let UserOp::Apply { stream_files, .. } = op else {
+        panic!("{op:?}")
+    };
+    assert_eq!(stream_files.len(), 1, "giải được luồng vào run mới");
+    assert_eq!(fs::read(&stream_files[0].path).unwrap(), CONTENT);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Applied(ItemResult {
+                id: ItemId(3),
+                status: ItemStatus::Done,
+                message: None,
+            }),
+        },
+    );
+    answer_user_tasks(&mut l);
+    assert_eq!(first.opened(), 2, "lần áp thứ hai của A mở lại staging");
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: "goi-hai".into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    let x = r.results.iter().find(|x| x.id == ItemId(3)).unwrap();
+    assert_eq!(x.status, ItemStatus::Done, "{:?}", x.message);
 }

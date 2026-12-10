@@ -76,10 +76,12 @@ pub type OpenStaging =
     Box<dyn Fn(&FileJournal) -> Result<Arc<dyn StageArea>, ModelError> + Send + Sync>;
 
 /// Staging mở lười (ADR 0018): không mở lúc agent khởi động mà ở lần giải luồng đầu tiên của một
-/// lần áp, khi journal đã mở. Mỗi agent (một tiến trình mỗi kết nối pipe) mở nhiều nhất một lần;
-/// mở lỗi thì nhớ lỗi, các mục có dữ liệu đi kèm sau đó đi như khi không có staging. Lệnh không
-/// áp (`Hello`, `Scan`, `ExportTo`, `Pair`, `TargetInfo`, `Preflight`, `ImportFrom`, `SetPlan`,
-/// `Rollback`) không chạm `staging\`.
+/// lần áp, khi journal đã mở. Mỗi lần áp mở nhiều nhất một lần; `Start` mới (kể cả tiếp lần dở)
+/// bỏ staging của lần trước ([`Self::reset`]) nên lần sau mở lại, dọn run cũ (của agent khác đã
+/// áp xen giữa, hay của chính lần trước) và tạo run mới. Mở lỗi thì nhớ lỗi tới hết lần áp, các mục
+/// có dữ liệu đi kèm sau đó đi như khi không có staging. Lệnh không áp (`Hello`, `Scan`,
+/// `ExportTo`, `Pair`, `TargetInfo`, `Preflight`, `ImportFrom`, `SetPlan`, `Rollback`) không chạm
+/// `staging\`.
 pub struct LazyStaging {
     open: OpenStaging,
     /// `None`: chưa mở; `Some(None)`: đã thử và lỗi.
@@ -96,7 +98,14 @@ impl LazyStaging {
         }
     }
 
-    /// Staging của agent, mở ở lần gọi đầu khi `journal` đang mở. Journal chưa mở (không đang áp)
+    /// Lần áp mới: bỏ staging (và lỗi đã nhớ) của lần trước. Run cũ không còn task nào (lần trước
+    /// đã xong); lần mở sau dọn nó.
+    fn reset(&self) {
+        let old = lock(&self.opened).take();
+        drop(old); // ngoài khóa: `Drop` của staging thật còn thử dọn lần cuối
+    }
+
+    /// Staging của lần áp này, mở ở lần gọi đầu khi `journal` đang mở. Journal chưa mở (không đang áp)
     /// thì không mở, không nhớ gì: `None`.
     fn get(&self, journal: &Mutex<Option<FileJournal>>) -> Option<Arc<dyn StageArea>> {
         let mut opened = lock(&self.opened);
@@ -1299,6 +1308,10 @@ impl Agent {
             gui_user: self.gui_user.clone(),
             staging: self.staging.clone(),
         };
+        // Staging theo lần áp (ADR 0018 mục 2): lần áp này mở lại khi cần.
+        if let Some(s) = &self.staging {
+            s.reset();
+        }
         self.accepted = true;
         self.stage = Stage::Applying;
         self.spawn(move |ctrl| apply_job(ctx, &root, &id, manifest, job, ctrl));
