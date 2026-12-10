@@ -107,6 +107,16 @@ export type Request = {
       };
     }
   | {
+      method: "unlock";
+      params: {
+        package_id: string;
+        password?: string | null;
+      };
+    }
+  | {
+      method: "list_received";
+    }
+  | {
       method: "start";
       params: StartOptions | null;
     }
@@ -442,6 +452,10 @@ export type Reply =
   | {
       type: "target_info";
       value: TargetInfo;
+    }
+  | {
+      type: "received";
+      value: ReceivedPackage[];
     };
 export type Arch = "x64" | "arm64" | "x86";
 /**
@@ -479,6 +493,10 @@ export type CheckCode =
  * Thứ tự khai báo là thứ tự sắp xếp: nặng trước.
  */
 export type CheckSeverity = "info" | "error" | "warning" | "ok";
+/**
+ * Trạng thái áp bền của một gói đã nhận (ADR 0016 mục 5). Làm gói nền được khi `None` hoặc `RolledBack`.
+ */
+export type ApplyState = "none" | "applying" | "applied" | "rolled_back";
 export type ErrorCode =
   | ("bad_request" | "protocol_mismatch" | "cancelled" | "failed")
   | "invalid_state"
@@ -563,6 +581,12 @@ export type Event =
         total_items: number;
       };
       event: "package_ready";
+    }
+  | {
+      data: {
+        package_id: string;
+      };
+      event: "package_locked";
     }
   | {
       data: {
@@ -1100,8 +1124,10 @@ export interface Check {
  */
 export interface TargetInfo {
   /**
-   * Gói gửi trước máy đích đang giữ, dùng làm gói nền được (ADR 0016 mục 6): gói đủ, `presync`, **mã hóa**, chưa
-   * áp hoặc đã hoàn tác. Trên máy nguồn: chỉ khi kết nối đã ghép bằng mã 6 số. Thiếu trong JSON = rỗng.
+   * Gói máy đích đang giữ có thể làm gói nền (ADR 0016 mục 6, phương án B): nhận qua mạng, **mã hóa**, không tăng
+   * dần, đủ, chưa áp hoặc đã hoàn tác; tối đa 64. Máy đích chưa mở khóa thì không biết gói có phải gửi trước không:
+   * máy nguồn tự giải mã manifest bằng mật khẩu của `Start` rồi mới dùng. Trên máy nguồn: chỉ khi kết nối đã ghép
+   * bằng mã 6 số. Thiếu trong JSON = rỗng.
    */
   base_candidates?: BaseCandidate[];
   /**
@@ -1124,16 +1150,17 @@ export interface TargetInfo {
   program_files_x86_drive: string;
 }
 /**
- * Một gói gửi trước dùng làm gói nền được (ADR 0016 mục 6).
+ * Một gói có thể làm gói nền (ADR 0016 mục 6).
  */
 export interface BaseCandidate {
   /**
-   * Như `Manifest::created_unix`.
+   * `Manifest::created_unix` khi máy đích đã mở gói (`state.json.opened`); chưa mở thì lúc máy đích nhận xong.
    */
   created_unix: number;
   package_id: string;
   /**
-   * Tên máy nguồn ghi lúc nhận (`state.json`), chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+   * Tên máy nguồn theo `state.json.opened`; **rỗng** khi máy đích chưa mở gói (GUI máy nguồn hiện tên từ manifest
+   * nó tự giải mã). Chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
    */
   source_hostname: string;
 }
@@ -1151,6 +1178,47 @@ export interface DriveSpace {
    */
   removable: boolean;
   total_bytes: number;
+}
+/**
+ * Một gói đã nhận qua mạng, theo `state.json` của agent (ADR 0016 mục 5).
+ */
+export interface ReceivedPackage {
+  apply: ApplyState;
+  /**
+   * Gói mã hóa: mở bằng `Unlock`. Gói rõ đã mở được ngay lúc nhận.
+   */
+  encrypted: boolean;
+  /**
+   * Gói tăng dần (mượn khối của một gói nền).
+   */
+  incremental: boolean;
+  /**
+   * Thông tin đọc từ manifest đã xác thực: lúc nhận với gói rõ, lúc `Unlock` thành công với gói mã hóa. `None` =
+   * chưa đọc được manifest trên máy này. Không phải dấu hiệu "đang mở khóa": khóa chỉ sống trong agent đang chạy.
+   */
+  opened?: OpenedInfo | null;
+  package_id: string;
+  /**
+   * Lúc nhận xong (giây Unix, giờ máy đích).
+   */
+  received_unix: number;
+}
+/**
+ * Phần manifest máy đích ghi lại khi đã đọc được gói (ADR 0016 mục 5).
+ */
+export interface OpenedInfo {
+  /**
+   * `Manifest::created_unix`.
+   */
+  created_unix: number;
+  /**
+   * `Manifest::presync`.
+   */
+  presync: boolean;
+  /**
+   * `Manifest::source.hostname`, chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+   */
+  source_hostname: string;
 }
 export interface IpcError {
   code: ErrorCode;
