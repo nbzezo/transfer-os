@@ -661,6 +661,8 @@ enum Probe {
     Bad,
 }
 
+/// Mọi reparse point đều là `Bad`, kể cả file giữ chỗ của OneDrive hay file dedup: cố ý, đã duyệt (lead chính,
+/// #124). Chỉ sinh cảnh báo, không mất an toàn. Đừng nới thành "chỉ symlink/junction" mà không có ADR.
 fn probe(path: &Path, want_dir: bool) -> Probe {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
