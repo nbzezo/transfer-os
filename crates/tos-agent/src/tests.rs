@@ -2189,3 +2189,99 @@ fn source_scan_released_on_every_path() {
     idle(&mut l);
     assert_eq!(held(), 0);
 }
+
+/// Nơi ghi giả của phía mạng: đếm khối đã ghi.
+struct CountSink(Arc<AtomicUsize>);
+
+impl tos_package::PackageSink for CountSink {
+    fn put(&mut self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn has(&mut self, _: &str, _: &str) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Chạy việc gửi đã giao cho phía mạng (giả) trên luồng riêng, như luồng mạng thật.
+fn run_send(l: &Lab, puts: Arc<AtomicUsize>) -> mpsc::Receiver<Result<(), SendError>> {
+    let mut order = l
+        .pairing
+        .1
+        .lock()
+        .unwrap()
+        .take()
+        .expect("đã giao việc gửi");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let r = (order.pack)(&mut CountSink(puts));
+        drop(order);
+        let _ = tx.send(r);
+    });
+    rx
+}
+
+/// C-5: gửi qua mạng tạm dừng giữa hai khối, tiếp tục được; dừng hoặc GUI đóng khi đang tạm dừng
+/// thì luồng gửi thoát ngay (không treo `Pairing::cancel`) và bản quét được bỏ.
+#[test]
+fn source_network_send_pauses_resumes_and_cancels() {
+    let mut l = lab();
+    let live = Arc::new(AtomicUsize::new(0));
+    let replies = source_lab_counted(&mut l, live.clone());
+    assert_eq!(
+        fails(&mut l.agent, Call::Pause).code,
+        ErrorCode::InvalidState,
+        "không có gì đang chạy"
+    );
+
+    // Tạm dừng trước khi luồng gửi ghi khối nào; tiếp tục thì gửi hết.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    ok(&mut l.agent, Call::Pause);
+    let puts = Arc::new(AtomicUsize::new(0));
+    let done = run_send(&l, puts.clone());
+    assert!(
+        done.recv_timeout(Duration::from_millis(500)).is_err(),
+        "đang tạm dừng"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    ok(&mut l.agent, Call::Resume);
+    assert!(done.recv_timeout(Duration::from_secs(30)).unwrap().is_ok());
+    assert!(puts.load(Ordering::SeqCst) > 0);
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(
+        g,
+        PairingEvent::Sent {
+            package_id: m.package_id.clone()
+        }
+    ));
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+
+    // Dừng khi đang tạm dừng.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    ok(&mut l.agent, Call::Pause);
+    let done = run_send(&l, Arc::default());
+    ok(&mut l.agent, Call::Cancel);
+    assert!(matches!(
+        done.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(SendError::Sink(_))
+    ));
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert!(!l.agent.source_sending());
+
+    // GUI đóng khi đang tạm dừng.
+    let m = scan_done(&mut l, &replies);
+    idle(&mut l);
+    start_send(&mut l, &m);
+    ok(&mut l.agent, Call::Pause);
+    let done = run_send(&l, Arc::default());
+    l.agent.shutdown();
+    assert!(done.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}

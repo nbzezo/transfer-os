@@ -455,11 +455,18 @@ fn pack_once(
 }
 
 /// Việc gửi qua mạng giao cho phía mạng (`Pairing::send`). Tiến độ do nơi ghi mạng báo (byte gốc).
-pub(crate) fn send_order(mut prep: Scan, emit: Emit) -> SendOrder {
+/// `ctrl`: tạm dừng/dừng của người dùng, kiểm trước mỗi khối.
+pub(crate) fn send_order(mut prep: Scan, emit: Emit, ctrl: Arc<Control>) -> SendOrder {
     SendOrder {
         package_id: prep.manifest.package_id.clone(),
         total_bytes: prep.total_bytes,
-        pack: Box::new(move |sink| pack_once(&mut prep, sink, &emit, &mut |_, _, _| {})),
+        pack: Box::new(move |sink| {
+            let mut sink = Controlled {
+                inner: DynSink(sink),
+                ctrl: &ctrl,
+            };
+            pack_once(&mut prep, &mut sink, &emit, &mut |_, _, _| {})
+        }),
     }
 }
 

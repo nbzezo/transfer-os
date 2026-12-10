@@ -479,10 +479,16 @@ fn send_loop(
             None => sender.pair(addr, &mut |_| false),
         }
         .and_then(|l| l.open(&order.package_id, order.total_bytes));
+        // Lần nối này có gửi thêm được không: có thì hạn nối lại tính lại từ lần đứt sau.
+        let moved = Arc::new(AtomicBool::new(false));
         let r = match opened {
             Ok(mut sink) => {
                 let (d, mut last) = (deliver.clone(), None::<Instant>);
+                let (mv, mut first) = (moved.clone(), None::<u64>);
                 sink.on_progress(move |done, total| {
+                    if *first.get_or_insert(done) < done {
+                        mv.store(true, Ordering::Release);
+                    }
                     let now = Instant::now();
                     if done < total && last.is_some_and(|t| now - t < PROGRESS_EVERY) {
                         return;
@@ -519,6 +525,9 @@ fn send_loop(
                 generation,
                 PairingEvent::SendFailed(format!("Máy mới dừng nhận gói: {e}")),
             );
+        }
+        if moved.load(Ordering::Acquire) {
+            deadline = None;
         }
         let end = *deadline.get_or_insert_with(|| Instant::now() + SEND_RETRY);
         if Instant::now() >= end {
