@@ -45,6 +45,12 @@ pub enum Error {
     /// Máy bên kia gửi thông điệp hủy ghép đôi (ADR 0009 mục 2).
     #[error("máy bên kia đã hủy ghép đôi ({0})")]
     PeerCancelled(String),
+    /// Máy nhận không cho dùng gói nền này (`fetch`, `open` tăng dần; ADR 0016 mục 6).
+    #[error("{0}")]
+    BaseRefused(net::FetchRefusal),
+    /// Máy nhận không dọn khối thừa của lần ghi trước (`prune`, ADR 0015 mục 7); kết nối đã đóng.
+    #[error("máy nhận từ chối dọn khối cũ: {0}")]
+    PruneRefused(net::PruneRefusal),
 }
 
 impl From<Error> for io::Error {
@@ -57,7 +63,9 @@ impl From<Error> for io::Error {
             Error::PairingLimit(_)
             | Error::PeerChanged
             | Error::Rejected(_)
-            | Error::PeerCancelled(_) => K::PermissionDenied,
+            | Error::PeerCancelled(_)
+            | Error::BaseRefused(_)
+            | Error::PruneRefused(_) => K::PermissionDenied,
             Error::Cancelled => K::Interrupted,
             Error::Timeout(_) => K::TimedOut,
             Error::Remote(_) => K::Other,

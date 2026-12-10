@@ -176,6 +176,30 @@ impl FileSink {
         tos_package::check_complete(&mut src, &id).map_err(|e| e.to_string())
     }
 
+    /// Như [`Self::verify`] cho gói tăng dần (ADR 0016 mục 4): `tos_package::check_complete_with_base` với gói
+    /// nền ở thư mục `base_dir` (mã gói nền = tên thư mục). Kiểm cả các khối nền được mượn. Lỗi giữ kiểu để
+    /// bên gọi phân biệt: thiếu gói nền hay khối nền → `ModelError::BaseMissing`; gói nền khác hoặc khối nền
+    /// bị sửa → `ModelError::BaseMismatch`; gói hỏng → `InvalidPackage`. Gói mã hóa: `ReceivedUnverified`
+    /// (chưa so được `manifest.base`; bên gọi mở khóa bằng `tos_package::unlock_with_base`).
+    pub fn verify_with_base(
+        &mut self,
+        base_dir: &Path,
+    ) -> Result<Completeness, tos_model::ModelError> {
+        let id = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut src = FileSource {
+            dir: self.dir.clone(),
+        };
+        let mut base = FileSource {
+            dir: base_dir.to_path_buf(),
+        };
+        tos_package::check_complete_with_base(&mut src, &mut base, &id)
+    }
+
     /// Ghi lại `received.jsonl` theo `have` (dùng sau `prune`). Ghi đè tại chỗ rồi fsync: tắt ngang
     /// giữa chừng chỉ mất bớt dòng (lần sau gửi lại khối đó), dòng cụt được `create` cắt bỏ.
     fn rewrite_log(&mut self) -> io::Result<()> {
@@ -287,6 +311,13 @@ impl PackageSink for FileSink {
     /// khối (`has` = chưa có) hoặc để sót khối thừa cho lần `prune` sau dọn; không bao giờ để log
     /// nhận một khối không còn đúng.
     fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        self.prune_counted(keep).map(drop)
+    }
+}
+
+impl FileSink {
+    /// [`PackageSink::prune`], trả số file và số byte đã xóa (cho log của máy nhận mạng).
+    pub(crate) fn prune_counted(&mut self, keep: &PackageIndex) -> io::Result<(u32, u64)> {
         let keep: std::collections::HashSet<String> =
             keep.chunks.iter().map(|c| chunk_name(c.n)).collect();
         for d in [self.dir.clone(), self.dir.join("chunks")] {
@@ -314,7 +345,7 @@ impl PackageSink for FileSink {
                     && tos_package::is_valid_blob_name(&blob)
                     && !keep.contains(&blob);
                 if stale_chunk || name.ends_with(".tmp") {
-                    doomed.push(e.path());
+                    doomed.push((e.path(), e.metadata()?.len()));
                 }
             }
         }
@@ -324,13 +355,18 @@ impl PackageSink for FileSink {
         if self.have.len() != before {
             self.rewrite_log()?;
         }
-        for path in doomed {
+        let (mut files, mut bytes) = (0u32, 0u64);
+        for (path, len) in doomed {
             match fs::remove_file(&path) {
+                Ok(()) => {
+                    files = files.saturating_add(1);
+                    bytes = bytes.saturating_add(len);
+                }
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+                Err(_) => {}
             }
         }
-        Ok(())
+        Ok((files, bytes))
     }
 }
 

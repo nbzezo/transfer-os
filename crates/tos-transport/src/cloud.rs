@@ -47,7 +47,7 @@
 //! [`sync_root_of_resolved`] (giải junction/symlink/`subst` trước) nhận danh sách gốc đồng bộ do bên
 //! gọi đưa vào (làn C lấy từ `tos_win::settings::cloud::detect_cloud_folders`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -56,11 +56,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use tos_package::{
-    INDEX, MANIFEST, MAX_CHUNK, MAX_METADATA_BLOB, MAX_SEGMENTS, PackageIndex, chunk_name,
+    ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, MAX_METADATA_BLOB, MAX_SEGMENTS, PackageIndex,
+    chunk_name,
 };
 
 use crate::MAX_BLOB;
-use crate::file::package_dir;
+use crate::file::{check_package_id, package_dir};
 
 #[cfg(test)]
 mod tests;
@@ -192,6 +193,8 @@ pub enum Pending {
     },
     /// Tiến độ giữa lượt: đang băm các khối.
     Verifying,
+    /// Lý do chờ ở phía gói nền (`wait_for_package_with_base`).
+    Base(Box<Pending>),
 }
 
 impl std::fmt::Display for Pending {
@@ -218,6 +221,7 @@ impl std::fmt::Display for Pending {
                 write!(f, "chưa đọc được {} ({kind})", display_name(name))
             }
             Self::Verifying => write!(f, "đang kiểm các khối"),
+            Self::Base(r) => write!(f, "gói nền: {r}"),
         }
     }
 }
@@ -237,6 +241,12 @@ pub enum Corrupt {
     ManifestTooLarge,
     #[error("khối {} sai băm", chunk_name(*.0))]
     ChunkHash(u32),
+    /// Đoạn mượn trỏ vào khối không có trong index gói nền (gói nền không phải gói này mượn).
+    #[error("khối {} được mượn không có trong gói nền", chunk_name(*.0))]
+    NotInBase(u32),
+    /// Lỗi ở phía gói nền.
+    #[error("gói nền: {0}")]
+    Base(Box<Corrupt>),
 }
 
 fn display_name(name: &str) -> String {
@@ -293,6 +303,9 @@ pub enum WaitError {
     Corrupt(Corrupt),
     #[error("đã hủy chờ đồng bộ gói")]
     Cancelled,
+    /// Gói tăng dần (index có đoạn mượn) mà không đưa gói nền: chờ thêm không giúp gì.
+    #[error("gói tăng dần cần gói nền (thư mục bản gửi trước) để kiểm các khối được mượn")]
+    BaseMissing,
 }
 
 fn timeout_msg(
@@ -325,6 +338,7 @@ impl From<WaitError> for io::Error {
             WaitError::TimedOut { .. } => K::TimedOut,
             WaitError::Corrupt(_) => K::InvalidData,
             WaitError::Cancelled => K::Interrupted,
+            WaitError::BaseMissing => K::NotFound,
         };
         io::Error::new(kind, e)
     }
@@ -343,7 +357,33 @@ pub fn wait_for_package(
     probe: &dyn AttributeProbe,
     on_progress: &mut dyn FnMut(&SyncProgress),
 ) -> Result<CloudPackage, WaitError> {
-    wait_with_clock(root, package_id, opts, probe, &RealClock, on_progress)
+    wait_with_clock(root, package_id, None, opts, probe, &RealClock, on_progress)
+}
+
+/// Như [`wait_for_package`] cho gói tăng dần (ADR 0016 mục 6): chờ cả `index.json`, `manifest.json` của gói nền
+/// ở thư mục `base_dir` (mã gói nền = tên thư mục) và các khối nền được mượn (có mặt, đủ cỡ, không còn là
+/// placeholder, đúng băm), không chỉ khối của chính gói. Tiến độ và [`CloudPackage`] tính cả khối nền được
+/// mượn. Lý do chờ và lỗi hỏng của phía gói nền được bọc trong `Pending::Base`, `Corrupt::Base`.
+///
+/// Hàm không đọc manifest (có thể mã hóa) nên không so được `manifest.base` với gói nền: việc đó ở bước
+/// mở gói (`tos_package::open_with_base`, `unlock_with_base`).
+pub fn wait_for_package_with_base(
+    root: &Path,
+    package_id: &str,
+    base_dir: &Path,
+    opts: &WaitOptions,
+    probe: &dyn AttributeProbe,
+    on_progress: &mut dyn FnMut(&SyncProgress),
+) -> Result<CloudPackage, WaitError> {
+    wait_with_clock(
+        root,
+        package_id,
+        Some(base_dir),
+        opts,
+        probe,
+        &RealClock,
+        on_progress,
+    )
 }
 
 /// Đồng hồ của vòng chờ. Test dùng đồng hồ giả (giờ chỉ trôi khi ngủ) để kết quả không phụ thuộc
@@ -367,6 +407,7 @@ impl Clock for RealClock {
 fn wait_with_clock(
     root: &Path,
     package_id: &str,
+    base_dir: Option<&Path>,
     opts: &WaitOptions,
     probe: &dyn AttributeProbe,
     clock: &dyn Clock,
@@ -374,24 +415,32 @@ fn wait_with_clock(
 ) -> Result<CloudPackage, WaitError> {
     let dir =
         package_dir(root, package_id).map_err(|_| WaitError::BadPackageId(package_id.into()))?;
+    let base = match base_dir {
+        None => None,
+        Some(b) => {
+            // Mã gói nền = tên thư mục (như `FileSink::verify_with_base`); khác mã gói tăng dần.
+            let name = b.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if check_package_id(name).is_err() || name.eq_ignore_ascii_case(package_id) {
+                return Err(WaitError::BadPackageId(name.into()));
+            }
+            Some(Side::new(b.to_path_buf(), name.into(), true))
+        }
+    };
     let start = clock.now();
     let mut w = Waiter {
-        dir: &dir,
-        package_id,
-        opts,
-        probe,
-        clock,
+        io: Io {
+            opts,
+            probe,
+            clock,
+            deadline: start.checked_add(opts.timeout),
+            buf: vec![0; 1 << 20],
+        },
+        own: Side::new(dir.clone(), package_id.into(), false),
+        base,
         on_progress,
-        deadline: start.checked_add(opts.timeout),
-        index: None,
-        manifest_seen: None,
-        manifest_read: None,
-        verified: HashMap::new(),
-        mismatch: HashMap::new(),
-        buf: vec![0; 1 << 20],
         last_emit: None,
     };
-    let mut best = (false, false, 0u64, 0u64);
+    let mut best = (false, false, false, 0u64, 0u64);
     let mut last_advance = start;
     let mut delay = opts.first_retry;
     let mut round = 0u32;
@@ -415,8 +464,11 @@ fn wait_with_clock(
         );
         let now = clock.now();
         let score = (
-            w.index.is_some(),
-            w.manifest_read.is_some(),
+            w.own.index.is_some(),
+            w.own.manifest_read.is_some(),
+            w.base
+                .as_ref()
+                .is_none_or(|b| b.index.is_some() && b.manifest_read.is_some()),
             p.ready_chunks,
             p.ready_bytes,
         );
@@ -487,15 +539,12 @@ enum ReadFail {
     Io(io::Error),
 }
 
-struct Waiter<'a> {
-    dir: &'a Path,
-    package_id: &'a str,
-    opts: &'a WaitOptions,
-    probe: &'a dyn AttributeProbe,
-    clock: &'a dyn Clock,
-    on_progress: &'a mut dyn FnMut(&SyncProgress),
-    /// `None`: hạn giờ quá lớn, coi như không có.
-    deadline: Option<Instant>,
+/// Một phía đang chờ: gói, hoặc gói nền của gói tăng dần (ADR 0016).
+struct Side {
+    dir: PathBuf,
+    package_id: String,
+    /// Phía gói nền: lý do chờ và lỗi hỏng được bọc (`Pending::Base`, `Corrupt::Base`).
+    is_base: bool,
     /// Index đã đọc được và trạng thái file lúc đọc.
     index: Option<(Stamp, PackageIndex)>,
     /// Trạng thái manifest ở lượt trước (để biết đã ổn định chưa).
@@ -507,245 +556,36 @@ struct Waiter<'a> {
     verified: HashMap<u32, (Stamp, String)>,
     /// Khối đủ cỡ, không phải placeholder, sai băm ở các lượt liên tiếp gần nhất.
     mismatch: HashMap<u32, Mismatch>,
-    buf: Vec<u8>,
-    last_emit: Option<Instant>,
 }
 
-impl Waiter<'_> {
-    fn past_deadline(&self) -> bool {
-        self.deadline.is_some_and(|d| self.clock.now() >= d)
+impl Side {
+    fn new(dir: PathBuf, package_id: String, is_base: bool) -> Self {
+        Self {
+            dir,
+            package_id,
+            is_base,
+            index: None,
+            manifest_seen: None,
+            manifest_read: None,
+            verified: HashMap::new(),
+            mismatch: HashMap::new(),
+        }
     }
 
-    /// Giữa hai lần băm lại cùng một khối sai (cùng trạng thái file): đủ `corrupt_checks` lần
-    /// cách đều trong `corrupt_after`, không băm lại gói lớn ở mọi lượt.
-    fn recheck_every(&self) -> Duration {
-        self.opts.corrupt_after / self.opts.corrupt_checks.max(1)
+    fn pending(&self, r: Pending) -> Pending {
+        if self.is_base {
+            Pending::Base(Box::new(r))
+        } else {
+            r
+        }
     }
 
-    /// Một lượt kiểm. `Err` chỉ khi hỏng thật hoặc bị hủy; hết hạn giờ giữa lượt thì trả tiến độ
-    /// tới đó (còn chờ), vòng ngoài báo hết giờ.
-    fn check(&mut self, round: u32) -> Result<SyncProgress, WaitError> {
-        let mut p = SyncProgress {
-            round,
-            ..Default::default()
-        };
-        let mut waiting: Option<Pending> = None;
-        let mut wait = |r: Pending| {
-            waiting.get_or_insert(r);
-        };
-
-        // Gốc (`root`) do người dùng chọn có thể là liên kết; thư mục gói thì không (dịch vụ đồng
-        // bộ không tạo liên kết), và đi theo nó là đọc ra ngoài thư mục đồng bộ.
-        match fs::symlink_metadata(self.dir) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(WaitError::Corrupt(Corrupt::Link(".".into())));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                wait(if e.kind() == io::ErrorKind::NotFound {
-                    Pending::NoPackageDir
-                } else {
-                    unreadable(".", &e)
-                });
-                p.waiting = waiting;
-                return Ok(p);
-            }
-        }
-        let top = match list(self.dir) {
-            Ok(m) => m,
-            Err(e) => {
-                wait(if e.kind() == io::ErrorKind::NotFound {
-                    Pending::NoPackageDir
-                } else {
-                    unreadable(".", &e)
-                });
-                p.waiting = waiting;
-                return Ok(p);
-            }
-        };
-        for name in [INDEX, MANIFEST, "chunks"] {
-            if top.get(name).is_some_and(|m| m.file_type().is_symlink()) {
-                return Err(WaitError::Corrupt(Corrupt::Link(name.into())));
-            }
-        }
-
-        match top.get(INDEX).filter(|m| m.is_file()) {
-            None => {
-                self.index = None;
-                wait(Pending::IndexMissing);
-            }
-            Some(m) => {
-                if let Some(r) = self.load_index(m)? {
-                    wait(r);
-                }
-            }
-        }
-        // Manifest: không parse (có thể bị mã hóa), chỉ cần ổn định và đọc hết được.
-        match top.get(MANIFEST).filter(|m| m.is_file()) {
-            None => {
-                self.manifest_seen = None;
-                wait(Pending::ManifestMissing);
-            }
-            Some(m) => {
-                let s = stamp(m);
-                if s.0 > MAX_METADATA {
-                    return Err(WaitError::Corrupt(Corrupt::ManifestTooLarge));
-                }
-                let path = self.dir.join(MANIFEST);
-                let settled = s.0 > 0 && self.manifest_seen == Some(s);
-                self.manifest_seen = Some(s);
-                // Đã đọc mà lại thành placeholder (dịch vụ giải phóng chỗ): đọc lại để tải về.
-                if self.manifest_read == Some(s) && is_placeholder(self.probe.attributes(&path, m))
-                {
-                    self.manifest_read = None;
-                }
-                if !settled {
-                    wait(Pending::ManifestUnsettled);
-                } else if self.manifest_read != Some(s) {
-                    let mut got = 0u64;
-                    match self.read(&path, MAX_METADATA, false, &mut |b| got += b.len() as u64) {
-                        // Mục thư mục NTFS có thể báo cỡ cũ khi file đang được ghi: đọc ra cỡ
-                        // khác cỡ đã liệt kê thì chưa xong.
-                        Ok(()) if got != s.0 => wait(Pending::ManifestUnsettled),
-                        Ok(()) => self.manifest_read = Some(s),
-                        Err(ReadFail::Cancelled) => return Err(WaitError::Cancelled),
-                        Err(ReadFail::TooLarge) => {
-                            return Err(WaitError::Corrupt(Corrupt::ManifestTooLarge));
-                        }
-                        Err(ReadFail::Deadline) => wait(Pending::ManifestUnsettled),
-                        Err(ReadFail::Io(e)) => wait(unreadable(MANIFEST, &e)),
-                    }
-                }
-            }
-        }
-
-        let Some((_, index)) = &self.index else {
-            p.waiting = waiting;
-            return Ok(p);
-        };
-        let chunks = index.chunks.clone();
-        p.total_chunks = chunks.len() as u64;
-        p.total_bytes = chunks
-            .iter()
-            .fold(0u64, |a, c| a.saturating_add(c.stored_size));
-        let files = match list(&self.dir.join("chunks")) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => {
-                wait(unreadable("chunks", &e));
-                p.waiting = waiting;
-                return Ok(p);
-            }
-        };
-        for c in &chunks {
-            if self.opts.cancelled() {
-                return Err(WaitError::Cancelled);
-            }
-            // Hết hạn giờ chỉ cắt phần đọc (trong `read`); các kiểm rẻ dưới đây vẫn chạy để lý do
-            // trong lỗi hết giờ là lý do thật.
-            let name = chunk_name(c.n);
-            let m = files.get(&name["chunks/".len()..]);
-            if m.is_some_and(|m| m.file_type().is_symlink()) {
-                return Err(WaitError::Corrupt(Corrupt::Link(name)));
-            }
-            let Some(m) = m.filter(|m| m.is_file()) else {
-                self.forget(c.n);
-                wait(Pending::ChunkMissing(c.n));
-                continue;
-            };
-            if m.len() != c.stored_size {
-                self.forget(c.n);
-                wait(Pending::ChunkIncomplete(c.n));
-                continue;
-            }
-            let s = stamp(m);
-            let want = c.blake3.to_ascii_lowercase();
-            let key = (s, want);
-            let path = self.dir.join(&name);
-            let placeholder = is_placeholder(self.probe.attributes(&path, m));
-            if placeholder {
-                p.placeholders += 1;
-            } else if self.verified.get(&c.n) == Some(&key) {
-                p.ready_chunks += 1;
-                p.ready_bytes = p.ready_bytes.saturating_add(c.stored_size);
-                continue;
-            } else if let Some(e) = self.mismatch.get(&c.n)
-                && e.key == key
-                && self.clock.now().duration_since(e.last) < self.recheck_every()
-            {
-                wait(Pending::ChunkHashMismatch(c.n));
-                continue;
-            }
-            let mut h = blake3::Hasher::new();
-            let read = self.read(&path, c.stored_size, true, &mut |b| {
-                h.update(b);
-            });
-            match read {
-                Ok(()) => {}
-                Err(ReadFail::Cancelled) => return Err(WaitError::Cancelled),
-                Err(ReadFail::Deadline) => {
-                    wait(if placeholder {
-                        Pending::ChunkDownloading(c.n)
-                    } else if self.mismatch.contains_key(&c.n) {
-                        Pending::ChunkHashMismatch(c.n)
-                    } else {
-                        Pending::Verifying
-                    });
-                    continue;
-                }
-                Err(ReadFail::TooLarge) => {
-                    // Đang được ghi thêm sau lúc liệt kê thư mục.
-                    self.forget(c.n);
-                    wait(Pending::ChunkIncomplete(c.n));
-                    continue;
-                }
-                Err(ReadFail::Io(e)) => {
-                    self.forget(c.n);
-                    wait(unreadable(&name, &e));
-                    continue;
-                }
-            }
-            if h.finalize().to_hex().as_str() == key.1 {
-                self.mismatch.remove(&c.n);
-                self.verified.insert(c.n, key);
-                p.ready_chunks += 1;
-                p.ready_bytes = p.ready_bytes.saturating_add(c.stored_size);
-                self.emit(&p, &files);
-                continue;
-            }
-            if placeholder {
-                // Dữ liệu chưa tải xong: không bao giờ tính là hỏng.
-                self.forget(c.n);
-                wait(Pending::ChunkDownloading(c.n));
-                continue;
-            }
-            self.verified.remove(&c.n);
-            let now = self.clock.now();
-            let e = self.mismatch.entry(c.n).or_insert_with(|| Mismatch {
-                key: key.clone(),
-                first: now,
-                last: now,
-                count: 0,
-            });
-            if e.key != key {
-                *e = Mismatch {
-                    key,
-                    first: now,
-                    last: now,
-                    count: 0,
-                };
-            }
-            e.count += 1;
-            e.last = now;
-            if e.count >= self.opts.corrupt_checks.max(1)
-                && now.duration_since(e.first) >= self.opts.corrupt_after
-            {
-                return Err(WaitError::Corrupt(Corrupt::ChunkHash(c.n)));
-            }
-            wait(Pending::ChunkHashMismatch(c.n));
-        }
-        p.waiting = waiting;
-        Ok(p)
+    fn corrupt(&self, c: Corrupt) -> WaitError {
+        WaitError::Corrupt(if self.is_base {
+            Corrupt::Base(Box::new(c))
+        } else {
+            c
+        })
     }
 
     /// Khối không ở trạng thái "đủ cỡ, sai băm" lượt này: bỏ kết quả kiểm cũ, đếm sai lại từ đầu.
@@ -754,38 +594,56 @@ impl Waiter<'_> {
         self.mismatch.remove(&n);
     }
 
-    /// Đọc lại index nếu file đổi. `Ok(Some(lý do))` = chưa sẵn sàng.
-    fn load_index(&mut self, m: &fs::Metadata) -> Result<Option<Pending>, WaitError> {
-        let s = stamp(m);
-        if self.index.as_ref().is_some_and(|(old, _)| *old == s) {
-            return Ok(None);
-        }
-        self.index = None;
-        let too_large = || WaitError::Corrupt(Corrupt::IndexInvalid("quá lớn"));
-        if s.0 > MAX_METADATA {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        let path = self.dir.join(INDEX);
-        match self.read(&path, MAX_METADATA, false, &mut |b| {
-            bytes.extend_from_slice(b)
-        }) {
-            Ok(()) => {}
-            Err(ReadFail::Cancelled) => return Err(WaitError::Cancelled),
-            Err(ReadFail::TooLarge) => return Err(too_large()),
-            Err(ReadFail::Deadline) => return Ok(Some(Pending::IndexIncomplete)),
-            Err(ReadFail::Io(e)) => return Ok(Some(unreadable(INDEX, &e))),
-        }
-        // Không nối lỗi serde vào thông báo (ADR 0008); JSON hỏng = đang ghi dở.
-        let Ok(index) = serde_json::from_slice::<PackageIndex>(&bytes) else {
-            return Ok(Some(Pending::IndexIncomplete));
-        };
-        if !index.package_id.eq_ignore_ascii_case(self.package_id) {
-            return Err(WaitError::Corrupt(Corrupt::WrongPackage));
-        }
-        check_index(&index).map_err(|why| WaitError::Corrupt(Corrupt::IndexInvalid(why)))?;
-        self.index = Some((s, index));
-        Ok(None)
+    /// Khối trong `chunks` đã kiểm đúng mà file vẫn như lúc kiểm: (số khối, byte).
+    fn ready(&self, chunks: &[ChunkInfo], files: &HashMap<String, fs::Metadata>) -> (u64, u64) {
+        chunks
+            .iter()
+            .filter(|c| {
+                let name = chunk_name(c.n);
+                let now = files.get(&name["chunks/".len()..]).map(stamp);
+                self.verified
+                    .get(&c.n)
+                    .is_some_and(|(s, h)| Some(*s) == now && h.eq_ignore_ascii_case(&c.blake3))
+            })
+            .fold((0, 0u64), |(n, b), c| {
+                (n + 1, b.saturating_add(c.stored_size))
+            })
+    }
+}
+
+/// Phần dùng chung của hai phía: tham số, đọc file, hạn giờ.
+struct Io<'a> {
+    opts: &'a WaitOptions,
+    probe: &'a dyn AttributeProbe,
+    clock: &'a dyn Clock,
+    /// `None`: hạn giờ quá lớn, coi như không có.
+    deadline: Option<Instant>,
+    buf: Vec<u8>,
+}
+
+struct Waiter<'a> {
+    io: Io<'a>,
+    own: Side,
+    /// Gói nền (`wait_for_package_with_base`).
+    base: Option<Side>,
+    on_progress: &'a mut dyn FnMut(&SyncProgress),
+    last_emit: Option<Instant>,
+}
+
+/// Lý do chờ đầu tiên của lượt.
+fn first(waiting: &mut Option<Pending>, r: Pending) {
+    waiting.get_or_insert(r);
+}
+
+impl Io<'_> {
+    fn past_deadline(&self) -> bool {
+        self.deadline.is_some_and(|d| self.clock.now() >= d)
+    }
+
+    /// Giữa hai lần băm lại cùng một khối sai (cùng trạng thái file): đủ `corrupt_checks` lần
+    /// cách đều trong `corrupt_after`, không băm lại gói lớn ở mọi lượt.
+    fn recheck_every(&self) -> Duration {
+        self.opts.corrupt_after / self.opts.corrupt_checks.max(1)
     }
 
     /// Đọc hết file theo từng mẩu 1 MiB (kích tải placeholder), đưa từng mẩu cho `sink`. Dài hơn
@@ -827,11 +685,395 @@ impl Waiter<'_> {
             }
         }
     }
+}
+
+/// Thư mục, index và manifest của một phía. `Ok(false)`: chưa liệt kê được thư mục gói (lý do đã ghi
+/// vào `waiting`), bỏ phần khối của phía này ở lượt này.
+fn check_meta(
+    io: &mut Io,
+    side: &mut Side,
+    waiting: &mut Option<Pending>,
+) -> Result<bool, WaitError> {
+    // Gốc (`root`) do người dùng chọn có thể là liên kết; thư mục gói thì không (dịch vụ đồng
+    // bộ không tạo liên kết), và đi theo nó là đọc ra ngoài thư mục đồng bộ.
+    match fs::symlink_metadata(&side.dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(side.corrupt(Corrupt::Link(".".into())));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let r = if e.kind() == io::ErrorKind::NotFound {
+                Pending::NoPackageDir
+            } else {
+                unreadable(".", &e)
+            };
+            first(waiting, side.pending(r));
+            return Ok(false);
+        }
+    }
+    let top = match list(&side.dir) {
+        Ok(m) => m,
+        Err(e) => {
+            let r = if e.kind() == io::ErrorKind::NotFound {
+                Pending::NoPackageDir
+            } else {
+                unreadable(".", &e)
+            };
+            first(waiting, side.pending(r));
+            return Ok(false);
+        }
+    };
+    for name in [INDEX, MANIFEST, "chunks"] {
+        if top.get(name).is_some_and(|m| m.file_type().is_symlink()) {
+            return Err(side.corrupt(Corrupt::Link(name.into())));
+        }
+    }
+
+    match top.get(INDEX).filter(|m| m.is_file()) {
+        None => {
+            side.index = None;
+            first(waiting, side.pending(Pending::IndexMissing));
+        }
+        Some(m) => {
+            if let Some(r) = load_index(io, side, m)? {
+                first(waiting, side.pending(r));
+            }
+        }
+    }
+    // Manifest: không parse (có thể bị mã hóa), chỉ cần ổn định và đọc hết được.
+    match top.get(MANIFEST).filter(|m| m.is_file()) {
+        None => {
+            side.manifest_seen = None;
+            first(waiting, side.pending(Pending::ManifestMissing));
+        }
+        Some(m) => {
+            let s = stamp(m);
+            if s.0 > MAX_METADATA {
+                return Err(side.corrupt(Corrupt::ManifestTooLarge));
+            }
+            let path = side.dir.join(MANIFEST);
+            let settled = s.0 > 0 && side.manifest_seen == Some(s);
+            side.manifest_seen = Some(s);
+            // Đã đọc mà lại thành placeholder (dịch vụ giải phóng chỗ): đọc lại để tải về.
+            if side.manifest_read == Some(s) && is_placeholder(io.probe.attributes(&path, m)) {
+                side.manifest_read = None;
+            }
+            if !settled {
+                first(waiting, side.pending(Pending::ManifestUnsettled));
+            } else if side.manifest_read != Some(s) {
+                let mut got = 0u64;
+                match io.read(&path, MAX_METADATA, false, &mut |b| got += b.len() as u64) {
+                    // Mục thư mục NTFS có thể báo cỡ cũ khi file đang được ghi: đọc ra cỡ
+                    // khác cỡ đã liệt kê thì chưa xong.
+                    Ok(()) if got != s.0 => {
+                        first(waiting, side.pending(Pending::ManifestUnsettled))
+                    }
+                    Ok(()) => side.manifest_read = Some(s),
+                    Err(ReadFail::Cancelled) => return Err(WaitError::Cancelled),
+                    Err(ReadFail::TooLarge) => {
+                        return Err(side.corrupt(Corrupt::ManifestTooLarge));
+                    }
+                    Err(ReadFail::Deadline) => {
+                        first(waiting, side.pending(Pending::ManifestUnsettled));
+                    }
+                    Err(ReadFail::Io(e)) => first(waiting, side.pending(unreadable(MANIFEST, &e))),
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Đọc lại index nếu file đổi. `Ok(Some(lý do))` = chưa sẵn sàng (chưa bọc phía).
+fn load_index(
+    io: &mut Io,
+    side: &mut Side,
+    m: &fs::Metadata,
+) -> Result<Option<Pending>, WaitError> {
+    let s = stamp(m);
+    if side.index.as_ref().is_some_and(|(old, _)| *old == s) {
+        return Ok(None);
+    }
+    side.index = None;
+    let too_large = |side: &Side| side.corrupt(Corrupt::IndexInvalid("quá lớn"));
+    if s.0 > MAX_METADATA {
+        return Err(too_large(side));
+    }
+    let mut bytes = Vec::new();
+    let path = side.dir.join(INDEX);
+    match io.read(&path, MAX_METADATA, false, &mut |b| {
+        bytes.extend_from_slice(b)
+    }) {
+        Ok(()) => {}
+        Err(ReadFail::Cancelled) => return Err(WaitError::Cancelled),
+        Err(ReadFail::TooLarge) => return Err(too_large(side)),
+        Err(ReadFail::Deadline) => return Ok(Some(Pending::IndexIncomplete)),
+        Err(ReadFail::Io(e)) => return Ok(Some(unreadable(INDEX, &e))),
+    }
+    // Không nối lỗi serde vào thông báo (ADR 0008); JSON hỏng = đang ghi dở.
+    let Ok(index) = serde_json::from_slice::<PackageIndex>(&bytes) else {
+        return Ok(Some(Pending::IndexIncomplete));
+    };
+    if !index.package_id.eq_ignore_ascii_case(&side.package_id) {
+        return Err(side.corrupt(Corrupt::WrongPackage));
+    }
+    check_index(&index).map_err(|why| side.corrupt(Corrupt::IndexInvalid(why)))?;
+    side.index = Some((s, index));
+    Ok(None)
+}
+
+/// Một khối của `side`. `Ok(true)`: vừa băm xong và đúng (bên gọi phát tiến độ giữa lượt).
+fn check_chunk(
+    io: &mut Io,
+    side: &mut Side,
+    c: &ChunkInfo,
+    files: &HashMap<String, fs::Metadata>,
+    p: &mut SyncProgress,
+    waiting: &mut Option<Pending>,
+) -> Result<bool, WaitError> {
+    // Hết hạn giờ chỉ cắt phần đọc (trong `read`); các kiểm rẻ dưới đây vẫn chạy để lý do
+    // trong lỗi hết giờ là lý do thật.
+    let name = chunk_name(c.n);
+    let m = files.get(&name["chunks/".len()..]);
+    if m.is_some_and(|m| m.file_type().is_symlink()) {
+        return Err(side.corrupt(Corrupt::Link(name)));
+    }
+    let Some(m) = m.filter(|m| m.is_file()) else {
+        side.forget(c.n);
+        first(waiting, side.pending(Pending::ChunkMissing(c.n)));
+        return Ok(false);
+    };
+    if m.len() != c.stored_size {
+        side.forget(c.n);
+        first(waiting, side.pending(Pending::ChunkIncomplete(c.n)));
+        return Ok(false);
+    }
+    let s = stamp(m);
+    let want = c.blake3.to_ascii_lowercase();
+    let key = (s, want);
+    let path = side.dir.join(&name);
+    let placeholder = is_placeholder(io.probe.attributes(&path, m));
+    if placeholder {
+        p.placeholders += 1;
+    } else if side.verified.get(&c.n) == Some(&key) {
+        p.ready_chunks += 1;
+        p.ready_bytes = p.ready_bytes.saturating_add(c.stored_size);
+        return Ok(false);
+    } else if let Some(e) = side.mismatch.get(&c.n)
+        && e.key == key
+        && io.clock.now().duration_since(e.last) < io.recheck_every()
+    {
+        first(waiting, side.pending(Pending::ChunkHashMismatch(c.n)));
+        return Ok(false);
+    }
+    let mut h = blake3::Hasher::new();
+    let read = io.read(&path, c.stored_size, true, &mut |b| {
+        h.update(b);
+    });
+    match read {
+        Ok(()) => {}
+        Err(ReadFail::Cancelled) => return Err(WaitError::Cancelled),
+        Err(ReadFail::Deadline) => {
+            let r = if placeholder {
+                Pending::ChunkDownloading(c.n)
+            } else if side.mismatch.contains_key(&c.n) {
+                Pending::ChunkHashMismatch(c.n)
+            } else {
+                Pending::Verifying
+            };
+            first(waiting, side.pending(r));
+            return Ok(false);
+        }
+        Err(ReadFail::TooLarge) => {
+            // Đang được ghi thêm sau lúc liệt kê thư mục.
+            side.forget(c.n);
+            first(waiting, side.pending(Pending::ChunkIncomplete(c.n)));
+            return Ok(false);
+        }
+        Err(ReadFail::Io(e)) => {
+            side.forget(c.n);
+            first(waiting, side.pending(unreadable(&name, &e)));
+            return Ok(false);
+        }
+    }
+    if h.finalize().to_hex().as_str() == key.1 {
+        side.mismatch.remove(&c.n);
+        side.verified.insert(c.n, key);
+        p.ready_chunks += 1;
+        p.ready_bytes = p.ready_bytes.saturating_add(c.stored_size);
+        return Ok(true);
+    }
+    if placeholder {
+        // Dữ liệu chưa tải xong: không bao giờ tính là hỏng.
+        side.forget(c.n);
+        first(waiting, side.pending(Pending::ChunkDownloading(c.n)));
+        return Ok(false);
+    }
+    side.verified.remove(&c.n);
+    let now = io.clock.now();
+    let e = side.mismatch.entry(c.n).or_insert_with(|| Mismatch {
+        key: key.clone(),
+        first: now,
+        last: now,
+        count: 0,
+    });
+    if e.key != key {
+        *e = Mismatch {
+            key,
+            first: now,
+            last: now,
+            count: 0,
+        };
+    }
+    e.count += 1;
+    e.last = now;
+    if e.count >= io.opts.corrupt_checks.max(1)
+        && now.duration_since(e.first) >= io.opts.corrupt_after
+    {
+        return Err(side.corrupt(Corrupt::ChunkHash(c.n)));
+    }
+    first(waiting, side.pending(Pending::ChunkHashMismatch(c.n)));
+    Ok(false)
+}
+
+/// Khối của `chunks/` trong `dir`: `Ok(None)` = chưa liệt kê được (lý do đã ghi).
+fn list_chunks(
+    side: &Side,
+    waiting: &mut Option<Pending>,
+) -> Option<HashMap<String, fs::Metadata>> {
+    match list(&side.dir.join("chunks")) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(HashMap::new()),
+        Err(e) => {
+            first(waiting, side.pending(unreadable("chunks", &e)));
+            None
+        }
+    }
+}
+
+/// Đoạn mượn (ADR 0016 mục 3) phải trỏ vào khối có trong index nền, chỉ luồng chính, `len > 0` và nằm trong
+/// `raw_size` của khối nền (cùng luật với `tos_package`).
+fn check_borrowed(index: &PackageIndex, base: &PackageIndex) -> Result<(), Corrupt> {
+    let by_n: HashMap<u32, &ChunkInfo> = base.chunks.iter().map(|c| (c.n, c)).collect();
+    for s in index.segments.iter().filter(|s| s.base) {
+        let Some(c) = by_n.get(&s.chunk) else {
+            return Err(Corrupt::NotInBase(s.chunk));
+        };
+        let inside = s.offset.checked_add(s.len).is_some_and(|e| e <= c.raw_size);
+        if s.stream.is_some() || s.len == 0 || !inside {
+            return Err(Corrupt::IndexInvalid(
+                "đoạn mượn nằm ngoài khối của gói nền",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Waiter<'_> {
+    /// Một lượt kiểm. `Err` chỉ khi hỏng thật hoặc bị hủy; hết hạn giờ giữa lượt thì trả tiến độ
+    /// tới đó (còn chờ), vòng ngoài báo hết giờ. Thứ tự lý do: gói (index, manifest), gói nền (index,
+    /// manifest), khối của gói, khối nền được mượn.
+    fn check(&mut self, round: u32) -> Result<SyncProgress, WaitError> {
+        let mut p = SyncProgress {
+            round,
+            ..Default::default()
+        };
+        let mut waiting: Option<Pending> = None;
+        if !check_meta(&mut self.io, &mut self.own, &mut waiting)? {
+            p.waiting = waiting;
+            return Ok(p);
+        }
+        // Khối nền được mượn: theo đoạn `base = true` của index gói.
+        let borrowed: BTreeSet<u32> = self
+            .own
+            .index
+            .as_ref()
+            .map(|(_, ix)| {
+                ix.segments
+                    .iter()
+                    .filter(|s| s.base)
+                    .map(|s| s.chunk)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let base_listed = match &mut self.base {
+            None if !borrowed.is_empty() => return Err(WaitError::BaseMissing),
+            None => false,
+            // Có gói nền thì luôn chờ index và manifest của nó (mở gói tăng dần cần cả hai), kể cả khi
+            // không có đoạn mượn nào.
+            Some(b) => check_meta(&mut self.io, b, &mut waiting)?,
+        };
+
+        let Some((_, index)) = &self.own.index else {
+            p.waiting = waiting;
+            return Ok(p);
+        };
+        let own_chunks = index.chunks.clone();
+        let base_chunks: Vec<ChunkInfo> = match self.base.as_ref().and_then(|b| b.index.as_ref()) {
+            Some((_, bix)) if base_listed => {
+                check_borrowed(index, bix).map_err(WaitError::Corrupt)?;
+                bix.chunks
+                    .iter()
+                    .filter(|c| borrowed.contains(&c.n))
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        p.total_chunks = (own_chunks.len() + base_chunks.len()) as u64;
+        p.total_bytes = own_chunks
+            .iter()
+            .chain(&base_chunks)
+            .fold(0u64, |a, c| a.saturating_add(c.stored_size));
+
+        let Some(own_files) = list_chunks(&self.own, &mut waiting) else {
+            p.waiting = waiting;
+            return Ok(p);
+        };
+        let base_files = match &self.base {
+            Some(b) if !base_chunks.is_empty() => list_chunks(b, &mut waiting),
+            _ => Some(HashMap::new()),
+        };
+        for c in &own_chunks {
+            if self.io.opts.cancelled() {
+                return Err(WaitError::Cancelled);
+            }
+            if check_chunk(
+                &mut self.io,
+                &mut self.own,
+                c,
+                &own_files,
+                &mut p,
+                &mut waiting,
+            )? {
+                self.emit(&p, &own_files, base_files.as_ref(), &base_chunks);
+            }
+        }
+        if let Some(files) = &base_files {
+            for c in &base_chunks {
+                if self.io.opts.cancelled() {
+                    return Err(WaitError::Cancelled);
+                }
+                let Some(b) = self.base.as_mut() else { break };
+                if check_chunk(&mut self.io, b, c, files, &mut p, &mut waiting)? {
+                    self.emit(&p, &own_files, Some(files), &base_chunks);
+                }
+            }
+        }
+        p.waiting = waiting;
+        Ok(p)
+    }
 
     /// Tiến độ giữa lượt, tối đa 4 lần/giây. Đếm mọi khối đã kiểm đúng mà file vẫn như lúc kiểm
     /// (cả khối phía sau, kiểm ở lượt trước) để tiến độ không lùi so với cuối lượt trước.
-    fn emit(&mut self, p: &SyncProgress, files: &HashMap<String, fs::Metadata>) {
-        let now = self.clock.now();
+    fn emit(
+        &mut self,
+        p: &SyncProgress,
+        own_files: &HashMap<String, fs::Metadata>,
+        base_files: Option<&HashMap<String, fs::Metadata>>,
+        base_chunks: &[ChunkInfo],
+    ) {
+        let now = self.io.clock.now();
         if self
             .last_emit
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250))
@@ -840,17 +1082,14 @@ impl Waiter<'_> {
         }
         self.last_emit = Some(now);
         let mut p = p.clone();
-        if let Some((_, index)) = &self.index {
-            let ok = index.chunks.iter().filter(|c| {
-                let name = chunk_name(c.n);
-                let now = files.get(&name["chunks/".len()..]).map(stamp);
-                self.verified
-                    .get(&c.n)
-                    .is_some_and(|(s, h)| Some(*s) == now && h.eq_ignore_ascii_case(&c.blake3))
-            });
-            (p.ready_chunks, p.ready_bytes) = ok.fold((0, 0u64), |(n, b), c| {
-                (n + 1, b.saturating_add(c.stored_size))
-            });
+        if let Some((_, index)) = &self.own.index {
+            let (mut n, mut b) = self.own.ready(&index.chunks, own_files);
+            if let (Some(side), Some(files)) = (&self.base, base_files) {
+                let (bn, bb) = side.ready(base_chunks, files);
+                n += bn;
+                b = b.saturating_add(bb);
+            }
+            (p.ready_chunks, p.ready_bytes) = (n, b);
         }
         p.waiting = Some(Pending::Verifying);
         (self.on_progress)(&p);

@@ -245,6 +245,11 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
 | M (`tos-ipc`) | Các trường/mã lỗi mục 7, PR hợp đồng sau 0013, 0014. |
 | U (`apps/gui`) | P6-1d: chọn gửi trước/bàn giao, màn chờ, chuỗi `vi.json`. Sau PR hợp đồng IPC. |
 
+Cài đặt P6-1c (sửa 2026-12-10, lead chính duyệt): danh sách gói nền đi trong trường `Info.bases` của transport (không
+trong JSON đích của agent), để transport tự chặn `Fetch` và `Open.base` theo danh sách của kết nối; agent máy gửi điền
+`TargetInfo.base_candidates` từ `PairedLink::base_candidates()`. `NetReceiver::set_info` cũ giữ làm lớp bọc của
+callback mới nhận ngữ cảnh kết nối (danh sách rỗng), nên agent chưa phải đổi trước P6-1b.
+
 ### Tương thích
 
 - Manifest bản 1–3 đọc như trước (không có `base`, `presync`). Gói bản 4 không tăng dần đọc như gói thường.

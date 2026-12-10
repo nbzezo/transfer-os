@@ -16,8 +16,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::Error;
 
-/// Spike P0-6 là 1; bản 2 thêm blob; bản 3 (ADR 0011) tách `agreed`/`info` khỏi `open`, `raw_len`.
-pub(crate) const VERSION: u32 = 3;
+/// Spike P0-6 là 1; bản 2 thêm blob; bản 3 (ADR 0011) tách `agreed`/`info` khỏi `open`, `raw_len`; bản 4
+/// (ADR 0016 mục 6, 7): danh sách gói nền trong `info`, `fetch`/`fetch_nack`, `open.base`, `open.apply_bytes`;
+/// `prune`/`pruned`/`prune_nack` (ADR 0015 mục 7).
+pub(crate) const VERSION: u32 = 4;
 /// Trước khi hai bên đồng ý chỉ nhận khung nhỏ (ai trong LAN cũng kết nối được).
 pub(crate) const SMALL: usize = 64 * 1024;
 /// Danh sách blob đã có: chỉ đọc **sau khi** máy gửi đã đồng ý mã.
@@ -47,18 +49,35 @@ pub(crate) enum Msg {
     /// S→R, chỉ sau `hello{commit: None}`: máy gửi chưa ghim máy nhận (mất `info`), xin ghép lại.
     Repair,
     /// R→S, sau khi cả hai đã đồng ý (hoặc nối lại máy đã ghim): thông tin máy đích (JSON do agent
-    /// dựng, ví dụ chỗ trống), chuyển nguyên. Hai bên ghim nhau ở bước này.
-    Info { target: Opaque },
-    /// S→R: gói sẽ gửi. `total_bytes`: tổng byte dữ liệu gốc (tiến độ, kiểm chỗ trống).
+    /// dựng, ví dụ chỗ trống), chuyển nguyên. Hai bên ghim nhau ở bước này. `bases` (ADR 0016 mục 6): gói
+    /// gửi trước dùng làm nền được trên **kết nối này** (rỗng nếu kết nối chưa từng được ghép bằng mã).
+    Info {
+        target: Opaque,
+        #[serde(default)]
+        bases: Vec<BaseCandidate>,
+    },
+    /// S→R, sau `info`, trước `open` (đã qua `agreed`): lấy `manifest.json`/`index.json`
+    /// của một gói trong `info.bases`. Trả `put` + dữ liệu + `seal`, hoặc `fetch_nack`.
+    Fetch { package_id: String, name: String },
+    /// R→S: không trả blob `name` của `fetch`; lý do là một giá trị cố định (không chuỗi tự do).
+    FetchNack { name: String, reason: FetchRefusal },
+    /// S→R: gói sẽ gửi. `total_bytes`: byte gốc phải truyền (tiến độ; đoạn mượn gói nền không tính);
+    /// `apply_bytes`: byte gốc sẽ ghi khi áp (kiểm chỗ trống). Gói thường: hai số bằng nhau. `base`: gói
+    /// nền (ADR 0016), phải có trong `info.bases` của kết nối này.
     Open {
         package_id: String,
-        #[serde(default)]
         total_bytes: u64,
+        apply_bytes: u64,
+        #[serde(default)]
+        base: Option<String>,
     },
     /// R→S: nhận gói này; kèm blob đã có của gói.
     Accept { have: Vec<Have> },
     /// R→S
     Reject { msg: String },
+    /// R→S, trả `open` có `base`: không nhận gói tăng dần trên gói nền này (lý do cố định). Kết nối đóng
+    /// sau đó; máy gửi gửi lại bản đầy đủ được.
+    RejectBase { reason: FetchRefusal },
     /// S→R, ngay sau là đúng `len` byte dữ liệu rồi `seal`. `raw_len`: byte gốc trước nén (tiến độ).
     Put {
         name: String,
@@ -71,6 +90,14 @@ pub(crate) enum Msg {
     Ack { name: String },
     /// R→S: không nhận blob này (sai băm, ổ đầy...).
     Nack { name: String, msg: String },
+    /// S→R, sau `put(index.json)` và trước `put(manifest.json)` (đúng thứ tự writer; ADR 0015 mục 7): dọn khối
+    /// thừa của lần ghi trước theo `index.json` máy nhận đã kiểm băm trong kết nối này. Không mang dữ liệu: máy
+    /// gửi không chỉ định được giữ hay xóa gì. Trả `pruned`, hoặc `prune_nack` rồi đóng kết nối.
+    Prune,
+    /// R→S: đã dọn.
+    Pruned,
+    /// R→S: không dọn (lý do cố định); kết nối đóng sau đó.
+    PruneNack { reason: PruneRefusal },
     /// S→R
     Finish,
     /// R→S: gói đủ và hợp lệ (đã kiểm manifest, index, mọi khối). Hỏng thì `reject` thay cho `done`.
@@ -90,13 +117,19 @@ impl Msg {
             Msg::Agreed => "agreed",
             Msg::Repair => "repair",
             Msg::Info { .. } => "info",
+            Msg::Fetch { .. } => "fetch",
+            Msg::FetchNack { .. } => "fetch_nack",
             Msg::Open { .. } => "open",
             Msg::Accept { .. } => "accept",
             Msg::Reject { .. } => "reject",
+            Msg::RejectBase { .. } => "reject_base",
             Msg::Put { .. } => "put",
             Msg::Seal { .. } => "seal",
             Msg::Ack { .. } => "ack",
             Msg::Nack { .. } => "nack",
+            Msg::Prune => "prune",
+            Msg::Pruned => "pruned",
+            Msg::PruneNack { .. } => "prune_nack",
             Msg::Finish => "finish",
             Msg::Done => "done",
             Msg::Cancel { .. } => "cancel",
@@ -113,6 +146,69 @@ impl std::fmt::Debug for Opaque {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "<{} byte>", self.0.len())
     }
+}
+
+/// Gói gửi trước máy nhận cho dùng làm nền (ADR 0016 mục 6). `source_hostname` chỉ để người dùng nhận ra,
+/// không để phân quyền; `Debug` không in nó (log chỉ có mã gói và số byte).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct BaseCandidate {
+    pub package_id: String,
+    pub created_unix: i64,
+    pub source_hostname: String,
+}
+
+impl std::fmt::Debug for BaseCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BaseCandidate")
+            .field("package_id", &self.package_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Lý do máy nhận không trả blob của gói nền (`fetch_nack`) hay không nhận `open.base`. Giá trị cố định trên
+/// dây; máy gửi hiện lời tương ứng.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchRefusal {
+    /// Không có trong danh sách gói nền của kết nối này (không có gói đó, chưa đủ, không phải gói gửi trước...).
+    #[error("Máy nhận không có bản gửi trước này để làm nền; gửi lại bản đầy đủ.")]
+    NotListed,
+    /// Gói gửi trước không mã hóa: không làm nền qua mạng (ADR 0016 mục 6).
+    #[error("Bản gửi trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ.")]
+    NotEncrypted,
+    /// Gói đang hoặc đã được áp trên máy nhận.
+    #[error("Gói gửi trước đã được áp; hoàn tác lần áp đó rồi nhận lại.")]
+    Applied,
+    /// Máy nhận không đọc được blob (lỗi đĩa, quá lớn).
+    #[error("Máy nhận không đọc được bản gửi trước; gửi lại bản đầy đủ.")]
+    Unreadable,
+}
+
+/// Lý do máy nhận không dọn khối thừa (`prune_nack`, ADR 0015 mục 7). Giá trị cố định trên dây.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneRefusal {
+    /// Chưa có `index.json` nhận và kiểm băm trong kết nối này.
+    #[error("máy nhận chưa có index.json của lần ghi này nên không dọn khối cũ")]
+    NoIndex,
+    /// Đã dọn một lần theo `index.json` này.
+    #[error("máy nhận đã dọn khối cũ theo index.json này")]
+    Repeated,
+    /// `manifest.json` tới trước khi dọn (writer luôn dọn trước manifest).
+    #[error("manifest.json tới trước khi dọn khối cũ")]
+    ManifestFirst,
+    /// `index.json` đã nhận không đọc được hoặc thuộc gói khác.
+    #[error("index.json đã nhận không hợp lệ")]
+    BadIndex,
+    /// Gói đang hoặc đã được áp trên máy nhận.
+    #[error("gói đang hoặc đã được áp trên máy nhận")]
+    Applied,
+    /// Gói đang là gói nền của một lần nhận khác trên máy nhận.
+    #[error("gói đang là gói nền của một lần nhận khác trên máy nhận")]
+    InUseAsBase,
+    /// Máy nhận chưa kiểm được trạng thái gói (chưa đặt `set_prune_check`): mặc định từ chối.
+    #[error("máy nhận chưa hỗ trợ dọn khối cũ cho gói mã hóa")]
+    NotReady,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
