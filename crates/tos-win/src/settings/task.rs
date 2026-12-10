@@ -14,27 +14,31 @@
 //!   `CommandLineToArgvW` thành token `text`/`path` (token trông như đường dẫn mà không đổi được →
 //!   không thu). Người chạy là user hoặc một trong 3 tài khoản máy. Payload hoàn chỉnh quá
 //!   `MAX_SETTING_PAYLOAD` → không thu, trả tên trong [`TaskCollection::skipped_too_large`].
-//! - Áp (máy đích, admin, pha tạo): đã có task cùng đường dẫn → "đã giống" (`Skipped`) hay "xung
-//!   đột" (`Manual`); `password` → `Manual`. Phần chạy quyền cao (tài khoản máy, hoặc user với
+//! - Áp (máy đích, admin, pha tạo): đã có task cùng đường dẫn → luôn xung đột (`Manual`, ghi bản
+//!   ghi bảo vệ); `password` → `Manual`. Phần chạy quyền cao (tài khoản máy, hoặc user với
 //!   `run_level = highest`): thư mục cài dưới `ProgramFiles`/`ProgramFilesX86`, chương trình không
 //!   phải trình thông dịch, token đối số và thư mục làm việc trong thư mục cài, cây chương trình có
 //!   ACL an toàn (kết quả kiểm nhận qua tham số); không đạt → `Manual`. Chương trình phải là file
-//!   vừa chép của app, dưới thư mục cài, file thường (không reparse point); thư mục làm việc là thư
-//!   mục thật trong thư mục cài; không đạt → `Failed`. `NewTask` + `put_XmlText` (không tự viết
-//!   XML), đọc lại và đối chiếu với payload (lệch → `Failed`), rồi sửa qua COM: chương trình/đối số
-//!   (tự dựng theo quy tắc `CommandLineToArgvW`)/thư mục làm việc, người chạy (SID nguồn → đích),
-//!   user của trigger, dấu `RegistrationInfo.Source = "TransferOS:<run_id>"`, `Enabled = FALSE`.
-//!   Mỗi thư mục task còn thiếu: ghi journal rồi `CreateFolder`; ghi journal task rồi
-//!   `RegisterTaskDefinition(TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS)`.
+//!   vừa chép của app, dưới thư mục cài, file PE mở được không qua liên kết; thư mục làm việc là
+//!   thư mục thật trong thư mục cài; không đạt → `Failed`. `NewTask` + `put_XmlText` (không tự
+//!   viết XML), đọc lại và đối chiếu với payload (lệch → `Failed`), rồi sửa qua COM: chương trình/
+//!   đối số (tự dựng theo quy tắc `CommandLineToArgvW`)/thư mục làm việc, người chạy (SID nguồn →
+//!   đích), user của trigger, dấu `RegistrationInfo.Source = "TransferOS:<run_id>"`,
+//!   `Enabled = FALSE`. Mỗi thư mục task còn thiếu: ghi journal rồi `CreateFolder`; ghi journal
+//!   task rồi `RegisterTaskDefinition(TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS)`; "đã tồn
+//!   tại" lúc đăng ký → xung đột, ghi bản ghi bảo vệ.
 //! - Pha bật ([`activate_task`]): task còn mang dấu → bật nếu máy nguồn bật; khác → lỗi.
-//! - Hoàn tác: task còn và `Source` khớp dấu → tắt, dừng, chờ hết instance (tối đa 30 giây), xóa;
-//!   dấu khác mà có hành động trỏ vào thư mục cài → `Err`, không → giữ. Thư mục task do lần chạy
-//!   tạo → xóa nếu rỗng. Lặp lại được.
+//! - Hoàn tác (ADR 0014 mục 2.4): task còn và `Source` khớp dấu → tắt, dừng, chờ hết instance (tối
+//!   đa 30 giây), xóa. Mọi nhánh không chứng minh được task đã đi hoặc không còn trỏ vào thư mục
+//!   cài (còn chạy, dấu khác mà trỏ vào, lỗi COM bất kỳ) → [`TaskError::Blocked`] giữ thư mục cài.
+//!   Bản ghi bảo vệ không bao giờ xóa gì. Thư mục task do lần chạy tạo → xóa nếu rỗng. Lặp lại
+//!   được.
 //! - Không gọi `schtasks.exe`. Log chỉ đường dẫn task (ADR 0008): không log XML, đối số lệnh.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -50,6 +54,7 @@ use windows::Win32::Foundation::{
     VARIANT_TRUE,
 };
 use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
+use windows::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_SHARE_READ, GetLongPathNameW};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -289,13 +294,15 @@ pub enum TaskRunLevel {
 ///
 /// ```json
 /// {"folder":"\\Acme","marker":"TransferOS:0123456789abcdef0123456789abcdef"}
-/// {"path":"\\Acme\\Acme Updater","marker":"TransferOS:0123456789abcdef0123456789abcdef"}
+/// {"path":"\\Acme\\Acme Updater","marker":"TransferOS:0123456789abcdef0123456789abcdef","install_dir":"C:\\Program Files\\Acme"}
+/// {"guard":"\\Acme\\Acme Updater","install_dir":"C:\\Program Files\\Acme"}
 /// ```
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum TaskUndo {
     Task(TaskCreated),
     Folder(FolderCreated),
+    Guard(TaskGuard),
 }
 
 /// Task đã đăng ký; hoàn tác xóa nếu `RegistrationInfo.Source` còn bằng `marker`.
@@ -304,6 +311,19 @@ pub enum TaskUndo {
 pub struct TaskCreated {
     pub path: String,
     pub marker: String,
+    /// Thư mục cài đích của app (đường dẫn thật): `keep` khi hoàn tác bị chặn.
+    pub install_dir: String,
+}
+
+/// Bản ghi bảo vệ (ADR 0014 mục 2.3): xung đột phát hiện lúc áp, task cùng đường dẫn là của bên
+/// khác. Không nhận sở hữu; hoàn tác không bao giờ xóa gì, chỉ chặn khi task đó còn trỏ vào thư
+/// mục cài.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGuard {
+    /// Đường dẫn task.
+    pub guard: String,
+    pub install_dir: String,
 }
 
 /// Thư mục task đã tạo; hoàn tác xóa nếu còn và rỗng.
@@ -329,34 +349,27 @@ pub struct TaskTarget<'a> {
     pub run_id: &'a str,
 }
 
-/// Máy đích đã có task cùng đường dẫn (ADR 0014 mục 2.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskExisting {
-    /// Hành động (chương trình, đối số, thư mục làm việc) và người chạy trùng → `Skipped`.
-    AlreadyEquivalent,
-    /// Cùng tên, khác cấu hình (hoặc bên khác tạo ngay trước khi đăng ký) → `Manual`.
-    Conflict,
-}
-
 /// Kết quả áp một task; wrapper `Applier` đổi thành `ItemResult`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskApplyOutcome {
     pub status: ItemStatus,
     /// Tiếng Việt, cho người dùng đọc; không chứa XML hay đối số lệnh.
     pub message: String,
-    /// `Some` khi máy đích đã có task cùng đường dẫn.
-    pub existing: Option<TaskExisting>,
+    /// Máy đích đã có task cùng đường dẫn (ADR 0014 mục 2.3: task cùng tên luôn là xung đột,
+    /// `status = Manual`, đã ghi bản ghi bảo vệ); wrapper chặn thứ phụ thuộc và pha bật.
+    pub conflict: bool,
 }
 
 /// Lỗi hoàn tác một bản ghi task (ADR 0014 mục 2.4). Wrapper `Applier` đổi `Blocked` thành
 /// `ModelError::UndoBlocked { reason, keep: vec![keep] }` khi `tos-model` có biến thể đó.
 #[derive(Debug)]
 pub enum TaskError {
-    /// Hoàn tác bị chặn: thứ còn sống có thể đang dùng tệp của app (task còn chạy sau 30 giây,
-    /// hoặc task không mang dấu của lần chạy mà trỏ vào thư mục cài). Lõi dừng hoàn tác, giữ
-    /// `keep` (thư mục cài) và mọi bản ghi cũ hơn. `reason` tiếng Việt, chỉ có đường dẫn task.
+    /// Hoàn tác bị chặn, giữ `keep` (thư mục cài): không chứng minh được task đã đi hay không còn
+    /// trỏ vào thư mục cài. `reason` tiếng Việt nói nguyên nhân và cách gỡ kẹt, một trong ba
+    /// loại: còn chạy; không chứng minh được sở hữu; lỗi khi kiểm/gỡ (thao tác + mã lỗi).
     Blocked { reason: String, keep: PathBuf },
-    /// Lỗi thường (bản ghi hỏng, lỗi COM...).
+    /// Bản ghi journal hỏng (đường dẫn, dấu, thư mục cài không hợp lệ), hoặc lỗi khi gỡ thư mục
+    /// task (không trỏ vào thư mục cài, không phải giữ gì).
     Failed(ModelError),
 }
 
@@ -536,11 +549,12 @@ pub fn split_args(args: &str) -> Vec<String> {
         .collect()
 }
 
-/// Một đối số, đặt trong ngoặc kép khi cần để `CommandLineToArgvW` tách ra đúng chuỗi ban đầu:
-/// ngoặc kép khi rỗng hoặc có dấu cách/tab/xuống dòng/`"`; `\` ngay trước `"` (và trước ngoặc kép
-/// đóng) được nhân đôi, `"` thành `\"`.
+/// Một đối số theo quy tắc ngược của `CommandLineToArgvW` (ADR 0014 mục 2.1): rỗng → `""`; không
+/// có dấu cách, tab, `"` → giữ nguyên (`\` là ký tự thường); còn lại → bọc `"…"`, trong đó n dấu
+/// `\` đứng trước `"` thành 2n+1 dấu `\` rồi `"`, n dấu `\` ở cuối thành 2n dấu `\` trước ngoặc
+/// đóng, `\` khác giữ nguyên.
 pub fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -1114,7 +1128,6 @@ struct ExistingTask {
     /// `RegistrationInfo.Source`.
     source: String,
     enabled: bool,
-    principal: RawPrincipal,
     /// Tổng số hành động (mọi loại).
     total: usize,
     exec: Vec<ExecAction>,
@@ -1162,10 +1175,13 @@ trait TaskStore {
     fn account_sid(&self, name: &str) -> Option<String>;
     /// Tên tài khoản máy (bản địa) của SID cố định, ví dụ `NT AUTHORITY\SYSTEM`.
     fn machine_account(&self, sid: &str) -> Result<String, ModelError>;
-    /// `path` là file thường, mọi cấp từ gốc ổ không phải liên kết (`nofollow`).
-    fn is_plain_file(&self, path: &Path) -> bool;
+    /// `path` mở được như file không qua liên kết (`nofollow`, mọi cấp từ gốc ổ) và có header PE
+    /// (`MZ`, `PE\0\0`), đọc từ chính handle đã mở.
+    fn is_pe_file(&self, path: &Path) -> bool;
     /// `path` là thư mục thật, mọi cấp từ gốc ổ không phải liên kết (`nofollow`).
     fn is_plain_dir(&self, path: &Path) -> bool;
+    /// Tên dài (`GetLongPathNameW`) của một đường dẫn có thật; không có/lỗi → `None`.
+    fn long_path(&self, path: &str) -> Option<String>;
 }
 
 /// Định nghĩa task chưa đăng ký (`ITaskDefinition`).
@@ -1187,7 +1203,7 @@ trait TaskDef {
 /// ký ở trạng thái tắt; bật bằng [`activate_task`] ở pha `Activate`.
 ///
 /// `record` ghi một `JournalAction::Setting` cho mỗi [`TaskUndo`], được gọi trước bước tạo tương
-/// ứng; lỗi → `Failed`, bước đó chưa làm.
+/// ứng (bản ghi bảo vệ: ngay khi phát hiện xung đột); lỗi → `Failed`, bước đó chưa làm.
 pub fn apply_task(
     p: &TaskPayload,
     ctx: &ApplyContext,
@@ -1208,13 +1224,32 @@ pub fn activate_task(p: &TaskPayload, run_id: &str) -> Result<(), ModelError> {
     activate_with(&store, p, run_id)
 }
 
-/// Hoàn tác một bản ghi. Task: không còn → `Ok`; `Source` khớp dấu → tắt, dừng, chờ hết instance
-/// (còn → [`TaskError::Blocked`]), xóa; dấu khác → có hành động trỏ vào `install_dir` thì
-/// [`TaskError::Blocked`], không thì giữ, `Ok`. Thư mục: còn và rỗng → xóa. Lặp lại được.
-/// `install_dir`: thư mục cài đích của app (đường dẫn thật).
-pub fn undo_task(u: &TaskUndo, install_dir: &Path) -> Result<(), TaskError> {
-    let store = ComTaskStore::connect().map_err(ModelError::from)?;
-    undo_with(&store, u, install_dir)
+/// Hoàn tác một bản ghi (ADR 0014 mục 2.4, 4); lặp lại được.
+///
+/// - Task (`{path, marker, install_dir}`): không còn → `Ok`; `Source` khớp dấu → tắt, `Stop`, chờ
+///   hết instance tối đa 30 giây (còn → `Blocked` "còn chạy"), xóa; dấu khác mà có hành động trỏ
+///   vào thư mục cài → `Blocked` "không chứng minh được sở hữu", không trỏ vào → giữ, `Ok`.
+/// - Bảo vệ (`{guard, install_dir}`): không bao giờ xóa gì; task còn trỏ vào thư mục cài →
+///   `Blocked` "không chứng minh được sở hữu", không còn hoặc không trỏ vào → `Ok`.
+/// - Mọi lỗi COM ở hai loại trên → `Blocked` "lỗi khi kiểm/gỡ" kèm thao tác và mã lỗi; `keep` luôn
+///   là `install_dir` của bản ghi.
+/// - Thư mục (`{folder, marker}`): còn và rỗng → xóa.
+///
+/// Bản ghi hỏng (đường dẫn, dấu, thư mục cài không hợp lệ) → [`TaskError::Failed`].
+pub fn undo_task(u: &TaskUndo) -> Result<(), TaskError> {
+    let store = match ComTaskStore::connect() {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(match undo_keep(u) {
+                Some((path, keep)) => TaskError::Blocked {
+                    reason: check_failed("mở", path, &e.to_string()),
+                    keep,
+                },
+                None => TaskError::Failed(e.into()),
+            });
+        }
+    };
+    undo_with(&store, u)
 }
 
 fn failed(msg: String) -> ModelError {
@@ -1225,7 +1260,7 @@ fn outcome(status: ItemStatus, message: String) -> TaskApplyOutcome {
     TaskApplyOutcome {
         status,
         message,
-        existing: None,
+        conflict: false,
     }
 }
 
@@ -1239,19 +1274,17 @@ fn target_sid<S: TaskStore>(store: &S, ctx: &ApplyContext, sid: &Sid) -> Option<
     }
 }
 
-/// Người chạy (đọc từ Task Scheduler) khớp payload: không nhóm, kiểu đăng nhập, run level, và
-/// `UserId` giải ra SID đích (hoặc SID nguồn khi `registered = false`, tức XML vừa nạp từ gói).
-/// Tên không giải được trên máy này chỉ chấp nhận với XML vừa nạp (tên user của máy nguồn).
+/// Người chạy trong XML vừa nạp khớp payload: không nhóm, kiểu đăng nhập, run level, và `UserId`
+/// giải ra SID nguồn hoặc SID đích. Tên user không giải được trên máy đích (tên user của máy
+/// nguồn, `MÁYCŨ\tên`) được chấp nhận với principal `user`.
 fn principal_matches<S: TaskStore>(
     store: &S,
     ctx: &ApplyContext,
     p: &TaskPayload,
     raw: &RawPrincipal,
-    logon: TaskLogonType,
-    registered: bool,
 ) -> bool {
     if !raw.group_id.trim().is_empty()
-        || logon_of(raw.logon) != Some(logon)
+        || logon_of(raw.logon) != Some(p.logon_type)
         || run_level_of(raw.run_level) != Some(p.run_level)
         || raw.user_id.trim().is_empty()
     {
@@ -1260,12 +1293,10 @@ fn principal_matches<S: TaskStore>(
     let found = sid_of(&raw.user_id, &|n| store.account_sid(n));
     match (&p.principal, found) {
         (TaskPrincipal::User { sid }, Some(s)) => {
-            let target = target_sid(store, ctx, sid);
-            (!registered && s.eq_ignore_ascii_case(&sid.0))
-                || target.is_some_and(|t| s.eq_ignore_ascii_case(&t.0))
+            s.eq_ignore_ascii_case(&sid.0)
+                || target_sid(store, ctx, sid).is_some_and(|t| s.eq_ignore_ascii_case(&t.0))
         }
-        // Tên user của máy nguồn (`MÁYCŨ\tên`) trong XML không giải được trên máy đích.
-        (TaskPrincipal::User { .. }, None) => !registered,
+        (TaskPrincipal::User { .. }, None) => true,
         (machine, Some(s)) => machine.machine_sid() == Some(s.as_str()),
         (_, None) => false,
     }
@@ -1302,40 +1333,192 @@ fn resolve_actions(p: &TaskPayload, ctx: &ApplyContext) -> Result<Vec<Resolved>,
         .collect()
 }
 
-/// Task đã có trên máy đích "đã giống" payload (ADR 0014 mục 2.3): mọi hành động là `Exec`, cùng
-/// số, chương trình/đối số/thư mục làm việc trùng (đường dẫn so sau khi chuẩn hóa, đối số so
-/// từng đối số sau khi tách), người chạy trùng.
-fn equivalent<S: TaskStore>(
-    store: &S,
-    ctx: &ApplyContext,
-    p: &TaskPayload,
-    ex: &ExistingTask,
-    resolved: &[Resolved],
-) -> bool {
-    ex.total == ex.exec.len()
-        && ex.exec.len() == resolved.len()
-        && ex.exec.iter().zip(resolved).all(|(e, r)| {
-            norm_str(&expand_env(&e.path, &system_env)) == norm_file(&r.exe)
-                && split_args(&e.arguments) == r.args
-                && norm_str(&expand_env(&e.working_dir, &system_env))
-                    == r.dir.as_deref().map(norm_file).unwrap_or_default()
-        })
-        && principal_matches(store, ctx, p, &ex.principal, p.logon_type, true)
-}
-
 /// Phần chạy quyền cao (ADR 0014 mục 2.2a): tài khoản máy, hoặc user với `run_level = highest`.
 fn runs_elevated(p: &TaskPayload) -> bool {
     p.principal.is_machine() || p.run_level == TaskRunLevel::Highest
 }
 
-/// Hành động trên máy đích có trỏ vào `dir`: chương trình, thư mục làm việc, hay một đối số.
-fn points_into(e: &ExecAction, dir: &Path) -> bool {
-    let expand = |s: &str| clean_path(&expand_env(s, &system_env));
-    under(&expand(&e.path), dir, false)
-        || under(&expand(&e.working_dir), dir, true)
+/// Header PE: `MZ`, `e_lfanew` (offset `0x3C`) trỏ tới chữ ký `PE\0\0`.
+fn is_pe<R: Read + Seek>(f: &mut R) -> bool {
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || dos[..2] != *b"MZ" {
+        return false;
+    }
+    let offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
+    if !(4..=0x1000_0000).contains(&offset) {
+        return false;
+    }
+    let mut sig = [0u8; 4];
+    f.seek(SeekFrom::Start(offset.into())).is_ok()
+        && f.read_exact(&mut sig).is_ok()
+        && sig == *b"PE\0\0"
+}
+
+// ---- "trỏ vào thư mục cài" (ADR 0014 mục 2.4); thay bằng hàm chung ở `guard.rs` (W0) ----
+
+/// Đường dẫn thành các thành phần chữ thường, để so "trỏ vào thư mục cài". Thay bằng hàm chung ở
+/// `guard.rs` khi W0 có.
+///
+/// Giải biến môi trường bằng `env`, bỏ ngoặc kép bao ngoài, `/` → `\`, bỏ `\\?\` (`\\?\UNC\` →
+/// `\\`), mở rộng tên 8.3 bằng `long` từ tiền tố dài nhất có thật (phần chưa có giữ nguyên sau phần
+/// cha đã mở rộng). Không phải đường dẫn tuyệt đối (`X:\…` hoặc `\\máy\chia sẻ\…`), còn `%`, có
+/// đoạn `.`/`..` → `None` (không chuẩn hóa được).
+fn path_components(
+    raw: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    long: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    let p = clean_path(&expand_env(raw, env));
+    if p.contains('%') {
+        return None;
+    }
+    let p = if let Some(r) = p.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{r}")
+    } else if let Some(r) = p.strip_prefix(r"\\?\") {
+        r.to_string()
+    } else {
+        p
+    };
+    let b = p.as_bytes();
+    let unc = p.starts_with(r"\\");
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    let parts: Vec<&str> = p.split('\\').filter(|s| !s.is_empty()).collect();
+    if (!unc && !drive) || (unc && parts.len() < 2) || parts.iter().any(|s| *s == "." || *s == "..")
+    {
+        return None;
+    }
+    let lead = if unc { r"\\" } else { "" };
+    let expanded = (1..=parts.len()).rev().find_map(|n| {
+        let head = format!("{lead}{}", parts[..n].join(r"\"));
+        let query = if drive && n == 1 {
+            format!(r"{head}\")
+        } else {
+            head
+        };
+        let l = long(&query)?;
+        let l = l.strip_prefix(r"\\?\").unwrap_or(&l).to_string();
+        Some(
+            std::iter::once(l.as_str())
+                .chain(parts[n..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(r"\"),
+        )
+    });
+    let full = expanded.unwrap_or_else(|| parts.join(r"\"));
+    Some(
+        full.split('\\')
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect(),
+    )
+}
+
+/// `raw` trỏ vào (nằm dưới hoặc bằng) thư mục có thành phần `install`, so theo thành phần đường
+/// dẫn (`C:\App` không chứa `C:\App2`). Không chuẩn hóa được → `true` (không chứng minh được là
+/// không trỏ vào). Thay bằng hàm chung ở `guard.rs` (W0).
+fn points_into(
+    raw: &str,
+    install: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+    long: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    path_components(raw, env, long)
+        .is_none_or(|c| c.len() >= install.len() && c[..install.len()] == *install)
+}
+
+/// Một hành động `Exec` trên máy đích có trỏ vào thư mục cài: chương trình, thư mục làm việc, hay
+/// một đối số trông như đường dẫn (mục 2.1, hoặc có `\`). Đối số không trông như đường dẫn
+/// (`/q`, `-service`) không xét.
+fn action_points_into(
+    e: &ExecAction,
+    install: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+    long: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let check = |s: &str| points_into(s, install, env, long);
+    (!e.path.trim().is_empty() && check(&e.path))
+        || (!e.working_dir.trim().is_empty() && check(&e.working_dir))
         || split_args(&e.arguments)
             .iter()
-            .any(|a| under(&expand(a), dir, true))
+            .filter(|a| looks_like_path(a) || a.contains('\\'))
+            .any(|a| check(a))
+}
+
+/// Phần chung của hoàn tác bản ghi task và bản ghi bảo vệ: mọi lỗi → `Blocked` giữ thư mục cài.
+struct UndoCheck<'a, S> {
+    store: &'a S,
+    path: &'a str,
+    keep: PathBuf,
+    install: Vec<String>,
+}
+
+impl<'a, S: TaskStore> UndoCheck<'a, S> {
+    fn new(store: &'a S, path: &'a str, install_dir: &str) -> Result<Self, TaskError> {
+        check_task_path(path)?;
+        let install = path_components(install_dir, &system_env, &|p| store.long_path(p))
+            .filter(|c| c.len() >= 2)
+            .ok_or_else(|| {
+                failed(format!(
+                    "Bản ghi hoàn tác của tác vụ \"{path}\" có thư mục cài không hợp lệ."
+                ))
+            })?;
+        Ok(Self {
+            store,
+            path,
+            keep: PathBuf::from(install_dir),
+            install,
+        })
+    }
+
+    fn blocked(&self, reason: String) -> TaskError {
+        TaskError::Blocked {
+            reason,
+            keep: self.keep.clone(),
+        }
+    }
+
+    /// Lỗi khi kiểm/gỡ: thao tác `op` lỗi, chưa biết task còn chạy hay của ai.
+    fn check<T>(&self, op: &str, r: Result<T, ModelError>) -> Result<T, TaskError> {
+        r.map_err(|e| self.blocked(check_failed(op, self.path, &e.to_string())))
+    }
+
+    fn running(&self) -> TaskError {
+        self.blocked(format!(
+            "Tác vụ \"{}\" còn chạy: dừng nó rồi chạy lại hoàn tác.",
+            self.path
+        ))
+    }
+
+    fn not_owned(&self) -> TaskError {
+        self.blocked(format!(
+            "Tác vụ \"{}\" trỏ vào thư mục cài của ứng dụng nhưng không mang dấu của Transfer OS: tự \
+             kiểm tra và xóa nó nếu không cần, rồi chạy lại hoàn tác.",
+            self.path
+        ))
+    }
+
+    /// Task có thể đang dùng thư mục cài: có hành động không phải `Exec` (không kiểm được), hoặc
+    /// một hành động `Exec` trỏ vào.
+    fn uses_install_dir(&self, ex: &ExistingTask) -> bool {
+        ex.total != ex.exec.len()
+            || ex.exec.iter().any(|e| {
+                action_points_into(e, &self.install, &system_env, &|p| self.store.long_path(p))
+            })
+    }
+}
+
+/// Lý do loại "lỗi khi kiểm/gỡ"; `error` có mã HRESULT/Win32 (hiển thị của `WinError::Api`).
+fn check_failed(op: &str, path: &str, error: &str) -> String {
+    format!("Không {op} được tác vụ \"{path}\": {error}; kiểm tra rồi chạy lại hoàn tác.")
+}
+
+/// Đường dẫn task và `keep` của bản ghi chặn được hoàn tác (task, bảo vệ); thư mục → `None`.
+fn undo_keep(u: &TaskUndo) -> Option<(&str, PathBuf)> {
+    match u {
+        TaskUndo::Task(t) => Some((&t.path, PathBuf::from(&t.install_dir))),
+        TaskUndo::Guard(g) => Some((&g.guard, PathBuf::from(&g.install_dir))),
+        TaskUndo::Folder(_) => None,
+    }
 }
 
 fn apply_with<S: TaskStore>(
@@ -1348,6 +1531,7 @@ fn apply_with<S: TaskStore>(
     p.validate()?;
     let marker = marker_of(target.run_id)?;
     let install = target.install_dir;
+    let install_str = install.to_string_lossy().into_owned();
     let manual = |why: &str| {
         Ok(outcome(
             ItemStatus::Manual,
@@ -1357,31 +1541,9 @@ fn apply_with<S: TaskStore>(
             ),
         ))
     };
-    let conflict = || TaskApplyOutcome {
-        status: ItemStatus::Manual,
-        message: format!(
-            "Máy mới đã có tác vụ \"{}\" cùng tên nhưng khác cấu hình, nên không tạo đè. Hãy \
-             kiểm tra tác vụ đó bằng tay.",
-            p.path
-        ),
-        existing: Some(TaskExisting::Conflict),
-    };
-    let resolved = resolve_actions(p, ctx)?;
-
-    // Mục 2.3: task cùng đường dẫn đã có.
-    if let Some(ex) = store.get(&p.path)? {
-        return Ok(if equivalent(store, ctx, p, &ex, &resolved) {
-            TaskApplyOutcome {
-                status: ItemStatus::Skipped,
-                message: format!(
-                    "Máy mới đã có tác vụ \"{}\" giống trên máy cũ, nên giữ nguyên.",
-                    p.path
-                ),
-                existing: Some(TaskExisting::AlreadyEquivalent),
-            }
-        } else {
-            conflict()
-        });
+    // Mục 2.3: task cùng tên luôn là xung đột.
+    if store.get(&p.path)?.is_some() {
+        return conflict(p, &install_str, record);
     }
     if p.logon_type == TaskLogonType::Password {
         return manual(
@@ -1389,13 +1551,14 @@ fn apply_with<S: TaskStore>(
              sang máy mới được.",
         );
     }
+    let resolved = resolve_actions(p, ctx)?;
 
     // Mục 2.2a: phần chạy quyền cao.
     if runs_elevated(p) {
         let in_program_files = [PathRoot::ProgramFiles, PathRoot::ProgramFilesX86]
             .iter()
             .filter_map(|r| ctx.roots.get(r))
-            .any(|root| under(&install.to_string_lossy(), Path::new(root), false));
+            .any(|root| under(&install_str, Path::new(root), false));
         if !in_program_files {
             return manual(
                 "tác vụ chạy với quyền cao nhưng ứng dụng không cài trong Program Files.",
@@ -1446,10 +1609,17 @@ fn apply_with<S: TaskStore>(
     }
     if resolved
         .iter()
-        .any(|r| !target.app_files.contains(&norm_file(&r.exe)) || !store.is_plain_file(&r.exe))
+        .any(|r| !target.app_files.contains(&norm_file(&r.exe)))
     {
         return Err(failed(format!(
             "Chưa chép được chương trình mà tác vụ \"{}\" cần chạy, nên không tạo tác vụ này.",
+            p.path
+        )));
+    }
+    if resolved.iter().any(|r| !store.is_pe_file(&r.exe)) {
+        return Err(failed(format!(
+            "Chương trình mà tác vụ \"{}\" cần chạy không phải tệp chương trình Windows, nên không \
+             tạo tác vụ này.",
             p.path
         )));
     }
@@ -1475,15 +1645,15 @@ fn apply_with<S: TaskStore>(
     if total != exec.len() || exec.len() != p.actions.len() || def.enabled()? != p.enabled {
         return Err(mismatch());
     }
-    if !principal_matches(store, ctx, p, &def.principal()?, p.logon_type, false) {
+    if !principal_matches(store, ctx, p, &def.principal()?) {
         return Err(mismatch());
     }
 
-    // Sửa qua COM.
+    // Sửa qua COM. Chương trình luôn trong ngoặc kép (mục 2.1; đường dẫn Windows không có `"`).
     for (cur, r) in exec.iter().zip(&resolved) {
         def.set_exec_action(&ExecAction {
             index: cur.index,
-            path: quote_arg(&r.exe.to_string_lossy()),
+            path: format!("\"{}\"", r.exe.to_string_lossy()),
             arguments: join_args(&r.args),
             working_dir: r
                 .dir
@@ -1538,10 +1708,11 @@ fn apply_with<S: TaskStore>(
     record(TaskUndo::Task(TaskCreated {
         path: p.path.clone(),
         marker,
+        install_dir: install_str.clone(),
     }))?;
     let warning = match store.register(&p.path, &def, &user, p.logon_type)? {
         Registered::Created(w) => w,
-        Registered::AlreadyExists => return Ok(conflict()),
+        Registered::AlreadyExists => return conflict(p, &install_str, record),
     };
     let mut msg = if p.enabled {
         format!(
@@ -1571,6 +1742,27 @@ fn apply_with<S: TaskStore>(
     Ok(outcome(ItemStatus::Done, msg))
 }
 
+/// Xung đột (mục 2.3): ghi bản ghi bảo vệ (không nhận sở hữu), trả `Manual`.
+fn conflict(
+    p: &TaskPayload,
+    install_dir: &str,
+    record: &mut dyn FnMut(TaskUndo) -> Result<(), ModelError>,
+) -> Result<TaskApplyOutcome, ModelError> {
+    record(TaskUndo::Guard(TaskGuard {
+        guard: p.path.clone(),
+        install_dir: install_dir.to_string(),
+    }))?;
+    Ok(TaskApplyOutcome {
+        status: ItemStatus::Manual,
+        message: format!(
+            "Máy mới đã có tác vụ \"{}\" cùng tên, nên không tạo đè. Hãy kiểm tra tác vụ đó bằng \
+             tay.",
+            p.path
+        ),
+        conflict: true,
+    })
+}
+
 fn activate_with<S: TaskStore>(store: &S, p: &TaskPayload, run_id: &str) -> Result<(), ModelError> {
     check_task_path(&p.path)?;
     let marker = marker_of(run_id)?;
@@ -1593,37 +1785,32 @@ fn activate_with<S: TaskStore>(store: &S, p: &TaskPayload, run_id: &str) -> Resu
     }
 }
 
-fn undo_with<S: TaskStore>(store: &S, u: &TaskUndo, install_dir: &Path) -> Result<(), TaskError> {
-    let blocked = |reason: String| {
-        Err(TaskError::Blocked {
-            reason,
-            keep: install_dir.to_path_buf(),
-        })
-    };
+fn undo_with<S: TaskStore>(store: &S, u: &TaskUndo) -> Result<(), TaskError> {
     match u {
         TaskUndo::Task(t) => {
-            check_task_path(&t.path)?;
             check_marker(&t.marker)?;
-            let Some(ex) = store.get(&t.path)? else {
+            let c = UndoCheck::new(store, &t.path, &t.install_dir)?;
+            let Some(ex) = c.check("mở", store.get(&t.path))? else {
                 return Ok(());
             };
             if ex.source == t.marker {
-                store.set_enabled(&t.path, false)?;
-                if !store.stop_and_wait(&t.path)? {
-                    return blocked(format!(
-                        "Tác vụ \"{}\" vẫn đang chạy, chưa gỡ được. Hãy thử hoàn tác lại sau.",
-                        t.path
-                    ));
+                c.check("tắt", store.set_enabled(&t.path, false))?;
+                if !c.check("dừng", store.stop_and_wait(&t.path))? {
+                    return Err(c.running());
                 }
-                store.delete_task(&t.path)?;
-            } else if ex.exec.iter().any(|e| points_into(e, install_dir)) {
-                return blocked(format!(
-                    "Tác vụ \"{}\" không do lần chuyển này tạo nhưng đang dùng tệp của ứng dụng, \
-                     nên chưa gỡ được ứng dụng.",
-                    t.path
-                ));
+                c.check("xóa", store.delete_task(&t.path))?;
+            } else if c.uses_install_dir(&ex) {
+                return Err(c.not_owned());
             } else {
                 tracing::warn!(task = %t.path, "scheduled task not created by this run, kept");
+            }
+        }
+        TaskUndo::Guard(g) => {
+            let c = UndoCheck::new(store, &g.guard, &g.install_dir)?;
+            if let Some(ex) = c.check("mở", store.get(&g.guard))?
+                && c.uses_install_dir(&ex)
+            {
+                return Err(c.not_owned());
             }
         }
         TaskUndo::Folder(f) => {
@@ -1789,7 +1976,6 @@ impl TaskStore for ComTaskStore {
         Ok(Some(ExistingTask {
             source: source.to_string(),
             enabled,
-            principal: def.read_principal()?,
             total,
             exec,
         }))
@@ -1939,13 +2125,36 @@ impl TaskStore for ComTaskStore {
         Ok(crate::profile::lookup_account(sid)?)
     }
 
-    fn is_plain_file(&self, path: &Path) -> bool {
-        matches!(Self::stat(path), Some(crate::nofollow::Stat::File(_)))
+    fn is_pe_file(&self, path: &Path) -> bool {
+        use crate::nofollow::{Open, open_beneath, split_volume};
+        split_volume(path)
+            .and_then(|(root, rel)| {
+                open_beneath(&root, &rel, Open::File, FILE_READ_DATA.0, FILE_SHARE_READ.0)
+            })
+            .is_ok_and(|mut f| is_pe(&mut f))
     }
 
     fn is_plain_dir(&self, path: &Path) -> bool {
         matches!(Self::stat(path), Some(crate::nofollow::Stat::Dir(_)))
     }
+
+    fn long_path(&self, path: &str) -> Option<String> {
+        long_path_name(path)
+    }
+}
+
+/// `GetLongPathNameW`: tên dài của đường dẫn có thật; không có hoặc lỗi → `None`.
+fn long_path_name(path: &str) -> Option<String> {
+    let h = HSTRING::from(path);
+    // SAFETY: size query with no buffer; `h` is NUL-terminated and alive for the call.
+    let need = unsafe { GetLongPathNameW(&h, None) };
+    if need == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; need as usize];
+    // SAFETY: `buf` is a writable buffer whose length the wrapper passes as the size.
+    let got = unsafe { GetLongPathNameW(&h, Some(&mut buf)) } as usize;
+    (got != 0 && got < buf.len()).then(|| String::from_utf16_lossy(&buf[..got]))
 }
 
 struct ComTaskDef {
@@ -2258,16 +2467,28 @@ mod tests {
     }
 
     #[test]
-    fn undo_records_roundtrip_both_shapes() {
-        let t: TaskUndo =
-            serde_json::from_str(r#"{"path":"\\Acme\\T","marker":"TransferOS:ab"}"#).unwrap();
+    fn undo_records_roundtrip_all_shapes() {
+        let t: TaskUndo = serde_json::from_str(
+            r#"{"path":"\\Acme\\T","marker":"TransferOS:ab","install_dir":"D:\\Apps\\Acme"}"#,
+        )
+        .unwrap();
         assert!(matches!(t, TaskUndo::Task(_)));
         let f: TaskUndo =
             serde_json::from_str(r#"{"folder":"\\Acme","marker":"TransferOS:ab"}"#).unwrap();
         assert!(matches!(f, TaskUndo::Folder(_)));
-        assert!(serde_json::from_str::<TaskUndo>(r#"{"path":"\\A","marker":"m","x":1}"#).is_err());
-        let back: TaskUndo = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
-        assert_eq!(back, f);
+        let g: TaskUndo =
+            serde_json::from_str(r#"{"guard":"\\Acme\\T","install_dir":"D:\\Apps\\Acme"}"#)
+                .unwrap();
+        assert!(matches!(g, TaskUndo::Guard(_)));
+        let bad = |s: &str| assert!(serde_json::from_str::<TaskUndo>(s).is_err(), "{s}");
+        bad(r#"{"path":"\\A","marker":"m","install_dir":"D:\\A","x":1}"#);
+        bad(r#"{"path":"\\A","marker":"m"}"#);
+        bad(r#"{"guard":"\\A"}"#);
+        bad(r#"{"guard":"\\A","install_dir":"D:\\A","marker":"m"}"#);
+        for u in [t, f, g] {
+            let back: TaskUndo = serde_json::from_value(serde_json::to_value(&u).unwrap()).unwrap();
+            assert_eq!(back, u);
+        }
     }
 
     // ---- dòng lệnh ----
@@ -2303,6 +2524,7 @@ mod tests {
             vec!["tab\there", "line\nbreak"],
             vec![r#"a\"b"#, r#""quoted""#, r"trailing\\"],
             vec!["--name=Tiếng Việt", "%TEMP%"],
+            vec![r#"a\\\"b"#, r#"x y\\\""#, r"\\\"],
         ];
         for case in cases {
             let args: Vec<String> = case.iter().map(|s| s.to_string()).collect();
@@ -2311,9 +2533,32 @@ mod tests {
             // Tách → dựng → tách cho ra đúng các đối số.
             assert_eq!(split_args(&join_args(&split_args(&line))), args);
         }
-        assert_eq!(quote_arg("/silent"), "/silent");
-        assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
-        assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    /// Các ca ADR 0014 mục 2.1 nêu tên, so đúng chuỗi dựng ra.
+    #[test]
+    fn quote_arg_follows_adr_rules() {
+        let cases = [
+            // Token rỗng → `""`.
+            ("", r#""""#),
+            // Không có dấu cách, tab, `"`: giữ nguyên, `\` là ký tự thường.
+            ("/silent", "/silent"),
+            (r"C:\a\b\", r"C:\a\b\"),
+            // Đường dẫn có dấu cách kết thúc bằng `\`: n dấu `\` cuối → 2n.
+            (r"C:\Program Files\Acme\", r#""C:\Program Files\Acme\\""#),
+            (r"C:\a b\\", r#""C:\a b\\\\""#),
+            // `"` sau n dấu `\` → 2n+1 dấu `\` rồi `"`.
+            (r#"a"b"#, r#""a\"b""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+            (r#"a\\\"b"#, r#""a\\\\\\\"b""#),
+            // `\` không đứng trước `"` giữ nguyên.
+            (r"a b\c", r#""a b\c""#),
+            ("tab\there", "\"tab\there\""),
+        ];
+        for (arg, want) in cases {
+            assert_eq!(quote_arg(arg), want, "{arg}");
+            assert_eq!(split_args(&quote_arg(arg)), vec![arg.to_string()], "{arg}");
+        }
     }
 
     #[test]
@@ -2598,12 +2843,16 @@ mod tests {
         folders: RefCell<BTreeSet<String>>,
         accounts: BTreeSet<String>,
         names: BTreeMap<String, String>,
-        plain_file: bool,
+        pe_file: bool,
         plain_dir: bool,
         /// Bên khác tạo task cùng đường dẫn ngay trước khi đăng ký.
         race: bool,
         /// Task còn instance chạy sau khi `Stop`.
         running: bool,
+        /// Thao tác COM lỗi (`get`, `set_enabled`, `stop`, `delete`).
+        fail: Option<&'static str>,
+        /// Tên dài (`GetLongPathNameW`) theo đường dẫn chữ thường.
+        longs: BTreeMap<String, String>,
         def: FakeDef,
         warning: Option<HRESULT>,
         registered: RefCell<Vec<Reg>>,
@@ -2617,10 +2866,12 @@ mod tests {
                 folders: RefCell::default(),
                 accounts: BTreeSet::from([DST.to_string()]),
                 names: BTreeMap::new(),
-                plain_file: true,
+                pe_file: true,
                 plain_dir: true,
                 race: false,
                 running: false,
+                fail: None,
+                longs: BTreeMap::new(),
                 def: FakeDef {
                     principal: RawPrincipal {
                         user_id: SRC.into(),
@@ -2655,11 +2906,39 @@ mod tests {
         fn task(&self, path: &str) -> Option<ExistingTask> {
             self.tasks.borrow().get(path).cloned()
         }
+
+        /// Đặt task của bên khác (dấu khác) với một hành động `Exec`.
+        fn foreign(&self, exe: &str, args: &str, dir: &str) {
+            self.tasks.borrow_mut().insert(
+                TASK.into(),
+                ExistingTask {
+                    source: "Acme".into(),
+                    enabled: true,
+                    total: 1,
+                    exec: vec![ExecAction {
+                        index: 1,
+                        path: exe.into(),
+                        arguments: args.into(),
+                        working_dir: dir.into(),
+                    }],
+                },
+            );
+        }
+
+        fn op(&self, name: &str) -> Result<(), ModelError> {
+            match self.fail {
+                Some(f) if f == name => {
+                    Err(failed(format!("{name}: Access is denied. (0x80070005)")))
+                }
+                _ => Ok(()),
+            }
+        }
     }
 
     impl TaskStore for Fake {
         type Def = FakeDef;
         fn get(&self, path: &str) -> Result<Option<ExistingTask>, ModelError> {
+            self.op("get")?;
             Ok(self.task(path))
         }
         fn folder_exists(&self, folder: &str) -> Result<bool, ModelError> {
@@ -2702,7 +2981,6 @@ mod tests {
                 ExistingTask {
                     source: def.source.clone(),
                     enabled: def.enabled,
-                    principal: def.principal.clone(),
                     total: def.total,
                     exec: def.actions.clone(),
                 },
@@ -2716,6 +2994,7 @@ mod tests {
             Ok(Registered::Created(self.warning))
         }
         fn set_enabled(&self, path: &str, enabled: bool) -> Result<(), ModelError> {
+            self.op("set_enabled")?;
             self.log
                 .borrow_mut()
                 .push(format!("set_enabled {path} {enabled}"));
@@ -2724,10 +3003,12 @@ mod tests {
             Ok(())
         }
         fn stop_and_wait(&self, path: &str) -> Result<bool, ModelError> {
+            self.op("stop")?;
             self.log.borrow_mut().push(format!("stop {path}"));
             Ok(!self.running)
         }
         fn delete_task(&self, path: &str) -> Result<(), ModelError> {
+            self.op("delete")?;
             self.log.borrow_mut().push(format!("delete_task {path}"));
             self.tasks.borrow_mut().remove(path);
             Ok(())
@@ -2741,11 +3022,14 @@ mod tests {
         fn machine_account(&self, sid: &str) -> Result<String, ModelError> {
             Ok(format!("machine:{sid}"))
         }
-        fn is_plain_file(&self, _path: &Path) -> bool {
-            self.plain_file
+        fn is_pe_file(&self, _path: &Path) -> bool {
+            self.pe_file
         }
         fn is_plain_dir(&self, _path: &Path) -> bool {
             self.plain_dir
+        }
+        fn long_path(&self, path: &str) -> Option<String> {
+            self.longs.get(&path.to_lowercase()).cloned()
         }
     }
 
@@ -2765,6 +3049,7 @@ mod tests {
             log.borrow_mut().push(match &u {
                 TaskUndo::Task(t) => format!("journal task {}", t.path),
                 TaskUndo::Folder(f) => format!("journal folder {}", f.folder),
+                TaskUndo::Guard(g) => format!("journal guard {}", g.guard),
             });
             undos.push(u);
             Ok(())
@@ -2778,7 +3063,7 @@ mod tests {
         };
         let r = apply_with(fake, p, ctx, &target, &mut record);
         let out = r.unwrap_or_else(|e| outcome(ItemStatus::Failed, e.to_string()));
-        if out.status != ItemStatus::Done && out.existing.is_none() {
+        if out.status != ItemStatus::Done && !out.conflict {
             // Không tạo gì thì không ghi journal, không đăng ký.
             assert!(undos.is_empty(), "{}", out.message);
             assert!(fake.registered.borrow().is_empty(), "{}", out.message);
@@ -2794,6 +3079,13 @@ mod tests {
         Rc::default()
     }
 
+    fn guard() -> TaskUndo {
+        TaskUndo::Guard(TaskGuard {
+            guard: TASK.into(),
+            install_dir: INSTALL.into(),
+        })
+    }
+
     #[test]
     fn apply_journals_before_creating_and_registers_disabled() {
         let l = log();
@@ -2803,6 +3095,7 @@ mod tests {
         p.path = r"\Acme\Sub\Deep\Acme Updater".into();
         let (out, undos) = run(&fake, &p, &ctx());
         assert_eq!(out.status, ItemStatus::Done, "{}", out.message);
+        assert!(!out.conflict);
         assert!(out.message.contains("trạng thái tắt"), "{}", out.message);
         assert_eq!(
             *l.borrow(),
@@ -2826,7 +3119,8 @@ mod tests {
             undos[2],
             TaskUndo::Task(TaskCreated {
                 path: p.path.clone(),
-                marker: MARK.into()
+                marker: MARK.into(),
+                install_dir: INSTALL.into(),
             })
         );
         let reg = fake.registered.borrow();
@@ -2839,7 +3133,8 @@ mod tests {
         // Nguồn bật nhưng đăng ký luôn tắt (hai pha).
         assert!(p.enabled && !r.def.enabled);
         let a = &r.def.actions[0];
-        assert_eq!(a.path, r"D:\Apps\Acme\update.exe");
+        // Chương trình luôn trong ngoặc kép.
+        assert_eq!(a.path, r#""D:\Apps\Acme\update.exe""#);
         assert_eq!(a.arguments, "/silent");
         assert_eq!(a.working_dir, r"D:\Apps\Acme");
     }
@@ -2885,76 +3180,67 @@ mod tests {
     }
 
     #[test]
-    fn apply_existing_task_is_equivalent_or_conflict() {
-        let l = log();
-        let fake = Fake::new(&l);
-        assert_eq!(run(&fake, &payload(), &ctx()).0.status, ItemStatus::Done);
-        let before = l.borrow().len();
-        // Lần áp lại: task do lần trước tạo, cùng cấu hình.
-        let (out, undos) = run(&fake, &payload(), &ctx());
-        assert_eq!(out.status, ItemStatus::Skipped, "{}", out.message);
-        assert_eq!(out.existing, Some(TaskExisting::AlreadyEquivalent));
-        assert!(undos.is_empty() && l.borrow().len() == before);
-
-        let conflict = |f: &dyn Fn(&mut ExistingTask), p: &TaskPayload| {
+    fn apply_existing_task_is_always_conflict_with_guard() {
+        // Cùng tên, kể cả cùng cấu hình (lần áp trước còn sót): luôn xung đột.
+        for p in [payload(), {
+            let mut pw = payload();
+            pw.logon_type = TaskLogonType::Password;
+            pw
+        }] {
             let l = log();
             let fake = Fake::new(&l);
             run(&fake, &payload(), &ctx());
-            let mut ex = fake.task(TASK).unwrap();
-            f(&mut ex);
-            fake.tasks.borrow_mut().insert(TASK.into(), ex);
-            let n = l.borrow().len();
-            let (out, undos) = run(&fake, p, &ctx());
-            assert!(undos.is_empty() && l.borrow().len() == n);
-            (out.status, out.existing)
+            let n = fake.registered.borrow().len();
+            l.borrow_mut().clear();
+            let (out, undos) = run(&fake, &p, &ctx());
+            assert_eq!(out.status, ItemStatus::Manual, "{}", out.message);
+            assert!(out.conflict);
+            assert!(out.message.contains("cùng tên"), "{}", out.message);
+            // Chỉ ghi bản ghi bảo vệ, không tạo gì.
+            assert_eq!(undos, vec![guard()]);
+            assert_eq!(*l.borrow(), vec![format!("journal guard {TASK}")]);
+            assert_eq!(fake.registered.borrow().len(), n);
+        }
+        // Ghi bản ghi bảo vệ lỗi → Failed.
+        let l = log();
+        let fake = Fake::new(&l);
+        fake.foreign(r"C:\Tools\x.exe", "", "");
+        let files = BTreeSet::from([r"d:\apps\acme\update.exe".to_string()]);
+        let target = TaskTarget {
+            install_dir: Path::new(INSTALL),
+            app_files: &files,
+            program_tree_secure: true,
+            run_id: RUN,
         };
-        let manual = (ItemStatus::Manual, Some(TaskExisting::Conflict));
-        let p = payload();
-        assert_eq!(
-            conflict(&|e| e.exec[0].arguments = "/other".into(), &p),
-            manual
-        );
-        assert_eq!(
-            conflict(&|e| e.exec[0].path = r"D:\Apps\Acme\other.exe".into(), &p),
-            manual
-        );
-        assert_eq!(
-            conflict(&|e| e.exec[0].working_dir = String::new(), &p),
-            manual
-        );
-        assert_eq!(conflict(&|e| e.total = 2, &p), manual);
-        assert_eq!(
-            conflict(&|e| e.principal.user_id = "S-1-5-21-7-8-9-1003".into(), &p),
-            manual
-        );
-        assert_eq!(
-            conflict(&|e| e.principal.run_level = TASK_RUNLEVEL_HIGHEST.0, &p),
-            manual
-        );
-        // Khác hoa thường và ngoặc kép ở đường dẫn: vẫn là giống.
-        assert_eq!(
-            conflict(&|e| e.exec[0].path = r"d:\APPS\acme\update.exe".into(), &p),
-            (ItemStatus::Skipped, Some(TaskExisting::AlreadyEquivalent))
-        );
-        // Payload password: không bao giờ "giống".
-        let mut pw = payload();
-        pw.logon_type = TaskLogonType::Password;
-        assert_eq!(conflict(&|_| {}, &pw), manual);
+        let r = apply_with(&fake, &payload(), &ctx(), &target, &mut |_| {
+            Err(failed("journal đầy".into()))
+        });
+        assert!(r.is_err());
     }
 
     #[test]
-    fn apply_register_race_is_conflict() {
+    fn apply_register_race_is_conflict_with_guard() {
         let l = log();
         let mut fake = Fake::new(&l);
         fake.race = true;
         let (out, undos) = run(&fake, &payload(), &ctx());
         assert_eq!(out.status, ItemStatus::Manual);
-        assert_eq!(out.existing, Some(TaskExisting::Conflict));
-        // Đã ghi journal trước khi đăng ký; hoàn tác vẫn chạy được.
-        assert_eq!(undos.len(), 2);
+        assert!(out.conflict);
+        // Thư mục, task (ghi trước khi đăng ký), rồi bản ghi bảo vệ.
+        assert_eq!(undos.len(), 3);
+        assert!(matches!(undos[1], TaskUndo::Task(_)));
+        assert_eq!(undos[2], guard());
+        // Task của bên khác trỏ vào thư mục cài: hoàn tác bị chặn ngay ở bản ghi bảo vệ.
+        fake.foreign(r"D:\Apps\Acme\update.exe", "", "");
+        assert_blocked(undo_with(&fake, &undos[2]), "không mang dấu");
+        // Bên khác không trỏ vào thư mục cài: hoàn tác xong, không đụng task đó.
+        fake.foreign(r"C:\Tools\x.exe", "/q", "");
+        l.borrow_mut().clear();
         for u in undos.iter().rev() {
-            undo_with(&fake, u, Path::new(INSTALL)).unwrap();
+            undo_with(&fake, u).unwrap();
         }
+        assert!(l.borrow().is_empty());
+        assert!(fake.task(TASK).is_some());
     }
 
     #[test]
@@ -2986,11 +3272,12 @@ mod tests {
         p.logon_type = TaskLogonType::Password;
         let (out, _) = run(&fake, &p, &ctx());
         assert_eq!(out.status, ItemStatus::Manual);
+        assert!(!out.conflict);
         assert!(out.message.contains("mật khẩu"), "{}", out.message);
     }
 
     #[test]
-    fn apply_requires_copied_app_file_inside_install_dir() {
+    fn apply_requires_copied_pe_file_inside_install_dir() {
         let l = log();
         let status = |p: &TaskPayload, fake: &Fake, files: &[&str]| {
             let (out, _) = run_with(fake, p, &ctx(), INSTALL, files, true);
@@ -3003,10 +3290,12 @@ mod tests {
         let (s, m) = status(&p, &Fake::new(&l), &files);
         assert_eq!(s, ItemStatus::Failed);
         assert!(m.contains("Chưa chép được"), "{m}");
-        // Không phải file thường (reparse point...).
+        // Không phải PE, hoặc không mở được không qua liên kết.
         let mut fake = Fake::new(&l);
-        fake.plain_file = false;
-        assert_eq!(status(&payload(), &fake, &files).0, ItemStatus::Failed);
+        fake.pe_file = false;
+        let (s, m) = status(&payload(), &fake, &files);
+        assert_eq!(s, ItemStatus::Failed);
+        assert!(m.contains("không phải tệp chương trình"), "{m}");
         // Chương trình của app khác (dù có trong app_files).
         let mut p = payload();
         p.actions[0].exe = pf(r"Other\update.exe");
@@ -3028,6 +3317,36 @@ mod tests {
             path: LogicalPath::new(PathRoot::ProgramData, r"Acme\a.conf").unwrap(),
         }];
         assert_eq!(status(&p, &Fake::new(&l), &files).0, ItemStatus::Done);
+    }
+
+    #[test]
+    fn pe_header_is_checked() {
+        use std::io::Cursor;
+        let pe = |offset: u32, sig: &[u8]| {
+            let mut v = vec![0u8; 256];
+            v[..2].copy_from_slice(b"MZ");
+            v[60..64].copy_from_slice(&offset.to_le_bytes());
+            let o = offset as usize;
+            if o + sig.len() <= v.len() {
+                v[o..o + sig.len()].copy_from_slice(sig);
+            }
+            v
+        };
+        assert!(is_pe(&mut Cursor::new(pe(0x80, b"PE\0\0"))));
+        assert!(!is_pe(&mut Cursor::new(pe(0x80, b"NE\0\0"))));
+        // e_lfanew trỏ ra ngoài file, quá lớn, hoặc bằng 0.
+        assert!(!is_pe(&mut Cursor::new(pe(0x200, b""))));
+        assert!(!is_pe(&mut Cursor::new(pe(0xFFFF_FFF0, b""))));
+        assert!(!is_pe(&mut Cursor::new(pe(0, b""))));
+        let mut not_mz = pe(0x80, b"PE\0\0");
+        not_mz[0] = b'Z';
+        assert!(!is_pe(&mut Cursor::new(not_mz)));
+        assert!(!is_pe(&mut Cursor::new(b"MZ".to_vec())));
+        assert!(!is_pe(&mut Cursor::new(Vec::new())));
+        // Script đổi đuôi thành .exe.
+        assert!(!is_pe(&mut Cursor::new(
+            b"@echo off\r\nexit /b 0\r\n".repeat(8)
+        )));
     }
 
     #[test]
@@ -3236,9 +3555,20 @@ mod tests {
         assert!(l.borrow().is_empty());
     }
 
+    /// Hoàn tác bị chặn, giữ đúng thư mục cài, `reason` có đường dẫn task và `kind`.
+    fn assert_blocked(r: Result<(), TaskError>, kind: &str) {
+        match r {
+            Err(TaskError::Blocked { reason, keep }) => {
+                assert_eq!(keep, PathBuf::from(INSTALL));
+                assert!(reason.contains(TASK), "{reason}");
+                assert!(reason.contains(kind), "{reason}");
+            }
+            other => panic!("cần Blocked, có {other:?}"),
+        }
+    }
+
     #[test]
-    fn undo_is_repeatable_and_keeps_foreign_tasks() {
-        let install = Path::new(INSTALL);
+    fn undo_is_repeatable_and_deletes_own_task() {
         let l = log();
         let fake = Fake::new(&l);
         let (_, undos) = run(&fake, &payload(), &ctx());
@@ -3246,7 +3576,7 @@ mod tests {
         // Hoàn tác theo thứ tự ngược của journal, hai lần.
         for _ in 0..2 {
             for u in undos.iter().rev() {
-                undo_with(&fake, u, install).unwrap();
+                undo_with(&fake, u).unwrap();
             }
         }
         assert_eq!(
@@ -3258,69 +3588,153 @@ mod tests {
                 r"delete_folder \Acme".to_string(),
             ]
         );
+    }
 
-        // Task còn chạy sau 30 giây: lỗi, giữ task và thư mục.
+    #[test]
+    fn undo_blocks_while_running_or_not_owned() {
+        // Còn chạy sau 30 giây: chặn, giữ task.
         let l = log();
         let mut fake = Fake::new(&l);
         let (_, undos) = run(&fake, &payload(), &ctx());
         fake.running = true;
         let task_undo = undos.last().unwrap();
-        assert_blocked(undo_with(&fake, task_undo, install));
+        assert_blocked(undo_with(&fake, task_undo), "còn chạy");
         assert!(fake.task(TASK).is_some());
 
-        // Dấu khác (người dùng tạo lại cùng tên) mà dùng chương trình của app: lỗi, không đụng.
+        // Dấu khác (bên khác tạo lại cùng tên): chặn nếu trỏ vào thư mục cài, theo chương trình,
+        // thư mục làm việc, đối số, hay có hành động không kiểm được.
         let l = log();
         let fake = Fake::new(&l);
         let (_, undos) = run(&fake, &payload(), &ctx());
-        fake.tasks.borrow_mut().get_mut(TASK).unwrap().source = "Acme".into();
+        let task_undo = undos.last().unwrap();
         l.borrow_mut().clear();
-        assert_blocked(undo_with(&fake, undos.last().unwrap(), install));
-        // Chỉ đối số trỏ vào thư mục cài: vẫn là đang dùng tệp của app.
-        {
-            let mut tasks = fake.tasks.borrow_mut();
-            let e = &mut tasks.get_mut(TASK).unwrap().exec[0];
-            e.path = r"C:\Tools\other.exe".into();
-            e.working_dir = String::new();
-            e.arguments = r#"--conf "D:\Apps\Acme\a.conf""#.into();
+        let not_owned = "không mang dấu";
+        for (exe, args, dir) in [
+            (r#""d:\APPS\acme\update.exe""#, "", ""),
+            (r"C:\Tools\x.exe", "", r"D:\Apps\Acme\data"),
+            (r"C:\Tools\x.exe", r#"--conf "D:\Apps\Acme\a.conf""#, ""),
+            (r"C:\Tools\x.exe", r"--conf=D:\Apps\Acme\a.conf", ""),
+            (r"C:\Tools\x.exe", r"%NOPE%\x", ""),
+            ("update.exe", "", ""),
+        ] {
+            fake.foreign(exe, args, dir);
+            assert_blocked(undo_with(&fake, task_undo), not_owned);
+            assert_blocked(undo_with(&fake, &guard()), not_owned);
         }
-        assert_blocked(undo_with(&fake, undos.last().unwrap(), install));
-        // Không trỏ vào thư mục cài: giữ, Ok.
-        fake.tasks.borrow_mut().get_mut(TASK).unwrap().exec[0].arguments = "/q".into();
-        for u in undos.iter().rev() {
-            undo_with(&fake, u, install).unwrap();
+        fake.foreign(r"C:\Tools\x.exe", "/q", "");
+        fake.tasks.borrow_mut().get_mut(TASK).unwrap().total = 2;
+        assert_blocked(undo_with(&fake, task_undo), not_owned);
+        // Không trỏ vào thư mục cài (kể cả `D:\Apps\Acme2`): giữ, Ok.
+        fake.foreign(
+            r"D:\Apps\Acme2\x.exe",
+            r"/q D:\Apps\Acme2\a.conf",
+            r"C:\Tools",
+        );
+        for u in undos.iter().rev().chain([&guard()]) {
+            undo_with(&fake, u).unwrap();
         }
         assert!(l.borrow().is_empty());
         assert!(fake.task(TASK).is_some());
         assert!(fake.folder_exists(r"\Acme").unwrap());
-
-        let bad = TaskUndo::Task(TaskCreated {
-            path: r"\Microsoft\Windows\X".into(),
-            marker: MARK.into(),
-        });
-        // Bản ghi hỏng: lỗi thường, không phải "bị chặn".
-        assert!(matches!(
-            undo_with(&fake, &bad, install),
-            Err(TaskError::Failed(_))
-        ));
-        let bad = TaskUndo::Folder(FolderCreated {
-            folder: r"\Acme".into(),
-            marker: "khác".into(),
-        });
-        assert!(matches!(
-            undo_with(&fake, &bad, install),
-            Err(TaskError::Failed(_))
-        ));
+        // Bản ghi bảo vệ: task không còn → Ok.
+        fake.tasks.borrow_mut().clear();
+        undo_with(&fake, &guard()).unwrap();
     }
 
-    /// Hoàn tác bị chặn, giữ đúng thư mục cài.
-    fn assert_blocked(r: Result<(), TaskError>) {
-        match r {
-            Err(TaskError::Blocked { reason, keep }) => {
-                assert_eq!(keep, PathBuf::from(INSTALL));
-                assert!(reason.contains(TASK), "{reason}");
-            }
-            other => panic!("cần Blocked, có {other:?}"),
+    #[test]
+    fn undo_com_errors_are_blocked_never_failed() {
+        for op in ["get", "set_enabled", "stop", "delete"] {
+            let l = log();
+            let mut fake = Fake::new(&l);
+            let (_, undos) = run(&fake, &payload(), &ctx());
+            fake.fail = Some(op);
+            let r = undo_with(&fake, undos.last().unwrap());
+            assert_blocked(r, "0x80070005");
+            assert!(fake.task(TASK).is_some(), "{op}");
         }
+        let l = log();
+        let mut fake = Fake::new(&l);
+        fake.foreign(r"C:\Tools\x.exe", "", "");
+        fake.fail = Some("get");
+        assert_blocked(undo_with(&fake, &guard()), "kiểm tra rồi chạy lại");
+
+        // Bản ghi hỏng: lỗi thường.
+        let fake = Fake::new(&l);
+        let failed = |u: TaskUndo| matches!(undo_with(&fake, &u), Err(TaskError::Failed(_)));
+        assert!(failed(TaskUndo::Task(TaskCreated {
+            path: r"\Microsoft\Windows\X".into(),
+            marker: MARK.into(),
+            install_dir: INSTALL.into(),
+        })));
+        assert!(failed(TaskUndo::Task(TaskCreated {
+            path: TASK.into(),
+            marker: "khác".into(),
+            install_dir: INSTALL.into(),
+        })));
+        assert!(failed(TaskUndo::Guard(TaskGuard {
+            guard: TASK.into(),
+            install_dir: "Acme".into(),
+        })));
+        assert!(failed(TaskUndo::Guard(TaskGuard {
+            guard: TASK.into(),
+            install_dir: r"D:\".into(),
+        })));
+        assert!(failed(TaskUndo::Folder(FolderCreated {
+            folder: r"\Acme".into(),
+            marker: "khác".into(),
+        })));
+    }
+
+    // ---- "trỏ vào thư mục cài" ----
+
+    #[test]
+    fn points_into_normalizes_before_comparing() {
+        let env = |n: &str| (n == "ProgramFiles").then(|| r"C:\Program Files".to_string());
+        let longs = BTreeMap::from([
+            (r"c:\progra~1".to_string(), r"C:\Program Files".to_string()),
+            (
+                r"c:\progra~1\acme".to_string(),
+                r"C:\Program Files\Acme".to_string(),
+            ),
+        ]);
+        let long = |p: &str| longs.get(&p.to_lowercase()).cloned();
+        let install = path_components(r"C:\Program Files\Acme", &env, &long).unwrap();
+        let into = |s: &str| points_into(s, &install, &env, &long);
+        // Hoa/thường, ngoặc kép, `/`.
+        assert!(into(r"c:\PROGRAM FILES\acme\a.exe"));
+        assert!(into(r#""C:/Program Files/Acme/a.exe""#));
+        // Chính thư mục cài.
+        assert!(into(r"C:\Program Files\Acme"));
+        assert!(into(r"C:\Program Files\Acme\"));
+        // 8.3: phần có thật mở rộng; phần chưa có giữ sau phần cha đã mở rộng.
+        assert!(into(r"C:\PROGRA~1\Acme\a.exe"));
+        assert!(into(r"C:\PROGRA~1\ACME\chua-co\b.exe"));
+        // `\\?\`, `\\?\UNC\`.
+        assert!(into(r"\\?\C:\Program Files\Acme\a.exe"));
+        assert!(!into(r"\\?\UNC\srv\share\Acme\a.exe"));
+        // `%ProgramFiles%`.
+        assert!(into(r"%ProgramFiles%\Acme\a.exe"));
+        // So theo thành phần: `Acme` không chứa `Acme2`.
+        assert!(!into(r"C:\Program Files\Acme2\a.exe"));
+        assert!(!into(r"C:\Program Files\a.exe"));
+        assert!(!into(r"D:\Program Files\Acme\a.exe"));
+        // Không chuẩn hóa được → coi như có trỏ vào.
+        for bad in [
+            "a.exe",
+            r"Acme\a.exe",
+            r"%NOPE%\Acme\a.exe",
+            r"C:\Program Files\Other\..\Acme\a.exe",
+            r"C:\Program Files\.\Acme",
+            r"\\srv",
+            "",
+        ] {
+            assert!(into(bad), "{bad:?}");
+        }
+        // Thư mục cài viết dạng 8.3 cũng ra cùng thành phần.
+        assert_eq!(
+            path_components(r"c:\progra~1\acme", &env, &long),
+            Some(install.clone())
+        );
     }
 
     // ---- máy thật ----
@@ -3336,6 +3750,20 @@ mod tests {
         for p in &got.tasks {
             p.validate().unwrap();
         }
+    }
+
+    /// Chỉ đọc: header PE và tên dài trên file hệ thống có thật.
+    #[test]
+    fn real_pe_and_long_path() {
+        let sysroot = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        let store = ComTaskStore::connect().unwrap();
+        let cmd = PathBuf::from(&sysroot).join(r"System32\cmd.exe");
+        assert!(store.is_pe_file(&cmd));
+        assert!(!store.is_pe_file(&PathBuf::from(&sysroot).join(r"System32\drivers\etc\hosts")));
+        assert!(!store.is_pe_file(&PathBuf::from(&sysroot).join(r"System32\khong-co.exe")));
+        let long = store.long_path(&sysroot.to_uppercase()).unwrap();
+        assert!(long.eq_ignore_ascii_case(&sysroot), "{long}");
+        assert_eq!(store.long_path(r"C:\khong-co-thu-muc-nay\x"), None);
     }
 
     /// Đăng ký, bật rồi hoàn tác một task thật trong `\TransferOS-test\`, chạy bằng user hiện tại.
@@ -3391,18 +3819,30 @@ mod tests {
         assert_eq!(out.status, ItemStatus::Done, "{}", out.message);
         let store = ComTaskStore::connect().unwrap();
         assert!(!store.get(&p.path).unwrap().unwrap().enabled);
-        let again = apply_task(&p, &ctx, &target, &mut |_| Ok(()));
-        assert_eq!(again.status, ItemStatus::Skipped, "{}", again.message);
-        assert_eq!(again.existing, Some(TaskExisting::AlreadyEquivalent));
+        // Áp lại: task cùng tên → xung đột, chỉ ghi bản ghi bảo vệ.
+        let mut guards = Vec::new();
+        let again = apply_task(&p, &ctx, &target, &mut |u| {
+            guards.push(u);
+            Ok(())
+        });
+        assert_eq!(again.status, ItemStatus::Manual, "{}", again.message);
+        assert!(again.conflict);
+        assert!(matches!(guards[..], [TaskUndo::Guard(_)]));
+        // Bản ghi bảo vệ: task (dấu của lần chạy) trỏ vào thư mục cài → chặn, không xóa.
+        assert!(matches!(
+            undo_task(&guards[0]),
+            Err(TaskError::Blocked { .. })
+        ));
         activate_task(&p, "test-run").unwrap();
         assert!(store.get(&p.path).unwrap().unwrap().enabled);
         assert!(activate_task(&p, "other-run").is_err());
         for _ in 0..2 {
             for u in undos.iter().rev() {
-                undo_task(u, &install).unwrap();
+                undo_task(u).unwrap();
             }
         }
         assert!(store.get(&p.path).unwrap().is_none());
         assert!(!store.folder_exists(r"\TransferOS-test").unwrap());
+        undo_task(&guards[0]).unwrap();
     }
 }
