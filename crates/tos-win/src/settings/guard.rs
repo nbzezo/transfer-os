@@ -353,6 +353,12 @@ fn is_verbatim(s: &str) -> bool {
     s.starts_with(r"\\?\") || s.starts_with(r"\??\")
 }
 
+/// Bắt đầu bằng tiền tố thiết bị (`\\?\`, `\??\`, `\\.\`, kể cả viết bằng `/`).
+fn has_device_prefix(s: &str) -> bool {
+    let s = s.replace('/', "\\");
+    is_verbatim(&s) || s.starts_with(r"\\.\")
+}
+
 /// Gấp chữ để so tên như bảng hoa/thường của NTFS: mỗi ký tự lấy `to_uppercase()` nếu kết quả
 /// đúng một ký tự, không thì giữ nguyên (`ß`, `İ` giữ nguyên). Chỉ dùng để **so**, không bao giờ
 /// dựng đường dẫn để mở từ bản đã gấp.
@@ -440,7 +446,8 @@ pub fn normalize_path(raw: &str) -> Option<Vec<String>> {
 ///   cuối bỏ hết dấu chấm/cách cuối, thành phần giữa bỏ đúng một dấu chấm cuối; thành phần giữa
 ///   còn tận cùng bằng dấu chấm hay dấu cách (`App..`, `App `) → `None` (không chắc Win32 hiểu
 ///   thế nào);
-/// - giải `%VAR%` bằng `env`;
+/// - giải `%VAR%` bằng `env`; biến làm xuất hiện tiền tố thiết bị (`\\?\`, `\??\`, `\\.\`) mà
+///   chuỗi gốc không có → `None`;
 /// - mở rộng tên 8.3 bằng `long` (phần chưa có thì mở rộng phần cha có thật; UNC không tra).
 ///
 /// `None` (không chuẩn hóa được) khi: còn `%` hay NUL, không tuyệt đối (`X:\…`, `\\máy\chia-sẻ`),
@@ -460,6 +467,10 @@ pub fn normalize_path_with(raw: &str, env: Lookup<'_>, long: Lookup<'_>) -> Opti
     };
     let s = expand_env(t, env);
     if s.contains(['%', '\0']) {
+        return None;
+    }
+    if !has_device_prefix(t) && has_device_prefix(&s) {
+        // Tiền tố thiết bị đến từ biến môi trường: không đoán (Codex lượt 2).
         return None;
     }
     let s = if verbatim {
@@ -612,20 +623,26 @@ pub fn points_into_args_with(
     tokens.iter().any(|t| arg_points_into(t, &dir, env, long))
 }
 
-/// ImagePath như SCM dùng: bỏ khoảng trắng, tiền tố `\??\`, `\SystemRoot\` → `%SystemRoot%\`,
-/// giải biến môi trường.
-fn prepare_command(raw: &str, env: Lookup<'_>) -> String {
-    let mut s = raw.trim();
-    if let Some(rest) = s.strip_prefix(r"\??\") {
-        s = rest;
-    }
+/// ImagePath như SCM dùng: bỏ khoảng trắng, `\SystemRoot\` → `%SystemRoot%\`, giải biến môi
+/// trường. `\??\`, `\\?\` giữ nguyên để token đi qua nhánh verbatim của [`normalize_path_with`].
+/// Biến làm xuất hiện thêm tiền tố thiết bị (`\\?\`, `\??\`, `\\.\`) → `None` (không đoán).
+fn prepare_command(raw: &str, env: Lookup<'_>) -> Option<String> {
+    let s = raw.trim();
     let s = match s.get(..12) {
         Some(head) if head.eq_ignore_ascii_case(r"\SystemRoot\") => {
             format!(r"%SystemRoot%\{}", &s[12..])
         }
         _ => s.to_string(),
     };
-    expand_env(&s, env)
+    let expanded = expand_env(&s, env);
+    let devices = |x: &str| {
+        let x = x.replace('/', "\\");
+        [r"\\?\", r"\??\", r"\\.\"]
+            .iter()
+            .map(|p| x.matches(p).count())
+            .sum::<usize>()
+    };
+    (devices(&expanded) == devices(&s)).then_some(expanded)
 }
 
 /// Dòng lệnh (ImagePath của service) trỏ vào `install_dir`. `true` khi:
@@ -648,7 +665,9 @@ pub fn points_into_command_with(
     let Some(dir) = normalize_path_with(install_dir, env, long) else {
         return true;
     };
-    let cmd = prepare_command(cmdline, env);
+    let Some(cmd) = prepare_command(cmdline, env) else {
+        return true;
+    };
     let Some(tokens) = split_command_line(&cmd) else {
         return true;
     };
@@ -2840,6 +2859,115 @@ mod tests {
         for (dir, _, want) in &cases {
             assert_eq!(t.rule(Path::new(dir), MAX_TREE_ITEMS), *want, "{dir:?}");
         }
+    }
+
+    // ---- phản biện Codex lượt 2 ----
+
+    /// (A) Dòng lệnh: `\??\`/`\\?\` đi qua nhánh verbatim, không bị bỏ tiền tố rồi chuẩn hóa như
+    /// Win32 (`App.` giữ nguyên dấu chấm).
+    #[test]
+    fn command_line_keeps_verbatim_prefixes() {
+        let cmd = |c: &str, dir: &str| points_into_command_with(c, dir, &lookup, &no_long);
+        for c in [
+            r"\??\C:\App.\svc.exe",
+            r"\??\C:\App.\svc.exe -k",
+            r#""\??\C:\App.\svc.exe" -k"#,
+            r"\\?\C:\App.\svc.exe",
+            r#""\\?\C:\App.\svc.exe""#,
+            r#""C:\Tools\x.exe" \??\C:\App.\a.conf"#,
+        ] {
+            assert!(cmd(c, r"\\?\C:\App."), "{c:?}");
+            assert!(cmd(c, r"\??\C:\App."), "{c:?}");
+        }
+        // `App.` (verbatim) và `App` là hai thư mục khác nhau.
+        for c in [
+            r"\??\C:\App.\svc.exe -k",
+            r#""\??\C:\App.\svc.exe" -k"#,
+            r#""\\?\C:\App.\svc.exe""#,
+        ] {
+            assert!(!cmd(c, r"C:\App"), "{c:?}");
+        }
+        // Đường dẫn NT bình thường vẫn so được.
+        assert!(cmd(r"\??\C:\App\svc.exe", r"C:\App"));
+        assert!(!cmd(r"\??\C:\Other\svc.exe -k", r"C:\App"));
+    }
+
+    /// (B) Biến môi trường làm xuất hiện tiền tố thiết bị → không chuẩn hóa được (→ "trỏ vào",
+    /// kiểm vai trò không đạt).
+    #[test]
+    fn env_vars_cannot_introduce_device_prefixes() {
+        let env = |n: &str| match n.to_ascii_uppercase().as_str() {
+            "ROOT" => Some(r"\\?\C:\App.".to_string()),
+            "OTHER" => Some(r"\\?\C:\Other".to_string()),
+            "NT" => Some(r"\??\C:\Other".to_string()),
+            "DEV" => Some("//./C:/Other".to_string()),
+            "PLAIN" => Some(r"C:\Other".to_string()),
+            _ => None,
+        };
+        let dir = r"\\?\C:\App.";
+        for p in [r"%ROOT%\svc.exe", r"%OTHER%\x", r"%NT%\x", r"%DEV%\x"] {
+            assert_eq!(normalize_path_with(p, &env, &no_long), None, "{p}");
+            assert!(points_into_path_with(p, dir, &env, &no_long), "{p}");
+            assert!(points_into_path_with(p, r"C:\App", &env, &no_long), "{p}");
+            assert!(
+                points_into_args_with(&format!("/c {p}"), r"C:\App", &env, &no_long),
+                "{p}"
+            );
+            for c in [
+                format!("\"{p}\" -k"),
+                format!("{p} -k"),
+                format!(r"C:\Tools\x.exe {p}"),
+            ] {
+                assert!(
+                    points_into_command_with(&c, r"C:\App", &env, &no_long),
+                    "{c}"
+                );
+            }
+        }
+        // Biến không mang tiền tố thiết bị: như cũ.
+        assert_eq!(
+            normalize_path_with(r"%PLAIN%\x", &env, &no_long),
+            comps(&["C:", "Other", "x"])
+        );
+        assert!(!points_into_path_with(
+            r"%PLAIN%\x",
+            r"C:\App",
+            &env,
+            &no_long
+        ));
+        assert!(!points_into_command_with(
+            r#""%PLAIN%\x.exe" -k"#,
+            r"C:\App",
+            &env,
+            &no_long
+        ));
+        // Tiền tố có sẵn trong chuỗi gốc thì biến phía sau không bị chặn.
+        assert_eq!(
+            normalize_path_with(r"\\?\C:\%PLAIN%\x", &env, &no_long),
+            None,
+            "`:` trong thành phần"
+        );
+        assert_eq!(
+            normalize_path_with(r"\\?\C:\App\%MISSING%", &env, &no_long),
+            None
+        );
+
+        // check_role và phần quyền cao đọc biến của tiến trình: tên riêng của test này.
+        let name = "TOS_TEST_W0_DEVICE_ROOT";
+        // SAFETY: on Windows std serializes environment access behind its own lock and the OS
+        // calls are thread-safe; the variable name is used by this test only.
+        unsafe { std::env::set_var(name, r"\\?\C:\Windows") };
+        let files = BTreeSet::from([r"c:\windows\system32\cmd.exe".to_string()]);
+        let p = format!(r"%{name}%\System32\cmd.exe");
+        assert_eq!(normalize_path(&p), None);
+        assert_eq!(
+            check_role(Path::new(&p), Role::Code, &files, r"C:\Windows"),
+            Err(RoleError::OutsideInstall)
+        );
+        assert!(elevated_params_ok(&[&p], r"C:\Windows").is_err());
+        assert!(points_into_path(&p, r"D:\Khac"));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
     }
 
     /// Chỉ đọc: ACL mặc định của `Program Files` (Windows 11) đạt cả luật tổ tiên lẫn luật cây;
