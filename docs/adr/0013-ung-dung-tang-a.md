@@ -1,6 +1,6 @@
 # ADR 0013 — Ứng dụng tầng A: bản ghi app, cài winget, kết quả từng app, lý do chặn
 
-Trạng thái: đã duyệt · 2026-12-10 · lead chính (mục 7: người dùng chốt (b), 2026-12-10); bổ sung 10 ý của phiên điều phối sau duyệt; `SCHEMA_VERSION` 3 · Lead-P4 · làn M (+ cài đặt ở làn A, C, U, W) · mã: `crates/tos-model/src/{manifest,plan,apply,narrow}.rs`,
+Trạng thái: đã duyệt · 2026-12-10 · lead chính (thiết kế a11c9eb + ba ràng buộc `winget download`; mục 7: người dùng chốt (b), 2026-12-10); bổ sung 10 ý của phiên điều phối sau duyệt; `SCHEMA_VERSION` 3 · Lead-P4 · làn M (+ cài đặt ở làn A, C, U, W) · mã: `crates/tos-model/src/{manifest,plan,apply,narrow}.rs`,
 `crates/tos-ipc/src/lib.rs`, `crates/tos-package/src/lib.rs` (một lời gọi kiểm), `docs/schema/`
 
 ## Bối cảnh
@@ -226,7 +226,8 @@ pub enum AppState {
    mục 4.5), `uninstall --product-code <mã> --silent` (chỉ agent, app `Machine`, mục 4.5; không gỡ
    theo `--id`). Chạy bằng đường dẫn exe tuyệt đối đã phân giải, mảng đối số, không qua
    shell. Mọi ngữ cảnh chạy (agent và GUI) đều kiểm `is_winget_id` ngay trước khi dựng đối số. Quyết định chỉ bằng mã thoát
-   và file JSON (AGENTS.md), theo **bảng mã riêng cho từng lệnh** ở `tos-apps/src/install.rs`, lấy từ `returnCodes.md` của
+   và dữ liệu cấu trúc ghi ra file — JSON (`export`, `source export`) và manifest YAML (`download`, mục 4.5 (f)), không
+   phân tích chữ in ra (AGENTS.md), theo **bảng mã riêng cho từng lệnh** ở `tos-apps/src/install.rs`, lấy từ `returnCodes.md` của
    winget-cli, có test. Mỗi bảng chia mã thành các **nhóm rời nhau**: thành công, thành công cần khởi động lại, "đã cài",
    "không tìm thấy", không áp được cho scope/đòi nâng quyền, lỗi tạm (mạng, tải, trình cài bận), còn lại (kể cả mã ngoài
    bảng) = lỗi khác. Một mã thuộc đúng một nhóm (test kiểm).
@@ -276,7 +277,17 @@ pub enum AppState {
      được manifest V, YAML lỗi, manifest không khai mã, nhiều installer khớp mà khai mã khác nhau, hay lệch ⇒ `reversible =
      false`. Thiếu một điều kiện ⇒ không ghi `AppInstalled`, `reversible = false`, có việc làm tay "gỡ <app> nếu không cần"
      khi hoàn tác. Chỉ khớp tên không bao giờ đủ. (P4-6 làm; bộ đọc YAML là phụ thuộc mới cần duyệt, chưa có thì mọi bản cài
-     là `reversible = false`; chờ thử máy thật.)
+     là `reversible = false`; chờ thử máy thật.) Ba ràng buộc cho `winget download` (lead chính duyệt kèm):
+     - **Thư mục tạm** theo đúng luật file tạm của mục 6: thư mục riêng của tiến trình (`%TEMP%\TransferOS-download`),
+       DACL đặt **ngay lúc tạo** (chỉ tài khoản chạy + SYSTEM, + Administrators khi là agent), tên thư mục con ngẫu nhiên
+       128 bit, không theo reparse point (cả khi đọc file bên trong), dọn ngay sau khi đọc xong, dọn sót lúc khởi động lần
+       chạy sau.
+     - **Đọc có giới hạn**: chỉ đọc file manifest `.yaml` ≤ 1 MiB, ≤ 64 mục installer; vượt, nhiều file manifest, hay YAML
+       lỗi ⇒ `reversible = false` (như trên). Không log nội dung YAML, tên file hay mã đọc được (mục 9).
+     - **Không dùng file installer tải về**: không chạy, không chép, không truyền cho lệnh nào; lệnh cài vẫn là `winget
+       install` như mục 4.3. Có cờ chỉ lấy manifest thì dùng cờ đó (P4-6 kiểm phiên bản winget); không có thì `download`
+       tải cả installer — tốn băng thông thêm một lần tải mỗi app `Machine` cần tự hoàn tác — và installer bị xóa cùng thư
+       mục ngay sau khi đọc manifest. Lỗi tải ⇒ `reversible = false`, không chặn việc cài.
    - **Chỉ app `InstallScope::Machine` được tự hoàn tác.** App `User` luôn `reversible = false`, không ghi `AppInstalled`
      (chỉ `AppInstallStarted`), hoàn tác là việc làm tay "gỡ <app> trong tài khoản <user> nếu không cần". Lý do: gỡ trong
      phiên user phải chạy ở GUI, GUI không có bằng chứng độc lập gắn bản cài với đúng lần chuyển (Codex vòng 5–6); tự gỡ
@@ -537,7 +548,9 @@ WingetProbe}` (phân biệt `entries: None` với rỗng), `UninstallEntry::last
 Test bắt buộc ở P4-6 (runner giả, kiểm danh sách lệnh đã chạy): app `User` cài thành công vẫn `reversible = false`, không
 ghi `AppInstalled`; hoàn tác `AppInstalled` có `scope` khác `Machine` không chạy lệnh gỡ nào; không có `V` hay không lấy
 được manifest V thì vẫn cài nhưng `reversible = false`; manifest V không chứa mã của khóa mới (dù mã đó có ở phiên bản
-khác) ⇒ `reversible = false`; khóa tên `-VendorApp` ⇒ `reversible = false`.
+khác) ⇒ `reversible = false`; khóa tên `-VendorApp` ⇒ `reversible = false`; mã của khóa mới chỉ có ở installer **sai scope hay sai kiến trúc**
+trong manifest V ⇒ `reversible = false`; nhiều installer khớp scope/kiến trúc nhưng khai mã khác nhau ⇒ `reversible =
+false`; đối chứng: đúng một installer khớp, mã trùng khóa mới ⇒ `AppInstalled`, `reversible = true`.
 
 ## Hệ quả
 
@@ -616,6 +629,12 @@ chuyển ⇒ đổi (f) sang `ProductCodes` của manifest phiên bản `V` (cat
 Codex vòng 7: đã đóng ý về sổ cài GUI; ý chặn mới — `ProductCodes` của `PackageVersionInfo` có thể lấy từ chỉ mục mọi
 phiên bản — ⇒ (f) đọc manifest YAML của đúng V do `winget download` ghi ra, chỉ mã của installer khớp scope/kiến trúc;
 ý nên sửa về test chính sách mới ⇒ thêm "Test bắt buộc ở P4-6".
+
+Codex vòng 8 (a11c9eb): **Còn ý chặn: không.** Hai ý nên sửa (test bộ lọc installer theo scope/kiến trúc; §4.3 nhắc
+cả manifest YAML) đã sửa.
+
+Lead chính duyệt thiết kế (a11c9eb, 2026-12-10) kèm ba ràng buộc cho `winget download` (thư mục tạm như mục 6, đọc
+manifest có giới hạn, không dùng file installer tải về) — đã ghi ở mục 4.5 (f).
 
 Ý nên sửa cũng đã xử lý: nhóm mã rời nhau + thứ tự xét bảng (mục 4.3, 4.5); `Debug` che trường app (mục 9); từ chối
 khóa tổ tiên của khóa cấm và kiểm lại khi hoàn tác (làn W); test tích hợp manifest 2; kiểm rỗng trước khi hoàn tác.
