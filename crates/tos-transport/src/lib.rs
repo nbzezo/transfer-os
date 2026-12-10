@@ -1,4 +1,5 @@
-//! Đường truyền: NetTransport (TCP+TLS+mDNS) và FileTransport (ổ rời), tiếp tục khi đứt. Làn T.
+//! Đường truyền: NetTransport (TCP+TLS+mDNS) và FileTransport (ổ rời; thư mục đồng bộ OneDrive/Google
+//! Drive qua [`cloud`]), tiếp tục khi đứt. Làn T.
 //!
 //! Hợp đồng (ADR 0001): đồng bộ, theo blob. Khối 64 MB đủ lớn để chi phí gọi không đáng kể;
 //! NetTransport tự chạy tokio bên trong. Mọi tên blob phải qua `check_blob_name`.
@@ -6,6 +7,7 @@
 
 use std::io;
 
+pub mod cloud;
 pub mod file;
 pub mod net;
 
