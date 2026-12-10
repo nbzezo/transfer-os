@@ -1,6 +1,6 @@
 # ADR 0018 — Ghi trên máy nguồn: ngoại lệ và mở trễ theo vai
 
-Trạng thái: đề xuất · 2026-12-10 · Lead-P6 (giao bởi lead chính; hai quyết định mục 1, 2 do người dùng chốt
+Trạng thái: đã duyệt · 2026-12-10 · lead chính · Lead-P6 (giao bởi lead chính; hai quyết định mục 1, 2 do người dùng chốt
 2026-12-10) · đụng luật `AGENTS.md` nên lead chính duyệt · mã: `crates/tos-agent`, `crates/tos-win`, `apps/gui/src-tauri`,
 `apps/gui/src`
 
@@ -25,8 +25,9 @@ trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó
   `CreateDirectoryW` (thất bại nếu tên đã có; không mở lại thư mục có sẵn), DACL đặt lúc tạo: tài khoản đang chạy +
   SYSTEM, không kế thừa từ cha, ACE kế thừa xuống file con. WebView2 chạy tiến trình sandbox (LowIL/AppContainer) và
   Microsoft cảnh báo siết ACL thư mục dữ liệu có thể gây màn trắng hoặc lỗi khởi tạo: nếu kiểm trên Win11 cho thấy cần,
-  thêm đúng các ACE/nhãn integrity mà tài liệu WebView2 yêu cầu, không mở rộng hơn. Làn U kiểm trên máy thật và ghi kết
-  quả (cả ACL cuối cùng) trong PR.
+  thêm đúng các ACE/nhãn integrity mà tài liệu WebView2 yêu cầu, không mở rộng hơn; tuyệt đối không cấp quyền ghi cho
+  `Users`, `Everyone`, `Authenticated Users`. Làn U kiểm trên máy thật và ghi kết
+  quả (ACL cuối cùng và nguồn tài liệu) trong PR.
 - Mỗi lần chạy giữ một file khóa `tos-wv-<hex>\.lock` mở độc quyền (không chia sẻ) suốt thời gian chạy, để lần chạy khác
   biết thư mục còn chủ.
 - Khi thoát: trong `RunEvent::ExitRequested` chặn thoát (`prevent_exit`), đăng ký `BrowserProcessExited`
@@ -54,7 +55,7 @@ trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó
 - Mở một lần cho mỗi tiến trình agent, giữ tới khi agent thoát. Không mở được thì như hôm nay: mục đó thành việc làm tay.
 - **Dọn run cũ** (`cleanup_stale`) chỉ khi đang giữ quyền áp độc quyền của máy: chỉ agent đang giữ journal mở cho lần áp
   này mới được dọn. Làn C kiểm journal hiện có giữ khóa độc quyền toàn máy hay không (file `journal.jsonl` mở không
-  chia sẻ, hoặc mutex `Global\`); chưa có thì thêm khóa, để agent thứ hai (GUI đích thứ hai) không xóa run của agent
+  chia sẻ, hoặc mutex `Global\`); chưa có thì thêm khóa (bắt buộc, kèm test agent thứ hai), để agent thứ hai (GUI đích thứ hai) không xóa run của agent
   đang áp.
 - `Rollback` không cần staging (hoàn tác hiện tại không dùng). `Hello`, `Scan`, `ExportTo`, `Pair`, `TargetInfo`,
   `Preflight`, `ImportFrom`, `SetPlan` không mở staging.
@@ -177,3 +178,8 @@ Codex (`codex exec -s read-only`, 2026-12-10) nêu 11 điểm, sửa cả 11:
 10. File hive không nhận DACL của thư mục → ACE kế thừa OI|CI.
 11. Mục 6 trái ADR 0015 (bắt buộc mã hóa) và tin nhánh so chuỗi → theo ADR 0015; đường ghi phải giải được; loại thư mục
     gói khỏi phần quét trước khi chụp; không có xác nhận "đã nhận" cho máy nguồn.
+
+Lead chính duyệt (2026-12-10): xác nhận hai chỗ lệch so với lời người dùng (ACL WebView2 chỉ thêm đúng ACE tài liệu yêu
+cầu, không cấp quyền ghi cho `Users`/`Everyone`/`Authenticated Users`; staging mở ở lần `stage_user_item` đầu tiên, khóa
+độc quyền cho dọn run cũ là bắt buộc). Phần bản chép hive ngắn hạn (mục 4) giao Lead-P4 sau P4-5; trình đọc hive offline
+chưa giao.
