@@ -1071,12 +1071,19 @@ mod tests {
         assert_eq!(got, (real.to_path_buf(), HiveSource::Copy));
     }
 
-    /// Cần admin: hive đang bị giữ độc quyền (như ngay sau đăng xuất) đọc được qua bản chụp VSS;
-    /// file thật không bị đổi.
+    /// Cần admin: `NTUSER.DAT` đang bị registry giữ (hive nạp trong nhân, như của user đang hoặc
+    /// vừa đăng xuất) không chép được dù có `SeBackupPrivilege`, đọc được qua bản chụp VSS; file
+    /// thật không bị đổi.
+    ///
+    /// Giữ file bằng handle `share_mode(0)` của tiến trình thường là sai mô hình: CI (run
+    /// 48417037159) cho thấy khi đã bật `SeBackupPrivilege`, mở với `FILE_FLAG_BACKUP_SEMANTICS`
+    /// vẫn đọc được file đó, nên không có lỗi chia sẻ để kiểm.
     /// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-win -- --ignored snapshot_reads_held_hive`
     #[test]
     #[ignore = "cần quyền Administrator (VSS)"]
     fn snapshot_reads_held_hive() {
+        // Như agent thật: bật đặc quyền sao lưu trước khi đọc hive của user khác.
+        crate::privilege::enable_backup().unwrap();
         let dir = TempDir::new("tos-test-held-hive").unwrap();
         let hive_path = dir.0.join("NTUSER.DAT");
         {
@@ -1085,11 +1092,8 @@ mod tests {
             shell.set_value("Personal", &r"D:\Docs").unwrap();
         }
         let before = fs::read(&hive_path).unwrap();
-        let holder = OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&hive_path)
-            .unwrap();
+        // Registry nạp hive đọc-ghi: nhân giữ file như hive của user đang đăng nhập.
+        let holder = RegKey::load_app_key_with_flags(&hive_path, KEY_READ, 0).unwrap();
         let err = UserHive::load_copy(&hive_path).err().unwrap();
         assert!(
             matches!(&err, WinError::Io { source, .. } if source.raw_os_error() == Some(32)),

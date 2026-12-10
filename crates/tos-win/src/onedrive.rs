@@ -42,8 +42,6 @@ pub struct ScanLimits {
     pub max_entries: u64,
     /// Thời gian tối đa.
     pub max_time: Duration,
-    /// Số tên file mẫu tối đa trong kết quả.
-    pub max_samples: usize,
 }
 
 impl Default for ScanLimits {
@@ -51,7 +49,6 @@ impl Default for ScanLimits {
         Self {
             max_entries: 200_000,
             max_time: Duration::from_secs(20),
-            max_samples: 5,
         }
     }
 }
@@ -63,15 +60,14 @@ pub enum ScanStop {
     TimeLimit,
 }
 
-/// Tóm tắt file chưa tải lên trong một thư mục OneDrive.
+/// Tóm tắt file chưa tải lên trong một thư mục OneDrive. Chỉ có số đếm, không có tên hay đường
+/// dẫn file: cảnh báo là một dòng tóm tắt số file và dung lượng (ADR 0013 mục 7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingUploads {
     /// Số file chưa đồng bộ (chưa lên đám mây hoặc có thay đổi chưa tải lên).
     pub files: u64,
     /// Tổng kích thước các file đó.
     pub bytes: u64,
-    /// Vài file mẫu, đường dẫn tương đối so với gốc OneDrive (hiện cho người dùng, không ghi log).
-    pub samples: Vec<String>,
     /// Số mục đã xem.
     pub scanned: u64,
     /// `None` = đã duyệt hết; có giá trị = con số trên là tối thiểu.
@@ -364,9 +360,6 @@ fn scan(
             }
             out.files += 1;
             out.bytes += (u64::from(fd.nFileSizeHigh) << 32) | u64::from(fd.nFileSizeLow);
-            if out.samples.len() < limits.max_samples {
-                out.samples.push(child.display().to_string());
-            }
         }
         if find.failed {
             out.unreadable_dirs += 1;
@@ -417,19 +410,11 @@ mod tests {
     fn counts_pending_without_following_links_or_cloud_dirs() {
         let (tmp, _outside) = tree();
         let root = verbatim(&tmp.0).unwrap();
-        let limits = ScanLimits {
-            max_samples: 2,
-            ..Default::default()
-        };
-        let r = scan(&root, &limits, &is_pending);
+        let r = scan(&root, &ScanLimits::default(), &is_pending);
+        // Đúng 6 file, đúng tổng byte: `ngoai.txt` (sau junction) và `cloud.txt` (thư mục
+        // OFFLINE) mỗi file 1 byte, có tính nhầm là lệch cả hai số.
         assert_eq!(r.files, 6, "{r:?}");
         assert_eq!(r.bytes, 10 + 20 + 30 + 40 + 50 + 60);
-        assert_eq!(r.samples.len(), 2);
-        assert!(
-            r.samples
-                .iter()
-                .all(|s| !s.contains("ngoai") && !s.contains('7'))
-        );
         assert_eq!(r.stopped, None);
         // 6 file + 2 bỏ qua + a, a\b, cloud, link.
         assert_eq!(r.scanned, 12);
@@ -516,8 +501,8 @@ mod tests {
         let root = std::env::var_os("OneDrive").expect("biến OneDrive không có");
         let r = pending_uploads(Path::new(&root), &ScanLimits::default()).unwrap();
         println!(
-            "chưa tải lên: {} file, {} byte, đã xem {}, dừng {:?}, mẫu {:?}",
-            r.files, r.bytes, r.scanned, r.stopped, r.samples
+            "chưa tải lên: {} file, {} byte, đã xem {}, dừng {:?}",
+            r.files, r.bytes, r.scanned, r.stopped
         );
     }
 }
