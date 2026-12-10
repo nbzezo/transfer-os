@@ -155,14 +155,22 @@ fn run_on(
 ) -> Run {
     let clock = FakeClock::new();
     let mut seen = Vec::new();
-    let result = wait_with_clock(root, id, opts, probe, &clock, &mut |s: &SyncProgress| {
-        seen.push(s.clone());
-        if let Some(w) = &s.waiting
-            && *w != Pending::Verifying
-        {
-            step(w, s.round);
-        }
-    });
+    let result = wait_with_clock(
+        root,
+        id,
+        None,
+        opts,
+        probe,
+        &clock,
+        &mut |s: &SyncProgress| {
+            seen.push(s.clone());
+            if let Some(w) = &s.waiting
+                && *w != Pending::Verifying
+            {
+                step(w, s.round);
+            }
+        },
+    );
     Run {
         result,
         seen,
@@ -394,13 +402,21 @@ fn default_options_wait_ten_minutes_before_corrupt() {
     put_stamped(&p, 0, &bad, 5_000_001);
     let mut fixed = false;
     let clock = FakeClock::new();
-    let r = wait_with_clock(&p.root, ID, &opts, &no_placeholders, &clock, &mut |s| {
-        if !fixed && clock.elapsed() >= Duration::from_secs(540) {
-            assert_eq!(s.waiting, Some(Pending::ChunkHashMismatch(0)));
-            put_stamped(&p, 0, &p.chunks[0], 5_000_002);
-            fixed = true;
-        }
-    });
+    let r = wait_with_clock(
+        &p.root,
+        ID,
+        None,
+        &opts,
+        &no_placeholders,
+        &clock,
+        &mut |s| {
+            if !fixed && clock.elapsed() >= Duration::from_secs(540) {
+                assert_eq!(s.waiting, Some(Pending::ChunkHashMismatch(0)));
+                put_stamped(&p, 0, &p.chunks[0], 5_000_002);
+                fixed = true;
+            }
+        },
+    );
     r.unwrap();
     assert!(fixed);
 }
@@ -671,7 +687,7 @@ fn deadline_cuts_hashing_short() {
         clock.advance(Duration::from_secs(5));
         0
     };
-    let r = wait_with_clock(&p.root, ID, &opts, &probe, &clock, &mut |s| {
+    let r = wait_with_clock(&p.root, ID, None, &opts, &probe, &clock, &mut |s| {
         if s.waiting == Some(Pending::ChunkMissing(0)) {
             p.write_chunk(0);
             p.write_chunk(1);
@@ -908,6 +924,7 @@ fn package_written_by_file_sink_opens_after_wait() {
     let pkg = wait_with_clock(
         &root,
         ID,
+        None,
         &quick(20_000),
         &NativeAttributes,
         &clock,
@@ -1037,4 +1054,259 @@ fn sync_root_through_junction() {
     );
     // Không thuộc gốc nào.
     assert_eq!(sync_root_of_resolved(&base.join("khac"), &roots), None);
+}
+
+// ---- ADR 0016 mục 6: gói tăng dần chờ cả khối nền được mượn ----
+
+const BASE_ID: &str = "goi-nen";
+
+/// Gói nền (khối 0, 1) và gói tăng dần `ID` (khối 0 của nó) mượn khối 1 của gói nền.
+struct Incremental {
+    root: PathBuf,
+    base_dir: PathBuf,
+    base_chunks: Vec<Vec<u8>>,
+    own: Vec<u8>,
+}
+
+fn chunk_info(n: u32, d: &[u8]) -> ChunkInfo {
+    ChunkInfo {
+        n,
+        blake3: hash(d),
+        raw_size: d.len() as u64,
+        stored_size: d.len() as u64,
+    }
+}
+
+fn segment(chunk: u32, offset: u64, len: u64, base: bool) -> tos_package::Segment {
+    tos_package::Segment {
+        item: tos_model::ItemId(1),
+        stream: None,
+        chunk,
+        offset,
+        len,
+        file_offset: 0,
+        base,
+    }
+}
+
+impl Incremental {
+    fn new(tag: &str) -> Self {
+        let root = tmpdir(tag);
+        let base_dir = root.join(BASE_ID);
+        fs::create_dir_all(base_dir.join("chunks")).unwrap();
+        fs::create_dir_all(root.join(ID).join("chunks")).unwrap();
+        Self {
+            root,
+            base_dir,
+            base_chunks: vec![vec![1; 4000], vec![2; 5000]],
+            own: vec![9; 3000],
+        }
+    }
+
+    fn write_base_index(&self, package_id: &str) {
+        let index = PackageIndex {
+            package_id: package_id.into(),
+            chunks: self
+                .base_chunks
+                .iter()
+                .enumerate()
+                .map(|(i, d)| chunk_info(i as u32, d))
+                .collect(),
+            segments: vec![],
+        };
+        fs::write(
+            self.base_dir.join(INDEX),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_base_chunk(&self, i: usize) {
+        fs::write(
+            self.base_dir.join(chunk_name(i as u32)),
+            &self.base_chunks[i],
+        )
+        .unwrap();
+    }
+
+    /// Index gói tăng dần với các đoạn mượn `borrowed`.
+    fn write_own(&self, borrowed: &[tos_package::Segment]) {
+        let dir = self.root.join(ID);
+        fs::write(dir.join(chunk_name(0)), &self.own).unwrap();
+        let mut segments = vec![segment(0, 0, 3000, false)];
+        segments.extend_from_slice(borrowed);
+        let index = PackageIndex {
+            package_id: ID.into(),
+            chunks: vec![chunk_info(0, &self.own)],
+            segments,
+        };
+        fs::write(dir.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        fs::write(dir.join(MANIFEST), MANIFEST_BYTES).unwrap();
+    }
+
+    /// Gói nền đủ, trừ các khối trong `skip`.
+    fn write_base(&self, skip: &[usize]) {
+        self.write_base_index(BASE_ID);
+        fs::write(self.base_dir.join(MANIFEST), MANIFEST_BYTES).unwrap();
+        for i in 0..self.base_chunks.len() {
+            if !skip.contains(&i) {
+                self.write_base_chunk(i);
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        base: Option<&Path>,
+        probe: &dyn AttributeProbe,
+        mut step: impl FnMut(&Pending, u32),
+    ) -> (Result<CloudPackage, WaitError>, Vec<SyncProgress>) {
+        let clock = FakeClock::new();
+        let mut seen = Vec::new();
+        let r = wait_with_clock(
+            &self.root,
+            ID,
+            base,
+            &quick(20_000),
+            probe,
+            &clock,
+            &mut |s: &SyncProgress| {
+                seen.push(s.clone());
+                if let Some(w) = &s.waiting
+                    && *w != Pending::Verifying
+                {
+                    step(w, s.round);
+                }
+            },
+        );
+        (r, seen)
+    }
+}
+
+#[test]
+fn incremental_waits_for_borrowed_base_chunks_only() {
+    let p = Incremental::new("cloud-inc");
+    p.write_own(&[segment(1, 0, 5000, true)]);
+    // Khối nền 0 không được mượn: thiếu cũng không chờ. Khối nền 1 được mượn: chờ tới khi có.
+    p.write_base(&[0, 1]);
+    let (r, seen) = p.run(Some(&p.base_dir), &no_placeholders, |w, _| {
+        if *w == Pending::Base(Box::new(Pending::ChunkMissing(1))) {
+            p.write_base_chunk(1);
+        }
+    });
+    let pkg = r.unwrap();
+    // Tổng tính cả khối nền được mượn.
+    assert_eq!((pkg.chunks, pkg.bytes), (2, 3000 + 5000));
+    assert!(
+        reasons(&seen).contains(&Pending::Base(Box::new(Pending::ChunkMissing(1)))),
+        "{:?}",
+        reasons(&seen)
+    );
+    let last = seen.last().unwrap();
+    assert_eq!((last.ready_chunks, last.total_chunks), (2, 2));
+    assert_eq!(
+        Pending::Base(Box::new(Pending::ChunkMissing(1))).to_string(),
+        "gói nền: chưa có khối chunks/000001.zst"
+    );
+    assert!(!p.base_dir.join(chunk_name(0)).exists());
+}
+
+#[test]
+fn incremental_needs_its_base() {
+    let p = Incremental::new("cloud-inc-nobase");
+    p.write_own(&[segment(1, 0, 5000, true)]);
+    p.write_base(&[]);
+    // Không đưa gói nền: chờ thêm không giúp gì.
+    let (r, _) = p.run(None, &no_placeholders, |_, _| {});
+    assert!(matches!(r, Err(WaitError::BaseMissing)), "{r:?}");
+    assert_eq!(
+        io::Error::from(WaitError::BaseMissing).kind(),
+        io::ErrorKind::NotFound
+    );
+    // Thư mục gói nền chưa có: còn chờ (báo ở phía gói nền), hết giờ thì lỗi rõ.
+    let (r, _) = p.run(Some(&p.root.join("chua-co")), &no_placeholders, |_, _| {});
+    assert_eq!(
+        timed_out_reason(r),
+        Pending::Base(Box::new(Pending::NoPackageDir))
+    );
+    // Tên thư mục gói nền không hợp lệ, hoặc trùng mã gói tăng dần.
+    for bad in [p.root.join(ID), p.root.join("a b?")] {
+        let (r, _) = p.run(Some(&bad), &no_placeholders, |_, _| {});
+        assert!(matches!(r, Err(WaitError::BadPackageId(_))), "{r:?}");
+    }
+}
+
+#[test]
+fn bad_borrowed_segments_and_wrong_base_are_corrupt() {
+    // Khối mượn không có trong index nền.
+    let p = Incremental::new("cloud-inc-notin");
+    p.write_own(&[segment(7, 0, 10, true)]);
+    p.write_base(&[]);
+    let (r, _) = p.run(Some(&p.base_dir), &no_placeholders, |_, _| {});
+    assert!(
+        matches!(r, Err(WaitError::Corrupt(Corrupt::NotInBase(7)))),
+        "{r:?}"
+    );
+    // Đoạn mượn vượt `raw_size` khối nền, rỗng, hay của luồng ADS.
+    let mut ads = segment(1, 0, 10, true);
+    ads.stream = Some("Zone.Identifier".into());
+    for bad in [
+        segment(1, 4999, 2, true),
+        segment(1, u64::MAX, 2, true),
+        segment(1, 0, 0, true),
+        ads,
+    ] {
+        let p = Incremental::new("cloud-inc-range");
+        p.write_own(std::slice::from_ref(&bad));
+        p.write_base(&[]);
+        let (r, _) = p.run(Some(&p.base_dir), &no_placeholders, |_, _| {});
+        assert!(
+            matches!(r, Err(WaitError::Corrupt(Corrupt::IndexInvalid(_)))),
+            "{bad:?}: {r:?}"
+        );
+    }
+    // Index gói nền thuộc gói khác.
+    let p = Incremental::new("cloud-inc-wrongbase");
+    p.write_own(&[segment(1, 0, 5000, true)]);
+    p.write_base(&[]);
+    p.write_base_index("goi-khac");
+    let (r, _) = p.run(Some(&p.base_dir), &no_placeholders, |_, _| {});
+    let Err(WaitError::Corrupt(c)) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(c, Corrupt::Base(Box::new(Corrupt::WrongPackage)));
+    assert_eq!(c.to_string(), "gói nền: index.json thuộc gói khác");
+}
+
+#[test]
+fn borrowed_base_chunk_that_is_a_placeholder_is_read() {
+    let p = Incremental::new("cloud-inc-ph");
+    p.write_own(&[segment(1, 0, 100, true), segment(1, 100, 100, true)]);
+    p.write_base(&[]);
+    let base_chunk = p.base_dir.join(chunk_name(1));
+    let probe = move |path: &Path, _: &fs::Metadata| {
+        if path == base_chunk {
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        } else {
+            0
+        }
+    };
+    let (r, seen) = p.run(Some(&p.base_dir), &probe, |_, _| {});
+    // Hai đoạn cùng mượn một khối: khối đếm một lần.
+    assert_eq!(r.unwrap().chunks, 2);
+    assert!(seen.iter().any(|s| s.placeholders == 1), "{seen:?}");
+}
+
+#[test]
+fn base_without_borrowed_segments_still_needs_index_and_manifest() {
+    // Gói tăng dần không mượn đoạn nào (mọi file đều đổi) vẫn cần index và manifest của gói nền để mở.
+    let p = Incremental::new("cloud-inc-none");
+    p.write_own(&[]);
+    p.write_base_index(BASE_ID);
+    let (r, _) = p.run(Some(&p.base_dir), &no_placeholders, |w, _| {
+        if *w == Pending::Base(Box::new(Pending::ManifestMissing)) {
+            fs::write(p.base_dir.join(MANIFEST), MANIFEST_BYTES).unwrap();
+        }
+    });
+    assert_eq!(r.unwrap().chunks, 1);
 }

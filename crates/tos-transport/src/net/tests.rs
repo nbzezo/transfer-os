@@ -10,6 +10,9 @@ use super::proto::cancel_msg;
 use super::*;
 use crate::{FileSource, PackageSource};
 
+#[path = "base_tests.rs"]
+mod base_tests;
+
 fn quick() -> Timeouts {
     Timeouts {
         connect: Duration::from_secs(2),
@@ -993,7 +996,9 @@ fn space_rule_is_twice_the_package() {
         space_check(3 << 30, 5 << 30).unwrap_err(),
         "Máy mới không đủ chỗ trống: cần khoảng 6,0 GB, còn 5,0 GB"
     );
-    assert!(space_check(u64::MAX, u64::MAX).is_ok());
+    // Cỡ khai mà nhân đôi bị tràn: không bao giờ đủ chỗ (ADR 0016 mục 7, kiểm số trong `open`).
+    assert!(space_check(u64::MAX, u64::MAX).is_err());
+    assert!(space_check(u64::MAX / 2, u64::MAX).is_ok());
 }
 
 // ---- ADR 0011: giao thức 3 ----
@@ -1062,6 +1067,7 @@ fn info_comes_only_after_both_users_agree() {
             send(s, &Msg::Reveal { nonce: nr }, d).await.unwrap();
             let info = Msg::Info {
                 target: proto::Opaque(r#"{"wifi":"MAT-KHAU-BI-MAT"}"#.into()),
+                bases: vec![],
             };
             send(s, &info, d).await.unwrap();
             sent.send(()).unwrap();
@@ -1300,6 +1306,7 @@ fn oversized_info_is_refused() {
             recv(s, SMALL, d, "test").await.unwrap(); // agreed
             let info = Msg::Info {
                 target: proto::Opaque("MAT-KHAU-".repeat(8000)),
+                bases: vec![],
             };
             send(s, &info, d).await.unwrap();
         });
@@ -1329,7 +1336,7 @@ fn other_protocol_version_stops_at_hello() {
         });
     });
     let e = sender().pair(addr, &mut no_prompt).err().unwrap();
-    assert!(e.to_string().contains("phiên bản 2, máy này 3"), "{e}");
+    assert!(e.to_string().contains("phiên bản 2, máy này 4"), "{e}");
     assert!(matches!(EventKind::of(&e), EventKind::Protocol(_)), "{e}");
     std::thread::sleep(Duration::from_millis(200));
     assert!(!got_more.load(Ordering::SeqCst));
@@ -1470,6 +1477,7 @@ fn decode_errors_do_not_quote_content() {
     // `info` không lộ qua `Debug`.
     let m = Msg::Info {
         target: proto::Opaque("MAT-KHAU".into()),
+        bases: vec![],
     };
     assert!(!format!("{m:?}").contains("MAT-KHAU"));
 }
