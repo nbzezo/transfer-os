@@ -5,7 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import { App } from "./App";
-import { uiStateStore } from "./ipc";
+import { t } from "./i18n";
+import { mockRefused, uiStateStore } from "./ipc";
 import { initUiState } from "./uiState.ts";
 
 type Appearance = { glass: boolean; accent: string | null };
@@ -38,11 +39,19 @@ function show(a: Appearance) {
 if (isTauri() && !import.meta.env.DEV) document.addEventListener("contextmenu", (e) => e.preventDefault());
 
 // Render even if the appearance call fails: defaults in tokens.css still work. Screen state first: screens read
-// it while rendering (role, open package), also after a reload.
+// it while rendering (role, open package), also after a reload. A release that carries the mock shows only an
+// error (src/ipc/select.ts).
 Promise.allSettled([applyAppearance(), initUiState(uiStateStore)]).finally(() =>
   createRoot(document.getElementById("root")!).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
+    <StrictMode>{mockRefused ? <MockRefused /> : <App />}</StrictMode>,
   ),
 );
+
+function MockRefused() {
+  return (
+    <main className="mock-refused" role="alert">
+      <h1>{t("app.mockRefused.title")}</h1>
+      <p>{t("app.mockRefused.body")}</p>
+    </main>
+  );
+}

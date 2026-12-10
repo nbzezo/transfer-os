@@ -1,8 +1,11 @@
 // GUI ↔ agent calls (contract: crates/tos-ipc, ADR 0001). Screens use only this module, never the backend directly.
 import { useEffect, useRef } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 import type { Event, Reply } from "./types";
-import type { Backend, Call, UiStateStore } from "./core.ts";
+import { type Backend, type Call, IpcFailure, type UiStateStore } from "./core.ts";
 import { mockBackend, mockUiState } from "./mock.ts";
+import { mockAllowed } from "./select.ts";
 import { tauriBackend, tauriUiState } from "./tauri.ts";
 
 export type * from "./types";
@@ -13,11 +16,24 @@ export * from "./core.ts";
 // VITE_TOS_BACKEND=mock, so the UI can be worked on without UAC. Decided when building: `tauri build` and
 // `tauri dev` set TAURI_ENV_PLATFORM for `npm run build`/`npm run dev` (vite.config.ts exposes it), so a Tauri
 // build without VITE_TOS_BACKEND=mock leaves the mock (and its browser storage) out of the bundle.
+// `useMock` stays a build-time constant so a Tauri build drops the mock module entirely.
 const useMock = !import.meta.env.TAURI_ENV_PLATFORM || import.meta.env.VITE_TOS_BACKEND === "mock";
-const mock = useMock ? mockBackend() : null;
-const backend: Backend = mock ?? tauriBackend();
+/** The mock was built in but this is the real app (UI built without the Tauri CLI): run neither, show an error. */
+export const mockRefused =
+  useMock &&
+  !mockAllowed({ inTauri: isTauri(), dev: import.meta.env.DEV, backend: import.meta.env.VITE_TOS_BACKEND });
+const mock = useMock && !mockRefused ? mockBackend() : null;
+const backend: Backend = mock ?? (mockRefused ? refusedBackend() : tauriBackend());
 /** Where `src/uiState.ts` keeps screen state: src-tauri, or the mock's stand-in. */
-export const uiStateStore: UiStateStore = useMock ? mockUiState() : tauriUiState();
+export const uiStateStore: UiStateStore = mock ? mockUiState() : tauriUiState();
+
+/** Every call fails: nothing reaches the agent or the mock. */
+function refusedBackend(): Backend {
+  return {
+    call: () => Promise.reject(new IpcFailure({ code: "failed", message: t("app.mockRefused.body") })),
+    onEvent: () => () => {},
+  };
+}
 // Dev only: tests push agent events (unpaired, warning) and change the sample machine through this.
 if (mock && import.meta.env.DEV) Object.assign(globalThis, { __tosMock: mock });
 
