@@ -207,7 +207,15 @@ từ nơi gói nền đang nằm:
     không thông điệp mạng nào cho biết lý do (sai mật khẩu hay không phải gói gửi trước).
   - Băm trong `BaseRef` (mục 2) máy nguồn tính trên **byte `Fetch` trả về**, tức byte đúng như lưu trên ổ máy đích
     (`manifest.json` là bản mã, `index.json` rõ). Máy đích đọc lại đúng các byte đó từ `incoming\<mã nền>` khi
-    `BaseInput::open_encrypted`/`unlock_with_base` (ngày bàn giao), nên băm khớp khi gói nền không đổi; khác → `BaseMismatch`.
+    `BaseInput::open_encrypted`/`unlock_with_base` (ngày bàn giao), nên băm khớp khi gói nền không đổi; khác →
+    `BaseMismatch`.
+  - **Không chạy Argon2 trong lúc giữ kết nối chờ `Open`** (điều kiện lead chính cho P6-1b): máy nhận chỉ chờ `Open`
+    tới `idle`. Khóa gói nền suy theo mã gói nền, nên máy nguồn chỉ dẫn xuất được sau `Fetch`. Trình tự: (1) dẫn xuất
+    khóa cho gói tăng dần mới (theo mã gói mới) **trước** khi nối; (2) nối, `Fetch` manifest + index của gói nền, rồi
+    **bỏ kết nối**; (3) dẫn xuất khóa gói nền, giải mã, kiểm `presync`/`base`/mã (gạch trên) khi không giữ kết nối
+    nào; (4) nối lại máy đã ghim (`commit: None`; danh sách gói nền giữ theo `grants` của lần ghép bằng mã, P6-1c) rồi
+    `Open { base }` (hoặc `Open` gói đầy đủ khi gói nền không dùng được). Đứt giữa (2) và (4) thì lặp lại (2) như
+    `Fetch` đứt giữa chừng.
   - Sau `Info`, máy nhận chờ `Fetch` **hoặc** `Open` (trước đây chỉ `Open`). `Fetch { package_id, name }` (S→R,
     `name` ∈ {`manifest.json`, `index.json`}) chỉ hợp lệ cho gói có trong danh sách vừa gửi; máy nhận trả `Put` +
     `Seal` như chiều gửi (byte đúng như lưu, gói mã hóa vẫn là bản mã, trần `MAX_METADATA_BLOB`), hoặc `Nack` có lý
@@ -323,6 +331,11 @@ callback mới nhận ngữ cảnh kết nối (danh sách rỗng), nên agent c
   câu cố định rồi gửi bản đầy đủ, bộ đếm sai của máy đích không đổi; danh sách gồm gói mã hóa chưa mở với
   `source_hostname` rỗng, không gồm gói tăng dần, gói rõ, gói đang áp/đã áp, tối đa 64; `state.json` hỏng → coi như
   không có, không panic; `state.json` không chứa mật khẩu thử (test tìm chuỗi).
+- P6-1b, không Argon2 khi giữ kết nối: qua agent thật với `idle` của máy nhận ngắn (ví dụ 30 giây, ngắn hơn thời gian
+  dẫn xuất khóa trong bản debug), gửi tăng dần thành công; chứng minh không dẫn xuất khóa trong lúc máy nhận đang chờ
+  `Open` (máy nhận không cắt vì quá `idle`, và/hoặc đếm lần dẫn xuất theo từng kết nối).
+- P6-1b, `Unlock`: gói mã hóa mà không có mật khẩu → `PasswordRequired`, bộ đếm sai không đổi; gói rõ mà có mật khẩu →
+  `BadRequest` "Gói này không mã hóa.", bộ đếm sai không đổi, gói đang mở giữ nguyên.
 
 ## Hệ quả
 

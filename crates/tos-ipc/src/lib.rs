@@ -101,8 +101,10 @@ pub enum Call {
     /// Máy đích: mở gói **đã nhận qua mạng** (sau `Event::PackageLocked`, hoặc mở lại một gói trong
     /// `Reply::Received`), ADR 0015 mục 7. Agent chỉ tra `package_id` trong `state.json` và `incoming\` của nó, không
     /// nhận đường dẫn. Kết quả như `ImportFrom`: `Reply::Ok` rồi `Event::PackageReady`. Gói mã hóa: `password` bắt
-    /// buộc (`None` → `PasswordRequired`); sai → `WrongPassword`, dùng chung bộ đếm sai với `ImportFrom` theo mã gói
-    /// (viết thường). `None` chỉ để mở lại gói rõ đã nhận. Không có gói nhận qua mạng mã này → `InvalidState`.
+    /// buộc (`None` → `PasswordRequired`, không tính vào bộ đếm sai); sai → `WrongPassword`, dùng chung bộ đếm sai với
+    /// `ImportFrom` theo mã gói (viết thường). `None` chỉ để mở lại gói rõ đã nhận; gói rõ mà có mật khẩu →
+    /// `BadRequest` "Gói này không mã hóa." (không tính vào bộ đếm). Không có gói nhận qua mạng mã này →
+    /// `InvalidState`.
     Unlock {
         package_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
