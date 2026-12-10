@@ -442,6 +442,22 @@ fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
         flat(&guess("Acme", Some("Acme Inc."), &l)),
         [(Base::Roaming, r"Acme\Acme".into(), Via::BrandChild)]
     );
+    // Tên app, publisher và thư mục cùng mang từ pháp nhân; hay thư mục mang pháp nhân khác.
+    let l = all_bases(vec![
+        e("Acme Inc.", &["OtherApp", "Secrets"]),
+        e("Acme LLC", &["OtherApp"]),
+    ]);
+    assert!(guess("Acme Inc.", Some("Acme Inc."), &l).is_empty());
+    assert!(guess("Acme", Some("Acme"), &l).is_empty());
+    let l = roaming(vec![e("Acme Inc.", &["Acme Inc.", "Secrets"])]);
+    assert_eq!(
+        flat(&guess("Acme Inc.", Some("Acme Inc."), &l)),
+        [(
+            Base::Roaming,
+            r"Acme Inc.\Acme Inc.".into(),
+            Via::BrandChild
+        )]
+    );
 }
 
 #[test]
@@ -470,6 +486,10 @@ fn legal_words_are_dropped_only_at_the_ends_of_the_publisher() {
         ["bank", "of", "the", "west"]
     );
     assert_eq!(publisher_tokens("Inc."), Vec::<String>::new());
+    // Dấu `.` của từ không phải pháp nhân được giữ.
+    assert_eq!(publisher_tokens("Acme. Labs"), ["acme.", "labs"]);
+    let l = roaming(vec![e("Acme Labs", &["Writer"])]);
+    assert!(guess("Writer", Some("Acme. Labs"), &l).is_empty());
     // Thư mục hãng có từ pháp nhân ở giữa không bị nhầm với hãng ngắn hơn.
     let l = roaming(vec![
         e("Acme Labs", &["Writer"]),

@@ -173,16 +173,17 @@ fn legal(t: &str) -> bool {
     LEGAL_SUFFIXES.contains(&t.trim_end_matches('.'))
 }
 
-/// Từ của `Publisher`, đã bỏ các từ pháp nhân ([`LEGAL_SUFFIXES`]) ở **đầu** và **cuối** (`The …`, `Công ty Cổ phần …`,
-/// `… Inc.`, `… Co., Ltd.`); từ pháp nhân nằm giữa tên hãng được giữ. Dấu `.` cuối của từ còn lại bị bỏ.
-pub fn publisher_tokens(s: &str) -> Vec<String> {
-    let t = tokens(s);
+/// Bỏ các từ pháp nhân ([`LEGAL_SUFFIXES`], có hay không dấu `.` cuối) ở **đầu** và **cuối** dãy từ; từ pháp nhân nằm
+/// giữa và mọi từ khác giữ nguyên chữ (kể cả dấu).
+fn strip_legal(t: &[String]) -> &[String] {
     let start = t.iter().position(|w| !legal(w)).unwrap_or(t.len());
     let end = t.iter().rposition(|w| !legal(w)).map_or(start, |i| i + 1);
-    t[start..end.max(start)]
-        .iter()
-        .map(|w| w.trim_end_matches('.').to_string())
-        .collect()
+    &t[start..end.max(start)]
+}
+
+/// Từ của `Publisher`, đã bỏ các từ pháp nhân ở đầu và cuối (`The …`, `Công ty Cổ phần …`, `… Inc.`, `… Co., Ltd.`).
+pub fn publisher_tokens(s: &str) -> Vec<String> {
+    strip_legal(&tokens(s)).to_vec()
 }
 
 /// Dãy từ dùng được để so: đủ chữ/số, không bị loại (so loại trên phần chữ/số ghép lại, nên `Microsoft.` hay
@@ -209,9 +210,10 @@ impl App {
         }
     }
 
-    /// `t` là đúng tên hãng (publisher).
+    /// `t` là tên hãng (publisher), so sau khi bỏ từ pháp nhân ở **cả hai** phía: thư mục `Acme Inc.` là thư mục của
+    /// hãng `Acme`, `Acme LLC` hay `Acme Inc.`.
     fn is_publisher(&self, t: &[String]) -> bool {
-        !self.publisher.is_empty() && t == self.publisher.as_slice()
+        !self.publisher.is_empty() && strip_legal(t) == self.publisher.as_slice()
     }
 
     /// Dãy từ `t` là tên app.
