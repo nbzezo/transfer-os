@@ -19,10 +19,17 @@
     "%APPDATA%\\Microsoft\\PowerPoint\\"
   ],
   "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0",
-    "HKCU\\SOFTWARE\\Microsoft\\Office\\Common"
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Word\\Options",
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Excel\\Options",
+    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\PowerPoint\\Options"
   ],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép thông tin đăng nhập, token và giấy phép Office (khóa Identity, Licensing): chúng gắn với máy cũ."
+  ],
+  "license": "Đăng nhập tài khoản Microsoft trên máy mới để kích hoạt Office.",
+  "post": [
+    "Mở một ứng dụng Office trên máy mới và đăng nhập lại tài khoản Microsoft."
+  ],
+  "source": "tos"
 }

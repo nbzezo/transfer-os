@@ -19,7 +19,10 @@ PATH_VARS = ("%USERPROFILE%", "%APPDATA%", "%LOCALAPPDATA%", "%PROGRAMDATA%",
              "%PROGRAMFILES%", "%PROGRAMFILES(X86)%")
 # File trình duyệt Chromium mã hóa bằng khóa gắn máy (DPAPI/App-Bound): chép sang máy mới
 # không giải mã được, và chép "Local State" còn đè khóa của trình duyệt mới -> mất đăng nhập.
-DPAPI_BOUND = ("\\Login Data", "\\Local State", "\\Cookies", "\\Web Data")
+# Dữ liệu mã hóa DPAPI gắn máy/user cũ: không bao giờ chép. Credential Manager (`Microsoft\\Credentials`) do collector
+# P2-13 (tos-win/src/settings/credential.rs) chuyển qua API, chỉ mục Generic; quy tắc nhập hết files thì bị bỏ.
+DPAPI_BOUND = ("\\Login Data", "\\Local State", "\\Cookies", "\\Web Data", "\\Microsoft\\Credentials\\",
+               "\\Microsoft\\Protect\\")
 DPAPI_NOTE = ("Không chép mật khẩu/cookie: mã hóa gắn với máy cũ. "
               "Hướng dẫn người dùng bật đồng bộ tài khoản trình duyệt (xem P4-8).")
 WINGET_ID = re.compile(r"^[A-Za-z0-9_+\-]+(\.[A-Za-z0-9_+\-]+)+$")
