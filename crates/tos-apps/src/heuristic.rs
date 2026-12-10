@@ -199,7 +199,10 @@ fn proper_prefix(long: &[String], short: &[String]) -> bool {
 
 struct App {
     name: Vec<String>,
+    /// Publisher đã bỏ từ pháp nhân ở đầu/cuối (có thể rỗng: publisher `Company`).
     publisher: Vec<String>,
+    /// Publisher nguyên từ.
+    publisher_raw: Vec<String>,
 }
 
 impl App {
@@ -207,13 +210,22 @@ impl App {
         Self {
             name: tokens(&normalize_name(display_name)),
             publisher: publisher.map(publisher_tokens).unwrap_or_default(),
+            publisher_raw: publisher.map(tokens).unwrap_or_default(),
         }
     }
 
     /// `t` là tên hãng (publisher), so sau khi bỏ từ pháp nhân ở **cả hai** phía: thư mục `Acme Inc.` là thư mục của
-    /// hãng `Acme`, `Acme LLC` hay `Acme Inc.`.
+    /// hãng `Acme`, `Acme LLC` hay `Acme Inc.`; hoặc bằng nguyên từ publisher. Publisher chỉ gồm từ pháp nhân
+    /// (`Company`, `The Company`) rút thành rỗng: khi đó mọi `t` là một đoạn liên tiếp của publisher gốc đều là thư mục
+    /// hãng (không lấy nguyên, chỉ xét con mang tên app).
     fn is_publisher(&self, t: &[String]) -> bool {
-        !self.publisher.is_empty() && strip_legal(t) == self.publisher.as_slice()
+        if t.is_empty() || self.publisher_raw.is_empty() {
+            return false;
+        }
+        if self.publisher.is_empty() {
+            return self.publisher_raw.windows(t.len()).any(|w| w == t);
+        }
+        strip_legal(t) == self.publisher.as_slice() || t == self.publisher_raw.as_slice()
     }
 
     /// Dãy từ `t` là tên app.

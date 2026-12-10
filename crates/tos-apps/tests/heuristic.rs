@@ -449,6 +449,12 @@ fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
     ]);
     assert!(guess("Acme Inc.", Some("Acme Inc."), &l).is_empty());
     assert!(guess("Acme", Some("Acme"), &l).is_empty());
+    // Publisher chỉ gồm từ pháp nhân: vẫn là thư mục hãng, ở mọi gốc.
+    let l = all_bases(vec![e("Company", &["OtherApp", "Secrets"])]);
+    assert!(guess("Company", Some("Company"), &l).is_empty());
+    assert!(guess("Company", Some("The Company"), &l).is_empty());
+    let l = all_bases(vec![e("The Company", &["OtherApp"])]);
+    assert!(guess("The Company", Some("The Company"), &l).is_empty());
     let l = roaming(vec![e("Acme Inc.", &["Acme Inc.", "Secrets"])]);
     assert_eq!(
         flat(&guess("Acme Inc.", Some("Acme Inc."), &l)),
