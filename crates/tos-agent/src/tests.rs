@@ -2601,6 +2601,7 @@ fn reserve_backup_seals_before_journal_and_removes_unsealed() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     let reserve = |l: &mut Lab| match ok(&mut l.agent, Call::ReserveBackup { task_id: apply }) {
