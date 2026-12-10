@@ -74,6 +74,9 @@ fn setting(id: u64, streams: &[u64]) -> Item {
 
 fn app(id: u64, components: &[u64], winget: Option<&str>, strategy: AppStrategy) -> AppRecord {
     AppRecord {
+        runtimes: Default::default(),
+        main_exe: Default::default(),
+        install_tree: Default::default(),
         id: AppId(id),
         name: format!("App {id}"),
         version: None,
@@ -85,6 +88,14 @@ fn app(id: u64, components: &[u64], winget: Option<&str>, strategy: AppStrategy)
         reasons: vec![],
         strategy,
         components: components.iter().map(|&i| ItemId(i)).collect(),
+        scope: None,
+        arch: None,
+        winget_match: None,
+        rule: None,
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: vec![],
+        notes: vec![],
     }
 }
 
@@ -135,6 +146,7 @@ fn plan(selected: &[u64], apps: &[(u64, AppStrategy)]) -> Plan {
         apps: apps
             .iter()
             .map(|&(id, strategy)| AppChoice {
+                launch_check: true,
                 app: AppId(id),
                 strategy,
             })

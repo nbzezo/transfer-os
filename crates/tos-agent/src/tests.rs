@@ -1093,6 +1093,7 @@ fn journal_record_rules() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     assert_ne!(apply, collect, "task_id không dùng lại");
@@ -1125,9 +1126,21 @@ fn journal_record_rules() {
     );
     let dir = l.root.join("j");
     *l.agent.journal.lock().unwrap() = Some(FileJournal::resume(&dir).unwrap());
+    // Applier không có trong bảng phiên user: BadRequest, không ghi.
+    let mut unknown = good.clone();
+    unknown.owner = "la".into();
+    assert_eq!(
+        fails(&mut l.agent, record(apply, unknown)).code,
+        ErrorCode::BadRequest
+    );
     ok(&mut l.agent, record(apply, good.clone()));
     *l.agent.journal.lock().unwrap() = None;
-    assert_eq!(FileJournal::resume(&dir).unwrap().entries(), [good]);
+    // ADR 0007 mục 3, 7: bước GUI ghi lưu với owner `session:<applier>`.
+    let stored = JournalEntry {
+        owner: "session:env_var".into(),
+        ..good
+    };
+    assert_eq!(FileJournal::resume(&dir).unwrap().entries(), [stored]);
 }
 
 #[test]
@@ -1154,6 +1167,7 @@ fn reserve_backup_and_user_task_done_rules() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     // Chưa có hàm DACL theo SID (W2-2): báo lỗi, không tạo file.
@@ -1577,6 +1591,7 @@ fn user_items_go_through_user_tasks_with_staging() {
         item,
         data_file,
         stream_files,
+        ..
     } = op
     else {
         panic!("{op:?}")
@@ -2344,4 +2359,338 @@ fn source_scan_warns_onedrive_pending_uploads() {
         warnings.iter().all(|w| !w.contains("lỗi giả")),
         "không trích lỗi"
     );
+}
+
+/// Áp xong một lần có một bước phiên user do GUI (user `NEW`) ghi.
+fn applied_user_step(l: &mut Lab) {
+    l.agent.set_session(Some(Sid(NEW.into())), None);
+    start_with_user_items(l);
+    let (task, _, _) = next_user_task(l);
+    ok(
+        &mut l.agent,
+        Call::JournalRecord {
+            task_id: task,
+            entry: setting_entry(NEW, SettingKind::Personalization),
+        },
+    );
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Applied(ItemResult {
+                id: ItemId(3),
+                status: ItemStatus::Done,
+                message: None,
+            }),
+        },
+    );
+    let (task2, _, _) = next_user_task(l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task2,
+            outcome: UserTaskOutcome::Failed {
+                message: "bỏ".into(),
+            },
+        },
+    );
+    until_finished(l);
+}
+
+fn rollback(l: &mut Lab) {
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+}
+
+/// Đợi `Event::UserTask { Undo }` kế tiếp; trả số task và bước.
+fn next_undo(l: &mut Lab) -> (u64, JournalEntry) {
+    match next_user_task(l) {
+        (task, user, UserOp::Undo { entry }) => {
+            assert_eq!(user, Sid(NEW.into()));
+            (task, entry)
+        }
+        (_, _, op) => panic!("{op:?}"),
+    }
+}
+
+/// ADR 0007 mục 7: bước phiên user hoàn tác qua `UserTask { Undo }` trong phiên của đúng user,
+/// với owner gốc; GUI xong → hoàn tác xong, journal lưu trữ.
+#[test]
+fn rollback_sends_user_steps_to_gui() {
+    let mut l = lab();
+    applied_user_step(&mut l);
+    rollback(&mut l);
+    let (task, entry) = next_undo(&mut l);
+    assert_eq!(entry, setting_entry(NEW, SettingKind::Personalization));
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::Rollback {
+                package_id: PKG.into()
+            }
+        )
+        .code,
+        ErrorCode::InvalidState,
+        "đã hoàn tác xong"
+    );
+}
+
+/// GUI của tài khoản khác (hoặc không có GUI): không gửi việc, không chạy bằng quyền admin, báo
+/// cần đăng nhập, giữ journal. GUI báo lỗi hoặc người dùng dừng: giữ journal. Lần sau xong.
+#[test]
+fn rollback_user_steps_need_that_user_and_keep_journal() {
+    let mut l = lab();
+    applied_user_step(&mut l);
+    let warnings = |evs: &[Event]| -> Vec<String> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::Warning { message } => Some(message.clone()),
+                Event::UserTask { .. } => panic!("không gửi việc cho GUI của user khác"),
+                _ => None,
+            })
+            .collect()
+    };
+
+    l.agent.set_session(Some(Sid(OLD.into())), None);
+    rollback(&mut l);
+    let w = warnings(&until_finished(&mut l));
+    assert!(
+        w.iter()
+            .any(|m| m.contains(&format!("cần đăng nhập tài khoản {NEW}"))),
+        "{w:?}"
+    );
+    // ADR 0007 mục 7 ý 4: dòng tổng cuối cùng, đếm đủ các bước lỗi báo trước nó.
+    assert_eq!(
+        w.last().unwrap(),
+        &format!(
+            "Hoàn tác chưa xong: còn {} bước lỗi (lý do từng bước ở trên). Lần chuyển này vẫn \
+             hoàn tác lại được: xử lý các lỗi đó rồi bấm hoàn tác lần nữa.",
+            w.len() - 1
+        ),
+        "{w:?}"
+    );
+    assert_eq!(
+        w.iter()
+            .filter(|m| m.starts_with("Hoàn tác chưa xong"))
+            .count(),
+        1
+    );
+    assert!(
+        !l.machine
+            .settings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|x| x == "undo GOPATH"),
+        "applier quyền admin không hoàn tác bước của user"
+    );
+
+    l.agent.set_session(Some(Sid(NEW.into())), None);
+    rollback(&mut l);
+    let (task, _) = next_undo(&mut l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Failed {
+                message: "không gỡ được hình nền".into(),
+            },
+        },
+    );
+    let w = warnings(&until_finished(&mut l));
+    assert!(
+        w.iter().any(|m| m.contains("không gỡ được hình nền")),
+        "{w:?}"
+    );
+
+    rollback(&mut l);
+    let (task, _) = next_undo(&mut l);
+    ok(&mut l.agent, Call::Cancel);
+    let w = warnings(&until_finished(&mut l));
+    assert!(w.iter().any(|m| m.contains("đã dừng hoàn tác")), "{w:?}");
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::UserTaskDone {
+                task_id: task,
+                outcome: UserTaskOutcome::Undone,
+            }
+        )
+        .code,
+        ErrorCode::InvalidState,
+        "task đã đóng khi dừng"
+    );
+
+    rollback(&mut l);
+    let (task, _) = next_undo(&mut l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    let w = warnings(&until_finished(&mut l));
+    assert!(w.is_empty(), "{w:?}");
+}
+
+/// Bảng phiên user phủ mọi applier cài đặt thật (applier mới phải thêm vào bảng).
+#[test]
+fn session_owners_cover_setting_appliers() {
+    for a in tos_core::win::setting_appliers() {
+        assert!(
+            SESSION_OWNERS
+                .iter()
+                .any(|&(o, n)| o == a.name() && n == format!("session:{o}")),
+            "{}",
+            a.name()
+        );
+    }
+}
+
+/// Nơi giữ chỗ sao lưu giả (thay `tos_win::user_backup::UserBackups`): ghi lại các lần gọi.
+#[derive(Clone, Default)]
+struct FakeBackups {
+    dir: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
+    in_use: Arc<AtomicBool>,
+}
+
+impl UserBackupArea for FakeBackups {
+    fn reserve(&self, task_id: u64, user: &Sid) -> Result<PathBuf, BackupError> {
+        let mut log = self.log.lock().unwrap();
+        let path = self.dir.join(format!("u-{task_id}-{}", log.len()));
+        fs::create_dir_all(&self.dir).unwrap();
+        fs::write(&path, b"").unwrap();
+        log.push(format!("reserve {task_id} {}", user.0));
+        Ok(path)
+    }
+    fn seal(&self, path: &Path, user: &Sid) -> Result<(), BackupError> {
+        if self.in_use.load(Ordering::SeqCst) {
+            return Err(BackupError::InUse);
+        }
+        let name = path.file_name().unwrap().to_string_lossy();
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("seal {name} {}", user.0));
+        Ok(())
+    }
+    fn remove(&self, path: &Path) -> Result<(), String> {
+        let _ = fs::remove_file(path);
+        let name = path.file_name().unwrap().to_string_lossy();
+        self.log.lock().unwrap().push(format!("remove {name}"));
+        Ok(())
+    }
+}
+
+/// ADR 0007 mục 5, 6, 8: giữ chỗ khi journal đã mở; `JournalRecord` niêm phong mọi file đã giữ
+/// chỗ trước khi ghi (GUI còn mở file → `InvalidState`, không ghi); `UserTaskDone` xóa file chưa
+/// niêm phong, giữ file đã niêm phong.
+#[test]
+fn reserve_backup_seals_before_journal_and_removes_unsealed() {
+    let mut l = lab();
+    let area = FakeBackups {
+        dir: l.root.join("j").join("backup"),
+        ..Default::default()
+    };
+    l.agent.set_user_backups(Arc::new(area.clone()));
+    let apply = l.agent.open_user_task(
+        Sid(NEW.into()),
+        UserOp::Apply {
+            item: Box::new(env_item()),
+            data_file: None,
+            stream_files: vec![],
+            app: None,
+        },
+    );
+    let reserve = |l: &mut Lab| match ok(&mut l.agent, Call::ReserveBackup { task_id: apply }) {
+        Reply::BackupPath { path } => PathBuf::from(path),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: apply }).code,
+        ErrorCode::InvalidState,
+        "chưa mở journal"
+    );
+    let dir = l.root.join("j");
+    *l.agent.journal.lock().unwrap() = Some(FileJournal::resume(&dir).unwrap());
+    let a = reserve(&mut l);
+    let b = reserve(&mut l);
+    assert!(a.exists() && b.exists() && a != b);
+
+    let record = Call::JournalRecord {
+        task_id: apply,
+        entry: setting_entry(NEW, SettingKind::EnvVar),
+    };
+    area.in_use.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fails(&mut l.agent, record.clone()).code,
+        ErrorCode::InvalidState,
+        "GUI còn mở file sao lưu"
+    );
+    assert!(
+        l.agent
+            .journal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .entries()
+            .is_empty(),
+        "chưa niêm phong thì không ghi journal"
+    );
+    area.in_use.store(false, Ordering::SeqCst);
+    ok(&mut l.agent, record.clone());
+    assert_eq!(
+        l.agent
+            .journal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .entries()
+            .len(),
+        1
+    );
+    // Đã niêm phong hết: ghi bước nữa không niêm phong lại.
+    ok(&mut l.agent, record);
+
+    let c = reserve(&mut l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: apply,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        *area.log.lock().unwrap(),
+        [
+            format!("reserve {apply} {NEW}"),
+            format!("reserve {apply} {NEW}"),
+            format!("seal {} {NEW}", name(&a)),
+            format!("seal {} {NEW}", name(&b)),
+            format!("reserve {apply} {NEW}"),
+            format!("remove {}", name(&c)),
+        ]
+    );
+    assert!(a.exists() && b.exists() && !c.exists());
 }

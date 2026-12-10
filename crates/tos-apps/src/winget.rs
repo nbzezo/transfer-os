@@ -6,8 +6,8 @@
 //!
 //! | Bậc | Điều kiện | `how` | Điểm |
 //! |---|---|---|---|
-//! | 1 | quy tắc có `winget_id` và id đó có trong tập `winget export` | [`WingetHow::Installed`] | 100 |
-//! | 2 | bảng map khớp chính xác tên chuẩn hóa, id đó có trong tập `winget export` | [`WingetHow::Installed`] | 100 |
+//! | 1 | quy tắc có `winget_id` và id đó có trong tập `winget export` | [`WingetHow::Catalog`] | 100 |
+//! | 2 | bảng map khớp chính xác tên chuẩn hóa, id đó có trong tập `winget export` | [`WingetHow::Catalog`] | 100 |
 //! | 3 | quy tắc có `winget_id` | [`WingetHow::Rule`] | 90 |
 //! | 4 | bảng map khớp chính xác tên chuẩn hóa | [`WingetHow::Map`] | 85 |
 //! | 5 | tìm mờ trên khóa bảng map | [`WingetHow::Fuzzy`] | [`FUZZY_MIN`]–[`FUZZY_MAX`] |
@@ -23,10 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-/// Ngưỡng tin cậy để planner đề xuất cài lại (ADR 0013 mục 1).
-pub const WINGET_CONFIDENT: u8 = 80;
+/// Ngưỡng tin cậy và cách tìm mã: kiểu của hợp đồng (ADR 0013 mục 1).
+pub use tos_model::{WINGET_CONFIDENT, WingetHow, WingetMatch};
 /// Điểm khi winget trên máy nguồn báo chính id này (bậc 1, 2).
 pub const CONFIDENCE_INSTALLED: u8 = 100;
 /// Điểm khi id lấy từ quy tắc `rules/apps` (bậc 3).
@@ -54,20 +52,6 @@ pub fn is_winget_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
 }
 
-/// Cách tìm ra mã winget. Cùng nghĩa `WingetHow` của ADR 0013 mục 1 (kiểu cục bộ, Lead-P4 nối vào `tos-model` sau).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WingetHow {
-    /// Chính winget trên máy nguồn báo app này cài từ nguồn winget (`winget export`).
-    Installed,
-    /// `winget_id` trong quy tắc `rules/apps`.
-    Rule,
-    /// Bảng `rules/winget-map.json` theo tên chuẩn hóa.
-    Map,
-    /// Tìm mờ theo tên/hãng.
-    Fuzzy,
-}
-
 /// Mã winget đề xuất cho một app, kèm cách tìm và độ tin cậy 0–100.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WingetCandidate {
@@ -80,6 +64,14 @@ impl WingetCandidate {
     /// Đủ tin cậy để đề xuất cài lại tự động (≥ [`WINGET_CONFIDENT`]).
     pub fn is_confident(&self) -> bool {
         self.confidence >= WINGET_CONFIDENT
+    }
+
+    /// Phần ghi vào `AppRecord::winget_match` (mã đi vào `AppRecord::winget_id`).
+    pub fn to_match(&self) -> WingetMatch {
+        WingetMatch {
+            how: self.how,
+            confidence: self.confidence,
+        }
     }
 }
 
@@ -368,7 +360,7 @@ pub fn find_winget(
         exported
             .iter()
             .find(|e| e.eq_ignore_ascii_case(id))
-            .map(|e| candidate(e, WingetHow::Installed, CONFIDENCE_INSTALLED))
+            .map(|e| candidate(e, WingetHow::Catalog, CONFIDENCE_INSTALLED))
     };
     rule_id
         .and_then(installed)

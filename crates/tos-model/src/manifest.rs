@@ -7,7 +7,9 @@ use crate::LogicalPath;
 
 /// Tăng khi đổi manifest theo cách bản cũ không đọc được. Writer luôn ghi bản này.
 /// 2: mục cài đặt có luồng dữ liệu trong gói (`SettingItem::streams`, ADR 0010).
-pub const SCHEMA_VERSION: u32 = 2;
+/// 3: trường mới của `AppRecord` (ADR 0013; ADR 0014 dùng chung số này). Bản cũ phải từ chối gói 3, không âm thầm
+/// bỏ `blocks`/`sensitive` (`AppRecord` không `deny_unknown_fields`).
+pub const SCHEMA_VERSION: u32 = 3;
 /// Bản cũ nhất bên đọc còn nhận (1: nội dung file của cài đặt nằm trong payload dạng base64).
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 /// Trần payload JSON (tuần tự hóa gọn) của một `SettingItem`, áp cho manifest bản ≥ 2.
@@ -294,6 +296,27 @@ pub enum SettingKind {
     Vpn,
     Certificate,
     Credential,
+    /// Service Win32 của app tầng B (không bao giờ là driver). ADR 0014 mục 3.
+    Service,
+    /// Scheduled task (XML của Task Scheduler) của app tầng B. ADR 0014 mục 4.
+    ScheduledTask,
+    /// Shortcut `.lnk` trong Start Menu hoặc Desktop. ADR 0014 mục 5.
+    Shortcut,
+    /// Một gốc đăng ký trong `Software\Classes`: CLSID, ProgID, TypeLib hoặc đuôi file. ADR 0014 mục 6.
+    ClassRegistration,
+}
+
+impl SettingKind {
+    /// Bốn loại thành phần thực thi của app chép nguyên khối (ADR 0014 mục 1, 7).
+    pub fn is_tier_b(self) -> bool {
+        matches!(
+            self,
+            SettingKind::Service
+                | SettingKind::ScheduledTask
+                | SettingKind::Shortcut
+                | SettingKind::ClassRegistration
+        )
+    }
 }
 
 #[derive(
@@ -317,6 +340,154 @@ pub struct AppRecord {
     pub strategy: AppStrategy,
     /// Thư mục, khóa registry, cài đặt thuộc app này (người dùng tích từng mục).
     pub components: Vec<ItemId>,
+    /// Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):
+    /// app `Reinstall` thành việc làm tay, không tự đoán scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<InstallScope>,
+    /// Kiến trúc của bản cài trên máy nguồn (nhánh khóa Uninstall, tên gói Appx); tầng B tinh chỉnh theo PE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Arch>,
+    /// Cách tìm ra `winget_id`. `None` với `winget_id` có = không biết (gói cũ): coi như độ tin cậy thấp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winget_match: Option<WingetMatch>,
+    /// `AppRule::name` của quy tắc đã khớp. Máy đích tra quy tắc trong bộ quy tắc của chính nó theo tên này.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Tập con của `components` do heuristic đoán: máy nguồn mặc định không tích.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guessed: Vec<ItemId>,
+    /// Tập con của `components` lấy từ quy tắc `sensitive` (khóa SSH, token): mặc định không tích.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensitive: Vec<ItemId>,
+    /// Lý do không chuyển tự động được, dạng mã; `reasons` vẫn là câu cho người đọc.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<AppBlock>,
+    /// Ghi chú của quy tắc cho người dùng (tiếng Việt); máy đích chép thành việc làm tay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Mã winget của runtime app tầng B cần (VC++ redist, .NET Desktop Runtime, Java, WebView2). Tối đa
+    /// `MAX_APP_RUNTIMES`, không trùng, mỗi mã đúng dạng mã winget. Máy đích chỉ cài mã có trong bảng tin cậy của chính
+    /// nó (ADR 0014 mục 9). Thiếu trong JSON = rỗng.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
+    /// Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử (ADR 0014 mục 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_exe: Option<LogicalPath>,
+    /// Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng ADR 0014 mục 8).
+    /// `files == 0` (kể cả gói cũ thiếu trường) = app không chép nguyên khối được.
+    #[serde(default)]
+    pub install_tree: InstallTree,
+}
+
+/// Số mục `File`/`Directory` dưới thư mục cài của app trên manifest đầy đủ của máy nguồn (ADR 0014 mục 9).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallTree {
+    pub files: u32,
+    pub dirs: u32,
+}
+
+/// Planner chỉ đề xuất `Reinstall` khi `WingetMatch::confidence` ≥ mức này (ADR 0013 mục 1).
+pub const WINGET_CONFIDENT: u8 = 80;
+/// Trần số câu `AppRecord::notes`.
+pub const MAX_APP_NOTES: usize = 8;
+/// Trần ký tự một câu `AppRecord::notes`.
+pub const MAX_APP_NOTE_CHARS: usize = 500;
+/// Trần ký tự `AppRecord::rule`.
+pub const MAX_APP_RULE_CHARS: usize = 128;
+/// Trần số mã `AppRecord::runtimes` (ADR 0014 mục 9).
+pub const MAX_APP_RUNTIMES: usize = 8;
+
+/// App cài cho cả máy hay trong hồ sơ một user. Tag kề: `{"type":"machine"}`, `{"type":"user","user":"S-…"}`.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", content = "user", rename_all = "snake_case")]
+pub enum InstallScope {
+    Machine,
+    /// Cài trong hồ sơ của user nguồn này.
+    User(Sid),
+}
+
+impl fmt::Debug for UninstallEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UninstallEntry")
+            .field("last_write", &self.last_write)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InstallScope {
+    /// Mặc định serde cho journal cũ (ADR 0013 mục 4.5).
+    pub fn machine() -> Self {
+        InstallScope::Machine
+    }
+
+    /// Bỏ trường khi ghi journal: `Machine` là mặc định lúc đọc, nên dòng journal cũ ghi lại ra đúng dạng cũ.
+    pub fn is_machine(&self) -> bool {
+        matches!(self, InstallScope::Machine)
+    }
+
+    /// Loại scope để log, không có SID (ADR 0013 mục 9).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            InstallScope::Machine => "machine",
+            InstallScope::User(_) => "user",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WingetMatch {
+    pub how: WingetHow,
+    /// 0–100.
+    pub confidence: u8,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WingetHow {
+    /// `winget export` trên máy nguồn khớp app với catalog nguồn `winget` (không chứng minh cài bằng winget).
+    Catalog,
+    /// `winget_id` trong quy tắc `rules/apps`.
+    Rule,
+    /// Bảng `rules/winget-map.json`.
+    Map,
+    /// Tìm mờ theo tên/hãng; luôn < `WINGET_CONFIDENT`.
+    Fuzzy,
+}
+
+/// Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.
+#[derive(
+    Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AppBlock {
+    /// Có driver hoặc service kernel/file system.
+    Driver,
+    /// Antivirus/tường lửa của hãng thứ ba.
+    Antivirus,
+    /// Bản quyền gắn phần cứng/máy.
+    MachineLicense,
+    /// Thành phần hệ thống.
+    System,
+    /// Gói Store/MSIX: không chép nguyên khối được.
+    Packaged,
+    /// Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,
+    /// vẫn cài lại được (ADR 0014 mục 7).
+    InstallDirUnmapped,
+}
+
+/// Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật, nhưng là dữ liệu riêng
+/// (danh sách app): `Debug` chỉ in thời điểm ghi (mục 9).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
+pub struct UninstallEntry {
+    /// Đường dẫn khóa đầy đủ, ví dụ `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID}`.
+    pub key: String,
+    pub display_name: String,
+    pub display_version: Option<String>,
+    pub install_location: Option<String>,
+    /// Thời điểm ghi khóa cuối (FILETIME). Chuỗi số trong JSON (vượt 2^53).
+    #[serde(with = "crate::u64_str")]
+    #[schemars(with = "String")]
+    pub last_write: u64,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]

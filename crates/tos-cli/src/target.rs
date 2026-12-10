@@ -35,11 +35,18 @@ pub struct ApplyOpts {
     pub on_conflict: ConflictPolicy,
     /// Không hỏi lại trước khi chép.
     pub yes: bool,
+    /// Chạy thử (`run --dry-run`, ADR 0017): đọc gói và kiểm tra trước rồi dừng; không tạo
+    /// journal, không ghi gì lên máy này (nhật ký chỉ ra màn hình). Chỉ dùng với `import`.
+    pub dry_run: bool,
 }
 
 /// `import --from <thư mục>`: thư mục gói, hoặc thư mục chứa đúng một gói (`--package` để chọn).
 pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpts) -> Result<()> {
-    env.log_to_data_dir();
+    if opts.dry_run {
+        (env.log)(None);
+    } else {
+        env.log_to_data_dir();
+    }
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
     apply(env, &id, source, opts)
@@ -106,6 +113,13 @@ pub fn receive(
     opts: &ApplyOpts,
     ready: &mut dyn FnMut(SocketAddr),
 ) -> Result<()> {
+    if opts.dry_run {
+        // Nhận gói qua mạng là ghi lên máy này.
+        return Err(fail(
+            crate::EXIT_USAGE,
+            "chạy thử (--dry-run) trên máy mới chỉ dùng với import từ ổ rời",
+        ));
+    }
     env.log_to_data_dir();
     let incoming = env.incoming_dir();
     // Báo sớm, trước khi nhận cả gói qua mạng.
@@ -193,7 +207,7 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
     tos_transport::file::check_package_id(&manifest.package_id)?;
     if manifest.package_id != id {
         return Err(fail(
-            EXIT_ERROR,
+            crate::EXIT_BAD_PACKAGE,
             format!(
                 "gói {id} mang mã khác trong manifest ({}); gói hỏng hoặc bị sửa",
                 manifest.package_id
@@ -264,8 +278,8 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         );
     }
 
+    // Chưa tạo thư mục journal: `detect_target` chỉ cần chữ ổ của nó; chạy thử không ghi gì.
     let journal_dir = env.journal_dir();
-    fs::create_dir_all(&journal_dir).with_context(|| format!("tạo {}", journal_dir.display()))?;
     let mut target = match &env.test {
         Some(t) => t.target.clone(),
         None => {
@@ -300,6 +314,27 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
             "kiểm tra trước không đạt; chưa thay đổi gì trên máy này",
         ));
     }
+    if opts.dry_run {
+        // Chỉ đọc: còn lần chuyển dở của gói khác thì lần chạy thật sẽ bị chặn (như `open_journal`).
+        if let Some((_, open)) = open_pending(env)?
+            && open != manifest.package_id
+        {
+            return Err(fail(
+                EXIT_BLOCKED,
+                format!(
+                    "máy này còn một lần chuyển chưa xong (gói {open}). Chạy `tos-cli rollback` để hoàn tác hoặc `tos-cli accept` để giữ kết quả, rồi chạy lại"
+                ),
+            ));
+        }
+        println!(
+            "Chạy thử xong: kiểm tra trước đạt, sẽ chép {} mục ({}), ước tính {} phút. Chưa ghi gì lên máy này.",
+            job.items.len(),
+            fmt_bytes(job.total_bytes),
+            job.estimate_secs.div_ceil(60)
+        );
+        return Ok(());
+    }
+    fs::create_dir_all(&journal_dir).with_context(|| format!("tạo {}", journal_dir.display()))?;
     // Trước khi hỏi và tạo hồ sơ: còn lần chuyển dở của gói khác thì dừng khi chưa đổi gì.
     let mut journal = open_journal(&journal_dir, &manifest.package_id)?;
     println!(
@@ -414,6 +449,7 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         finished_unix: unix_now(),
         results,
         manual_tasks,
+        apps: vec![],
     };
     let report_dir = env.reports_dir().join(&manifest.package_id);
     tos_core::write_report(&report_dir, &report, &manifest)?;

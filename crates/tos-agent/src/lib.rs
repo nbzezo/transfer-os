@@ -251,6 +251,8 @@ struct UserTask {
     user: Sid,
     op: UserOp,
     backups: u32,
+    /// File sao lưu đã giữ chỗ mà chưa niêm phong (đường dẫn nguyên văn như lúc giữ chỗ).
+    reserved: Vec<PathBuf>,
     /// Luồng áp đang chờ kết quả task này; `None` = lưu vào `Agent::task_results`.
     reply: Option<mpsc::Sender<UserTaskOutcome>>,
 }
@@ -260,6 +262,45 @@ struct UserTask {
 struct Tasks {
     open: BTreeMap<u64, UserTask>,
     next: u64,
+    /// Nơi giữ chỗ file sao lưu cho việc phiên user; `None` = bản agent này chưa có.
+    backups: Option<Arc<dyn UserBackupArea>>,
+}
+
+impl Tasks {
+    /// Đóng task: xóa file sao lưu đã giữ chỗ mà chưa niêm phong (ADR 0007 mục 8).
+    fn close(&mut self, task_id: u64) -> Option<UserTask> {
+        let mut task = self.open.remove(&task_id)?;
+        if let Some(area) = &self.backups {
+            for path in task.reserved.drain(..) {
+                if let Err(e) = area.remove(&path) {
+                    // Còn sót: chỉ admin đọc được, dọn cùng thư mục journal (ADR 0007 mục 8).
+                    tracing::warn!(task = task_id, error = %e, "xóa file sao lưu chưa niêm phong lỗi");
+                }
+            }
+        }
+        Some(task)
+    }
+}
+
+/// Lỗi của nơi giữ chỗ file sao lưu phiên user.
+#[derive(Debug)]
+pub enum BackupError {
+    /// File còn handle đang mở (GUI chưa đóng): `InvalidState`, GUI đóng rồi gửi lại.
+    InUse,
+    Other(String),
+}
+
+/// File sao lưu cho việc phiên user (ADR 0007 mục 5, 6, 8). Bản thật: `tos_win::user_backup::
+/// UserBackups` của làn W trên `<journal>/backup`.
+pub trait UserBackupArea: Send + Sync {
+    /// File mới, DACL gắn lúc tạo: Administrators + SYSTEM toàn quyền, `user` đọc + ghi. Trả
+    /// đường dẫn tuyệt đối.
+    fn reserve(&self, task_id: u64, user: &Sid) -> Result<PathBuf, BackupError>;
+    /// Niêm phong: mở không chia sẻ, kiểm file thường và một tên, `user` chỉ đọc, flush. Lặp lại
+    /// được.
+    fn seal(&self, path: &Path, user: &Sid) -> Result<(), BackupError>;
+    /// Xóa file đã giữ chỗ chưa niêm phong; không có → `Ok`.
+    fn remove(&self, path: &Path) -> Result<(), String>;
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -267,6 +308,117 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Mở task, rồi (đã nhả khóa) phát `Event::UserTask`.
+/// Bước do GUI ghi (việc phiên user, ADR 0007 mục 3 và 7) lưu trong journal với owner
+/// `session:<applier>`: applier quyền admin của agent không bao giờ khớp tên này, nên không bao giờ
+/// hoàn tác (đọc nội dung do user ghi) bằng quyền admin; `rollback` gửi bước đó cho GUI qua
+/// `UserOp::Undo` với owner gốc. Mỗi applier cài đặt (`tos_core::win::setting_appliers`) một dòng:
+/// (tên applier, owner trong journal). Applier không có trong bảng → GUI không ghi được bước.
+pub const SESSION_OWNERS: &[(&str, &str)] = &[
+    ("wifi_profile", "session:wifi_profile"),
+    ("env_var", "session:env_var"),
+    ("regional", "session:regional"),
+    ("power_plan", "session:power_plan"),
+    ("hosts", "session:hosts"),
+    ("proxy", "session:proxy"),
+    ("font", "session:font"),
+    ("personalization", "session:personalization"),
+    ("printer", "session:printer"),
+    ("mapped_drive", "session:mapped_drive"),
+    ("vpn", "session:vpn"),
+    ("credential", "session:credential"),
+    ("certificate", "session:certificate"),
+];
+
+/// Hoàn tác một bước phiên user trong phiên của chính user đó (ADR 0007 mục 7): gửi
+/// `UserTask { Undo }` cho GUI, chờ `UserTaskDone` hoặc lệnh dừng. GUI không phải của user đó
+/// (hoặc không có GUI) → lỗi "cần đăng nhập", không bao giờ chạy thay bằng quyền admin; journal
+/// giữ nguyên để hoàn tác lại sau.
+struct SessionUndo<'a> {
+    /// Owner trong journal (`session:<applier>`).
+    name: &'static str,
+    /// Owner gốc gửi cho GUI.
+    owner: &'static str,
+    tasks: &'a Mutex<Tasks>,
+    emit: &'a Emit,
+    gui_user: Option<&'a Sid>,
+    ctrl: &'a Control,
+}
+
+impl Applier for SessionUndo<'_> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn can_apply(&self, _: &ItemKind) -> bool {
+        false
+    }
+
+    fn apply(
+        &self,
+        item: &Item,
+        _: Option<&mut dyn ItemData>,
+        _: &tos_model::ApplyContext,
+        _: &mut dyn Journal,
+    ) -> ItemResult {
+        ItemResult {
+            id: item.id,
+            status: ItemStatus::Failed,
+            message: Some("bộ hoàn tác phiên user không áp mục".into()),
+        }
+    }
+
+    fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        let Some(user) = entry.user.as_ref() else {
+            return Err(ModelError::Other(
+                "bước phiên user không ghi tài khoản; không hoàn tác được".into(),
+            ));
+        };
+        if self.gui_user != Some(user) {
+            return Err(ModelError::Other(format!(
+                "cần đăng nhập tài khoản {} rồi mở Transfer OS và hoàn tác lại để hoàn tác cài \
+                 đặt của tài khoản này",
+                user.0
+            )));
+        }
+        let mut step = entry.clone();
+        step.owner = self.owner.to_string();
+        let (tx, rx) = mpsc::channel();
+        let task_id = open_task(
+            self.tasks,
+            self.emit,
+            user.clone(),
+            UserOp::Undo { entry: step },
+            Some(tx),
+        );
+        let outcome = loop {
+            match rx.recv_timeout(TASK_POLL) {
+                Ok(o) => break o,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if !self.ctrl.cancel.load(Ordering::Acquire) => {}
+                Err(_) => {
+                    lock(self.tasks).close(task_id);
+                    return Err(ModelError::Other("đã dừng hoàn tác".into()));
+                }
+            }
+        };
+        match outcome {
+            UserTaskOutcome::Undone => Ok(()),
+            UserTaskOutcome::Failed { message } => Err(ModelError::Other(message)),
+            _ => Err(ModelError::Other(
+                "giao diện trả kết quả không khớp việc hoàn tác".into(),
+            )),
+        }
+    }
+}
+
+/// Dòng tổng khi hoàn tác còn bước lỗi (ADR 0007 mục 7 ý 4): journal giữ nguyên để chạy lại.
+fn unfinished_rollback(failed: usize) -> String {
+    format!(
+        "Hoàn tác chưa xong: còn {failed} bước lỗi (lý do từng bước ở trên). Lần chuyển này vẫn \
+         hoàn tác lại được: xử lý các lỗi đó rồi bấm hoàn tác lần nữa."
+    )
+}
+
 fn open_task(
     tasks: &Mutex<Tasks>,
     emit: &Emit,
@@ -284,6 +436,7 @@ fn open_task(
                 user: user.clone(),
                 op: op.clone(),
                 backups: 0,
+                reserved: Vec::new(),
                 reply,
             },
         );
@@ -415,6 +568,7 @@ impl Agent {
             tasks: Arc::new(Mutex::new(Tasks {
                 open: BTreeMap::new(),
                 next: 1,
+                backups: None,
             })),
             gui_user: None,
             staging: None,
@@ -480,6 +634,12 @@ impl Agent {
     pub fn set_session(&mut self, gui_user: Option<Sid>, staging: Option<Arc<dyn StageArea>>) {
         self.gui_user = gui_user;
         self.staging = staging;
+    }
+
+    /// Nơi giữ chỗ file sao lưu cho việc phiên user (ADR 0007 mục 5). Chưa đặt thì
+    /// `reserve_backup` báo bản agent này chưa hỗ trợ.
+    pub fn set_user_backups(&mut self, area: Arc<dyn UserBackupArea>) {
+        lock(&self.tasks).backups = Some(area);
     }
 
     /// Phát các sự kiện phải tới GUI **sau** lời trả lời của request vừa xử lý (ADR 0011 mục 2:
@@ -769,7 +929,7 @@ impl Agent {
             Call::JournalRecord { task_id, entry } => self.journal_record(task_id, entry),
             Call::ReserveBackup { task_id } => self.reserve_backup(task_id),
             Call::UserTaskDone { task_id, outcome } => {
-                let Some(task) = lock(&self.tasks).open.remove(&task_id) else {
+                let Some(task) = lock(&self.tasks).close(task_id) else {
                     return Err(invalid(format!(
                         "Không có việc phiên user số {task_id} đang mở."
                     )));
@@ -1159,23 +1319,36 @@ impl Agent {
             self.emit.clone(),
             package_id.to_string(),
         );
+        let (tasks, gui_user) = (self.tasks.clone(), self.gui_user.clone());
         self.accepted = false;
-        self.spawn(move |_| {
+        self.spawn(move |ctrl| {
             let files = FileApplier::new(machine.fs());
             let profiles = ProfileApplier::new(machine.profiles());
             let settings = machine.settings();
+            // Bước GUI ghi (owner `session:…`) đi qua GUI của đúng user (ADR 0007 mục 7).
+            let session: Vec<SessionUndo> = SESSION_OWNERS
+                .iter()
+                .map(|&(owner, name)| SessionUndo {
+                    name,
+                    owner,
+                    tasks: &tasks,
+                    emit: &emit,
+                    gui_user: gui_user.as_ref(),
+                    ctrl,
+                })
+                .collect();
             let mut appliers: Vec<&dyn Applier> = vec![&files, &profiles];
+            appliers.extend(session.iter().map(|a| a as &dyn Applier));
             appliers.extend(settings.iter().map(|a| a.as_ref()));
-            // Bước của mục user do GUI ghi (ADR 0007) cũng hoàn tác ở đây: applier ghi vào hive
-            // của SID đích trong bản ghi (R-P2-2). TODO(C-3, ADR 0007 mục 7): bước chỉ phiên user
-            // hoàn tác được thì chuyển cho GUI.
             let failures = journal
                 .rollback(&appliers)
                 .unwrap_or_else(|e| vec![e.to_string()]);
             if failures.is_empty() {
                 let _ = fs::remove_file(dir.join(PACKAGE_MARKER));
             }
-            for message in failures {
+            // ADR 0007 mục 7 ý 4: từng bước lỗi kèm lý do, rồi một dòng tổng cuối cùng.
+            let summary = (!failures.is_empty()).then(|| unfinished_rollback(failures.len()));
+            for message in failures.into_iter().chain(summary) {
                 emit(Event::Warning { message });
             }
             emit(Event::Finished { package_id: id });
@@ -1210,7 +1383,7 @@ impl Agent {
         }
     }
 
-    fn journal_record(&mut self, task_id: u64, entry: JournalEntry) -> Result<Reply, IpcError> {
+    fn journal_record(&mut self, task_id: u64, mut entry: JournalEntry) -> Result<Reply, IpcError> {
         // ADR 0007 mục 4, ADR 0009 mục 4: GUI chỉ được ghi bước `Setting` (không `ProfileCreated`).
         let JournalAction::Setting { kind, .. } = &entry.action else {
             return Err(err(
@@ -1231,6 +1404,38 @@ impl Agent {
                 "Bước journal không khớp user hoặc loại cài đặt của việc đang áp.",
             ));
         }
+        // Bước do tiến trình quyền user ghi: chỉ hoàn tác trong phiên của user đó (ADR 0007 mục 3).
+        let Some(&(_, owner)) = SESSION_OWNERS.iter().find(|(o, _)| *o == entry.owner) else {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "Bộ áp dụng này chưa ghi journal từ phiên người dùng được.",
+            ));
+        };
+        entry.owner = owner.to_string();
+        // ADR 0007 mục 6: niêm phong mọi file đã giữ chỗ của task trước khi ghi dòng journal.
+        if !task.reserved.is_empty() {
+            let area = tasks.backups.clone();
+            let task = Self::apply_task(&mut tasks, task_id)?;
+            let Some(area) = area else {
+                return Err(failed("Không niêm phong được file sao lưu."));
+            };
+            while let Some(path) = task.reserved.first() {
+                match area.seal(path, &task.user) {
+                    Ok(()) => {
+                        task.reserved.remove(0);
+                    }
+                    Err(BackupError::InUse) => {
+                        return Err(invalid(
+                            "Giao diện còn mở file sao lưu; đóng file rồi ghi journal lại.",
+                        ));
+                    }
+                    Err(BackupError::Other(e)) => {
+                        tracing::warn!(task = task_id, error = %e, "niêm phong file sao lưu lỗi");
+                        return Err(failed("Không niêm phong được file sao lưu."));
+                    }
+                }
+            }
+        }
         drop(tasks);
         let mut guard = self.journal.lock().unwrap_or_else(|p| p.into_inner());
         let journal = guard
@@ -1241,19 +1446,39 @@ impl Agent {
     }
 
     fn reserve_backup(&mut self, task_id: u64) -> Result<Reply, IpcError> {
+        // Thư mục `backup/` chỉ có khi journal đã mở.
+        let journal_open = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
         let mut tasks = lock(&self.tasks);
+        let area = tasks.backups.clone();
         let task = Self::apply_task(&mut tasks, task_id)?;
         if task.backups >= MAX_BACKUPS_PER_TASK {
             return Err(invalid(format!(
                 "Việc này đã giữ chỗ đủ {MAX_BACKUPS_PER_TASK} file sao lưu."
             )));
         }
-        // TODO(làn W, ADR 0007 mục 5): tạo file bằng `Journal::reserve_backup`, thêm ACE đọc+ghi cho SID của
-        // task (hàm DACL theo SID của làn W), niêm phong khi `journal_record` (ADR 0007 mục 5, 6).
-        // Chưa có thì không tạo file nào: trả đường dẫn user không ghi được là vô ích.
-        Err(failed(
-            "Bản agent này chưa giữ chỗ sao lưu cho việc phiên user được.",
-        ))
+        // Hàm DACL theo SID và niêm phong bằng handle là của làn W (ADR 0007 mục 5, 6); chưa có
+        // thì không tạo file nào: trả đường dẫn user không ghi được là vô ích.
+        let Some(area) = area else {
+            return Err(failed(
+                "Bản agent này chưa giữ chỗ sao lưu cho việc phiên user được.",
+            ));
+        };
+        if !journal_open {
+            return Err(invalid("Chưa mở journal của lần chuyển nào."));
+        }
+        let path = area.reserve(task_id, &task.user).map_err(|e| {
+            tracing::warn!(task = task_id, error = ?e, "giữ chỗ file sao lưu lỗi");
+            failed("Không giữ chỗ được file sao lưu.")
+        })?;
+        task.backups += 1;
+        task.reserved.push(path.clone());
+        Ok(Reply::BackupPath {
+            path: path.to_string_lossy().into_owned(),
+        })
     }
 
     /// Đóng có trật tự khi GUI ngắt: dừng việc đang chạy, chờ luồng xong (journal đã flush từng
@@ -1425,6 +1650,7 @@ fn apply_job(ctx: Ctx, root: &Path, id: &str, manifest: Manifest, job: Job, ctrl
         finished_unix: unix_now(),
         results,
         manual_tasks: vec![],
+        apps: vec![],
     };
     if let Err(e) = tos_core::write_report(&ctx.reports.join(id), &report, &manifest) {
         (ctx.emit)(Event::Warning {
@@ -1530,8 +1756,10 @@ fn user_item<S: tos_package::PackageSource>(
                     item: Box::new(item.clone()),
                     data_file: None,
                     stream_files: stream_files.clone(),
+                    app: None,
                 },
                 backups: 0,
+                reserved: Vec::new(),
                 reply: Some(tx),
             },
         );
@@ -1543,6 +1771,7 @@ fn user_item<S: tos_package::PackageSource>(
             item: Box::new(item.clone()),
             data_file: None,
             stream_files,
+            app: None,
         },
     });
     let outcome = loop {
@@ -1554,7 +1783,7 @@ fn user_item<S: tos_package::PackageSource>(
     };
     if outcome.is_none() {
         // Dừng việc (hoặc GUI ngắt): đóng task; `user_task_done` muộn → `InvalidState`.
-        lock(&ctx.tasks).open.remove(&task_id);
+        lock(&ctx.tasks).close(task_id);
     }
     drop(staged); // dọn staging trên mọi đường
     match outcome {

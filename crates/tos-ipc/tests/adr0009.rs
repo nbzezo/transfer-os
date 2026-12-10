@@ -23,8 +23,8 @@ fn ok(id: u64, result: Reply) -> Frame {
 #[test]
 fn versions_unchanged() {
     assert_eq!(PROTOCOL_VERSION, 1);
-    // ADR 0009 không đổi phiên bản; ADR 0010 tăng manifest lên 2.
-    assert_eq!(SCHEMA_VERSION, 2);
+    // ADR 0009 không đổi phiên bản; ADR 0010 tăng manifest lên 2, ADR 0013 lên 3.
+    assert_eq!(SCHEMA_VERSION, 3);
 }
 
 // --- Mục 1: preflight ---

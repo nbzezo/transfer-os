@@ -171,10 +171,13 @@ fn declared_setting_stream_without_segments_fails_on_read() {
 
 #[test]
 fn writer_only_writes_current_schema_version() {
-    let (mut m, data) = package_with_setting(vec![]);
-    m.schema_version = 1;
-    let err = write(&m, &data, &mut Mem::default(), 256).unwrap_err();
-    assert!(err.to_string().contains("bản 2"), "{err}");
+    // Writer chỉ ghi bản hiện tại (3 từ ADR 0013): bản 1 và 2 đều bị từ chối.
+    for v in [1, 2] {
+        let (mut m, data) = package_with_setting(vec![]);
+        m.schema_version = v;
+        let err = write(&m, &data, &mut Mem::default(), 256).unwrap_err();
+        assert!(err.to_string().contains("bản 3"), "{err}");
+    }
 }
 
 /// Gói bản 1 do bản cũ ghi: nội dung font nằm trong payload dạng base64 (> 64 KiB), không có luồng.
@@ -230,8 +233,10 @@ fn check(
 }
 
 #[test]
-fn validate_accepts_versions_1_and_2_only() {
-    for v in [MIN_SCHEMA_VERSION, SCHEMA_VERSION] {
+fn validate_accepts_versions_1_to_3_only() {
+    // 2: gói trước ADR 0013 (thiếu trường app mới) vẫn đọc được; 3: ADR 0013.
+    assert_eq!((MIN_SCHEMA_VERSION, SCHEMA_VERSION), (1, 3));
+    for v in MIN_SCHEMA_VERSION..=SCHEMA_VERSION {
         check(v, serde_json::json!({}), vec![]).unwrap();
     }
     // Bản cũ gặp gói mới (và bản này gặp gói của bản sau): từ chối rõ ràng, không áp nửa chừng.
@@ -290,18 +295,38 @@ fn validate_rejects_bad_setting_streams() {
 }
 
 #[test]
-fn validate_payload_cap_applies_to_version_2_only() {
+fn validate_payload_cap_applies_from_version_2() {
     // `{"d":"…"}` = 8 byte + nội dung.
     let at_cap = serde_json::json!({ "d": "x".repeat(MAX_SETTING_PAYLOAD - 8) });
     assert_eq!(
         serde_json::to_vec(&at_cap).unwrap().len(),
         MAX_SETTING_PAYLOAD
     );
-    check(2, at_cap, vec![]).unwrap();
     let over = serde_json::json!({ "d": "x".repeat(MAX_SETTING_PAYLOAD - 7) });
-    let err = check(2, over.clone(), vec![]).unwrap_err();
-    assert!(err.contains("quá lớn") && !err.contains("xxx"), "{err}");
+    // Trần áp cho mọi bản ≥ 2 (gồm 3 của ADR 0013).
+    for v in [2, 3] {
+        check(v, at_cap.clone(), vec![]).unwrap();
+        let err = check(v, over.clone(), vec![]).unwrap_err();
+        assert!(err.contains("quá lớn") && !err.contains("xxx"), "{err}");
+    }
     check(1, over, vec![]).unwrap();
+}
+
+/// ADR 0013 mục 8: manifest bản 2 dạng JSON, có app cũ (thiếu mọi trường mới, có `winget_id`), vẫn qua `validate`.
+#[test]
+fn version_2_manifest_with_old_app_still_validates() {
+    let (m, _) = package(vec![]);
+    let mut v = serde_json::to_value(&m).unwrap();
+    v["schema_version"] = serde_json::json!(2);
+    v["apps"] = serde_json::json!([{
+        "id": 4, "name": "Zalo", "version": "24.1", "publisher": "VNG", "install_dir": null,
+        "sources": ["uninstall_key"], "winget_id": "VNG.ZaloPC", "tier": "green",
+        "reasons": [], "strategy": "reinstall", "components": []
+    }]);
+    let old: Manifest = serde_json::from_value(v).unwrap();
+    assert_eq!(old.schema_version, 2);
+    assert!(old.apps[0].scope.is_none() && old.apps[0].winget_match.is_none());
+    validate(&old, &empty_index(&old)).unwrap();
 }
 
 #[test]

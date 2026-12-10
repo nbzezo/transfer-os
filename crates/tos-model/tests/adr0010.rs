@@ -8,7 +8,8 @@ use tos_model::{
 
 #[test]
 fn versions_and_caps() {
-    assert_eq!(SCHEMA_VERSION, 2);
+    // ADR 0013 tăng lên 3; bên đọc vẫn nhận từ 1.
+    assert_eq!(SCHEMA_VERSION, 3);
     assert_eq!(MIN_SCHEMA_VERSION, 1);
     assert_eq!(MAX_SETTING_PAYLOAD, 64 * 1024);
     assert_eq!(MAX_SETTING_STREAMS, 16);

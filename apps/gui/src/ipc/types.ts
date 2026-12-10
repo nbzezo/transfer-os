@@ -212,7 +212,11 @@ export type SettingKind =
   | "proxy"
   | "vpn"
   | "certificate"
-  | "credential";
+  | "credential"
+  | "service"
+  | "scheduled_task"
+  | "shortcut"
+  | "class_registration";
 export type UserTaskOutcome =
   | {
       type: "collected";

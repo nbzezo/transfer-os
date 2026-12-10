@@ -81,8 +81,32 @@ impl Manifest {
                     let mut a = a.clone();
                     a.strategy = strategy;
                     a.components.retain(|id| keep.contains(id));
+                    a.guessed.retain(|id| keep.contains(id));
+                    a.sensitive.retain(|id| keep.contains(id));
+                    // Exe chính bị bỏ chọn = không chạy thử (ADR 0014 mục 9).
+                    if a.main_exe.as_ref().is_some_and(|exe| {
+                        !self.items.iter().any(|i| {
+                            keep.contains(&i.id)
+                                && a.components.contains(&i.id)
+                                && matches!(&i.kind, ItemKind::File(f) if f.path == *exe)
+                        })
+                    }) {
+                        a.main_exe = None;
+                    }
                     Some(a)
                 }
+            })
+            .collect::<Vec<_>>();
+        // Thành phần thực thi tầng B chỉ có nghĩa với app của nó (ADR 0014 mục 7, 10): app bị bỏ thì bỏ cả mục.
+        let owned: BTreeSet<ItemId> = apps
+            .iter()
+            .flat_map(|a| a.components.iter().copied())
+            .collect();
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|i| {
+                !matches!(&i.kind, ItemKind::Setting(s) if s.kind.is_tier_b())
+                    || owned.contains(&i.id)
             })
             .collect();
 

@@ -1339,6 +1339,9 @@ mod tests {
 
     fn app(id: u64, name: &str, tier: Tier) -> AppRecord {
         AppRecord {
+            runtimes: Default::default(),
+            main_exe: Default::default(),
+            install_tree: Default::default(),
             id: AppId(id),
             name: name.into(),
             version: None,
@@ -1350,6 +1353,14 @@ mod tests {
             reasons: vec![],
             strategy: AppStrategy::Reinstall,
             components: vec![],
+            scope: None,
+            arch: None,
+            winget_match: None,
+            rule: None,
+            guessed: vec![],
+            sensitive: vec![],
+            blocks: vec![],
+            notes: vec![],
         }
     }
 
@@ -1388,6 +1399,7 @@ mod tests {
             a.winget_id = winget.then(|| "Zalo.Zalo".into());
             m.apps = vec![a];
             p.apps = vec![AppChoice {
+                launch_check: true,
                 app: AppId(1),
                 strategy: want,
             }];
@@ -1405,6 +1417,7 @@ mod tests {
         a.components = vec![ItemId(1), ItemId(5), ItemId(99)];
         m.apps = vec![a];
         p.apps = vec![AppChoice {
+            launch_check: true,
             app: AppId(1),
             strategy: CopyWhole,
         }];
@@ -1443,22 +1456,27 @@ mod tests {
         ];
         p.apps = vec![
             AppChoice {
+                launch_check: true,
                 app: AppId(1),
                 strategy: AppStrategy::CopyWhole,
             },
             AppChoice {
+                launch_check: true,
                 app: AppId(2),
                 strategy: AppStrategy::CopyWhole,
             },
             AppChoice {
+                launch_check: true,
                 app: AppId(3),
                 strategy: AppStrategy::ManualOnly,
             },
             AppChoice {
+                launch_check: true,
                 app: AppId(4),
                 strategy: AppStrategy::Reinstall,
             },
             AppChoice {
+                launch_check: true,
                 app: AppId(5),
                 strategy: AppStrategy::Skip,
             },
@@ -1495,6 +1513,7 @@ mod tests {
             .collect();
         p.apps = (1..=13)
             .map(|i| AppChoice {
+                launch_check: true,
                 app: AppId(i),
                 strategy: AppStrategy::Reinstall,
             })
@@ -1560,10 +1579,12 @@ mod tests {
         ];
         p.apps = vec![
             AppChoice {
+                launch_check: true,
                 app: AppId(1),
                 strategy: AppStrategy::CopyWhole,
             },
             AppChoice {
+                launch_check: true,
                 app: AppId(2),
                 strategy: AppStrategy::CopyWhole,
             },

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ConflictPolicy, Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot, RegHive,
-    RegView, RunContext, SettingKind, Sid, UserProfile,
+    ConflictPolicy, InstallScope, Item, ItemKind, ItemResult, LogicalPath, ModelError, PathRoot,
+    RegHive, RegView, RunContext, SettingKind, Sid, UninstallEntry, UserProfile,
 };
 
 /// Một mục do collector tìm thấy; `tos-core` gán `ItemId`, nhóm và `context` của collector.
@@ -80,6 +80,26 @@ pub struct ApplyContext {
     /// `Manifest::schema_version` của gói đang áp. Applier chỉ đọc nội dung base64 cũ trong
     /// payload khi bằng 1 (ADR 0010 mục 7). 0 = không rõ (mặc định).
     pub manifest_version: u32,
+    /// `Manifest.package_id` của gói đang áp (ADR 0014 mục 2.2).
+    pub package_id: String,
+    /// Ngẫu nhiên (32 hex) cho mỗi lần chạy `start`; dấu sở hữu của thứ applier tầng B tạo (ADR 0014 mục 2.4).
+    pub run_id: String,
+    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, chữ thường, `\`) của các file thuộc `components` của **app đang áp**
+    /// mà lần chạy này đã ghi xong (`ItemResult` `Done`). Lõi điền trước khi áp các mục `Setting` tầng B của app; rỗng
+    /// với mọi mục khác (ADR 0014 mục 2.2).
+    pub app_files: BTreeSet<String>,
+    /// Thư mục cài đích của app đang áp (`AppRecord.install_dir` đã giải, chuẩn hóa như trên). `None` với mục khác.
+    pub install_dir: Option<String>,
+    /// Pha áp (ADR 0014 mục 2.10). Mọi mục khác luôn `Create`.
+    pub phase: ApplyPhase,
+}
+
+/// Pha áp mục tầng B (ADR 0014 mục 2.10): service/task tạo ở trạng thái tắt, chỉ bật ở pha `Activate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApplyPhase {
+    #[default]
+    Create,
+    Activate,
 }
 
 impl ApplyContext {
@@ -135,9 +155,29 @@ pub enum JournalAction {
         name: String,
         undo: serde_json::Value,
     },
-    /// App đã cài bằng winget: hoàn tác = gỡ.
+    /// Sắp chạy winget install (ADR 0013 mục 4.5). Hoàn tác: không gỡ gì; thiếu `AppInstalled` theo sau thì
+    /// báo việc làm tay.
+    AppInstallStarted {
+        winget_id: String,
+        scope: InstallScope,
+    },
+    /// winget đã cài và hậu kiểm chứng minh `installed` là bản cài mới. Hoàn tác = gỡ, chỉ khi mọi mục còn,
+    /// không đổi và không có bản khác của app (ADR 0013 mục 4.5).
     AppInstalled {
         winget_id: String,
+        /// Thiếu trong JSON (journal cũ) = `Machine`.
+        #[serde(
+            default = "InstallScope::machine",
+            skip_serializing_if = "InstallScope::is_machine"
+        )]
+        scope: InstallScope,
+        /// Rỗng (journal cũ) = không có danh tính: hoàn tác không gỡ.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        installed: Vec<UninstallEntry>,
+        /// Tiêu chí khớp app lúc cài (mẫu `display_match` của quy tắc hoặc tên chuẩn hóa). Hoàn tác dùng tiêu chí này,
+        /// không dùng bộ quy tắc lúc hoàn tác. Rỗng (journal cũ) = hoàn tác không gỡ.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        match_names: Vec<String>,
     },
     /// Hồ sơ do Transfer OS tạo (`CreateProfile`) cho tài khoản đích chưa đăng nhập lần nào:
     /// hoàn tác = `DeleteProfileW`, chỉ khi thư mục vẫn đúng là thư mục đã tạo (ADR 0009 mục 4).
@@ -197,10 +237,22 @@ impl fmt::Debug for JournalAction {
                 .field("name", name)
                 .field("undo", &crate::redacted::Hidden)
                 .finish(),
-            JournalAction::AppInstalled { winget_id } => f
+            // ADR 0013 mục 9: che mã winget, khóa, tên; chỉ loại scope và số mục.
+            JournalAction::AppInstallStarted { scope, .. } => f
+                .debug_struct("AppInstallStarted")
+                .field("scope", &scope.kind())
+                .finish_non_exhaustive(),
+            JournalAction::AppInstalled {
+                scope,
+                installed,
+                match_names,
+                ..
+            } => f
                 .debug_struct("AppInstalled")
-                .field("winget_id", winget_id)
-                .finish(),
+                .field("scope", &scope.kind())
+                .field("installed", &installed.len())
+                .field("match_names", &match_names.len())
+                .finish_non_exhaustive(),
             JournalAction::ProfileCreated { sid, path, dir_id } => f
                 .debug_struct("ProfileCreated")
                 .field("sid", sid)

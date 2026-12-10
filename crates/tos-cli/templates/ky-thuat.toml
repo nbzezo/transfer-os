@@ -1,0 +1,11 @@
+# Phòng Kỹ thuật: chỉ chuyển user "kythuat"; máy mới đặt tên tài khoản theo chuẩn mới.
+# Máy cũ:  tos-cli run --config ky-thuat.toml --role source
+# Máy mới: tos-cli run --config ky-thuat.toml --role target
+version = 1
+base = "chung.toml"
+
+[source]
+users = ["kythuat"]
+
+[target.user_map]
+kythuat = "kt.nguyen"

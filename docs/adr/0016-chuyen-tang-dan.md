@@ -1,0 +1,323 @@
+# ADR 0016 — Chuyển tăng dần: gửi trước gói nền, hôm bàn giao chỉ gửi phần đổi (P6-1)
+
+Trạng thái: đã duyệt · 2026-12-10 · lead chính (mạng chỉ dùng gói nền mã hóa; `state.json` theo DACL journal; log Fetch) · Lead-P6 · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-model/src/manifest.rs`,
+`crates/tos-package/src/{lib,write,read}.rs`, `crates/tos-transport/src/{lib,file,cloud}.rs`, `net/{mod,proto}.rs`,
+`crates/tos-ipc/src/lib.rs`, `crates/tos-core/src/source.rs`, `crates/tos-cli`, `crates/tos-agent`, `apps/gui`, `docs/schema/`
+
+## Bối cảnh
+
+KE-HOACH P6-1: "đồng bộ trước khi bàn giao, hôm bàn giao chỉ gửi phần đổi (theo băm/thời gian sửa)". Người dùng còn
+dùng máy cũ tới ngày bàn giao; gửi lại cả gói hôm đó tốn thời gian nhất khi đường truyền chậm (Wi-Fi, thư mục đám
+mây P6-3 mất hàng giờ tới hàng ngày cho vài trăm GB).
+
+Hiện trạng mã (main e5aea14, sau ADR 0013, 0014):
+
+- **`ItemId` không ổn định giữa hai lần quét**: là số thứ tự trong manifest (`source.rs` gán theo thứ tự duyệt), thêm
+  hay bớt một file làm dịch mọi id phía sau. Khóa ổn định có sẵn: `LogicalPath` (gốc + `rel` không phân biệt hoa
+  thường), `validate` đã dùng nó để chặn trùng đường dẫn.
+- **Khối theo vị trí, không theo nội dung** (ADR 0004, 0006): mọi luồng nối theo thứ tự mục rồi cắt 64 MiB; một file
+  đổi cỡ làm lệch mọi khối phía sau. `has()` của sink gắn với một `package_id`, gói mã hóa suy khóa theo `package_id`
+  (ADR 0015): không dùng lại được khối giữa hai gói bằng cơ chế tiếp tục khi đứt.
+- **Máy đích chỉ có một lần áp đang mở**: một `journal.jsonl`, marker `journal\package.txt`; gói khác mã bị chặn
+  "còn một lần chuyển chưa xong". IPC không có `accept`, agent không bao giờ `finish()` journal. Applier thấy bản mới
+  của chính file nó đã chép là **trùng tên** (mặc định KeepBoth → "a (máy cũ).txt"). Hoàn tác `FileCreated` xóa thẳng,
+  không kiểm file đã bị lớp sau đổi. Máy đích không lưu manifest của lần đã áp.
+- `FileItem.blake3` có trong mô hình nhưng chưa ai điền; quét không đọc nội dung, chỉ `walk` trên bản chụp VSS (cỡ,
+  ngày sửa, thuộc tính, SDDL, tên và cỡ ADS).
+- `RegistryKey` và payload của `Setting` nằm trong manifest; dữ liệu trong khối chỉ có luồng chính và ADS của `File`,
+  và `streams` của `Setting`.
+- `SCHEMA_VERSION` = 3 (ADR 0013, dùng chung với 0014); ADR 0013 mục 8 và 0014 ghi "0016 lên 4 nếu đổi manifest".
+
+## Quyết định
+
+### 1. Mô hình: gói nền gửi trước, gói tăng dần đầy đủ về nội dung nhưng mượn khối của gói nền, áp **một lần**
+
+- **Gói nền** là gói thường (ADR 0001) ghi/gửi trước ngày bàn giao. Máy đích **nhận và giữ, không áp**.
+- Hôm bàn giao, máy nguồn quét lại như thường và ghi **gói tăng dần**: manifest **đầy đủ** của lần quét mới (mọi mục
+  đang chọn, `ItemId` mới), nhưng luồng chính của file **không đổi** so với gói nền không được đọc lại: index trỏ
+  vào khối của gói nền. Chỉ file đổi/mới, ADS và luồng của cài đặt đi trong khối của gói tăng dần.
+- Máy đích áp **gói tăng dần** như một gói thường: một journal, một lần áp, hoàn tác như hôm nay. Bên đọc lấy dữ liệu
+  mượn từ thư mục gói nền.
+- Hệ quả trực tiếp: file bị xóa ở nguồn sau ngày gửi trước không có trong manifest mới nên không được áp; không cần
+  danh sách xóa, không cần journal nhiều lớp, không đổi applier, planner, chính sách trùng, hoàn tác.
+- **Một tầng**: gói nền phải là gói không tăng dần. Gửi tăng dần nhiều lần (ví dụ hằng ngày) thì mỗi lần so với cùng
+  gói nền; gói tăng dần mới thay gói tăng dần cũ (mã gói mới).
+
+### 2. Manifest bản 4
+
+`SCHEMA_VERSION` 3 → 4; bên đọc nhận `1..=4`, bên ghi chỉ ghi 4. Thêm vào `Manifest` (serde default, bỏ khi rỗng):
+
+```rust
+/// Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub base: Option<BaseRef>,
+/// Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5).
+#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+pub presync: bool,
+
+pub struct BaseRef {
+    /// Mã gói nền (cùng dạng `package_id`).
+    pub package_id: String,
+    /// blake3 hex của byte `index.json` của gói nền **đúng như lưu** (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).
+    pub index_blake3: String,
+    /// blake3 hex của byte `manifest.json` của gói nền đúng như lưu (gói mã hóa: bản mã).
+    pub manifest_blake3: String,
+}
+```
+
+- `validate`: bản < 4 có `base`/`presync` khác mặc định → lỗi; `base.package_id` hợp lệ và **khác** mã gói này khi
+  so **không phân biệt hoa thường** (`file::package_dir` đưa mã về chữ thường: hai mã chỉ khác hoa thường dùng chung
+  thư mục); băm là 64 ký tự hex thường; `base` và `presync` không cùng bật (gói gửi trước không tự là gói tăng dần).
+- `base` nằm trong bản rõ của manifest. Gói mã hóa: được bảo vệ bởi thẻ xác thực của bản mã manifest; **AAD của ADR
+  0015 mục 3 giữ nguyên** (header ‖ tên ‖ blake3(index)), định dạng blob mã hóa không đổi. Gói rõ: không chống sửa có
+  chủ đích (như mọi gói rõ), chỉ chống lẫn gói nền. Đổi gói nền là bị phát hiện ở mục 4.
+- Giữ nguyên các kiểm của 0013/0014: lời gọi `manifest.check_apps()` sau `index_limits(index)` trong `validate`.
+
+### 3. Index: đoạn mượn khối của gói nền
+
+`Segment` thêm `#[serde(default, skip_serializing_if = "Not::not")] pub base: bool`. `base = true`: `chunk`,
+`offset`, `len` chỉ **khối của gói nền** (theo index gói nền); `item`, `stream`, `file_offset` vẫn theo manifest
+gói tăng dần.
+
+- Chỉ luồng chính (`stream = None`) của `File` được mượn. ADS và luồng `Setting` luôn gửi lại (nhỏ; ghi ADS không
+  chắc đổi ngày sửa của file).
+- **Kiểm hai bước** (vì gói mã hóa kiểm index trước khi giải mã manifest, ADR 0015 mục 5):
+  1. *Cấu trúc cục bộ*, trước KDF/giải mã, trong `crypt::validate_index` và `index_limits`: đoạn `base = false` như
+     hôm nay (khối phải có trong `index.chunks`); đoạn `base = true` chỉ kiểm dạng (`stream = None`, `len > 0`,
+     không tràn số), **không** đòi khối có trong index của chính gói.
+  2. *Tham chiếu nền*, sau khi manifest đã đọc (gói mã hóa: đã xác thực): `validate` thêm tham số
+     `base: Option<&PackageIndex>`. Có đoạn `base = true` mà manifest không có `base` hoặc bên gọi không đưa index nền →
+     lỗi; khối phải có trong index nền và `offset + len ≤ raw_size` của khối đó. `unlock`, `open_encrypted_parts`,
+     `check_complete` có bản nhận gói nền và đi đủ hai bước.
+- **Phủ đủ, bản ≥ 4**: hôm nay `validate` chỉ kiểm phủ liền cho luồng **có** đoạn (index không đoạn nào vẫn qua). Từ bản
+  4, gói hoàn tất phải phủ liền từ 0 tới đúng cỡ **mọi luồng cỡ > 0** trong manifest (luồng chính, ADS, luồng
+  `Setting`), tính cả đoạn mượn. Làn M xem writer hiện xử lý file đọc lỗi lúc đóng gói thế nào: mục không có dữ liệu
+  phải bị bỏ khỏi manifest hoặc mang dấu rõ, không được thiếu đoạn ngầm. Bản 1–3 giữ mức kiểm cũ.
+- `chunks` của index gói tăng dần chỉ liệt kê khối của chính nó. Gói tăng dần không có khối nào (không file nào đổi)
+  vẫn hợp lệ.
+
+### 4. Ghi và đọc (`tos-package`, làn M)
+
+**Gói nền đã kiểm** — `BaseInput::open(source)` / `BaseInput::open_encrypted(source, &Password)`: đọc
+`index.json` và `manifest.json` của gói nền **mỗi blob một lần**, tính blake3 trên chính các byte đó, rồi kiểm (giải mã,
+xác thực, `validate`) đúng các byte ấy; trả `BaseInput { manifest, index, index_blake3, manifest_blake3 }`. Không đọc
+lại blob lần hai (thư mục đồng bộ có thể đổi giữa hai lần đọc). Gói nền là gói tăng dần (`base` có giá trị) → lỗi.
+Không băm khối nền ở bước này (máy nguồn chỉ cần metadata).
+
+**Ghi** — `write_package_incremental(sink, manifest, files, base: &BaseInput)` (và bản `_encrypted`). Trước mọi thao
+tác ghi: mã gói mới khác mã gói nền (không phân biệt hoa thường) và thư mục đích của sink không phải thư mục gói nền
+(bên gọi so đường dẫn đã chuẩn hóa; `FileSink` từ chối khi trùng).
+
+- File ở manifest mới **không đổi** khi gói nền có mục `File` cùng `LogicalPath` (so như `validate`: cùng gốc, `rel`
+  không phân biệt hoa thường) và cùng `size`, `modified_ft`, và đoạn luồng chính của mục đó trong index nền phủ đủ
+  `size`. Không đọc file nguồn; chép các đoạn nền (đổi `item` sang id mới, `base = true`).
+- Ngược lại đọc và ghi khối như hôm nay. Thứ tự, tất định, `prune` trước manifest giữ như ADR 0006, 0015: chạy lại
+  với cùng gói nền và cùng lần quét cho ra cùng khối.
+- So theo cỡ + ngày sửa (như robocopy mặc định); `FileItem.blake3` không điền trong ADR này (mục Phương án đã loại).
+- Gói tăng dần ghi vào **thư mục riêng** (mã gói mới); writer không bao giờ ghi hay `prune` thư mục gói nền.
+
+**Đọc** — `PackageReader::open_with_base(source, base_source)` và `open_encrypted_with_base(.., key, base_key)`:
+
+1. Mở manifest gói tăng dần (kiểm bước 1 mục 3; gói mã hóa: xác thực).
+2. Dựng gói nền như `BaseInput::open*` và so `index_blake3`, `manifest_blake3` với `base` (sai → `BaseMismatch`, "gói
+   nền không khớp với gói tăng dần").
+3. `validate(manifest, index, Some(&base.index))` (bước 2 mục 3).
+4. Đọc luồng: đoạn `base = true` lấy khối từ `base_source`, kiểm băm khối theo index nền như mọi khối.
+
+`check_complete_with_base`: khối của gói tăng dần kiểm như hôm nay; **mọi khối nền được mượn cũng băm lại đủ** (byte
+thật, như ADR 0015 đòi cho gói rõ) trước khi gói được báo sẵn sàng (`done` qua mạng, `PackageReady`, bước nhập từ ổ
+rời). Như vậy hỏng khối nền bị bắt trước khi sửa máy, không phải giữa lúc áp. Chi phí: đọc lại phần gói nền được mượn
+một lần trên đĩa máy đích hoặc ổ rời (mục 8). Bên không có mật khẩu (máy nhận qua mạng, chờ đồng bộ P6-3) làm như ADR
+0015 mục 5: so băm byte lưu của hai blob nền với `base` sau khi đã có manifest rõ, hoặc, với gói mã hóa, chỉ kiểm khối
+theo index và để phần so `base` cho bước mở bằng mật khẩu (`Completeness::ReceivedUnverified`). `PackageSource` không
+đổi.
+
+**Mã hóa (ADR 0015)**: gói tăng dần mã hóa ⇔ gói nền mã hóa; trộn → lỗi. Một mật khẩu cho cả hai: khóa gói nền suy
+từ cùng mật khẩu và **mã gói nền** (salt theo `package_id`), nên mở gói tăng dần mã hóa chạy Argon2id hai lần. Mật
+khẩu sai báo một lỗi chung như ADR 0015.
+
+### 5. Gói nền gửi trước (`presync`)
+
+- Máy nguồn chọn "Gửi trước (chưa bàn giao)": gói ghi `presync = true`. Máy đích nhận như gói thường, giữ thư mục gói,
+  **không** mở bước chọn/áp: GUI hiện "Đã nhận bản gửi trước từ <máy>, chờ ngày bàn giao". Vẫn có nút "Áp bản này"
+  (hỏi xác nhận) cho trường hợp không có ngày bàn giao (máy cũ hỏng).
+- Gói thường (không `presync`) chưa áp cũng làm gói nền được. Gói **đang áp hoặc đã áp** không làm gói nền được: máy
+  đích từ chối gói tăng dần với lỗi `BaseAlreadyApplied` ("Gói gửi trước đã được áp; hoàn tác lần áp đó rồi nhận
+  lại"), vì áp chồng sẽ đụng các hạn chế ở mục Bối cảnh.
+- Trạng thái áp không suy từ sự có mặt của `reports\<mã>\` (báo cáo được ghi cả cho lần áp lỗi, và còn lại sau hoàn
+  tác). Agent và CLI đích ghi trạng thái bền cho từng gói đã nhận, `state.json`:
+  `{ source_hostname, received_unix, presync, apply: "none" | "applying" | "applied" | "rolled_back" }`, đổi sang
+  `applying` khi `start` mở journal cho gói đó, `applied` khi xong, `rolled_back` khi hoàn tác thành công. Làm gói nền
+  được khi `none` hoặc `rolled_back`.
+  - Nằm dưới thư mục dữ liệu của agent (`%ProgramData%\TransferOS\packages\<mã>\state.json`, không trong thư mục gói),
+    DACL như journal: chỉ Administrators + SYSTEM (ADR 0007, 0008). Ghi bền: file tạm cùng thư mục, flush, đổi tên đè.
+    Không chứa gì ngoài các trường trên.
+  - Đọc hỏng hoặc thiếu → **coi như có thể đã áp** (không làm gói nền được), không đoán `none`. Ngoại lệ duy nhất: gói
+    **nhập từ ổ rời** (chưa từng có `state.json` trên máy này) **và** marker `journal\package.txt` không chỉ gói đó →
+    chưa áp trên máy này.
+- Sau khi áp xong gói tăng dần (không lỗi), máy đích dọn cả thư mục gói tăng dần và gói nền như hôm nay dọn gói đã áp.
+  Hoàn tác không cần gói nền.
+
+### 6. Máy nguồn lấy manifest và index của gói nền từ chỗ gói nền đang nằm (máy nguồn không giữ trạng thái)
+
+Máy nguồn chỉ đọc (AGENTS.md): không cất manifest đã gửi trên máy nguồn. Manifest nền (có bí mật, ADR 0008) được đọc
+từ nơi gói nền đang nằm:
+
+- **Ổ rời / thư mục đám mây**: gói nền nằm trên cùng ổ hoặc cùng thư mục đồng bộ. Bên xuất nhận `base_dir`; GUI tự tìm
+  trong thư mục đích các gói **đủ**, không tăng dần, cùng `source.hostname`, đề xuất gói mới nhất.
+- **Mạng** (làn T, giao thức bản 4). Danh tính TLS sinh mới mỗi lần tạo `NetSender`/`NetReceiver` và ghim chỉ nằm
+  trong RAM (ADR 0004), nên **không có danh tính nào sống qua ngày**: không ràng gói nền với vân tay máy đã gửi nó.
+  Quy tắc thay thế:
+  - Gửi tăng dần qua mạng luôn bắt đầu bằng **ghép đôi mới có so mã 6 số** (`hello { commit: Some }`), tức có người
+    xác nhận trên cả hai màn hình trong lần kết nối đó. Nối lại máy đã ghim (`commit: None`) trong cùng lần chạy vẫn
+    dùng được cho kết nối đã ghép bằng mã.
+  - **Chỉ gói gửi trước đã mã hóa làm gói nền qua mạng được** (quyết định của lead chính): manifest gói rõ chứa bí mật
+    (ADR 0008) nằm trên máy đích nhiều ngày, mà `Fetch` mở cho bất kỳ máy nào được xác nhận mã; với gói mã hóa máy lạ
+    chỉ thấy bản mã. Gói `presync` không mã hóa không vào danh sách `Info`, `Fetch` nó → `Nack`; máy nguồn báo "Bản gửi
+    trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ."
+  - Chỉ khi đã ghép bằng mã, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói gửi trước dùng được**: gói đủ,
+    `presync`, **mã hóa**, `state.json` là `none`/`rolled_back` (mục 5): `{package_id, created_unix, source_hostname}`.
+    `source_hostname` lấy từ `state.json` (ghi lúc nhận, theo manifest), chỉ để người dùng nhận ra, không phải để
+    phân quyền.
+  - Sau `Info`, máy nhận chờ `Fetch` **hoặc** `Open` (trước đây chỉ `Open`). `Fetch { package_id, name }` (S→R,
+    `name` ∈ {`manifest.json`, `index.json`}) chỉ hợp lệ cho gói có trong danh sách vừa gửi; máy nhận trả `Put` +
+    `Seal` như chiều gửi (byte đúng như lưu, gói mã hóa vẫn là bản mã, trần `MAX_METADATA_BLOB`), hoặc `Nack` có lý
+    do; nhiều `Fetch` nối tiếp được; chờ theo `idle` như chờ `Open`; đứt giữa chừng thì kết nối lại và `Fetch` lại
+    (không có trạng thái dở). Máy đích hiện "Máy <tên> đang đọc danh sách file của bản gửi trước" khi trả `Fetch`.
+  - `tos-transport` công khai trên `PairedLink`: `base_candidates() -> &[BaseCandidate]` và
+    `fetch(&mut self, package_id, name) -> Result<Vec<u8>, Error>`, gọi được trước `open`; agent đích cung cấp danh sách
+    và byte qua callback nhận ngữ cảnh kết nối (đã ghép bằng mã hay chưa), không phải `FnMut()` như `InfoFn` hôm nay.
+  - `Open` thêm `base: Option<String>`; máy nhận không có gói nền đủ, gói nền không có trong danh sách của kết nối
+    này, hoặc gói nền đã áp → `Reject` có lý do. Sai phiên bản (3 với 4) dừng ở `hello` như ADR 0011.
+  - Rủi ro còn lại: một máy khác được người ở máy đích xác nhận mã 6 số đọc được **bản mã** manifest và index (rõ) của
+    gói gửi trước; không có mật khẩu thì không lộ nội dung manifest.
+  - Log của `Fetch` và `base_candidates` (cả hai máy) chỉ ghi `package_id` và số byte; không ghi tên máy nguồn, nội dung
+    manifest hay index (ADR 0008, 0013 mục 9).
+- GUI nguồn mặc định bật mã hóa cho "Gửi trước" trên **mọi** đường. Ổ rời/đám mây không mã hóa vẫn được, kèm cảnh báo
+  ADR 0008 như gói thường.
+- Máy nhận qua mạng giữ thư mục gói đã xong khi gói mới tới (đã đúng theo ADR 0011 mục 3); thêm: không dọn gói đang là
+  gói nền của gói đang nhận.
+- **Thư mục đám mây (P6-3)**: chờ đồng bộ của gói tăng dần chờ cả các khối nền được mượn (có mặt, đủ cỡ, không còn là
+  placeholder), không chỉ khối của chính gói.
+
+Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không trong `Scan`: `Scan` và `SetPlan` không đổi.
+
+### 7. IPC, CLI, GUI (sau PR hợp đồng; theo thứ tự 0013 → 0014 → 0016)
+
+- `tos-ipc`: `ExportTo { .., base_dir: Option<String>, presync: bool }`; máy nguồn qua mạng: `Start` nhận
+  `base: Option<String>` và `presync: bool` (hoặc trường tương đương trong `SetPlan`; làn M chọn khi viết PR hợp đồng,
+  không đổi ý ADR); `ImportFrom { dir, base_dir: Option<String> }` (mặc định tìm gói nền cùng thư mục cha theo mã);
+  `Event::PackageReady` thêm `base: Option<String>`, `presync: bool`; `TargetInfo` thêm danh sách gói nền dùng được
+  (mục 6). `ErrorCode` thêm `BaseMissing`, `BaseMismatch`, `BaseAlreadyApplied`. Tạo lại `docs/schema/`.
+- `tos-cli` (ADR 0017): `export --base <thư mục>` / `--presync`, `send --base <mã>` / `--presync`, `receive` nhận
+  gói tăng dần khi có gói nền; cấu hình TOML thêm `[transfer] presync`, `base` (ADR 0017 cập nhật mục cấu hình khi
+  cài). Mã thoát: thiếu/không khớp gói nền → 9 (gói hỏng/thiếu), gói nền đã áp → 2.
+- **Hai tổng byte tách nhau**: `Open.total_bytes` hôm nay vừa là tổng tiến độ vừa là đầu vào kiểm chỗ trống. Từ bản
+  4: `Open { total_bytes, apply_bytes, .. }` với `total_bytes` = byte gốc **phải truyền** (tiến độ; đoạn mượn không
+  tính), `apply_bytes` = byte gốc **sẽ ghi khi áp** (mọi luồng, gồm phần mượn; kiểm chỗ trống). Gói thường: hai số
+  bằng nhau. `Event::PackageReady.total_bytes` giữ nghĩa byte sẽ áp; tiến độ gửi/xuất ở máy nguồn tính theo byte phải
+  truyền.
+- GUI: chọn "Gửi trước" / "Bàn giao" ở màn xuất và màn gửi; màn chờ ở máy đích (mục 5).
+
+### 8. Giới hạn đã biết
+
+- File đổi nội dung mà giữ nguyên cỡ và ngày sửa (công cụ đặt lại mtime) bị coi là không đổi và nhận bản cũ. Chấp nhận
+  như robocopy/rsync mặc định; chế độ so băm là tùy chọn sau P6-7 (mục Phương án đã loại). GUI (màn "Bàn giao") và tài
+  liệu IT ghi rõ giới hạn này.
+- Hôm bàn giao máy đích vẫn **áp toàn bộ** (giải nén và ghi mọi file từ gói nền trên đĩa máy đích hoặc ổ rời), và
+  trước đó băm lại các khối nền được mượn (mục 4): phần gói nền được đọc hai lần. Phần tiết kiệm là thời gian đọc/nén
+  ở nguồn và thời gian truyền, không phải thời gian áp.
+- Gửi tăng dần qua mạng cần ghép đôi lại bằng mã 6 số (mục 6), kể cả khi hai máy đã ghép hôm gửi trước.
+- Máy đích (mạng, đám mây) giữ gói nền tới ngày bàn giao: cần chỗ trống cho gói nền cộng dữ liệu đã áp, như hôm nay
+  với gói nhận qua mạng.
+- Gói nền phải còn nguyên tới khi áp xong gói tăng dần; mất hay hỏng khối nền → lỗi ở bước kiểm (mục 4), không áp dở.
+
+## Ảnh hưởng
+
+| Làn | Việc |
+|---|---|
+| M (`tos-model`, `tos-package`, schema) | PR mã P6-1a: `Manifest.base`, `presync`, `BaseRef`, `SCHEMA_VERSION` 4 (sửa test ghim số 3: `tos-ipc/tests/adr0009.rs`, `tos-model/tests/adr0010.rs`, `tos-package/src/setting_tests.rs`), `Segment.base`, `validate(.., base)`, `write_package_incremental`, `open_with_base`, `check_complete_with_base`, schema. Sau PR mã (M) của 0014. |
+| C (`tos-core`, `tos-cli`, `tos-agent`) | P6-1b: bước ghi gói nhận gói nền; `state.json` từng gói và cập nhật khi start/xong/hoàn tác; agent nguồn/đích theo mục 5–7; CLI cờ và cấu hình. Sau P6-1a và PR hợp đồng IPC. |
+| T (`tos-transport`) | P6-1c: giao thức bản 4 (`Fetch` sau `Info`, `Open.base`, `Open.apply_bytes`), `PairedLink::base_candidates`/`fetch`, callback info nhận ngữ cảnh kết nối, `FileSink::verify` với gói nền, chờ đồng bộ P6-3 tính khối nền. Sau P6-1a. |
+| M (`tos-ipc`) | Các trường/mã lỗi mục 7, PR hợp đồng sau 0013, 0014. |
+| U (`apps/gui`) | P6-1d: chọn gửi trước/bàn giao, màn chờ, chuỗi `vi.json`. Sau PR hợp đồng IPC. |
+
+### Tương thích
+
+- Manifest bản 1–3 đọc như trước (không có `base`, `presync`). Gói bản 4 không tăng dần đọc như gói thường.
+- Bản cũ gặp gói bản 4 dừng ở kiểm phiên bản với lỗi rõ. Chưa phát hành bản nào nên không cần đường chuyển đổi.
+- `PackageSource`, `PackageSink`, tên blob, định dạng khối và blob mã hóa không đổi.
+
+## Kiểm tra (tiêu chí xong của P6-1a)
+
+- Ghi gói nền, sửa một file (đổi cỡ), sửa một file giữ cỡ đổi ngày sửa, thêm một file, xóa một file, đổi ADS của một file
+  không đổi nội dung → ghi gói tăng dần: chỉ khối chứa file đổi/mới và ADS được ghi; file không đổi không được mở
+  (nguồn giả đếm lần mở); đọc gói tăng dần ra đúng byte của lần quét mới; file đã xóa không có trong manifest.
+- Gói tăng dần không có khối nào (không đổi gì) mở và đọc được.
+- Tất định: ghi lại gói tăng dần với cùng gói nền và cùng lần quét cho ra cùng byte từng blob.
+- `open_with_base` từ chối: sai `index_blake3`, sai `manifest_blake3`, gói nền là gói tăng dần, đoạn `base = true` khi
+  manifest không có `base`, khối nền không tồn tại, `offset + len` vượt `raw_size` nền, khối nền bị sửa (sai băm lúc đọc).
+- Mã hóa: nền và tăng dần cùng mã hóa với một mật khẩu đọc được; trộn mã hóa/không mã hóa → lỗi; đổi `base` trong
+  manifest mã hóa → lỗi xác thực.
+- `validate` bản 4: `base`/`presync` ở bản < 4 bị từ chối; `base` trỏ chính nó, kể cả chỉ khác hoa thường, bị từ chối;
+  `base` cùng `presync` bị từ chối; luồng cỡ > 0 không có đoạn nào bị từ chối (bản 3 vẫn qua như cũ); vẫn chạy
+  `check_apps`.
+- Gói tăng dần **mã hóa** mở được qua `unlock`/`open_encrypted_*`/`check_complete` (kiểm bước 1 không từ chối đoạn
+  mượn); đoạn mượn trong gói không có `base` bị từ chối ở bước 2.
+- `check_complete_with_base` phát hiện khối nền bị sửa một byte mà giữ nguyên cỡ.
+- Ghi gói tăng dần vào chính thư mục gói nền (cùng mã khác hoa thường, hoặc cùng đường dẫn) bị từ chối, thư mục nền
+  không bị đổi byte nào.
+- `BaseInput::open` đọc mỗi blob nền đúng một lần (nguồn giả đếm lần đọc).
+- Test phiên bản: đọc `1..=4`, bên ghi chỉ ghi 4.
+- Test mã hóa dùng mật khẩu sinh tạm (như P6-2a), không hằng số trong mã ngoài vector định dạng.
+- P6-1b/c (không thuộc P6-1a, ghi ở đây để làn T, C nhận): `Info` không liệt kê gói `presync` rõ; `Fetch` gói rõ →
+  `Nack`; `Fetch` khi kết nối chưa ghép bằng mã → `Nack`; `state.json` hỏng/thiếu với gói nhận qua mạng → không làm gói
+  nền được; `state.json` ghi bằng đổi tên (không còn file tạm sau khi ghi); log `Fetch` không chứa tên máy.
+
+## Hệ quả
+
+- Hôm bàn giao chỉ đọc, nén và truyền file đổi; với đường truyền chậm (Wi-Fi, đám mây) đây là phần lớn thời gian.
+- Máy đích không đổi applier, journal, hoàn tác, chính sách trùng: rủi ro thấp, kiểm thử dồn vào `tos-package`.
+- Đổi hợp đồng: manifest bản 4, index thêm một trường, IPC thêm trường và mã lỗi, giao thức mạng bản 4.
+- Áp nhiều lớp (áp gói nền sớm rồi áp phần đổi) vẫn có thể làm sau bằng ADR khác; ADR này không chặn hướng đó.
+
+## Phương án đã loại
+
+- **Áp gói nền sớm rồi áp chồng phần đổi (nhiều lớp)**: hôm bàn giao áp nhanh hơn, nhưng cần journal và hoàn tác nhiều
+  lớp, `Call::Accept` qua IPC, danh sách mục bị xóa theo khóa ổn định, applier phân biệt "bản do lần trước ghi" với
+  xung đột thật, chính sách cho file người dùng đã sửa trên máy mới giữa hai lần. Rủi ro lớn ở phần sửa máy; để sau.
+- **Khối theo nội dung (content-defined chunking)** để dùng lại khối giữa hai gói qua `has()`: đổi định dạng gói và
+  ADR 0006, khóa mã hóa theo `package_id` vẫn không cho dùng lại khối; mượn theo đoạn cho cùng lợi ích với ít thay đổi.
+- **Máy nguồn cất manifest đã gửi** (`%ProgramData%`): trái nguyên tắc máy nguồn chỉ đọc, manifest có bí mật cần ACL
+  riêng; gói nền đã có sẵn manifest ở nơi nó nằm.
+- **So băm từng file** (điền `FileItem.blake3` lúc ghi, hôm bàn giao đọc lại mọi file để so): đúng hơn nhưng đọc lại toàn
+  bộ dữ liệu nguồn, mất phần lớn lợi ích; điền `blake3` còn làm `identical()` của applier băm file đích. Để làm chế độ
+  tùy chọn sau nếu thử thực tế (P6-7) cho thấy cần.
+- **Nhiều tầng** (tăng dần trên tăng dần): chuỗi khối qua nhiều thư mục, khó dọn và khó kiểm; so lại với gói nền đủ chỉ
+  tốn thêm phần đổi tích lũy.
+
+## Phản biện
+
+Codex (`codex exec -s read-only`, 2026-12-10) nêu 11 điểm, sửa cả 11:
+
+1. Mã gói chỉ khác hoa thường dùng chung thư mục → so không phân biệt hoa thường, từ chối thư mục trùng trước khi ghi.
+2. Danh tính mạng không sống qua ngày → bỏ ràng buộc theo vân tay, buộc ghép đôi lại bằng mã (mục 6).
+3. Agent không biết gói nhận từ máy nào → `state.json` mỗi gói, danh sách gói nền chỉ trong kết nối đã ghép bằng mã.
+4. `crypt::validate_index` chạy trước khi giải mã manifest, từ chối mọi đoạn mượn → kiểm hai bước (mục 3).
+5. Kiểm khối nền bằng cỡ không chặn được áp dở → băm lại mọi khối nền được mượn trước khi báo sẵn sàng.
+6. `validate` hôm nay không đòi phủ mọi luồng → bản ≥ 4 đòi phủ mọi luồng cỡ > 0.
+7. Suy "đã áp" từ `reports\<mã>\` sai sau hoàn tác → trạng thái áp bền trong `state.json`.
+8. Thiếu API và trình tự `Fetch` → `PairedLink::base_candidates`/`fetch`, chờ `Fetch` hoặc `Open` sau `Info`.
+9. `BaseInput` không dựng được từ reader hiện có mà không đọc hai lần → `BaseInput::open*` đọc mỗi blob một lần.
+10. `Open.total_bytes` kiêm tiến độ và kiểm chỗ trống → tách `total_bytes` và `apply_bytes`.
+11. Mô tả AAD sai → ghi rõ `base` được bảo vệ bởi thẻ xác thực của manifest, AAD giữ nguyên.
+
+Lead chính duyệt (2026-12-10), kèm quyết định đã ghi vào các mục trên:
+
+- Mục 6: chỉ gói gửi trước **đã mã hóa** làm gói nền qua mạng được; gói rõ không vào `Info`, `Fetch` → `Nack`. GUI mặc
+  định bật mã hóa cho "Gửi trước" trên mọi đường.
+- Mục 8: áp toàn bộ hôm bàn giao và băm lại khối nền: đồng ý; áp nhiều lớp để ADR sau. Tiêu chí cỡ + ngày sửa: đồng ý,
+  so băm là tùy chọn sau P6-7; GUI và tài liệu IT ghi rõ giới hạn.
+- Mục 5: `state.json` dưới thư mục dữ liệu agent, DACL như journal, ghi bền, đọc hỏng/thiếu = có thể đã áp (trừ đúng ca
+  gói nhập từ ổ rời).
+- Mục 6: log `Fetch`/`base_candidates` chỉ ghi mã gói và số byte.

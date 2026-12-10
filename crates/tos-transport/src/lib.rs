@@ -1,4 +1,5 @@
-//! Đường truyền: NetTransport (TCP+TLS+mDNS) và FileTransport (ổ rời), tiếp tục khi đứt. Làn T.
+//! Đường truyền: NetTransport (TCP+TLS+mDNS) và FileTransport (ổ rời; thư mục đồng bộ OneDrive/Google
+//! Drive qua [`cloud`]), tiếp tục khi đứt. Làn T.
 //!
 //! Hợp đồng (ADR 0001): đồng bộ, theo blob. Khối 64 MB đủ lớn để chi phí gọi không đáng kể;
 //! NetTransport tự chạy tokio bên trong. Mọi tên blob phải qua `check_blob_name`.
@@ -6,6 +7,7 @@
 
 use std::io;
 
+pub mod cloud;
 pub mod file;
 pub mod net;
 
@@ -65,19 +67,13 @@ impl From<Error> for io::Error {
 }
 
 /// Trait nằm ở `tos-package` để writer/reader dùng thẳng (ADR 0006); đường dẫn này vẫn dùng được.
-pub use tos_package::{PackageSink, PackageSource};
+pub use tos_package::{Completeness, PackageSink, PackageSource};
 
-/// Byte gốc (trước nén) của blob, để tính tiến độ (ADR 0011 mục 2): khối đọc từ đầu khung zstd
-/// (trait `PackageSink` không mang cỡ gốc), tối đa `CHUNK_SIZE`; `manifest.json`/`index.json`: 0.
+/// Byte gốc (trước nén) của blob, để tính tiến độ (ADR 0011 mục 2; trait `PackageSink` không mang
+/// cỡ gốc): `tos_package::blob_raw_len` đọc header `TOSENC01` của khối mã hóa hoặc đầu khung zstd
+/// của khối rõ (ADR 0015 mục 6), tối đa `CHUNK_SIZE`; `manifest.json`/`index.json`: 0.
 pub(crate) fn raw_len_of(name: &str, data: &[u8]) -> u64 {
-    if !name.starts_with("chunks/") {
-        return 0;
-    }
-    zstd::zstd_safe::get_frame_content_size(data)
-        .ok()
-        .flatten()
-        .unwrap_or(0)
-        .min(tos_package::CHUNK_SIZE)
+    tos_package::blob_raw_len(name, data)
 }
 
 /// Kiểm tên blob ở ranh giới tin cậy; mọi implementation gọi hàm này trước khi đụng đĩa.
