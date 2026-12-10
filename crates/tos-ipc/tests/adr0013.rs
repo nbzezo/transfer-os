@@ -43,15 +43,19 @@ fn user_op_winget_sits_beside_op_tag() {
         app: AppId(3),
         winget_id: "Zoom.Zoom".into(),
         action: WingetAction::Probe,
+        product_code: None,
     };
     assert_eq!(
         serde_json::to_value(&op).unwrap(),
         json!({"op": "winget", "app": 3, "winget_id": "Zoom.Zoom", "action": "probe"})
     );
-    for action in [
-        WingetAction::Probe,
-        WingetAction::Install,
-        WingetAction::Uninstall,
+    for (action, product_code) in [
+        (WingetAction::Probe, None),
+        (WingetAction::Install, None),
+        (
+            WingetAction::Uninstall,
+            Some("{11111111-2222-3333-4444-555555555555}".into()),
+        ),
     ] {
         round_trip(&Frame::Event(Event::UserTask {
             task_id: 1,
@@ -60,8 +64,47 @@ fn user_op_winget_sits_beside_op_tag() {
                 app: AppId(3),
                 winget_id: "Zoom.Zoom".into(),
                 action,
+                product_code,
             },
         }));
+    }
+    let un = UserOp::Winget {
+        app: AppId(3),
+        winget_id: "Zoom.Zoom".into(),
+        action: WingetAction::Uninstall,
+        product_code: Some("ZoomUMX".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&un).unwrap()["product_code"],
+        json!("ZoomUMX")
+    );
+    // Debug không lộ mã winget hay mã sản phẩm (ADR 0013 mục 9).
+    let d = format!("{un:?}");
+    assert!(!d.contains("Zoom") && d.contains("Uninstall"), "{d}");
+}
+
+#[test]
+fn product_code_shape() {
+    for ok in [
+        "{11111111-2222-3333-4444-555555555555}",
+        "ZoomUMX",
+        "Git_is1",
+        "Mozilla Firefox 120.0 (x64 vi)",
+    ] {
+        assert!(is_product_code(ok), "{ok}");
+    }
+    let long = "a".repeat(256);
+    for bad in [
+        "",
+        "-h",
+        "--all",
+        r"a\b",
+        "a/b",
+        "a\nb",
+        "a\u{0}b",
+        long.as_str(),
+    ] {
+        assert!(!is_product_code(bad), "{bad:?}");
     }
 }
 

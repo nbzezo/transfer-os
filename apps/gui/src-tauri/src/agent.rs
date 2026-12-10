@@ -140,10 +140,22 @@ pub fn user_task(conn: &Conn, task_id: u64, user: &Sid, op: &UserOp, me: Option<
             UserOp::Undo { .. } => {
                 "Bản Transfer OS này chưa hoàn tác được cài đặt này trong phiên người dùng."
             }
+            // ADR 0013 mục 4.7: chạy winget trong phiên user là việc của P4-10; tới đó agent nhận
+            // `WingetUnavailable` và để app thành việc làm tay.
+            UserOp::Winget { .. } => {
+                "Bản Transfer OS này chưa cài được ứng dụng trong phiên người dùng."
+            }
         }
     };
-    let outcome = UserTaskOutcome::Failed {
-        message: message.into(),
+    let outcome = match op {
+        UserOp::Winget { .. } if me == Some(user.0.as_str()) => {
+            UserTaskOutcome::WingetUnavailable {
+                message: message.into(),
+            }
+        }
+        _ => UserTaskOutcome::Failed {
+            message: message.into(),
+        },
     };
     if let Err(e) = conn.call(Call::UserTaskDone { task_id, outcome }) {
         eprintln!("tos: user_task_done lỗi: {:?}", e.code);

@@ -283,6 +283,15 @@ fn entry() -> UninstallEntry {
 }
 
 #[test]
+fn uninstall_entry_debug_hides_identity() {
+    let d = format!("{:?}", entry());
+    assert!(
+        !d.contains("Zoom") && !d.contains("HK") && d.contains("last_write"),
+        "{d}"
+    );
+}
+
+#[test]
 fn uninstall_entry_last_write_is_string() {
     let v = serde_json::to_value(entry()).unwrap();
     assert_eq!(v["last_write"], json!("134100000000000123"));
@@ -324,7 +333,13 @@ fn app_journal_actions() {
     ] {
         let v = serde_json::to_value(&a).unwrap();
         assert_eq!(serde_json::from_value::<JournalAction>(v).unwrap(), a);
-        assert!(format!("{a:?}").contains("Zoom.Zoom"));
+        // ADR 0013 mục 9: Debug che mã winget, khóa, tên, mẫu khớp, SID.
+        let d = format!("{a:?}");
+        assert!(
+            !d.contains("Zoom") && !d.contains("Uninstall") && !d.contains(SID),
+            "{d}"
+        );
+        assert!(d.starts_with("AppInstall"), "{d}");
     }
     let v = serde_json::to_value(JournalAction::AppInstallStarted {
         winget_id: "Zoom.Zoom".into(),

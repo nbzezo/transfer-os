@@ -217,23 +217,22 @@ impl fmt::Debug for JournalAction {
                 .field("name", name)
                 .field("undo", &crate::redacted::Hidden)
                 .finish(),
-            JournalAction::AppInstallStarted { winget_id, scope } => f
+            // ADR 0013 mục 9: che mã winget, khóa, tên; chỉ loại scope và số mục.
+            JournalAction::AppInstallStarted { scope, .. } => f
                 .debug_struct("AppInstallStarted")
-                .field("winget_id", winget_id)
-                .field("scope", scope)
-                .finish(),
+                .field("scope", &scope.kind())
+                .finish_non_exhaustive(),
             JournalAction::AppInstalled {
-                winget_id,
                 scope,
                 installed,
                 match_names,
+                ..
             } => f
                 .debug_struct("AppInstalled")
-                .field("winget_id", winget_id)
-                .field("scope", scope)
-                .field("installed", installed)
-                .field("match_names", match_names)
-                .finish(),
+                .field("scope", &scope.kind())
+                .field("installed", &installed.len())
+                .field("match_names", &match_names.len())
+                .finish_non_exhaustive(),
             JournalAction::ProfileCreated { sid, path, dir_id } => f
                 .debug_struct("ProfileCreated")
                 .field("sid", sid)

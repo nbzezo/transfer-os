@@ -364,6 +364,14 @@ pub enum InstallScope {
     User(Sid),
 }
 
+impl fmt::Debug for UninstallEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UninstallEntry")
+            .field("last_write", &self.last_write)
+            .finish_non_exhaustive()
+    }
+}
+
 impl InstallScope {
     /// Mặc định serde cho journal cũ (ADR 0013 mục 4.5).
     pub fn machine() -> Self {
@@ -373,6 +381,14 @@ impl InstallScope {
     /// Bỏ trường khi ghi journal: `Machine` là mặc định lúc đọc, nên dòng journal cũ ghi lại ra đúng dạng cũ.
     pub fn is_machine(&self) -> bool {
         matches!(self, InstallScope::Machine)
+    }
+
+    /// Loại scope để log, không có SID (ADR 0013 mục 9).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            InstallScope::Machine => "machine",
+            InstallScope::User(_) => "user",
+        }
     }
 }
 
@@ -414,8 +430,9 @@ pub enum AppBlock {
     Packaged,
 }
 
-/// Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật.
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+/// Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật, nhưng là dữ liệu riêng
+/// (danh sách app): `Debug` chỉ in thời điểm ghi (mục 9).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
 pub struct UninstallEntry {
     /// Đường dẫn khóa đầy đủ, ví dụ `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID}`.
     pub key: String,

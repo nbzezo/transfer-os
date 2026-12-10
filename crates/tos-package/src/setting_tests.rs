@@ -295,18 +295,38 @@ fn validate_rejects_bad_setting_streams() {
 }
 
 #[test]
-fn validate_payload_cap_applies_to_version_2_only() {
+fn validate_payload_cap_applies_from_version_2() {
     // `{"d":"…"}` = 8 byte + nội dung.
     let at_cap = serde_json::json!({ "d": "x".repeat(MAX_SETTING_PAYLOAD - 8) });
     assert_eq!(
         serde_json::to_vec(&at_cap).unwrap().len(),
         MAX_SETTING_PAYLOAD
     );
-    check(2, at_cap, vec![]).unwrap();
     let over = serde_json::json!({ "d": "x".repeat(MAX_SETTING_PAYLOAD - 7) });
-    let err = check(2, over.clone(), vec![]).unwrap_err();
-    assert!(err.contains("quá lớn") && !err.contains("xxx"), "{err}");
+    // Trần áp cho mọi bản ≥ 2 (gồm 3 của ADR 0013).
+    for v in [2, 3] {
+        check(v, at_cap.clone(), vec![]).unwrap();
+        let err = check(v, over.clone(), vec![]).unwrap_err();
+        assert!(err.contains("quá lớn") && !err.contains("xxx"), "{err}");
+    }
     check(1, over, vec![]).unwrap();
+}
+
+/// ADR 0013 mục 8: manifest bản 2 dạng JSON, có app cũ (thiếu mọi trường mới, có `winget_id`), vẫn qua `validate`.
+#[test]
+fn version_2_manifest_with_old_app_still_validates() {
+    let (m, _) = package(vec![]);
+    let mut v = serde_json::to_value(&m).unwrap();
+    v["schema_version"] = serde_json::json!(2);
+    v["apps"] = serde_json::json!([{
+        "id": 4, "name": "Zalo", "version": "24.1", "publisher": "VNG", "install_dir": null,
+        "sources": ["uninstall_key"], "winget_id": "VNG.ZaloPC", "tier": "green",
+        "reasons": [], "strategy": "reinstall", "components": []
+    }]);
+    let old: Manifest = serde_json::from_value(v).unwrap();
+    assert_eq!(old.schema_version, 2);
+    assert!(old.apps[0].scope.is_none() && old.apps[0].winget_match.is_none());
+    validate(&old, &empty_index(&old)).unwrap();
 }
 
 #[test]

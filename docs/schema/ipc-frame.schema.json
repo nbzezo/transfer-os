@@ -2918,7 +2918,7 @@
       ]
     },
     "UninstallEntry": {
-      "description": "Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật.",
+      "description": "Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật, nhưng là dữ liệu riêng\n(danh sách app): `Debug` chỉ in thời điểm ghi (mục 9).",
       "type": "object",
       "properties": {
         "display_name": {
@@ -3060,6 +3060,13 @@
             "op": {
               "type": "string",
               "const": "winget"
+            },
+            "product_code": {
+              "description": "Chỉ với `Uninstall`, và bắt buộc (ADR 0013 mục 4.5, 4.7): tên khóa Uninstall agent đã kiểm. Thiếu với\n`Uninstall`, hay có với hành động khác ⇒ GUI từ chối. GUI kiểm dạng (`is_product_code`), chỉ gỡ mã có trong\nsổ cài của chính GUI (bản GUI tự cài và tự chứng minh) và dò lại khóa ngay trước khi gỡ.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "winget_id": {
               "type": "string"
