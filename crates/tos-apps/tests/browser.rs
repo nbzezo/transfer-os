@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use tos_apps::browser::{
-    self, BROWSERS, CHROMIUM_FILES, Engine, Extension, FIREFOX_FILES, FIREFOX_META, Found,
-    NEVER_COPY, Warning, is_never_copied, manual_tasks, scan_user,
+    self, BROWSERS, CHROMIUM_FILES, Engine, Extension, FIREFOX_DIRS, FIREFOX_FILES, FIREFOX_META,
+    Found, NEVER_COPY, Warning, is_never_copied, manual_tasks, scan_user,
 };
 use tos_apps::rules::RuleSet;
 use tos_model::{PathRoot, Sid};
@@ -47,15 +47,22 @@ fn sid() -> Sid {
     Sid(SID.into())
 }
 
-/// Đường dẫn tương đối (trong hồ sơ user) của các file module trả về.
+/// Đường dẫn tương đối (trong hồ sơ user) của các mục module trả về; thư mục có `\` ở cuối.
 fn rels(f: &Found) -> Vec<String> {
     f.files
         .iter()
         .map(|t| {
             assert_eq!(t.path.root, PathRoot::Profile(sid()));
-            assert!(!t.is_dir);
             assert_eq!(t.owner, Some(sid()));
-            t.path.rel.clone()
+            // Không thành phần nào của đường dẫn là tên bí mật.
+            for part in t.path.rel.split('\\') {
+                assert!(!is_never_copied(part), "{}", t.path.rel);
+            }
+            if t.is_dir {
+                format!("{}\\", t.path.rel)
+            } else {
+                t.path.rel.clone()
+            }
         })
         .collect()
 }
@@ -67,7 +74,14 @@ fn last(rel: &str) -> &str {
 /// Mọi file bí mật thường gặp, đặt vào một hồ sơ để chắc chúng không bị trả về.
 fn plant_secrets(dir: &Path) {
     for n in NEVER_COPY {
-        if *n == "Network" || *n == "sessionstore-backups" {
+        if [
+            "Network",
+            "sessionstore-backups",
+            "storage",
+            "browser-extension-data",
+        ]
+        .contains(n)
+        {
             write(&dir.join(n).join("Cookies"), "secret");
         } else {
             write(&dir.join(n), "secret");
@@ -81,17 +95,29 @@ fn allow_lists_never_include_secrets() {
         .iter()
         .chain(FIREFOX_FILES)
         .chain(FIREFOX_META)
+        .chain(FIREFOX_DIRS)
     {
         assert!(!is_never_copied(f), "{f}");
     }
-    // Các file lead chính nêu tên phải nằm trong danh sách cấm.
+    // Các file lead chính nêu tên phải nằm trong danh sách cấm (so không phân biệt hoa thường).
     for f in [
+        // Chromium
         "Login Data",
         "Cookies",
         "Web Data",
         "Local State",
+        // Firefox
         "key4.db",
         "logins.json",
+        "logins-backup.json",
+        "cookies.sqlite",
+        "cookies.sqlite-wal",
+        "cookies.sqlite-shm",
+        "cert9.db",
+        "formhistory.sqlite",
+        "signedInUser.json",
+        "sessionstore.jsonlz4",
+        "sessionstore-backups",
         "login data",
         "KEY4.DB",
     ] {
@@ -315,6 +341,11 @@ fn firefox_profile(dir: &Path) {
     for f in FIREFOX_FILES {
         write(&dir.join(f), "data");
     }
+    write(&dir.join(r"extensions\uBlock0@raymondhill.net.xpi"), "xpi");
+    write(
+        &dir.join(r"bookmarkbackups\bookmarks-2026-12-01.jsonlz4"),
+        "b",
+    );
     plant_secrets(dir);
     write(
         &dir.join("extensions.json"),
@@ -351,6 +382,9 @@ fn firefox_copies_allowed_files_of_every_profile_and_never_secrets() {
     for p in ["abc.default-release", "xyz.default"] {
         for file in FIREFOX_FILES {
             want.push(format!(r"{FF}\Profiles\{p}\{file}"));
+        }
+        for d in FIREFOX_DIRS {
+            want.push(format!(r"{FF}\Profiles\{p}\{d}\"));
         }
     }
     want.sort();
@@ -398,6 +432,100 @@ fn firefox_profile_outside_blocks_all_firefox_files() {
     assert_eq!(f.extensions.len(), 2);
     let tasks = manual_tasks(&found);
     assert!(tasks.iter().any(|t| t.detail.contains("Firefox Sync")));
+}
+
+/// Mỗi ca: profiles.ini/installs.ini có một mục không kiểm được → không chép file Firefox nào, có cảnh báo.
+#[test]
+fn firefox_unverifiable_metadata_blocks_copy() {
+    let good =
+        "[Profile0]\nName=main\nIsRelative=1\nPath=Profiles/abc.default-release\nDefault=1\n";
+    let cases = [
+        (
+            "thiếu Path",
+            format!("{good}\n[Profile1]\nName=hong\nIsRelative=1\n"),
+            None,
+            "hong",
+        ),
+        (
+            "Install trỏ ra ngoài",
+            format!("[InstallAAA]\nDefault=Profiles/khac.default\n\n{good}"),
+            None,
+            "mặc định của bản cài",
+        ),
+        (
+            "installs.ini trỏ ra ngoài",
+            good.to_string(),
+            Some("[AAA]\nDefault=C:\\Firefox\\khac\n"),
+            "mặc định của bản cài",
+        ),
+    ];
+    for (case, ini, installs, name) in cases {
+        let t = Tmp::new("ff-meta");
+        let ff = firefox_tree(&t.0, &ini);
+        if let Some(text) = installs {
+            write(&ff.join("installs.ini"), text);
+        }
+        firefox_profile(&ff.join(r"Profiles\abc.default-release"));
+        let found = scan_user(&sid(), &t.0);
+        let f = &found[0];
+        assert!(f.files.is_empty(), "{case}: {:?}", rels(f));
+        assert!(
+            f.warnings
+                .contains(&Warning::FirefoxProfileOutside { name: name.into() }),
+            "{case}: {:?}",
+            f.warnings
+        );
+    }
+    // Đối chứng: cùng cây, metadata hợp lệ (Install trỏ đúng hồ sơ, khác hoa thường và dấu `/`) thì chép.
+    let t = Tmp::new("ff-meta-ok");
+    let ff = firefox_tree(
+        &t.0,
+        &format!("[InstallAAA]\nDefault=PROFILES/abc.default-release\n\n{good}"),
+    );
+    firefox_profile(&ff.join(r"Profiles\abc.default-release"));
+    let f = &scan_user(&sid(), &t.0)[0];
+    assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+    assert!(!f.files.is_empty());
+}
+
+#[test]
+fn firefox_wrong_kind_entry_is_reported_not_copied() {
+    let t = Tmp::new("ff-kind");
+    let ff = firefox_tree(&t.0, TWO_PROFILES);
+    let abc = ff.join(r"Profiles\abc.default-release");
+    firefox_profile(&abc);
+    firefox_profile(&ff.join(r"Profiles\xyz.default"));
+    // prefs.js là thư mục, bookmarkbackups là file: sai loại → không chép, báo; phần còn lại vẫn chép.
+    std::fs::remove_file(abc.join("prefs.js")).unwrap();
+    std::fs::create_dir(abc.join("prefs.js")).unwrap();
+    std::fs::remove_dir_all(abc.join("bookmarkbackups")).unwrap();
+    write(&abc.join("bookmarkbackups"), "x");
+    let f = &scan_user(&sid(), &t.0)[0];
+    let got = rels(f);
+    assert!(
+        !got.iter()
+            .any(|r| r.ends_with(r"abc.default-release\prefs.js"))
+    );
+    assert!(
+        !got.iter()
+            .any(|r| r.contains(r"abc.default-release\bookmarkbackups"))
+    );
+    assert!(
+        got.iter()
+            .any(|r| r.ends_with(r"abc.default-release\places.sqlite"))
+    );
+    assert!(got.iter().any(|r| r.ends_with(r"xyz.default\prefs.js")));
+    assert_eq!(
+        f.warnings,
+        [
+            Warning::Unreadable {
+                what: "prefs.js (hồ sơ default-release)".into()
+            },
+            Warning::Unreadable {
+                what: "bookmarkbackups (hồ sơ default-release)".into()
+            },
+        ]
+    );
 }
 
 #[test]
@@ -491,7 +619,15 @@ fn junctions_are_not_followed() {
     );
 
     let found = scan_user(&sid(), &t.0);
-    assert!(found.iter().all(|f| f.rule != "Google Chrome"));
+    // User Data là junction: không đọc, nhưng báo để người dùng biết dữ liệu Chrome chưa được chuyển.
+    let chrome = found.iter().find(|f| f.rule == "Google Chrome").unwrap();
+    assert!(chrome.extensions.is_empty() && chrome.files.is_empty());
+    assert_eq!(
+        chrome.warnings,
+        [Warning::Unreadable {
+            what: "thư mục dữ liệu".into()
+        }]
+    );
     let f = found.iter().find(|f| f.rule == "Mozilla Firefox").unwrap();
     assert!(f.files.is_empty());
     assert_eq!(

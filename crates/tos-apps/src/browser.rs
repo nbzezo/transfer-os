@@ -126,10 +126,20 @@ pub const NEVER_COPY: &[&str] = &[
     "signons.sqlite",
     "cookies.sqlite",
     "cookies.sqlite-wal",
+    "cookies.sqlite-shm",
+    // Tương đương Web Data: dữ liệu tự điền.
     "formhistory.sqlite",
+    "formhistory.sqlite-wal",
+    "formhistory.sqlite-shm",
     "cert9.db",
+    // Token Firefox Account.
+    "signedInUser.json",
+    // Phiên đang mở, có cookie phiên.
     "sessionstore.jsonlz4",
     "sessionstore-backups",
+    // Dữ liệu trang web và tiện ích (localStorage, IndexedDB): có thể chứa token.
+    "storage",
+    "browser-extension-data",
 ];
 
 /// File chép của một hồ sơ Chromium (quy tắc liệt kê đúng các file này cho hồ sơ `Default`).
@@ -151,14 +161,22 @@ pub const CHROMIUM_FILES: &[&str] = &[
 pub const FIREFOX_FILES: &[&str] = &[
     "places.sqlite",
     "places.sqlite-wal",
+    "places.sqlite-journal",
     "favicons.sqlite",
     "favicons.sqlite-wal",
+    "favicons.sqlite-journal",
     "prefs.js",
     "xulstore.json",
     "search.json.mozlz4",
     "containers.json",
     "handlers.json",
+    // Danh sách tiện ích đã cài, đi cùng thư mục `extensions` (file .xpi đã ký, không gắn máy).
+    "extensions.json",
 ];
+
+/// Thư mục chép nguyên của một hồ sơ Firefox: file tiện ích (.xpi) và bản sao lưu dấu trang tự động.
+/// Không chứa dữ liệu của tiện ích (nằm trong `storage`, `browser-extension-data`: không chép).
+pub const FIREFOX_DIRS: &[&str] = &["extensions", "bookmarkbackups"];
 
 /// File ở gốc thư mục Firefox: danh sách hồ sơ và hồ sơ mặc định theo bản cài.
 pub const FIREFOX_META: &[&str] = &["profiles.ini", "installs.ini"];
@@ -184,7 +202,8 @@ pub struct Extension {
 pub enum Warning {
     /// Hồ sơ phụ của Chromium: không chép.
     OtherProfile { dir: String, name: String },
-    /// Có hồ sơ Firefox ngoài thư mục chuẩn (đường dẫn tuyệt đối, `..`, liên kết): không chép hồ sơ Firefox nào.
+    /// `profiles.ini`/`installs.ini` có mục không kiểm được (hồ sơ ngoài thư mục chuẩn, đường dẫn tuyệt đối, `..`,
+    /// liên kết, thiếu `Path`, hồ sơ mặc định của bản cài không thuộc các hồ sơ đã kiểm): không chép hồ sơ Firefox nào.
     FirefoxProfileOutside { name: String },
     /// Không đọc được một phần (JSON/ini hỏng, lỗi đọc, liên kết); `what` là tên file và hồ sơ, không có đường dẫn.
     Unreadable { what: String },
@@ -202,13 +221,11 @@ pub struct Found {
 }
 
 /// Đọc dữ liệu trình duyệt của một user. `root` là thư mục hồ sơ của user đó, đọc được (sống hoặc trong bản chụp).
-/// Trình duyệt không có thư mục dữ liệu thì không có trong kết quả.
+/// Trình duyệt không có thư mục dữ liệu thì không có trong kết quả; có mà không đọc được (từ chối truy cập, liên kết)
+/// thì có, kèm cảnh báo.
 pub fn scan_user(sid: &Sid, root: &Path) -> Vec<Found> {
     let mut out = Vec::new();
     for b in BROWSERS {
-        let Some(dir) = plain_dir_under(root, b.user_data) else {
-            continue;
-        };
         let mut found = Found {
             rule: b.rule,
             label: b.label,
@@ -216,9 +233,15 @@ pub fn scan_user(sid: &Sid, root: &Path) -> Vec<Found> {
             extensions: Vec::new(),
             warnings: Vec::new(),
         };
-        match b.engine {
-            Engine::Chromium => chromium(b, &dir, &mut found),
-            Engine::Firefox => firefox(sid, b, &dir, &mut found),
+        match probe_dir_under(root, b.user_data) {
+            Probe::Missing => continue,
+            Probe::Bad => found.warnings.push(Warning::Unreadable {
+                what: "thư mục dữ liệu".into(),
+            }),
+            Probe::Found(dir) => match b.engine {
+                Engine::Chromium => chromium(b, &dir, &mut found),
+                Engine::Firefox => firefox(sid, b, &dir, &mut found),
+            },
         }
         out.push(found);
     }
@@ -299,11 +322,26 @@ fn chromium(b: &Browser, dir: &Path, found: &mut Found) {
         .collect();
     profiles.sort();
     for p in profiles {
-        let Some(pdir) = plain_dir_under(dir, &p) else {
-            continue;
+        let pdir = match probe_dir_under(dir, &p) {
+            Probe::Found(d) => d,
+            Probe::Missing => continue,
+            Probe::Bad => {
+                found.warnings.push(Warning::Unreadable {
+                    what: format!("hồ sơ {p}"),
+                });
+                continue;
+            }
         };
-        if plain_file(&pdir.join("Preferences")).is_none() {
-            continue;
+        match probe(&pdir.join("Preferences"), false) {
+            Probe::Found(_) => {}
+            // Không có Preferences: không phải hồ sơ.
+            Probe::Missing => continue,
+            Probe::Bad => {
+                found.warnings.push(Warning::Unreadable {
+                    what: format!("Preferences (hồ sơ {p})"),
+                });
+                continue;
+            }
         }
         let name = read_json(&pdir.join("Preferences"))
             .ok()
@@ -324,18 +362,16 @@ fn chromium(b: &Browser, dir: &Path, found: &mut Found) {
 fn read_chromium_extensions(pdir: &Path, profile: &str, found: &mut Found) {
     let mut by_id: BTreeMap<String, Extension> = BTreeMap::new();
     for file in ["Preferences", "Secure Preferences"] {
-        let path = pdir.join(file);
-        if !path.exists() {
+        let json = match probe(&pdir.join(file), false) {
+            Probe::Missing => continue,
+            Probe::Found(p) => read_json(&p),
+            Probe::Bad => Err(()),
+        };
+        let Ok(json) = json else {
+            found.warnings.push(Warning::Unreadable {
+                what: format!("{file} (hồ sơ {profile})"),
+            });
             continue;
-        }
-        let json = match plain_file(&path).ok_or(()).and_then(|p| read_json(&p)) {
-            Ok(v) => v,
-            Err(()) => {
-                found.warnings.push(Warning::Unreadable {
-                    what: format!("{file} (hồ sơ {profile})"),
-                });
-                continue;
-            }
         };
         let Some(settings) = json
             .pointer("/extensions/settings")
@@ -395,19 +431,20 @@ fn store_url(update_url: &str, id: &str) -> Option<String> {
 }
 
 fn firefox(sid: &Sid, b: &Browser, dir: &Path, found: &mut Found) {
-    let ini =
-        match plain_file(&dir.join("profiles.ini")).and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(t) => t,
-            None => {
-                found.warnings.push(Warning::Unreadable {
-                    what: "profiles.ini".into(),
-                });
-                return;
-            }
-        };
+    let ini = match probe(&dir.join("profiles.ini"), false) {
+        Probe::Found(p) => std::fs::read_to_string(p).ok(),
+        _ => None,
+    };
+    let Some(ini) = ini else {
+        found.warnings.push(Warning::Unreadable {
+            what: "profiles.ini".into(),
+        });
+        return;
+    };
+    let ini = parse_ini(&ini);
     let mut profiles = Vec::new();
     let mut all_inside = true;
-    for p in parse_profiles_ini(&ini) {
+    for p in ini_profiles(&ini) {
         match firefox_profile_dir(dir, &p) {
             Some((parts, pdir)) => profiles.push((p.name, parts, pdir)),
             None => {
@@ -421,29 +458,73 @@ fn firefox(sid: &Sid, b: &Browser, dir: &Path, found: &mut Found) {
     for (name, _, pdir) in &profiles {
         read_firefox_extensions(pdir, name, found);
     }
-    // Chỉ chép khi mọi hồ sơ trong profiles.ini đều nằm trong thư mục chuẩn: chép profiles.ini nguyên vẹn mà thiếu
-    // hồ sơ nó trỏ tới thì Firefox mới có thể chọn sai hồ sơ.
+    // Hồ sơ mặc định của từng bản cài (`[Install*]` trong profiles.ini, mọi mục của installs.ini) phải là một hồ sơ đã
+    // kiểm; installs.ini có mà không đọc được thì không chép.
+    let known: Vec<String> = profiles
+        .iter()
+        .map(|(_, parts, _)| parts.join(r"\").to_lowercase())
+        .collect();
+    let mut defaults: Vec<String> = install_defaults(&ini, Some("Install"));
+    let mut installs_ini = false;
+    match probe(&dir.join("installs.ini"), false) {
+        Probe::Missing => {}
+        Probe::Found(p) => match std::fs::read_to_string(p) {
+            Ok(t) => {
+                defaults.extend(install_defaults(&parse_ini(&t), None));
+                installs_ini = true;
+            }
+            Err(_) => all_inside = false,
+        },
+        Probe::Bad => all_inside = false,
+    }
+    if !installs_ini && dir.join("installs.ini").exists() {
+        found.warnings.push(Warning::Unreadable {
+            what: "installs.ini".into(),
+        });
+    }
+    for d in defaults {
+        if !known.contains(&d.replace('/', r"\").to_lowercase()) {
+            all_inside = false;
+            found.warnings.push(Warning::FirefoxProfileOutside {
+                name: "mặc định của bản cài".into(),
+            });
+            break;
+        }
+    }
+    // Chỉ chép khi mọi mục của profiles.ini/installs.ini đều kiểm được: chép metadata nguyên vẹn mà thiếu hồ sơ nó trỏ
+    // tới thì Firefox mới có thể chọn sai hồ sơ.
     if !all_inside || profiles.is_empty() {
         return;
     }
-    let mut add = |rel: String| {
-        if let Ok(path) = LogicalPath::new(PathRoot::Profile(sid.clone()), &rel) {
+    let sid_root = PathRoot::Profile(sid.clone());
+    let add = |found: &mut Found, rel: String, is_dir: bool| {
+        if let Ok(path) = LogicalPath::new(sid_root.clone(), &rel) {
             found.files.push(FileTarget {
                 path,
-                is_dir: false,
+                is_dir,
                 owner: Some(sid.clone()),
             });
         }
     };
     for f in FIREFOX_META {
-        if plain_file(&dir.join(f)).is_some() {
-            add(format!(r"{}\{f}", b.user_data));
+        if let Probe::Found(_) = probe(&dir.join(f), false) {
+            add(found, format!(r"{}\{f}", b.user_data), false);
         }
     }
-    for (_, rel, pdir) in &profiles {
-        for f in FIREFOX_FILES {
-            if plain_file(&pdir.join(f)).is_some() {
-                add(format!(r"{}\{}\{f}", b.user_data, rel.join(r"\")));
+    for (name, rel, pdir) in &profiles {
+        let base = format!(r"{}\{}", b.user_data, rel.join(r"\"));
+        for (entry, is_dir) in FIREFOX_FILES
+            .iter()
+            .map(|f| (*f, false))
+            .chain(FIREFOX_DIRS.iter().map(|d| (*d, true)))
+        {
+            // Thư mục là liên kết/junction thì bỏ; bên trong, bộ chép (tos-win walk) không đi theo liên kết.
+            match probe(&pdir.join(entry), is_dir) {
+                Probe::Found(_) => add(found, format!(r"{base}\{entry}"), is_dir),
+                Probe::Missing => {}
+                Probe::Bad => found.warnings.push(Warning::Unreadable {
+                    what: format!("{entry} (hồ sơ {name})"),
+                }),
             }
         }
     }
@@ -451,57 +532,70 @@ fn firefox(sid: &Sid, b: &Browser, dir: &Path, found: &mut Found) {
 
 struct IniProfile {
     name: String,
-    path: String,
+    /// `None` = mục thiếu `Path`.
+    path: Option<String>,
     relative: bool,
 }
 
-/// Mục `[Profile*]` của `profiles.ini`. Thiếu `Path` thì bỏ.
-fn parse_profiles_ini(text: &str) -> Vec<IniProfile> {
-    let mut out = Vec::new();
-    let mut cur: Option<(Option<String>, Option<String>, bool)> = None;
-    let flush = |cur: &mut Option<(Option<String>, Option<String>, bool)>,
-                 out: &mut Vec<IniProfile>| {
-        if let Some((name, Some(path), relative)) = cur.take() {
-            out.push(IniProfile {
-                name: name.unwrap_or_else(|| path.clone()),
-                path,
-                relative,
-            });
-        }
-    };
+type Ini = Vec<(String, Vec<(String, String)>)>;
+
+/// INI đơn giản: các mục và cặp `khóa=giá trị` (cắt khoảng trắng); dòng ngoài mục bỏ qua.
+fn parse_ini(text: &str) -> Ini {
+    let mut out: Ini = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            flush(&mut cur, &mut out);
-            if line[1..line.len() - 1].starts_with("Profile") {
-                cur = Some((None, None, false));
-            }
-        } else if let (Some(c), Some((k, v))) = (cur.as_mut(), line.split_once('=')) {
-            match k.trim() {
-                "Name" => c.0 = Some(v.trim().to_string()),
-                "Path" => c.1 = Some(v.trim().to_string()),
-                "IsRelative" => c.2 = v.trim() == "1",
-                _ => {}
-            }
+        if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
+            out.push((line[1..line.len() - 1].to_string(), Vec::new()));
+        } else if let (Some((_, kv)), Some((k, v))) = (out.last_mut(), line.split_once('=')) {
+            kv.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    flush(&mut cur, &mut out);
     out
+}
+
+fn ini_get<'a>(kv: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// Mục `[Profile*]` của `profiles.ini`.
+fn ini_profiles(ini: &Ini) -> Vec<IniProfile> {
+    ini.iter()
+        .filter(|(sec, _)| sec.starts_with("Profile"))
+        .map(|(sec, kv)| IniProfile {
+            name: ini_get(kv, "Name")
+                .filter(|n| !n.is_empty())
+                .unwrap_or(sec)
+                .to_string(),
+            path: ini_get(kv, "Path").map(str::to_string),
+            relative: ini_get(kv, "IsRelative") == Some("1"),
+        })
+        .collect()
+}
+
+/// Giá trị `Default` của các mục (chỉ mục bắt đầu bằng `prefix` nếu có).
+fn install_defaults(ini: &Ini, prefix: Option<&str>) -> Vec<String> {
+    ini.iter()
+        .filter(|(sec, _)| prefix.is_none_or(|p| sec.starts_with(p)))
+        .filter_map(|(_, kv)| ini_get(kv, "Default").map(str::to_string))
+        .collect()
 }
 
 /// Thư mục hồ sơ Firefox nếu nằm hẳn trong `dir`: `IsRelative=1`, chỉ thành phần thường (không gốc, ổ, UNC, `.`,
 /// `..`, `:`), mọi cấp không phải liên kết. Trả (thành phần, đường dẫn đọc).
 fn firefox_profile_dir(dir: &Path, p: &IniProfile) -> Option<(Vec<String>, PathBuf)> {
     let parts = profile_parts(p)?;
-    let pdir = plain_dir_under(dir, &parts.join(r"\"))?;
-    Some((parts, pdir))
+    match probe_dir_under(dir, &parts.join(r"\")) {
+        Probe::Found(pdir) => Some((parts, pdir)),
+        _ => None,
+    }
 }
 
 fn profile_parts(p: &IniProfile) -> Option<Vec<String>> {
-    if !p.relative || p.path.starts_with(['/', '\\']) || p.path.contains(':') {
+    let path = p.path.as_deref()?;
+    if !p.relative || path.starts_with(['/', '\\']) || path.contains(':') {
         return None;
     }
-    let parts: Vec<String> = p.path.split(['/', '\\']).map(str::to_string).collect();
+    let parts: Vec<String> = path.split(['/', '\\']).map(str::to_string).collect();
     let ok = parts.iter().all(|s| {
         !s.is_empty()
             && s != "."
@@ -515,18 +609,16 @@ fn profile_parts(p: &IniProfile) -> Option<Vec<String>> {
 
 /// Tiện ích tự cài trong `extensions.json` (chỉ đọc). Link AMO theo GUID chưa xác nhận: `url = None`.
 fn read_firefox_extensions(pdir: &Path, profile: &str, found: &mut Found) {
-    let path = pdir.join("extensions.json");
-    if !path.exists() {
+    let json = match probe(&pdir.join("extensions.json"), false) {
+        Probe::Missing => return,
+        Probe::Found(p) => read_json(&p),
+        Probe::Bad => Err(()),
+    };
+    let Ok(json) = json else {
+        found.warnings.push(Warning::Unreadable {
+            what: format!("extensions.json (hồ sơ {profile})"),
+        });
         return;
-    }
-    let json = match plain_file(&path).ok_or(()).and_then(|p| read_json(&p)) {
-        Ok(v) => v,
-        Err(()) => {
-            found.warnings.push(Warning::Unreadable {
-                what: format!("extensions.json (hồ sơ {profile})"),
-            });
-            return;
-        }
     };
     let Some(addons) = json.get("addons").and_then(Value::as_array) else {
         return;
@@ -563,23 +655,36 @@ fn read_json(path: &Path) -> Result<Value, ()> {
     serde_json::from_slice(&text).map_err(|_| ())
 }
 
-/// `base\rel` nếu mọi cấp từ `base` xuống là thư mục thật (không liên kết, không junction).
-fn plain_dir_under(base: &Path, rel: &str) -> Option<PathBuf> {
+/// Kết quả xem một mục trên đĩa: có (đúng loại, không liên kết), không có, hoặc có mà không dùng được (sai loại,
+/// liên kết/junction, lỗi đọc như từ chối truy cập).
+enum Probe {
+    Found(PathBuf),
+    Missing,
+    Bad,
+}
+
+fn probe(path: &Path, want_dir: bool) -> Probe {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
+        Err(_) => Probe::Bad,
+        Ok(m) if is_link(&m) => Probe::Bad,
+        Ok(m) if (want_dir && m.is_dir()) || (!want_dir && m.is_file()) => {
+            Probe::Found(path.to_path_buf())
+        }
+        Ok(_) => Probe::Bad,
+    }
+}
+
+/// `base\rel` nếu mọi cấp từ `base` xuống là thư mục thật; cấp đầu tiên không có/không dùng được quyết định kết quả.
+fn probe_dir_under(base: &Path, rel: &str) -> Probe {
     let mut cur = base.to_path_buf();
     for part in rel.split('\\') {
         cur.push(part);
-        let meta = std::fs::symlink_metadata(&cur).ok()?;
-        if !meta.is_dir() || is_link(&meta) {
-            return None;
+        if let p @ (Probe::Missing | Probe::Bad) = probe(&cur, true) {
+            return p;
         }
     }
-    Some(cur)
-}
-
-/// `path` nếu là file thường (không liên kết).
-fn plain_file(path: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    (meta.is_file() && !is_link(&meta)).then(|| path.to_path_buf())
+    Probe::Found(cur)
 }
 
 fn is_link(meta: &std::fs::Metadata) -> bool {
@@ -638,7 +743,7 @@ mod tests {
     fn profile_paths_must_stay_inside() {
         let p = |path: &str, relative: bool| IniProfile {
             name: "x".into(),
-            path: path.into(),
+            path: Some(path.into()),
             relative,
         };
         assert!(profile_parts(&p("Profiles/abc.default-release", true)).is_some());
@@ -658,6 +763,12 @@ mod tests {
         ] {
             assert!(profile_parts(&p(path, rel)).is_none(), "{path}");
         }
+        let no_path = IniProfile {
+            name: "x".into(),
+            path: None,
+            relative: true,
+        };
+        assert!(profile_parts(&no_path).is_none());
     }
 
     #[test]
@@ -666,10 +777,21 @@ mod tests {
                    [Profile1]\nName=default\nIsRelative=1\nPath=Profiles/xyz.default\n\n\
                    [Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/abc.default-release\nDefault=1\n\n\
                    [General]\nStartWithLastProfile=1\nVersion=2\n";
-        let p = parse_profiles_ini(ini);
+        let parsed = parse_ini(ini);
+        let p = ini_profiles(&parsed);
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].name, "default");
-        assert_eq!(p[1].path, "Profiles/abc.default-release");
+        assert_eq!(p[1].path.as_deref(), Some("Profiles/abc.default-release"));
         assert!(p.iter().all(|p| p.relative));
+        assert_eq!(
+            install_defaults(&parsed, Some("Install")),
+            ["Profiles/abc.default-release"]
+        );
+        // Mục Profile thiếu Path vẫn có mặt (để bị từ chối), tên lấy theo mục khi thiếu Name.
+        let p = ini_profiles(&parse_ini("[Profile0]\nIsRelative=1\n"));
+        assert_eq!(
+            (p[0].name.as_str(), p[0].path.as_deref()),
+            ("Profile0", None)
+        );
     }
 }
