@@ -19,6 +19,12 @@ fn excluded_file() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules/excluded.json")
 }
 
+fn system32(exe: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join(exe)
+}
+
 fn current_user() -> UserProfile {
     let me = tos_win::profile::current_user_sid().unwrap();
     tos_win::profile::list_profiles()
@@ -33,7 +39,7 @@ fn current_user() -> UserProfile {
 struct NoWinget;
 
 impl CommandRunner for NoWinget {
-    fn run(&self, _: &str, _: &[OsString], _: Duration) -> io::Result<RunStatus> {
+    fn run(&self, _: &Path, _: &[OsString], _: Duration) -> io::Result<RunStatus> {
         Err(io::Error::from(io::ErrorKind::NotFound))
     }
 }
@@ -42,7 +48,14 @@ impl CommandRunner for NoWinget {
 fn scan_this_machine() {
     let started = Instant::now();
     let users = [current_user()];
-    let r = scan_with(&users, &excluded_file(), &NoWinget, Duration::from_secs(5)).unwrap();
+    let r = scan_with(
+        &users,
+        &excluded_file(),
+        Some(&system32("winget-khong-co.exe")),
+        &NoWinget,
+        Duration::from_secs(5),
+    )
+    .unwrap();
     let took = started.elapsed();
     assert!(took < Duration::from_secs(60), "quét mất {took:?}");
     assert!(!r.apps.is_empty(), "không thấy app nào");
@@ -97,7 +110,7 @@ fn scan_this_machine() {
 fn system_runner_exit_code_and_timeout() {
     let r = SystemRunner
         .run(
-            "cmd.exe",
+            &system32("cmd.exe"),
             &["/c".into(), "exit".into(), "3".into()],
             Duration::from_secs(30),
         )
@@ -107,7 +120,7 @@ fn system_runner_exit_code_and_timeout() {
     let started = Instant::now();
     let r = SystemRunner
         .run(
-            "ping.exe",
+            &system32("PING.EXE"),
             &["-n".into(), "30".into(), "127.0.0.1".into()],
             Duration::from_secs(1),
         )
@@ -116,7 +129,11 @@ fn system_runner_exit_code_and_timeout() {
     assert!(started.elapsed() < Duration::from_secs(10));
 
     let missing = SystemRunner
-        .run("tos-khong-co-lenh-nay.exe", &[], Duration::from_secs(1))
+        .run(
+            &system32("tos-khong-co-lenh-nay.exe"),
+            &[],
+            Duration::from_secs(1),
+        )
         .unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 }
@@ -126,7 +143,10 @@ fn system_runner_exit_code_and_timeout() {
 #[ignore = "chờ thử máy thật"]
 fn real_winget_export() {
     let users = [current_user()];
-    let r = scan(&users, &excluded_file()).unwrap();
+    // Bí danh App Installer của user đang chạy (phân giải theo danh tính gói là task W riêng).
+    let winget = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join(r"Microsoft\WindowsApps\winget.exe");
+    let r = scan(&users, &excluded_file(), Some(&winget)).unwrap();
     eprintln!(
         "winget: {} mã, cảnh báo {:?}",
         r.winget_installed.len(),
@@ -153,7 +173,14 @@ fn other_users_hives() {
         let packages = tos_win::apps::user_packages(u).unwrap();
         eprintln!("{}: {} gói Appx", u.account, packages.len());
     }
-    let r = scan_with(&others, &excluded_file(), &NoWinget, Duration::from_secs(5)).unwrap();
+    let r = scan_with(
+        &others,
+        &excluded_file(),
+        None,
+        &NoWinget,
+        Duration::from_secs(5),
+    )
+    .unwrap();
     assert!(
         r.warnings.iter().all(|w| w.contains("winget")),
         "{:?}",

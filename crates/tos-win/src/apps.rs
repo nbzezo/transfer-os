@@ -5,11 +5,30 @@
 //! Hive của user: đang đăng nhập thì đọc `HKEY_USERS\<SID>` (và `HKEY_USERS\<SID>_Classes`); không thì
 //! nạp **bản chép** của `NTUSER.DAT`/`UsrClass.dat` bằng [`UserHive::load_copy`] (cần admin), không
 //! nạp hive thật.
+//!
+//! [`ExportDir`]: thư mục file tạm của `winget export` (`<temp>\TransferOS-export`), DACL bảo vệ gắn
+//! lúc tạo, mở theo handle không đi qua liên kết, tên file ngẫu nhiên 128 bit.
 
-use std::io;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 
 use tos_model::UserProfile;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ADD_FILE, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+};
+use windows::core::HSTRING;
 use winreg::enums::{
     HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_QWORD,
     REG_SZ,
@@ -17,8 +36,12 @@ use winreg::enums::{
 use winreg::types::FromRegValue;
 use winreg::{RegKey, RegValue};
 
+use crate::nofollow::{
+    New, Open, Remove, create_child_secure, list_children, open_beneath, open_child, remove_child,
+};
 use crate::profile::{UserHive, is_user_sid};
-use crate::{Ctx, Result, WinError};
+use crate::walk::SHARE_ALL;
+use crate::{Ctx, LocalMem, Result, WinError};
 
 /// Khóa Uninstall nhánh gốc (64-bit trên máy 64-bit), dưới HKLM và dưới HKCU của user.
 pub const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -172,6 +195,158 @@ fn data(v: &RegValue) -> RegData {
     }
 }
 
+/// Tên thư mục file tạm của `winget export` dưới thư mục tạm của tiến trình.
+pub const EXPORT_DIR: &str = "TransferOS-export";
+
+/// Trần kích thước file export đọc vào (file thật vài chục KB).
+const EXPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Chia sẻ của handle thư mục: không chia sẻ xóa, nên không ai đổi tên hay xóa thư mục khi đang dùng.
+const KEEP_SHARE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
+
+/// Thư mục `<temp>\TransferOS-export` đã mở bằng handle: chủ sở hữu là tài khoản đang chạy, DACL
+/// được bảo vệ (không kế thừa từ `%TEMP%`) chỉ cho tài khoản đang chạy, SYSTEM, Administrators,
+/// kế thừa xuống file con (file winget tạo ra). File trong đó chỉ đọc/xóa theo handle, không đi qua
+/// liên kết.
+#[derive(Debug)]
+pub struct ExportDir {
+    dir: File,
+    path: PathBuf,
+}
+
+impl ExportDir {
+    /// Mở (chưa có thì tạo) `temp\TransferOS-export`. `temp` là thư mục tạm của tiến trình
+    /// (`std::env::temp_dir()`), đã tin cậy. Thư mục mới: DACL gắn ngay lúc tạo; đã có: là liên kết
+    /// thì lỗi, không thì đặt lại chủ sở hữu và DACL bảo vệ.
+    pub fn open(temp: &Path) -> Result<Self> {
+        let me = crate::profile::current_user_sid()?;
+        Self::open_with(
+            temp,
+            &format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        )
+    }
+
+    fn open_with(temp: &Path, sddl: &str) -> Result<Self> {
+        let path = std::path::absolute(temp)
+            .ctx(format!("đường dẫn {}", temp.display()))?
+            .join(EXPORT_DIR);
+        let parent = open_beneath(
+            temp,
+            Path::new(""),
+            Open::Dir,
+            FILE_LIST_DIRECTORY.0 | FILE_TRAVERSE.0 | FILE_ADD_FILE.0,
+            SHARE_ALL,
+        )?;
+        let access = FILE_LIST_DIRECTORY.0
+            | FILE_TRAVERSE.0
+            | FILE_ADD_FILE.0
+            | READ_CONTROL.0
+            | WRITE_DAC.0
+            | WRITE_OWNER.0;
+        let name = OsStr::new(EXPORT_DIR);
+        let dir = match create_child_secure(&parent, name, New::Dir, access, KEEP_SHARE, sddl) {
+            Ok(dir) => dir,
+            Err(WinError::Io { source, .. }) if source.kind() == io::ErrorKind::AlreadyExists => {
+                // Mở lại không theo liên kết (liên kết → lỗi), rồi khóa lại DACL.
+                let dir = open_child(&parent, name, Open::Dir, access, KEEP_SHARE)?;
+                set_protected(&dir, sddl)?;
+                dir
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self { dir, path })
+    }
+
+    /// Đường dẫn tuyệt đối của thư mục.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Tên file mới, chưa tạo: 128 bit ngẫu nhiên (hex) + `.json`.
+    pub fn new_name(&self) -> Result<String> {
+        Ok(format!("{}.json", crate::pipe::random_hex(16)?))
+    }
+
+    /// Đọc file `name` trong thư mục theo handle, không theo liên kết. Không có → `None`; lớn hơn
+    /// 16 MiB → lỗi.
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let mut f = match open_child(
+            &self.dir,
+            OsStr::new(name),
+            Open::File,
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+        ) {
+            Ok(f) => f,
+            Err(WinError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        (&mut f)
+            .take(EXPORT_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ctx("đọc file danh sách winget")?;
+        if bytes.len() as u64 > EXPORT_MAX_BYTES {
+            return Err(WinError::Invalid(
+                "file danh sách winget quá lớn".to_string(),
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Xóa file `name` theo handle (không có → `Ok`; liên kết → xóa chính liên kết).
+    pub fn remove(&self, name: &str) -> Result<()> {
+        remove_child(&self.dir, OsStr::new(name), Remove::File)
+    }
+
+    /// Xóa mọi file sót trong thư mục (lần chạy trước bị dừng giữa chừng). Trả (số đã xóa, số không
+    /// xóa được); thư mục con không xóa, tính là không xóa được.
+    pub fn cleanup(&self) -> (usize, usize) {
+        let Ok(children) = list_children(&self.dir) else {
+            return (0, 1);
+        };
+        let mut done = (0, 0);
+        for c in children {
+            match remove_child(&self.dir, &c.name, Remove::File) {
+                Ok(()) => done.0 += 1,
+                Err(_) => done.1 += 1,
+            }
+        }
+        done
+    }
+}
+
+/// Đặt nguyên văn chủ sở hữu và DACL được bảo vệ của `sddl` lên handle (mở với `WRITE_DAC`,
+/// `WRITE_OWNER`), như `staging.rs`.
+fn set_protected(f: &File, sddl: &str) -> Result<()> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: HSTRING is NUL-terminated and alive; `sd` receives a LocalAlloc'd descriptor.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .ctx(format!("SDDL không hợp lệ: {sddl}"))?;
+    let _sd = LocalMem(sd.0);
+    let info = OWNER_SECURITY_INFORMATION.0
+        | DACL_SECURITY_INFORMATION.0
+        | PROTECTED_DACL_SECURITY_INFORMATION.0;
+    // SAFETY: handle is open with WRITE_DAC/WRITE_OWNER; `sd` is valid until `_sd` drops.
+    unsafe {
+        SetKernelObjectSecurity(
+            HANDLE(f.as_raw_handle()),
+            OBJECT_SECURITY_INFORMATION(info),
+            sd,
+        )
+    }
+    .ctx("đặt DACL bảo vệ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +434,64 @@ mod tests {
         };
         assert!(user_uninstall(&user).is_err());
         assert!(user_packages(&user).is_err());
+    }
+
+    /// Thư mục export: DACL bảo vệ (tài khoản chạy, SYSTEM, Administrators), mở lại được, đọc/xóa
+    /// theo tên, dọn file sót. Không cần admin.
+    #[test]
+    fn export_dir_lifecycle() {
+        let temp = crate::TempDir::new("tos-export").unwrap();
+        let me = crate::profile::current_user_sid().unwrap();
+        let d = ExportDir::open(&temp.0).unwrap();
+        assert_eq!(d.path(), temp.0.join(EXPORT_DIR));
+        let sddl = crate::walk::read_sddl(d.path()).unwrap();
+        assert!(sddl.starts_with(&format!("O:{me}")), "{sddl}");
+        assert!(sddl.contains("D:P"), "{sddl}");
+        for who in [me.as_str(), "SY", "BA"] {
+            assert!(sddl.contains(&format!(";;;{who})")), "{who}: {sddl}");
+        }
+        assert!(
+            !sddl.contains(";;;WD)") && !sddl.contains(";;;BU)"),
+            "{sddl}"
+        );
+
+        let a = d.new_name().unwrap();
+        let b = d.new_name().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32 + ".json".len());
+        assert!(
+            a.trim_end_matches(".json")
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit())
+        );
+
+        assert_eq!(d.read(&a).unwrap(), None);
+        std::fs::write(d.path().join(&a), b"{}").unwrap();
+        // File tạo trong thư mục kế thừa DACL bảo vệ, không kế thừa từ %TEMP%.
+        let file_sddl = crate::walk::read_sddl(&d.path().join(&a)).unwrap();
+        assert!(!file_sddl.contains(";;;BU)"), "{file_sddl}");
+        assert_eq!(d.read(&a).unwrap().as_deref(), Some(&b"{}"[..]));
+        d.remove(&a).unwrap();
+        assert_eq!(d.read(&a).unwrap(), None);
+        d.remove(&a).unwrap();
+        assert!(d.read(r"..\x").is_err());
+
+        std::fs::write(d.path().join(&a), b"1").unwrap();
+        std::fs::write(d.path().join(&b), b"2").unwrap();
+        drop(d);
+        // Mở lại thư mục đã có: dọn file sót.
+        let d = ExportDir::open(&temp.0).unwrap();
+        assert_eq!(d.cleanup(), (2, 0));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    /// `TransferOS-export` là junction (ai đó đặt trước) → từ chối, không đi theo.
+    #[test]
+    fn export_dir_rejects_junction() {
+        let temp = crate::TempDir::new("tos-export-j").unwrap();
+        let target = temp.0.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        crate::walk::tests::junction(&temp.0.join(EXPORT_DIR), &target);
+        assert!(ExportDir::open(&temp.0).is_err());
     }
 }

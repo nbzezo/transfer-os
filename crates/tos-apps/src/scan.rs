@@ -7,7 +7,8 @@
 //! - MSI: mục Uninstall có `WindowsInstaller = 1` (không gọi `MsiEnumProductsEx`);
 //! - Store/Appx: kho gói trong hive `Classes` của từng user (đọc registry, không WinRT);
 //! - `winget export`: chỉ lấy tập `PackageIdentifier` ([`ScanResult::winget_installed`]), không ghép
-//!   với app ở đây (P4-2 dùng để nâng độ tin cậy).
+//!   với app ở đây (P4-2 dùng để nâng độ tin cậy). Chạy bằng exe tuyệt đối do bên gọi phân giải, file
+//!   tạm trong `%TEMP%\TransferOS-export` (DACL bảo vệ), chỉ nhận gói của nguồn `winget` chính thức.
 //!
 //! Bỏ: không có `DisplayName`, `SystemComponent = 1`, có `ParentKeyName` (bản vá), `ReleaseType` là bản
 //! cập nhật, tên dạng bản cập nhật KB, khớp mẫu trong `rules/excluded.json`; gói Appx framework, gói tài
@@ -744,6 +745,13 @@ pub fn build(inv: Inventory, excluded: &Excluded, winget: WingetScan) -> ScanRes
 // ---------------------------------------------------------------------------------------------
 // winget export
 
+/// Nguồn cộng đồng `winget` chính thức, như `SourceDetails` trong file `winget export`. Chỉ nhận mã
+/// gói của nguồn khớp đủ 4 trường.
+pub const WINGET_SOURCE_NAME: &str = "winget";
+pub const WINGET_SOURCE_IDENTIFIER: &str = "Microsoft.Winget.Source_8wekyb3d8bbwe";
+pub const WINGET_SOURCE_TYPE: &str = "Microsoft.PreIndexed.Package";
+pub const WINGET_SOURCE_ARGUMENT: &str = "https://cdn.winget.microsoft.com/cache";
+
 /// Kết thúc một lần chạy lệnh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -753,17 +761,18 @@ pub enum RunStatus {
     TimedOut,
 }
 
-/// Chạy một chương trình, chờ tối đa `timeout`, bỏ chữ in ra. Test thay bằng runner giả.
+/// Chạy một chương trình theo đường dẫn tuyệt đối, mảng đối số, không qua shell; chờ tối đa
+/// `timeout`, bỏ chữ in ra. Test thay bằng runner giả.
 pub trait CommandRunner: Sync {
     /// Lỗi `NotFound` = không có chương trình.
-    fn run(&self, program: &str, args: &[OsString], timeout: Duration) -> io::Result<RunStatus>;
+    fn run(&self, program: &Path, args: &[OsString], timeout: Duration) -> io::Result<RunStatus>;
 }
 
 /// Chạy tiến trình thật: không cửa sổ, stdin/stdout/stderr bỏ đi; quá hạn thì dừng tiến trình.
 pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
-    fn run(&self, program: &str, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
+    fn run(&self, program: &Path, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
         let mut cmd = std::process::Command::new(program);
         cmd.args(args)
             .stdin(std::process::Stdio::null())
@@ -791,6 +800,17 @@ impl CommandRunner for SystemRunner {
     }
 }
 
+/// Nơi đặt file tạm của `winget export`. Trên Windows là [`tos_win::apps::ExportDir`] (DACL bảo vệ,
+/// không theo liên kết); test dùng thư mục thường.
+pub trait ExportFiles: Sync {
+    /// Đường dẫn tuyệt đối cho một file mới (chưa tạo), tên không đoán trước được.
+    fn new_file(&self) -> io::Result<PathBuf>;
+    /// Nội dung file do `new_file` cấp; chưa có → `None`.
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
+    /// Xóa file do `new_file` cấp; không có → `Ok`.
+    fn remove(&self, path: &Path) -> io::Result<()>;
+}
+
 /// Tập mã winget đã cài và cảnh báo khi không lấy được.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WingetScan {
@@ -799,61 +819,76 @@ pub struct WingetScan {
 }
 
 /// File tạm, xóa khi drop (kể cả khi lỗi giữa chừng).
-struct TempFile(PathBuf);
+struct TempFile<'a> {
+    files: &'a dyn ExportFiles,
+    path: PathBuf,
+}
 
-impl Drop for TempFile {
+impl Drop for TempFile<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = self.files.remove(&self.path);
     }
 }
 
-/// `winget export -o <file tạm trong temp_dir> --accept-source-agreements --disable-interactivity`
-/// (ADR 0013 mục 6). Chỉ dùng mã thoát và file JSON; file tạm bị xóa ngay. Không có winget, mã thoát
-/// khác 0, quá hạn, JSON hỏng → tập rỗng + cảnh báo, không lỗi.
+/// Cảnh báo khi không có winget (không truyền đường dẫn, hoặc đường dẫn không chạy được).
+const NO_WINGET: &str = "Máy này chưa có winget nên chưa biết ứng dụng nào được cài qua winget. Việc tìm cách cài lại ứng dụng vẫn chạy nhưng kém chắc chắn hơn.";
+
+/// `<winget> export -o <file tạm> --accept-source-agreements --disable-interactivity` (ADR 0013
+/// mục 6). `winget` là đường dẫn exe tuyệt đối do bên gọi phân giải; `None` hoặc không tuyệt đối →
+/// bỏ nguồn này. Chỉ dùng mã thoát và file JSON ([`parse_winget_export`] kiểm nguồn); file tạm bị
+/// xóa ngay. Mọi lỗi (không có winget, mã thoát khác 0, quá hạn, nguồn lạ, JSON hỏng) → tập rỗng +
+/// một cảnh báo, không lỗi. Cảnh báo chỉ có mã và số, không có tên app, mã gói hay đường dẫn.
 pub fn winget_installed(
+    winget: Option<&Path>,
     runner: &dyn CommandRunner,
-    temp_dir: &Path,
+    files: &dyn ExportFiles,
     timeout: Duration,
 ) -> WingetScan {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let file = TempFile(temp_dir.join(format!(
-        "tos-winget-{}-{}.json",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )));
-    let _ = std::fs::remove_file(&file.0);
-    let args: Vec<OsString> = vec![
-        "export".into(),
-        "-o".into(),
-        file.0.clone().into_os_string(),
-        "--accept-source-agreements".into(),
-        "--disable-interactivity".into(),
-    ];
     let warn = |w: String| WingetScan {
         ids: BTreeSet::new(),
         warnings: vec![w],
     };
-    match runner.run("winget", &args, timeout) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => warn(
-            "Máy này chưa có winget nên chưa biết ứng dụng nào được cài qua winget. Việc tìm cách cài lại ứng dụng vẫn chạy nhưng kém chắc chắn hơn."
-                .into(),
-        ),
-        Err(e) => warn(format!("Không chạy được winget ({e}). {SKIP_WINGET}")),
+    let Some(winget) = winget.filter(|p| p.is_absolute()) else {
+        return warn(NO_WINGET.into());
+    };
+    let file = match files.new_file() {
+        Ok(path) => TempFile { files, path },
+        Err(e) => {
+            return warn(format!(
+                "Không tạo được file tạm cho winget (lỗi {:?}). {SKIP_WINGET}",
+                e.kind()
+            ));
+        }
+    };
+    let args: Vec<OsString> = vec![
+        "export".into(),
+        "-o".into(),
+        file.path.clone().into_os_string(),
+        "--accept-source-agreements".into(),
+        "--disable-interactivity".into(),
+    ];
+    match runner.run(winget, &args, timeout) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => warn(NO_WINGET.into()),
+        Err(e) => warn(format!(
+            "Không chạy được winget (lỗi {:?}). {SKIP_WINGET}",
+            e.kind()
+        )),
         Ok(RunStatus::TimedOut) => warn(format!(
             "winget chạy quá {} giây nên đã bị dừng. {SKIP_WINGET}",
             timeout.as_secs()
         )),
-        Ok(RunStatus::Exited(0)) => match std::fs::read_to_string(&file.0) {
-            Ok(text) => match parse_winget_export(&text) {
+        Ok(RunStatus::Exited(0)) => match files.read(&file.path) {
+            Ok(Some(bytes)) => match parse_winget_export(&String::from_utf8_lossy(&bytes)) {
                 Ok(ids) => WingetScan {
                     ids,
                     warnings: Vec::new(),
                 },
                 Err(e) => warn(e),
             },
-            Err(_) => warn(format!(
-                "winget không tạo ra file danh sách. {SKIP_WINGET}"
+            Ok(None) => warn(format!("winget không tạo ra file danh sách. {SKIP_WINGET}")),
+            Err(e) => warn(format!(
+                "Không đọc được file danh sách do winget xuất ra (lỗi {:?}). {SKIP_WINGET}",
+                e.kind()
             )),
         },
         Ok(RunStatus::Exited(code)) => warn(format!(
@@ -883,6 +918,10 @@ struct ExportDetails {
     name: Option<String>,
     #[serde(rename = "Identifier")]
     identifier: Option<String>,
+    #[serde(rename = "Type")]
+    kind: Option<String>,
+    #[serde(rename = "Argument")]
+    argument: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -891,8 +930,24 @@ struct ExportPackage {
     id: String,
 }
 
-/// Mã gói của nguồn cộng đồng `winget` trong file `winget export` (nguồn `msstore` và nguồn riêng bị
-/// bỏ: máy đích cài bằng `--source winget`). Lỗi là câu tiếng Việt, không chứa chữ của `serde_json`.
+impl ExportDetails {
+    fn is_official(&self) -> bool {
+        self.name.as_deref() == Some(WINGET_SOURCE_NAME)
+            && self.identifier.as_deref() == Some(WINGET_SOURCE_IDENTIFIER)
+            && self.kind.as_deref() == Some(WINGET_SOURCE_TYPE)
+            && self.argument.as_deref() == Some(WINGET_SOURCE_ARGUMENT)
+    }
+}
+
+/// Mã gói của nguồn `winget` chính thức trong file `winget export`.
+///
+/// - Nguồn có `SourceDetails` khớp đủ `Name`, `Identifier`, `Type`, `Argument` (các hằng
+///   `WINGET_SOURCE_*`) → lấy mã gói của nó (mã sai dạng bị bỏ). Nguồn khác (`msstore`, nguồn
+///   riêng) bị bỏ: máy đích cài bằng `--source winget`.
+/// - Có nguồn tên `winget` mà lệch bất kỳ trường nào (nguồn bị thay) → lỗi, bỏ cả tập.
+/// - Không có nguồn `winget`, hoặc JSON hỏng → lỗi.
+///
+/// Lỗi là câu cảnh báo tiếng Việt, không chứa chữ của `serde_json` hay nội dung file.
 pub fn parse_winget_export(json: &str) -> Result<BTreeSet<String>, String> {
     let export: Export = serde_json::from_str(json.trim_start_matches('\u{feff}')).map_err(|e| {
         format!(
@@ -902,22 +957,33 @@ pub fn parse_winget_export(json: &str) -> Result<BTreeSet<String>, String> {
             e.column()
         )
     })?;
-    Ok(export
-        .sources
+    let mut official = Vec::new();
+    for s in export.sources {
+        let Some(d) = &s.details else {
+            continue;
+        };
+        let named_winget = d
+            .name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(WINGET_SOURCE_NAME));
+        if d.is_official() {
+            official.push(s);
+        } else if named_winget {
+            return Err(format!(
+                "Nguồn winget trên máy này khác nguồn chính thức của Microsoft. {SKIP_WINGET}"
+            ));
+        }
+    }
+    if official.is_empty() {
+        return Err(format!(
+            "Danh sách do winget xuất ra không có nguồn winget. {SKIP_WINGET}"
+        ));
+    }
+    Ok(official
         .into_iter()
-        .filter(|s| {
-            s.details.as_ref().is_some_and(|d| {
-                d.name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("winget"))
-                    || d.identifier
-                        .as_deref()
-                        .is_some_and(|i| i.starts_with("Microsoft.Winget.Source"))
-            })
-        })
         .flat_map(|s| s.packages)
         .map(|p| p.id)
-        .filter(|id| crate::is_winget_id(id))
+        .filter(|id| crate::winget::is_winget_id(id))
         .collect())
 }
 
@@ -925,7 +991,8 @@ pub fn parse_winget_export(json: &str) -> Result<BTreeSet<String>, String> {
 // Windows
 
 /// Đọc dữ liệu thô của máy này: HKLM (64-bit, WOW6432Node), HKCU và kho Appx của từng user trong
-/// `users`. Không đọc được phần của một user (thiếu quyền admin cho user chưa đăng nhập) → cảnh báo.
+/// `users`. Không đọc được phần của một user (thiếu quyền admin cho user chưa đăng nhập) → cảnh báo
+/// (tên tài khoản, không có chi tiết lỗi hay đường dẫn).
 #[cfg(windows)]
 pub fn read_inventory(users: &[tos_model::UserProfile]) -> Result<Inventory, ScanError> {
     use tos_win::apps::{self, SubkeyValues};
@@ -968,8 +1035,8 @@ pub fn read_inventory(users: &[tos_model::UserProfile]) -> Result<Inventory, Sca
                 keys.into_iter()
                     .map(|k| (UninstallHive::User(user.sid.clone()), raw(k))),
             ),
-            Err(e) => inv.warnings.push(format!(
-                "Không đọc được danh sách ứng dụng cài riêng cho tài khoản {}: {e}.",
+            Err(_) => inv.warnings.push(format!(
+                "Không đọc được danh sách ứng dụng cài riêng cho tài khoản {} (cần quyền quản trị để đọc tài khoản chưa đăng nhập).",
                 user.account
             )),
         }
@@ -977,8 +1044,8 @@ pub fn read_inventory(users: &[tos_model::UserProfile]) -> Result<Inventory, Sca
             Ok(keys) => inv
                 .packages
                 .extend(keys.into_iter().map(|k| (user.sid.clone(), raw(k)))),
-            Err(e) => inv.warnings.push(format!(
-                "Không đọc được danh sách ứng dụng Store của tài khoản {}: {e}.",
+            Err(_) => inv.warnings.push(format!(
+                "Không đọc được danh sách ứng dụng Store của tài khoản {} (cần quyền quản trị để đọc tài khoản chưa đăng nhập).",
                 user.account
             )),
         }
@@ -986,26 +1053,90 @@ pub fn read_inventory(users: &[tos_model::UserProfile]) -> Result<Inventory, Sca
     Ok(inv)
 }
 
-/// Quét app đã cài của máy này cho các user `users`, bỏ theo file loại trừ `excluded`
-/// (`rules/excluded.json`), chạy `winget export` thật (chờ tối đa [`WINGET_TIMEOUT`]).
+/// [`ExportFiles`] trên [`tos_win::apps::ExportDir`]: chỉ nhận đường dẫn của file trong thư mục đó.
 #[cfg(windows)]
-pub fn scan(users: &[tos_model::UserProfile], excluded: &Path) -> Result<ScanResult, ScanError> {
-    scan_with(users, excluded, &SystemRunner, WINGET_TIMEOUT)
+struct WinExportFiles(tos_win::apps::ExportDir);
+
+#[cfg(windows)]
+impl WinExportFiles {
+    fn name_of<'a>(&self, path: &'a Path) -> io::Result<&'a str> {
+        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) if dir == self.0.path() => Ok(name),
+            _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+        }
+    }
 }
 
-/// Như [`scan`] nhưng tiêm runner cho winget (test dùng runner giả). winget chạy song song với đọc
-/// registry.
+#[cfg(windows)]
+fn win_io(e: tos_win::WinError) -> io::Error {
+    match e {
+        tos_win::WinError::Io { source, .. } => source,
+        _ => io::Error::other("winget export"),
+    }
+}
+
+#[cfg(windows)]
+impl ExportFiles for WinExportFiles {
+    fn new_file(&self) -> io::Result<PathBuf> {
+        Ok(self.0.path().join(self.0.new_name().map_err(win_io)?))
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        self.0.read(self.name_of(path)?).map_err(win_io)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.remove(self.name_of(path)?).map_err(win_io)
+    }
+}
+
+/// Quét app đã cài của máy này cho các user `users`, bỏ theo file loại trừ `excluded`
+/// (`rules/excluded.json`), chạy `winget export` thật bằng exe `winget` (đường dẫn tuyệt đối do
+/// bên gọi phân giải; `None` → bỏ nguồn winget + cảnh báo), chờ tối đa [`WINGET_TIMEOUT`].
+#[cfg(windows)]
+pub fn scan(
+    users: &[tos_model::UserProfile],
+    excluded: &Path,
+    winget: Option<&Path>,
+) -> Result<ScanResult, ScanError> {
+    scan_with(users, excluded, winget, &SystemRunner, WINGET_TIMEOUT)
+}
+
+/// Như [`scan`] nhưng tiêm runner cho winget (test dùng runner giả). File tạm nằm trong
+/// `%TEMP%\TransferOS-export` ([`tos_win::apps::ExportDir`]); file sót của lần chạy trước bị dọn
+/// trước. winget chạy song song với đọc registry.
 #[cfg(windows)]
 pub fn scan_with(
     users: &[tos_model::UserProfile],
     excluded: &Path,
+    winget: Option<&Path>,
     runner: &dyn CommandRunner,
     winget_timeout: Duration,
 ) -> Result<ScanResult, ScanError> {
     let excluded = Excluded::load(excluded)?;
-    let temp = std::env::temp_dir();
-    let (inv, winget) = std::thread::scope(|s| {
-        let winget = s.spawn(|| winget_installed(runner, &temp, winget_timeout));
+    let mut early = Vec::new();
+    let files = match tos_win::apps::ExportDir::open(&std::env::temp_dir()) {
+        Ok(dir) => {
+            let (_, failed) = dir.cleanup();
+            if failed > 0 {
+                early.push(format!(
+                    "Còn {failed} file tạm cũ của winget chưa xóa được."
+                ));
+            }
+            Some(WinExportFiles(dir))
+        }
+        Err(_) => None,
+    };
+    let (inv, mut winget) = std::thread::scope(|s| {
+        let winget = s.spawn(|| match &files {
+            Some(files) => winget_installed(winget, runner, files, winget_timeout),
+            None => WingetScan {
+                ids: BTreeSet::new(),
+                warnings: vec![format!(
+                    "Không tạo được thư mục tạm cho winget. {SKIP_WINGET}"
+                )],
+            },
+        });
         let inv = read_inventory(users);
         let winget = winget.join().unwrap_or_else(|_| WingetScan {
             ids: BTreeSet::new(),
@@ -1015,6 +1146,8 @@ pub fn scan_with(
         });
         (inv, winget)
     });
+    early.append(&mut winget.warnings);
+    winget.warnings = early;
     Ok(build(inv?, &excluded, winget))
 }
 

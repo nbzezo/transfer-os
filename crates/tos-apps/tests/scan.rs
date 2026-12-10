@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tos_apps::scan::{
-    CommandRunner, Excluded, Inventory, RawKey, RawValue, RunStatus, ScanResult, Scope,
-    UninstallHive, WingetScan, build, normalize_name, normalize_publisher, package_arch,
+    CommandRunner, Excluded, ExportFiles, Inventory, RawKey, RawValue, RunStatus, ScanResult,
+    Scope, UninstallHive, WingetScan, build, normalize_name, normalize_publisher, package_arch,
     parse_package_full_name, parse_winget_export, winget_installed,
 };
 use tos_model::{AppSource, Arch, Sid};
@@ -628,23 +628,68 @@ fn winget_export_json() {
         parse_winget_export(&format!("\u{feff}{EXPORT}")).unwrap(),
         ids
     );
-    // Rỗng.
-    assert!(parse_winget_export("{}").unwrap().is_empty());
-    assert!(
-        parse_winget_export(r#"{"Sources": []}"#)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        parse_winget_export(r#"{"Sources": [{"SourceDetails": {"Name": "winget"}}]}"#)
-            .unwrap()
-            .is_empty()
-    );
+    // Nguồn winget đúng nhưng không có gói.
+    let empty = EXPORT
+        .replace(r#"{ "PackageIdentifier" : "Git.Git" },"#, "")
+        .replace(
+            r#"{ "PackageIdentifier" : "Microsoft.VisualStudioCode", "Version" : "1.95.0" },"#,
+            "",
+        )
+        .replace(r#"{ "PackageIdentifier" : "VNG.ZaloPC" }"#, "");
+    assert_ne!(empty, EXPORT);
+    assert!(parse_winget_export(&empty).unwrap().is_empty());
+
     // Hỏng: câu tiếng Việt, có dòng/cột, không chép chữ của serde_json.
     for bad in ["", "{", "42", r#"{"Sources": "x"}"#, "not json"] {
         let e = parse_winget_export(bad).unwrap_err();
         assert!(e.contains("winget") && e.contains("dòng"), "{e}");
         assert!(!e.contains("expected"), "{e}");
+    }
+}
+
+/// Nguồn tên `winget` lệch một trong 4 trường → bỏ cả tập (kể cả gói của nguồn khác), cảnh báo
+/// không lộ mã gói.
+#[test]
+fn winget_source_must_be_official() {
+    let fields = [
+        (r#""Name" : "winget""#, r#""Name" : "Winget""#),
+        (
+            r#""Identifier" : "Microsoft.Winget.Source_8wekyb3d8bbwe""#,
+            r#""Identifier" : "Contoso.Fake.Source""#,
+        ),
+        (
+            r#""Type" : "Microsoft.PreIndexed.Package""#,
+            r#""Type" : "Microsoft.Rest""#,
+        ),
+        (
+            r#""Argument" : "https://cdn.winget.microsoft.com/cache""#,
+            r#""Argument" : "https://evil.example/cache""#,
+        ),
+    ];
+    for (good, bad) in fields {
+        let changed = EXPORT.replacen(good, bad, 1);
+        assert_ne!(changed, EXPORT, "{good}");
+        let e = parse_winget_export(&changed).unwrap_err();
+        assert!(e.contains("winget"), "{e}");
+        assert!(!e.contains("Git.Git") && !e.contains("evil"), "{e}");
+    }
+    // Thiếu trường.
+    let missing = EXPORT.replacen(
+        r#""Argument" : "https://cdn.winget.microsoft.com/cache","#,
+        "",
+        1,
+    );
+    assert_ne!(missing, EXPORT);
+    assert!(parse_winget_export(&missing).is_err());
+    // Không có nguồn winget.
+    for no_source in [
+        "{}",
+        r#"{"Sources": []}"#,
+        r#"{"Sources": [{"Packages": [{"PackageIdentifier": "Git.Git"}]}]}"#,
+        r#"{"Sources": [{"Packages": [], "SourceDetails": {"Name": "msstore", "Identifier": "StoreEdgeFD", "Type": "Microsoft.Rest", "Argument": "https://storeedgefd.dsx.mp.microsoft.com/v9.0"}}]}"#,
+    ] {
+        let e = parse_winget_export(no_source).unwrap_err();
+        assert!(e.contains("không có nguồn winget"), "{e}");
     }
 }
 
@@ -665,9 +710,11 @@ impl Fake {
     }
 }
 
+const WINGET: &str = r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_x\winget.exe";
+
 impl CommandRunner for Fake {
-    fn run(&self, program: &str, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
-        assert_eq!(program, "winget");
+    fn run(&self, program: &Path, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
+        assert_eq!(program, Path::new(WINGET));
         assert_eq!(timeout, Duration::from_secs(7));
         let args: Vec<String> = args
             .iter()
@@ -689,6 +736,34 @@ impl CommandRunner for Fake {
     }
 }
 
+/// File tạm trong một thư mục thường (bản Windows thật dùng `tos_win::apps::ExportDir`).
+struct PlainFiles(PathBuf);
+
+impl ExportFiles for PlainFiles {
+    fn new_file(&self) -> io::Result<PathBuf> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        Ok(self
+            .0
+            .join(format!("{}.json", NEXT.fetch_add(1, Ordering::Relaxed))))
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        match std::fs::read(path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tos-apps-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -699,6 +774,8 @@ fn scratch(name: &str) -> PathBuf {
 #[test]
 fn winget_runner_outcomes() {
     let dir = scratch("winget");
+    let files = PlainFiles(dir.clone());
+    let exe = Some(Path::new(WINGET));
     let t = Duration::from_secs(7);
     let cases: Vec<(Fake, bool)> = vec![
         (Fake::new(Some(EXPORT), Ok(RunStatus::Exited(0))), true),
@@ -716,21 +793,25 @@ fn winget_runner_outcomes() {
             Fake::new(None, Err(io::Error::from(io::ErrorKind::PermissionDenied))),
             false,
         ),
-        // Mã 0 nhưng không có file, hoặc file hỏng.
+        // Mã 0 nhưng không có file, file hỏng, không có nguồn winget.
         (Fake::new(None, Ok(RunStatus::Exited(0))), false),
         (Fake::new(Some("{oops"), Ok(RunStatus::Exited(0))), false),
-        (Fake::new(Some("{}"), Ok(RunStatus::Exited(0))), true),
+        (Fake::new(Some("{}"), Ok(RunStatus::Exited(0))), false),
     ];
     for (i, (fake, ok)) in cases.into_iter().enumerate() {
-        let got = winget_installed(&fake, &dir, t);
+        let got = winget_installed(exe, &fake, &files, t);
         if ok {
             assert!(got.warnings.is_empty(), "case {i}: {:?}", got.warnings);
+            assert_eq!(got.ids.len(), 3);
         } else {
             assert!(got.ids.is_empty(), "case {i}");
             assert_eq!(got.warnings.len(), 1, "case {i}");
-        }
-        if i == 0 {
-            assert_eq!(got.ids.len(), 3);
+            // Cảnh báo không có mã gói hay đường dẫn.
+            let w = &got.warnings[0];
+            assert!(
+                !w.contains("Git.Git") && !w.contains(r":\"),
+                "case {i}: {w}"
+            );
         }
         // File tạm nằm trong `dir` và đã bị xóa.
         let seen = fake.seen.lock().unwrap();
@@ -739,17 +820,13 @@ fn winget_runner_outcomes() {
         assert!(!seen[0].exists(), "case {i}: file tạm còn");
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    std::fs::remove_dir_all(dir).unwrap();
 
-    let timed = winget_installed(
-        &Fake::new(None, Ok(RunStatus::TimedOut)),
-        &std::env::temp_dir(),
-        t,
-    );
+    let timed = winget_installed(exe, &Fake::new(None, Ok(RunStatus::TimedOut)), &files, t);
     assert!(timed.warnings[0].contains("7 giây"), "{:?}", timed.warnings);
     let code = winget_installed(
+        exe,
         &Fake::new(None, Ok(RunStatus::Exited(-1978335212))),
-        &std::env::temp_dir(),
+        &files,
         t,
     );
     assert!(
@@ -757,6 +834,20 @@ fn winget_runner_outcomes() {
         "{:?}",
         code.warnings
     );
+
+    // Không có đường dẫn winget, hoặc đường dẫn tương đối (sẽ tìm theo PATH): không chạy gì.
+    for exe in [None, Some(Path::new("winget.exe"))] {
+        let fake = Fake::new(Some(EXPORT), Ok(RunStatus::Exited(0)));
+        let got = winget_installed(exe, &fake, &files, t);
+        assert!(got.ids.is_empty());
+        assert!(
+            got.warnings[0].contains("chưa có winget"),
+            "{:?}",
+            got.warnings
+        );
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
