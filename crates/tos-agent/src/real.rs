@@ -670,8 +670,8 @@ mod backup_tests {
     /// Đủ vòng trên thư mục thật của `FileJournal` (chỉ admin): giữ chỗ → còn handle mở thì
     /// `InUse` → đóng thì niêm phong, lặp lại được → file chưa niêm phong xóa được, xóa lại vẫn Ok.
     #[test]
-    #[ignore = "gom vào lượt VM"]
-    fn reserve_seal_remove_on_journal_backup_dir() {
+    #[ignore = "cần admin, chạy ở bước CI admin"]
+    fn agent_admin_reserve_seal_remove_on_journal_backup_dir() {
         let d = tempfile::tempdir().unwrap();
         let journal = d.path().join("journal");
         let _j = tos_core::FileJournal::resume(&journal).unwrap();
