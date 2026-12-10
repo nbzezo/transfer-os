@@ -11,11 +11,14 @@
 //!   Administrators + SYSTEM toàn quyền, được bảo vệ (không kế thừa từ `%TEMP%`), ACE kế thừa
 //!   xuống con (OI|CI). File chép vào cũng được tạo theo handle với DACL riêng như vậy; file nào bộ
 //!   nạp hive tự tạo thêm trong thư mục nhận DACL kế thừa đó, không nhận DACL mặc định của token.
-//! - **Giữ handle thư mục** suốt đời bản chép, không chia sẻ xóa: không ai đổi tên hay thay thư mục
-//!   bằng liên kết được trong lúc dùng. Drop: xóa từng file rồi thư mục theo handle.
+//! - **Giữ handle mọi cấp** từ gốc ổ tới thư mục chép (đường dẫn thật của `%TEMP%`, mở từng cấp
+//!   theo handle cấp cha, từ chối liên kết) suốt đời bản chép, không chia sẻ xóa: không ai đổi tên
+//!   hay thay một cấp nào bằng liên kết được trong lúc dùng, nên đường dẫn đưa cho `RegLoadAppKeyW`
+//!   chỉ tới đúng thư mục đã tạo (Codex vòng 1). Một cấp đang bị tiến trình khác mở với quyền xóa
+//!   thì không giữ được → lỗi, không chép. Drop: xóa từng file rồi thư mục theo handle.
 //! - **Dọn bản sót** (một lần mỗi tiến trình, trước lần chép đầu): thư mục `tos-hive-<pid>-*` mà
 //!   tiến trình `pid` không còn chạy, **hoặc** tiến trình mang PID đó khởi động sau lúc tạo thư mục
-//!   (PID bị dùng lại); chủ sở hữu phải là Administrators hoặc tài khoản đang chạy; mở và xóa theo
+//!   (PID bị dùng lại, kể cả PID của chính tiến trình này); chủ sở hữu phải là Administrators hoặc tài khoản đang chạy; mở và xóa theo
 //!   handle, bỏ qua liên kết. Không xác định được (không mở được tiến trình, không đọc được chủ sở
 //!   hữu) → giữ nguyên.
 //! - **Không log** đường dẫn bản chép hay nội dung hive; thông báo lỗi không mang tên thư mục tạm.
@@ -29,10 +32,10 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Once;
 
-use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE};
+use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows::Win32::Storage::FileSystem::{
@@ -41,7 +44,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
 };
 
 use crate::nofollow::{
@@ -69,8 +73,12 @@ const DIR_ACCESS: u32 =
 /// dọn).
 #[derive(Debug)]
 pub(crate) struct HiveCopy {
+    // Thứ tự trường = thứ tự drop (sau `Drop::drop`): đóng thư mục chép (hoàn tất xóa) rồi mới
+    // thả các cấp cha.
     dir: File,
     path: PathBuf,
+    /// Handle gốc ổ → `%TEMP%`, không chia sẻ xóa (trừ gốc ổ).
+    _ancestors: Vec<File>,
 }
 
 impl HiveCopy {
@@ -111,10 +119,13 @@ impl HiveCopy {
     }
 
     fn create_in(parent: &Path, pid: u32, admin: &str) -> Result<Self> {
-        let parent_dir = open_dir(parent, FILE_ADD_SUBDIRECTORY.0 | FILE_TRAVERSE.0)?;
+        let (ancestors, parent) = hold_path(parent)?;
+        let parent_dir = ancestors
+            .last()
+            .ok_or_else(|| WinError::Invalid("thư mục tạm".into()))?;
         let name = format!("{PREFIX}{pid}-{}", crate::pipe::random_hex(RANDOM_BYTES)?);
         let dir = create_child_secure(
-            &parent_dir,
+            parent_dir,
             OsStr::new(&name),
             New::Dir,
             DIR_ACCESS,
@@ -125,6 +136,7 @@ impl HiveCopy {
         Ok(Self {
             dir,
             path: parent.join(name),
+            _ancestors: ancestors,
         })
     }
 
@@ -187,7 +199,47 @@ fn hide(e: WinError, what: &str) -> WinError {
     }
 }
 
-/// Mở thư mục tin cậy (`%TEMP%`) theo đường dẫn, để tạo/liệt kê theo handle.
+/// Mở từng cấp từ gốc ổ tới đường dẫn thật của thư mục `dir` theo handle cấp cha, từ chối liên
+/// kết, không chia sẻ xóa (trừ gốc ổ); cấp cuối thêm quyền tạo thư mục con. Trả các handle (gốc ổ
+/// trước) và đường dẫn đã kiểm (`\\?\` + đường dẫn thật).
+fn hold_path(dir: &Path) -> Result<(Vec<File>, PathBuf)> {
+    let real = std::fs::canonicalize(dir).ctx("mở thư mục tạm")?;
+    let (volume, rel) = crate::nofollow::split_volume(&real)?;
+    let names: Vec<&OsStr> = rel
+        .components()
+        .map(|c| match c {
+            Component::Normal(n) => Ok(n),
+            _ => Err(WinError::Invalid(
+                "thư mục tạm: đường dẫn không hợp lệ".into(),
+            )),
+        })
+        .collect::<Result<_>>()?;
+    let last_access = |last: bool| {
+        if last {
+            FILE_TRAVERSE.0 | FILE_ADD_SUBDIRECTORY.0
+        } else {
+            FILE_TRAVERSE.0
+        }
+    };
+    let mut held = vec![open_dir(&volume, last_access(names.is_empty()))?];
+    for (i, name) in names.iter().enumerate() {
+        let parent = held
+            .last()
+            .ok_or_else(|| WinError::Invalid("thư mục tạm".into()))?;
+        let f = open_child(
+            parent,
+            name,
+            Open::Dir,
+            last_access(i + 1 == names.len()),
+            KEEP_SHARE,
+        )
+        .map_err(|e| hide(e, "giữ thư mục tạm"))?;
+        held.push(f);
+    }
+    Ok((held, volume.join(rel)))
+}
+
+/// Mở thư mục tin cậy (`%TEMP%`, gốc ổ) theo đường dẫn, để tạo/liệt kê theo handle.
 fn open_dir(path: &Path, access: u32) -> Result<File> {
     OpenOptions::new()
         .access_mode(access | SYNCHRONIZE.0 | FILE_READ_ATTRIBUTES.0)
@@ -231,16 +283,18 @@ fn remove_stale_in(parent: &Path) {
     .into_iter()
     .flatten()
     .collect();
-    let me = std::process::id();
     for c in children {
         let Some(pid) = c.name.to_str().and_then(pid_of) else {
             continue;
         };
-        if pid == me || c.attributes & REPARSE != 0 {
+        // PID của chính tiến trình này cũng xét: bản sót của lần chạy cũ mang cùng PID có thời điểm
+        // tạo trước lúc tiến trình này khởi động; bản chép đang dùng thì tạo sau.
+        if c.attributes & REPARSE != 0 {
             continue;
         }
-        // `open_child` từ chối liên kết, kể cả khi mục vừa bị thay sau lúc liệt kê.
-        let Ok(dir) = open_child(&parent_dir, &c.name, Open::Dir, DIR_ACCESS, SHARE_ALL) else {
+        // `open_child` từ chối liên kết, kể cả khi mục vừa bị thay sau lúc liệt kê. Không chia sẻ
+        // xóa: thư mục không bị đổi tên hay dời đi giữa lúc kiểm và lúc xóa; đang bị giữ thì bỏ qua.
+        let Ok(dir) = open_child(&parent_dir, &c.name, Open::Dir, DIR_ACCESS, KEEP_SHARE) else {
             continue;
         };
         let Ok(created) = dir.metadata().map(|m| m.creation_time()) else {
@@ -297,18 +351,34 @@ enum Process {
 }
 
 fn process(pid: u32) -> Process {
-    // SAFETY: only opens a query handle, owned and closed below.
-    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(h) => h,
-        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Process::Gone,
-        Err(_) => return Process::Unknown,
+    let open = |access| {
+        // SAFETY: only opens a query handle; on success it is owned and closed below.
+        unsafe { OpenProcess(access, false, pid) }
+            // SAFETY: OpenProcess succeeded, so the handle is open and now owned here.
+            .map(|h| unsafe { OwnedHandle::from_raw_handle(h.0) })
     };
-    // SAFETY: OpenProcess succeeded, so `handle` is an open handle we now own.
-    let owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let gone = |e: &windows::core::Error| e.code() == ERROR_INVALID_PARAMETER.to_hresult();
+    // Có `SYNCHRONIZE` thì biết chắc đã thoát qua trạng thái signal (mã thoát 259 = STILL_ACTIVE
+    // không làm nhầm); không mở được với quyền đó thì dùng mã thoát.
+    let (owned, can_wait) = match open(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+        Ok(h) => (h, true),
+        Err(e) if gone(&e) => return Process::Gone,
+        Err(_) => match open(PROCESS_QUERY_LIMITED_INFORMATION) {
+            Ok(h) => (h, false),
+            Err(e) if gone(&e) => return Process::Gone,
+            Err(_) => return Process::Unknown,
+        },
+    };
     let raw = HANDLE(owned.as_raw_handle());
-    let mut code = 0u32;
-    // SAFETY: `raw` is open with QUERY_LIMITED_INFORMATION; `code` is a valid out-pointer.
-    if unsafe { GetExitCodeProcess(raw, &mut code) }.is_ok() && code != STILL_ACTIVE.0 as u32 {
+    let exited = if can_wait {
+        // SAFETY: `raw` is open with SYNCHRONIZE; a zero timeout only polls.
+        unsafe { WaitForSingleObject(raw, 0) == WAIT_OBJECT_0 }
+    } else {
+        let mut code = 0u32;
+        // SAFETY: `raw` is open with QUERY_LIMITED_INFORMATION; `code` is a valid out-pointer.
+        unsafe { GetExitCodeProcess(raw, &mut code) }.is_ok() && code != STILL_ACTIVE.0 as u32
+    };
+    if exited {
         return Process::Gone;
     }
     match crate::pipe::creation_time(raw) {
@@ -570,6 +640,9 @@ mod tests {
             &format!("tos-hive-{dead}-0123456789abcdef0123456789abcdef"),
         );
         let mine = stale_dir(&parent.0, &format!("tos-hive-{}-1", std::process::id()));
+        // Bản sót của lần chạy cũ mang đúng PID của tiến trình này (tạo trước lúc nó khởi động).
+        let mine_old = stale_dir(&parent.0, &format!("tos-hive-{}-0", std::process::id()));
+        set_created(&mine_old, 116_444_736_000_000_000 + 86_400 * 10_000_000);
 
         // PID dùng lại: thư mục có trước khi tiến trình mang PID đó khởi động.
         let early = stale_dir(&parent.0, "tos-hive-chua-co-pid");
@@ -602,11 +675,82 @@ mod tests {
         assert!(!reused_dir.exists(), "chưa dọn bản sót của PID bị dùng lại");
         assert!(mine.exists(), "xóa nhầm thư mục của chính tiến trình");
         assert!(
+            !mine_old.exists(),
+            "chưa dọn bản sót mang PID của tiến trình này"
+        );
+        assert!(
             live_dir.exists(),
             "xóa nhầm thư mục của tiến trình đang sống"
         );
         assert!(other.exists());
         assert!(target.0.join("giu.txt").exists(), "đi theo junction");
+    }
+
+    /// Đặt thời điểm tạo (FILETIME) của thư mục.
+    fn set_created(dir: &Path, filetime: u64) {
+        use std::os::windows::fs::FileTimesExt;
+        let f = OpenOptions::new()
+            .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(dir)
+            .unwrap();
+        let unix = std::time::UNIX_EPOCH
+            + std::time::Duration::from_nanos((filetime - 116_444_736_000_000_000) * 100);
+        f.set_times(fs::FileTimes::new().set_created(unix)).unwrap();
+        drop(f);
+        assert_eq!(fs::metadata(dir).unwrap().creation_time(), filetime);
+    }
+
+    /// Mọi cấp tới thư mục chép bị giữ: không đổi tên được thư mục cha trong lúc dùng.
+    #[test]
+    fn ancestors_cannot_be_renamed_while_the_copy_lives() {
+        let outer = TempDir::new("tos-test-hive-hold").unwrap();
+        let parent = outer.0.join("tam");
+        fs::create_dir(&parent).unwrap();
+        let src = source(&["NTUSER.DAT"]);
+        let c = HiveCopy::of_in(&src.0.join("NTUSER.DAT"), &parent, &admin()).unwrap();
+        assert!(c.path.starts_with(fs::canonicalize(&parent).unwrap()));
+        let moved = outer.0.join("tam2");
+        assert!(fs::rename(&parent, &moved).is_err(), "đổi tên được cấp cha");
+        assert!(fs::rename(&outer.0, outer.0.with_extension("x")).is_err());
+        drop(c);
+        fs::rename(&parent, &moved).unwrap();
+    }
+
+    /// Thư mục cha là junction: đường dẫn thật được dùng, không đi qua junction.
+    #[test]
+    fn junction_parent_is_resolved_once_then_held() {
+        let real = TempDir::new("tos-test-hive-real").unwrap();
+        let outer = TempDir::new("tos-test-hive-link").unwrap();
+        let link = outer.0.join("lien-ket");
+        junction(&link, &real.0);
+        let src = source(&["NTUSER.DAT"]);
+        let c = HiveCopy::of_in(&src.0.join("NTUSER.DAT"), &link, &admin()).unwrap();
+        assert!(c.path.starts_with(fs::canonicalize(&real.0).unwrap()));
+        assert_eq!(entries(&real.0).len(), 1);
+        drop(c);
+        assert!(entries(&real.0).is_empty());
+    }
+
+    /// Thoát với mã 259 (= STILL_ACTIVE) vẫn là đã thoát.
+    #[test]
+    fn exit_code_259_is_still_gone() {
+        let mut c = Command::new("cmd")
+            .args(["/c", "exit 259"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = c.id();
+        // Đợi thoát qua handle riêng nhưng chưa đóng `Child` (PID chưa thể bị cấp lại).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while c.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "cmd không thoát");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(process(pid), Process::Gone);
+        drop(c);
     }
 
     #[test]
