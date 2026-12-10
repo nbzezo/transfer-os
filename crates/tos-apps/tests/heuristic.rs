@@ -467,6 +467,10 @@ fn app_named_like_its_publisher_does_not_take_the_brand_folder() {
     assert!(guess("Acme", Some("Acme Software Inc."), &l).is_empty());
     assert_eq!(guess_rule("Acme", Some("Acme Software Inc."), &l), None);
     assert!(guess("Software", Some("Acme Software Inc."), &l).is_empty());
+    // Kết hợp: thư mục mang pháp nhân khác, phần còn lại là đoạn của publisher.
+    let l = all_bases(vec![e("Acme LLC", &["OtherApp", "Secrets"])]);
+    assert!(guess("Acme LLC", Some("Acme Software Inc."), &l).is_empty());
+    assert_eq!(guess_rule("Acme LLC", Some("Acme Software Inc."), &l), None);
     // Biến thể pháp nhân của thư mục khi publisher rút rỗng.
     let l = all_bases(vec![
         e("Company LLC", &["OtherApp", "Secrets"]),
