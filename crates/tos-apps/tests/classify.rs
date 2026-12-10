@@ -331,7 +331,22 @@ fn every_result_passes_check_apps_and_plan_rules() {
                         continue;
                     }
                     // Lệch kiến trúc không chặn `Reinstall`.
-                    if !forces_red(&blocks) && winget.as_ref().is_some_and(winget_confident) {
+                    // Điều kiện ADR viết lại độc lập với mã đang kiểm.
+                    let red = blocks.iter().any(|b| {
+                        matches!(
+                            b,
+                            AppBlock::Driver | AppBlock::Antivirus | AppBlock::MachineLicense
+                        )
+                    });
+                    let confident = winget.is_some_and(|m| {
+                        m.how != WingetHow::Fuzzy
+                            && (WINGET_CONFIDENT..=100).contains(&m.confidence)
+                    });
+                    let no_copy = blocks.iter().any(|b| {
+                        matches!(b, AppBlock::Driver | AppBlock::System | AppBlock::Packaged)
+                    });
+                    assert_eq!(c.tier == Tier::Red, red, "{ctx}");
+                    if !red && confident {
                         assert_eq!(
                             (c.tier, c.strategy),
                             (Tier::Green, AppStrategy::Reinstall),
@@ -342,7 +357,7 @@ fn every_result_passes_check_apps_and_plan_rules() {
                     if c.strategy == AppStrategy::Reinstall {
                         assert!(i.winget.is_some(), "{ctx}");
                     }
-                    if forbids_copy_whole(&c.blocks) {
+                    if no_copy {
                         assert_ne!(c.strategy, AppStrategy::CopyWhole, "{ctx}");
                     }
                     if c.tier == Tier::Red {

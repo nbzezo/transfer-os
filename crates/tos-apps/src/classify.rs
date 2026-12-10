@@ -58,7 +58,7 @@ pub struct Classification {
     pub strategy: AppStrategy,
     /// Câu tiếng Việt cho `AppRecord::reasons`, theo thứ tự quan trọng.
     pub reasons: Vec<String>,
-    /// `false` ⇒ không tạo `AppRecord` (thành phần hệ thống, dòng 2).
+    /// `false` ⇒ không tạo `AppRecord`: mọi app có `AppBlock::System`, kể cả mức Đỏ.
     pub in_manifest: bool,
 }
 
