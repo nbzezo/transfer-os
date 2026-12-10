@@ -1,5 +1,5 @@
 //! ADR 0015: gói mã hóa (mục "Kiểm tra"). Module con của `rw_tests` để dùng lại `Mem`, `Data`,
-//! `package`, `bytes`, `write`. Mật khẩu là chuỗi thử rõ ràng; Argon2 dùng tham số nhỏ nhất
+//! `package`, `bytes`, `write`. Mật khẩu thử sinh mới mỗi lần chạy (trừ đầu vào cố định của vector định dạng); Argon2 dùng tham số nhỏ nhất
 //! (`KdfParams::TEST`) trừ test tham số mặc định.
 
 use std::io::{self, Read};
@@ -15,14 +15,34 @@ use crate::crypt::{
 use crate::write::write_core;
 use crate::*;
 
-const PW: &str = "test-password";
+/// Mật khẩu thử, sinh mới mỗi lần chạy test (không có mật khẩu cố định trong mã).
+fn pw_str() -> &'static str {
+    use std::hash::{BuildHasher, Hasher};
+    static PW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PW.get_or_init(|| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        format!("thu-{:016x}", h.finish())
+    })
+}
+
+/// Mật khẩu sai: khác `pw_str()`, cũng sinh lúc chạy.
+fn wrong_pw_str() -> String {
+    format!("{}-sai", pw_str())
+}
+
 /// Chuỗi giả trong payload cài đặt: không được xuất hiện trong blob hay thông báo lỗi.
 const SECRET: &str = "test-secret-payload";
 const CHUNK: usize = 256;
 const ID: &str = "goi-thu";
 
 fn pw() -> Password {
-    Password::new(PW.into()).unwrap()
+    Password::new(pw_str().into()).unwrap()
 }
 
 fn unlock_pw(s: &str) -> Password {
@@ -39,7 +59,7 @@ fn argon2_runs() -> usize {
 
 fn no_secret(text: &str) {
     assert!(!text.contains(SECRET), "lộ nội dung manifest: {text}");
-    assert!(!text.contains(PW), "lộ mật khẩu: {text}");
+    assert!(!text.contains(pw_str()), "lộ mật khẩu: {text}");
 }
 
 /// Ba file (một file trải nhiều khối, một file có ADS) và một mục cài đặt có luồng, payload giả.
@@ -126,7 +146,7 @@ fn enc_read_error(mem: &Mem, key: &PackageKey, files: &Files) -> String {
 }
 
 fn assert_reads_back_enc(mem: &Mem, m: &Manifest, files: &Files) {
-    let key = unlock(&mut mem.clone(), &unlock_pw(PW)).unwrap();
+    let key = unlock(&mut mem.clone(), &unlock_pw(pw_str())).unwrap();
     let (manifest, mut reader) = PackageReader::open_encrypted(mem.clone(), &key).unwrap();
     assert_eq!(&manifest, m);
     for ((id, name), want) in files {
@@ -229,7 +249,7 @@ fn default_params_round_trip() {
 fn wrong_password_and_no_downgrade() {
     let (m, files) = sample();
     let mem = encrypted(&m, &files);
-    let wrong = unlock(&mut mem.clone(), &unlock_pw("wrong-password"));
+    let wrong = unlock(&mut mem.clone(), &unlock_pw(&wrong_pw_str()));
     assert!(
         matches!(wrong, Err(UnlockError::WrongPassword)),
         "{wrong:?}"
@@ -346,12 +366,12 @@ fn tampered_chunk_fails_on_every_field() {
     write_enc(&m, &files, &mut mem, &key).unwrap();
     let blob = mem.blobs[&chunk_name(1)].clone();
     let cases = [
-        ("magic", 0, "gói bị trộn"),
-        ("m", 8, "khác với manifest"),
-        ("t", 12, "khác với manifest"),
-        ("p", 16, "khác với manifest"),
-        ("salt", 25, "khác với manifest"),
-        ("check", 40, "khác với manifest"),
+        ("magic", 0, "lẫn khối của gói khác"),
+        ("m", 8, "không cùng khóa với manifest"),
+        ("t", 12, "không cùng khóa với manifest"),
+        ("p", 16, "không cùng khóa với manifest"),
+        ("salt", 25, "không cùng khóa với manifest"),
+        ("check", 40, "không cùng khóa với manifest"),
         ("raw_len", 68, "sai thẻ xác thực"),
         ("bản mã", HEADER_LEN + 2, "sai thẻ xác thực"),
         ("thẻ", blob.len() - 1, "sai thẻ xác thực"),
@@ -425,7 +445,7 @@ fn swapped_chunks_and_blobs_from_another_package_fail() {
     let mut b = mem.clone();
     replace_chunk(&mut b, 0, foreign, Some((&key, &m)));
     let err = enc_read_error(&b, &key, &files);
-    assert!(err.contains("khác với manifest"), "{err}");
+    assert!(err.contains("không cùng khóa với manifest"), "{err}");
     // Manifest của gói khác: salt không khớp mã gói → hỏng, chưa chạy Argon2.
     let mut c = mem.clone();
     c.blobs
@@ -452,11 +472,11 @@ fn mixed_plain_and_encrypted_blobs_are_rejected() {
     let (_, reader) = PackageReader::open(a.clone()).unwrap();
     let err = read_error(reader, &files);
     assert!(
-        err.contains("khối 1") && err.contains("gói bị trộn"),
+        err.contains("khối 1") && err.contains("lẫn khối của gói khác"),
         "{err}"
     );
     let err = check_complete(&mut a, ID).unwrap_err().to_string();
-    assert!(err.contains("gói bị trộn"), "{err}");
+    assert!(err.contains("lẫn khối của gói khác"), "{err}");
 
     // Gói mã hóa có một khối rõ (manifest ký theo index mới).
     let mut b = enc.clone();
@@ -464,11 +484,11 @@ fn mixed_plain_and_encrypted_blobs_are_rejected() {
     unlock(&mut b.clone(), &pw()).unwrap();
     let err = enc_read_error(&b, &key, &files);
     assert!(
-        err.contains("khối 1") && err.contains("gói bị trộn"),
+        err.contains("khối 1") && err.contains("lẫn khối của gói khác"),
         "{err}"
     );
     let err = check_complete(&mut b, ID).unwrap_err().to_string();
-    assert!(err.contains("gói bị trộn"), "{err}");
+    assert!(err.contains("lẫn khối của gói khác"), "{err}");
 
     // Khối mã bằng mật khẩu khác (khác `check`), hoặc tham số khác (cùng mật khẩu).
     let other_pw = Password::new("other-password".into()).unwrap();
@@ -487,11 +507,11 @@ fn mixed_plain_and_encrypted_blobs_are_rejected() {
         replace_chunk(&mut d, 1, c.blobs[&chunk_name(1)].clone(), Some((&key, &m)));
         let err = enc_read_error(&d, &key, &files);
         assert!(
-            err.contains("khối 1") && err.contains("khác với manifest"),
+            err.contains("khối 1") && err.contains("không cùng khóa với manifest"),
             "{err}"
         );
         let err = check_complete(&mut d, ID).unwrap_err().to_string();
-        assert!(err.contains("khác với manifest"), "{err}");
+        assert!(err.contains("không cùng khóa với manifest"), "{err}");
     }
 }
 
@@ -631,9 +651,9 @@ fn encrypted_writes_are_deterministic_for_resume() {
 // 8.
 #[test]
 fn password_is_nfc_normalized_and_length_checked() {
-    const WORD: &str = "Mật khẩu-thử";
-    let nfc: String = WORD.nfc().collect();
-    let nfd: String = WORD.nfd().collect();
+    let word = format!("Mật khẩu-{}", pw_str());
+    let nfc: String = word.nfc().collect();
+    let nfd: String = word.nfd().collect();
     assert_ne!(nfc, nfd);
     let a = PackageKey::derive_for_test(&Password::new(nfc).unwrap(), ID);
     let b = PackageKey::derive_for_test(&Password::new(nfd).unwrap(), ID);
@@ -641,7 +661,7 @@ fn password_is_nfc_normalized_and_length_checked() {
     assert_eq!(probe(&a), probe(&b), "NFC và NFD phải ra cùng khóa");
     assert_ne!(probe(&a), probe(&key_for(ID)), "khác mật khẩu, khác khóa");
     // Không cắt khoảng trắng.
-    let spaced = PackageKey::derive_for_test(&Password::new(format!(" {PW}")).unwrap(), ID);
+    let spaced = PackageKey::derive_for_test(&Password::new(format!(" {}", pw_str())).unwrap(), ID);
     assert_ne!(probe(&spaced), probe(&key_for(ID)));
 
     let too_short = |s: String| Password::new(s).err() == Some(PasswordError::TooShort);
@@ -666,7 +686,7 @@ fn debug_output_hides_secrets() {
     assert_eq!(format!("{key:?}"), "<ẩn>");
     let (m, files) = sample();
     let mem = encrypted(&m, &files);
-    let wrong = unlock(&mut mem.clone(), &unlock_pw("wrong-password"))
+    let wrong = unlock(&mut mem.clone(), &unlock_pw(&wrong_pw_str()))
         .err()
         .unwrap();
     let mut corrupt = mem.clone();
@@ -675,7 +695,7 @@ fn debug_output_hides_secrets() {
     for e in [wrong, corrupt, UnlockError::NotEncrypted] {
         let text = format!("{e:?} {e}");
         no_secret(&text);
-        assert!(!text.contains("wrong-password"), "{text}");
+        assert!(!text.contains(&wrong_pw_str()), "{text}");
     }
     assert_eq!(
         UnlockError::WrongPassword.to_string(),
@@ -779,7 +799,7 @@ fn check_complete_on_encrypted_package_is_received_unverified() {
     write_enc(&m, &files, &mut other, &other_key).unwrap();
     let mut d = pkg.clone();
     replace_chunk(&mut d, 2, other.blobs[&chunk_name(2)].clone(), None);
-    assert!(err(d, ID).contains("khác với manifest"));
+    assert!(err(d, ID).contains("không cùng khóa với manifest"));
     // `index.package_id` khác tên thư mục.
     assert!(err(pkg.clone(), "goi-khac").contains("gói khác"));
     let mut e = pkg.clone();
@@ -995,7 +1015,9 @@ fn hex(b: &[u8]) -> String {
 #[test]
 fn format_test_vector() {
     const PACKAGE: &str = "00112233445566778899aabbccddeeff";
-    let key = PackageKey::derive_for_test(&pw(), PACKAGE);
+    // Đầu vào cố định của vector định dạng (như vector RFC), không phải mật khẩu thật.
+    const VECTOR_PW: &str = "test-password";
+    let key = PackageKey::derive_for_test(&Password::new(VECTOR_PW.into()).unwrap(), PACKAGE);
     let blob = seal_chunk(&key, 3, 23, b"transfer-os test vector").unwrap();
     assert_eq!(blob.len(), HEADER_LEN + 23 + 16);
     assert_eq!(&blob[..8], b"TOSENC01");

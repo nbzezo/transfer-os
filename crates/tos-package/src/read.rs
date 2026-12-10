@@ -125,7 +125,9 @@ impl<S: PackageSource> PackageReader<S> {
                     (plain, Some(raw_len))
                 }
                 None if is_encrypted_blob(&blob) => {
-                    return Err(bad("đã mã hóa trong khi gói không mã hóa (gói bị trộn)"));
+                    return Err(bad(
+                        "có mã hóa nhưng gói này không mã hóa (lẫn khối của gói khác)",
+                    ));
                 }
                 None => (0..blob.len(), None),
             };

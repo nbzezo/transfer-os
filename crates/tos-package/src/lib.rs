@@ -41,7 +41,7 @@ pub trait PackageSink {
         let _ = keep;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "nơi lưu gói không hỗ trợ xóa khối thừa của lần ghi trước",
+            "chỗ lưu gói không dọn được khối cũ còn sót từ lần ghi trước",
         ))
     }
 }

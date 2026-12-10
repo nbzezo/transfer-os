@@ -430,19 +430,19 @@ pub(crate) fn open_chunk(
 ) -> Result<(Range<usize>, u64), ModelError> {
     let bad = |why: &str| ModelError::InvalidPackage(format!("khối {n} {why}"));
     let h = chunk_header(blob, &key.info).map_err(bad)?;
-    let plain =
-        open_blob(key, &chunk_name(n), None, blob).ok_or_else(|| bad("sai thẻ xác thực"))?;
+    let plain = open_blob(key, &chunk_name(n), None, blob)
+        .ok_or_else(|| bad("bị sửa hoặc bị hỏng (sai thẻ xác thực)"))?;
     Ok((plain, raw_len(&h)))
 }
 
 /// Header khối trong gói mã hóa có `info` của manifest. Lỗi: lý do (không chứa dữ liệu).
 fn chunk_header(blob: &[u8], info: &[u8; 60]) -> Result<[u8; HEADER_LEN], &'static str> {
     if !is_encrypted_blob(blob) {
-        return Err("chưa mã hóa trong khi gói đã mã hóa (gói bị trộn)");
+        return Err("chưa mã hóa nhưng gói này có mã hóa (lẫn khối của gói khác)");
     }
     let h = header(blob).ok_or("quá ngắn")?;
     if !same_key_info(&h, info) {
-        return Err("dùng khóa khác với manifest (gói bị trộn hoặc bị hỏng)");
+        return Err("không cùng khóa với manifest.json (lẫn khối của gói khác, hoặc khối bị hỏng)");
     }
     Ok(h)
 }
@@ -472,7 +472,8 @@ fn decrypt_manifest(
     let index_hash = blake3::hash(index_bytes);
     let plain = open_blob(key, MANIFEST, Some(&index_hash), blob).ok_or_else(|| {
         ModelError::InvalidPackage(
-            "manifest.json không qua kiểm tra xác thực (gói hỏng hoặc index.json bị sửa)".into(),
+            "manifest.json hoặc index.json đã bị sửa hoặc bị hỏng (không qua kiểm tra xác thực)"
+                .into(),
         )
     })?;
     let manifest = parse(&blob[plain.clone()], MANIFEST);
@@ -611,7 +612,7 @@ pub fn check_complete(
         check_chunks(source, &index, |c, blob| {
             if is_encrypted_blob(blob) {
                 return Err(ModelError::InvalidPackage(format!(
-                    "khối {} đã mã hóa trong khi gói không mã hóa (gói bị trộn)",
+                    "khối {} có mã hóa nhưng gói này không mã hóa (lẫn khối của gói khác)",
                     c.n
                 )));
             }
