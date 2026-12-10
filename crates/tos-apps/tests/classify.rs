@@ -6,8 +6,8 @@ use tos_apps::classify::{
 };
 use tos_apps::scan::{ScannedApp, Scope};
 use tos_model::{
-    AppBlock, AppId, AppRecord, AppSource, AppStrategy, Arch, InstallScope, MachineInfo, Manifest,
-    SCHEMA_VERSION, Tier, WINGET_CONFIDENT, WingetHow, WingetMatch,
+    AppBlock, AppId, AppRecord, AppSource, AppStrategy, Arch, InstallScope, InstallTree,
+    MachineInfo, Manifest, SCHEMA_VERSION, Tier, WINGET_CONFIDENT, WingetHow, WingetMatch,
 };
 
 const ALL_BLOCKS: [AppBlock; 6] = [
@@ -290,6 +290,9 @@ fn record(id: u64, i: &ClassifyInput, c: &tos_apps::classify::Classification) ->
         sensitive: vec![],
         blocks: c.blocks.clone(),
         notes: vec![],
+        runtimes: vec![],
+        main_exe: None,
+        install_tree: InstallTree::default(),
     }
 }
 
@@ -347,9 +350,8 @@ fn every_result_passes_check_apps_and_plan_rules() {
                         m.how != WingetHow::Fuzzy
                             && (WINGET_CONFIDENT..=100).contains(&m.confidence)
                     });
-                    let no_copy = blocks.iter().any(|b| {
-                        matches!(b, AppBlock::Driver | AppBlock::System | AppBlock::Packaged)
-                    });
+                    // ADR 0013 mục 5 + ADR 0014: mọi lý do chặn đều cấm chép nguyên khối.
+                    let no_copy = !blocks.is_empty();
                     assert_eq!(c.tier == Tier::Red, red, "{ctx}");
                     if !red && confident {
                         assert_eq!(

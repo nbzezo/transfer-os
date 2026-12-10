@@ -18,7 +18,8 @@
 //! | 4 | có quy tắc (`rule`) | Xanh | `CopyWhole`, hoặc `ManualOnly` nếu bị cấm chép nguyên khối |
 //! | 5 | còn lại (mã winget dưới ngưỡng hay `Fuzzy`, không có mã) | Vàng | như dòng 4 |
 //!
-//! Chép nguyên khối bị cấm khi `blocks` có `Driver`, `System` hoặc `Packaged` (ADR 0013 mục 5, ADR 0014). Mức Đỏ luôn
+//! Chép nguyên khối bị cấm khi `blocks` có `Driver`, `System`, `Packaged` hoặc `InstallDirUnmapped` (ADR 0013 mục 5,
+//! ADR 0014 mục 7). Mức Đỏ luôn
 //! đi cùng `Driver`/`Antivirus`/`MachineLicense`, đúng ràng buộc `Manifest::check_apps`.
 //!
 //! Khác kiến trúc **không** đổi mức hay chiến lược (ADR 0013 mục 1, 5): đó là việc của planner phía đích. Với
