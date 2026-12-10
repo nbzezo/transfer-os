@@ -9,12 +9,13 @@ use tos_model::{
     AppBlock, AppSource, AppStrategy, Arch, Tier, WINGET_CONFIDENT, WingetHow, WingetMatch,
 };
 
-const ALL_BLOCKS: [AppBlock; 5] = [
+const ALL_BLOCKS: [AppBlock; 6] = [
     AppBlock::Driver,
     AppBlock::Antivirus,
     AppBlock::MachineLicense,
     AppBlock::System,
     AppBlock::Packaged,
+    AppBlock::InstallDirUnmapped,
 ];
 
 fn wm(how: WingetHow, confidence: u8) -> Option<WingetMatch> {
@@ -199,6 +200,10 @@ fn every_block_combination_is_consistent() {
             assert_eq!(c.blocks, want);
             assert_eq!(c.tier == Tier::Red, forces_red(&blocks), "{blocks:?}");
             if forbids_copy_whole(&blocks) {
+                assert_ne!(c.strategy, AppStrategy::CopyWhole, "{blocks:?}");
+            }
+            // ADR 0014 mục 7, 10: `check_apps` từ chối app có mã chặn bất kỳ mà `CopyWhole`.
+            if !blocks.is_empty() {
                 assert_ne!(c.strategy, AppStrategy::CopyWhole, "{blocks:?}");
             }
             assert!(!c.reasons.is_empty());

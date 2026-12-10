@@ -97,6 +97,35 @@
         "size"
       ]
     },
+    "AppApplyContext": {
+      "description": "Ngữ cảnh áp mục tầng B trong phiên user (ADR 0014 mục 9); mục user luôn pha `Create`. Agent là bên tin cậy của pipe;\nGUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.",
+      "type": "object",
+      "properties": {
+        "app_files": {
+          "description": "Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "install_dir": {
+          "description": "Như `ApplyContext::install_dir`.",
+          "type": "string"
+        },
+        "package_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "package_id",
+        "run_id",
+        "app_files",
+        "install_dir"
+      ]
+    },
     "AppBlock": {
       "description": "Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.",
       "oneOf": [
@@ -124,6 +153,11 @@
           "description": "Gói Store/MSIX: không chép nguyên khối được.",
           "type": "string",
           "const": "packaged"
+        },
+        {
+          "description": "Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,\nvẫn cài lại được (ADR 0014 mục 7).",
+          "type": "string",
+          "const": "install_dir_unmapped"
         }
       ]
     },
@@ -132,6 +166,11 @@
       "properties": {
         "app": {
           "$ref": "#/$defs/AppId"
+        },
+        "launch_check": {
+          "description": "Chạy thử exe chính sau khi chép nguyên khối (ADR 0014 mục 9). Thiếu trong JSON = bật.",
+          "type": "boolean",
+          "default": true
         },
         "strategy": {
           "$ref": "#/$defs/AppStrategy"
@@ -183,6 +222,16 @@
           "description": "Người dùng đặt `Skip`.",
           "type": "string",
           "const": "skipped"
+        },
+        {
+          "description": "Chép nguyên khối: mọi thành phần thực thi `Done` (service/task đã bật nếu nguồn bật) hoặc `Skipped` vì đã giống\n(ADR 0014 mục 8).",
+          "type": "string",
+          "const": "copied"
+        },
+        {
+          "description": "Chép nguyên khối chưa trọn: cổng đủ tệp đóng, hoặc có thành phần thực thi `Failed`/`Manual` (ADR 0014 mục 8).",
+          "type": "string",
+          "const": "copied_partly"
         }
       ]
     },
@@ -234,6 +283,25 @@
             }
           ]
         },
+        "install_tree": {
+          "description": "Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng ADR 0014 mục 8).\n`files == 0` (kể cả gói cũ thiếu trường) = app không chép nguyên khối được.",
+          "$ref": "#/$defs/InstallTree",
+          "default": {
+            "dirs": 0,
+            "files": 0
+          }
+        },
+        "main_exe": {
+          "description": "Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử (ADR 0014 mục 9).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogicalPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -263,6 +331,13 @@
             "string",
             "null"
           ]
+        },
+        "runtimes": {
+          "description": "Mã winget của runtime app tầng B cần (VC++ redist, .NET Desktop Runtime, Java, WebView2). Tối đa\n`MAX_APP_RUNTIMES`, không trùng, mỗi mã đúng dạng mã winget. Máy đích chỉ cài mã có trong bảng tin cậy của chính\nnó (ADR 0014 mục 9). Thiếu trong JSON = rỗng.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "scope": {
           "description": "Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):\napp `Reinstall` thành việc làm tay, không tự đoán scope.",
@@ -350,6 +425,17 @@
           ],
           "format": "int32"
         },
+        "launch": {
+          "description": "Kết quả chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9). `None` = không chạy thử.\nKhông đổi `outcome`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaunchOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "message": {
           "description": "Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.",
           "type": [
@@ -414,6 +500,19 @@
             "state": {
               "type": "string",
               "const": "applying"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "description": "Đang chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9).",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "checking"
             }
           },
           "required": [
@@ -550,6 +649,11 @@
           "description": "Có app cài lại mà máy đích không chạy được winget trong ngữ cảnh cần (ADR 0013 mục 5).",
           "type": "string",
           "const": "winget"
+        },
+        {
+          "description": "Có app chép nguyên khối bị chặn trên máy đích (không chạy được, đã có, runtime không cài được; ADR 0014 mục 7).",
+          "type": "string",
+          "const": "copy_blocked"
         }
       ]
     },
@@ -1091,6 +1195,26 @@
         }
       ]
     },
+    "InstallTree": {
+      "description": "Số mục `File`/`Directory` dưới thư mục cài của app trên manifest đầy đủ của máy nguồn (ADR 0014 mục 9).",
+      "type": "object",
+      "properties": {
+        "dirs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "files",
+        "dirs"
+      ]
+    },
     "IpcError": {
       "type": "object",
       "properties": {
@@ -1495,6 +1619,62 @@
       "required": [
         "owner",
         "action"
+      ]
+    },
+    "LaunchOutcome": {
+      "description": "Kết quả chạy thử exe chính trong phiên user đích (ADR 0014 mục 9). Đạt = `Running` hoặc `Exited { code: 0 }`.",
+      "oneOf": [
+        {
+          "description": "Còn chạy khi hết giờ: coi là mở được.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "Tự thoát trước hạn. Mã 0 coi là đạt (app một bản chuyển cho bản đang chạy).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "exited"
+            }
+          },
+          "required": [
+            "status",
+            "code"
+          ]
+        },
+        {
+          "description": "Không tạo được tiến trình: mã lỗi Win32 (2 không thấy file, 193 sai định dạng, 740 cần nâng quyền...).",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "start_failed"
+            },
+            "win32": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "status",
+            "win32"
+          ]
+        }
       ]
     },
     "LinkKind": {
@@ -2785,21 +2965,45 @@
       ]
     },
     "SettingKind": {
-      "type": "string",
-      "enum": [
-        "wifi_profile",
-        "printer",
-        "mapped_drive",
-        "env_var",
-        "personalization",
-        "regional",
-        "power_plan",
-        "font",
-        "hosts",
-        "proxy",
-        "vpn",
-        "certificate",
-        "credential"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "wifi_profile",
+            "printer",
+            "mapped_drive",
+            "env_var",
+            "personalization",
+            "regional",
+            "power_plan",
+            "font",
+            "hosts",
+            "proxy",
+            "vpn",
+            "certificate",
+            "credential"
+          ]
+        },
+        {
+          "description": "Service Win32 của app tầng B (không bao giờ là driver). ADR 0014 mục 3.",
+          "type": "string",
+          "const": "service"
+        },
+        {
+          "description": "Scheduled task (XML của Task Scheduler) của app tầng B. ADR 0014 mục 4.",
+          "type": "string",
+          "const": "scheduled_task"
+        },
+        {
+          "description": "Shortcut `.lnk` trong Start Menu hoặc Desktop. ADR 0014 mục 5.",
+          "type": "string",
+          "const": "shortcut"
+        },
+        {
+          "description": "Một gốc đăng ký trong `Software\\Classes`: CLSID, ProgID, TypeLib hoặc đuôi file. ADR 0014 mục 6.",
+          "type": "string",
+          "const": "class_registration"
+        }
       ]
     },
     "SettingStream": {
@@ -3005,6 +3209,17 @@
           "description": "Máy đích: áp mục. `data_file`: agent giải nội dung ra file tạm chỉ user này đọc được.",
           "type": "object",
           "properties": {
+            "app": {
+              "description": "Ngữ cảnh tầng B do agent dựng (ADR 0014 mục 2.2, 9); chỉ có với mục `shortcut`/`class_registration` của\nuser. GUI đặt `ApplyContext.{package_id, run_id, app_files, install_dir}` đúng từ đây, không tự suy ra.\nThiếu = rỗng (applier tầng B khi đó trả `Failed`).",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AppApplyContext"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "data_file": {
               "type": [
                 "string",
@@ -3070,6 +3285,33 @@
             "app",
             "winget_id",
             "action"
+          ]
+        },
+        {
+          "description": "Máy đích, sau khi áp xong app chép nguyên khối: chạy thử exe chính trong phiên user này (ADR 0014 mục 9).\n`exe`: đường dẫn tuyệt đối do agent đặt; GUI kiểm lại (tuyệt đối, cục bộ, `.exe`, không reparse point).\nKết quả: `UserTaskOutcome::Launched`.",
+          "type": "object",
+          "properties": {
+            "app": {
+              "$ref": "#/$defs/AppId"
+            },
+            "exe": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "launch_check"
+            },
+            "timeout_secs": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "app",
+            "exe",
+            "timeout_secs"
           ]
         }
       ]
@@ -3258,6 +3500,23 @@
               "required": [
                 "message"
               ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Kết quả `UserOp::LaunchCheck` (ADR 0014 mục 9).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "launched"
+            },
+            "value": {
+              "$ref": "#/$defs/LaunchOutcome"
             }
           },
           "required": [

@@ -73,11 +73,14 @@ pub fn forces_red(blocks: &[AppBlock]) -> bool {
     })
 }
 
-/// `blocks` cấm chép nguyên khối (ADR 0013 mục 5).
+/// `blocks` cấm chép nguyên khối (ADR 0013 mục 5; ADR 0014 mục 7 thêm `InstallDirUnmapped`).
 pub fn forbids_copy_whole(blocks: &[AppBlock]) -> bool {
-    blocks
-        .iter()
-        .any(|b| matches!(b, AppBlock::Driver | AppBlock::System | AppBlock::Packaged))
+    blocks.iter().any(|b| {
+        matches!(
+            b,
+            AppBlock::Driver | AppBlock::System | AppBlock::Packaged | AppBlock::InstallDirUnmapped
+        )
+    })
 }
 
 /// Mã winget đủ tin cậy để đề xuất cài lại: ≥ [`WINGET_CONFIDENT`] và không phải tìm mờ.
@@ -193,5 +196,8 @@ pub fn block_reason(b: AppBlock) -> &'static str {
         AppBlock::MachineLicense => "Bản quyền gắn với máy cũ.",
         AppBlock::System => "Là thành phần của Windows, không cần chuyển.",
         AppBlock::Packaged => "Là gói Microsoft Store, chỉ cài lại được.",
+        AppBlock::InstallDirUnmapped => {
+            "Thư mục cài nằm ngoài Program Files và hồ sơ người dùng, không chép nguyên khối được."
+        }
     }
 }

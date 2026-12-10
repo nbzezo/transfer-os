@@ -139,6 +139,14 @@ fn what(item: &Item) -> (&'static str, &'static str) {
                 "Đặt lại cấu hình mạng",
                 "chỉnh lại các mục dưới đây trong Settings → Network & internet",
             ),
+            // ADR 0014: tos-cli không áp thành phần của ứng dụng chép nguyên khối.
+            SettingKind::Service
+            | SettingKind::ScheduledTask
+            | SettingKind::Shortcut
+            | SettingKind::ClassRegistration => (
+                "Cài lại ứng dụng",
+                "cài lại các ứng dụng có thành phần dưới đây (dịch vụ, tác vụ theo lịch, lối tắt, đăng ký COM và liên kết tệp)",
+            ),
         },
         ItemKind::RegistryKey(_) => (
             "Đặt lại cài đặt ứng dụng",

@@ -1756,6 +1756,7 @@ fn user_item<S: tos_package::PackageSource>(
                     item: Box::new(item.clone()),
                     data_file: None,
                     stream_files: stream_files.clone(),
+                    app: None,
                 },
                 backups: 0,
                 reserved: Vec::new(),
@@ -1770,6 +1771,7 @@ fn user_item<S: tos_package::PackageSource>(
             item: Box::new(item.clone()),
             data_file: None,
             stream_files,
+            app: None,
         },
     });
     let outcome = loop {

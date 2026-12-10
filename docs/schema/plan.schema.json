@@ -43,6 +43,11 @@
         "app": {
           "$ref": "#/$defs/AppId"
         },
+        "launch_check": {
+          "description": "Chạy thử exe chính sau khi chép nguyên khối (ADR 0014 mục 9). Thiếu trong JSON = bật.",
+          "type": "boolean",
+          "default": true
+        },
         "strategy": {
           "$ref": "#/$defs/AppStrategy"
         }

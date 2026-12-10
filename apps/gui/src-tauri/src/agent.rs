@@ -417,6 +417,7 @@ mod tests {
             )),
             data_file: None,
             stream_files: vec![staged.clone()],
+            app: None,
         };
         let seen = Arc::default();
         let s = Arc::clone(&seen);

@@ -84,6 +84,16 @@
           "description": "Người dùng đặt `Skip`.",
           "type": "string",
           "const": "skipped"
+        },
+        {
+          "description": "Chép nguyên khối: mọi thành phần thực thi `Done` (service/task đã bật nếu nguồn bật) hoặc `Skipped` vì đã giống\n(ADR 0014 mục 8).",
+          "type": "string",
+          "const": "copied"
+        },
+        {
+          "description": "Chép nguyên khối chưa trọn: cổng đủ tệp đóng, hoặc có thành phần thực thi `Failed`/`Manual` (ADR 0014 mục 8).",
+          "type": "string",
+          "const": "copied_partly"
         }
       ]
     },
@@ -107,6 +117,17 @@
             "null"
           ],
           "format": "int32"
+        },
+        "launch": {
+          "description": "Kết quả chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9). `None` = không chạy thử.\nKhông đổi `outcome`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaunchOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "message": {
           "description": "Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.",
@@ -176,6 +197,62 @@
           "description": "Không tự làm được; đã thêm vào danh sách việc làm tay.",
           "type": "string",
           "const": "manual"
+        }
+      ]
+    },
+    "LaunchOutcome": {
+      "description": "Kết quả chạy thử exe chính trong phiên user đích (ADR 0014 mục 9). Đạt = `Running` hoặc `Exited { code: 0 }`.",
+      "oneOf": [
+        {
+          "description": "Còn chạy khi hết giờ: coi là mở được.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "Tự thoát trước hạn. Mã 0 coi là đạt (app một bản chuyển cho bản đang chạy).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "exited"
+            }
+          },
+          "required": [
+            "status",
+            "code"
+          ]
+        },
+        {
+          "description": "Không tạo được tiến trình: mã lỗi Win32 (2 không thấy file, 193 sai định dạng, 740 cần nâng quyền...).",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "start_failed"
+            },
+            "win32": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "status",
+            "win32"
+          ]
         }
       ]
     },
