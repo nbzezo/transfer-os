@@ -193,6 +193,9 @@ từ nơi gói nền đang nằm:
     gói gửi trước; không có mật khẩu thì không lộ nội dung manifest.
   - Log của `Fetch` và `base_candidates` (cả hai máy) chỉ ghi `package_id` và số byte; không ghi tên máy nguồn, nội dung
     manifest hay index (ADR 0008, 0013 mục 9).
+  - Gói gửi trước và gói tăng dần mã hóa đi qua mạng (sửa 2026-12-10, lead chính duyệt): mật khẩu nhận ở `Start`
+    (`StartOptions.password`), chỉ dùng ở máy nguồn, **không bao giờ đi qua dây**; dọn khối thừa bằng thông điệp
+    `Prune` của giao thức bản 4, cùng lần nâng với `Fetch`. Chi tiết: ADR 0015 mục 1 và 7.
 - GUI nguồn mặc định bật mã hóa cho "Gửi trước" trên **mọi** đường. Ổ rời/đám mây không mã hóa vẫn được, kèm cảnh báo
   ADR 0008 như gói thường.
 - Máy nhận qua mạng giữ thư mục gói đã xong khi gói mới tới (đã đúng theo ADR 0011 mục 3); thêm: không dọn gói đang là
@@ -238,7 +241,7 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
 |---|---|
 | M (`tos-model`, `tos-package`, schema) | PR mã P6-1a: `Manifest.base`, `presync`, `BaseRef`, `SCHEMA_VERSION` 4 (sửa test ghim số 3: `tos-ipc/tests/adr0009.rs`, `tos-model/tests/adr0010.rs`, `tos-package/src/setting_tests.rs`), `Segment.base`, `validate(.., base)`, `write_package_incremental`, `open_with_base`, `check_complete_with_base`, schema. Sau PR mã (M) của 0014. |
 | C (`tos-core`, `tos-cli`, `tos-agent`) | P6-1b: bước ghi gói nhận gói nền; `state.json` từng gói và cập nhật khi start/xong/hoàn tác; agent nguồn/đích theo mục 5–7; CLI cờ và cấu hình. Sau P6-1a và PR hợp đồng IPC. |
-| T (`tos-transport`) | P6-1c: giao thức bản 4 (`Fetch` sau `Info`, `Open.base`, `Open.apply_bytes`), `PairedLink::base_candidates`/`fetch`, callback info nhận ngữ cảnh kết nối, `FileSink::verify` với gói nền, chờ đồng bộ P6-3 tính khối nền. Sau P6-1a. |
+| T (`tos-transport`) | P6-1c: giao thức bản 4 (`Fetch` sau `Info`, `Open.base`, `Open.apply_bytes`), `PairedLink::base_candidates`/`fetch`, callback info nhận ngữ cảnh kết nối, `FileSink::verify` với gói nền, chờ đồng bộ P6-3 tính khối nền, `Prune` và `NetSink::prune` (ADR 0015 mục 7). Sau P6-1a. |
 | M (`tos-ipc`) | Các trường/mã lỗi mục 7, PR hợp đồng sau 0013, 0014. |
 | U (`apps/gui`) | P6-1d: chọn gửi trước/bàn giao, màn chờ, chuỗi `vi.json`. Sau PR hợp đồng IPC. |
 

@@ -14,6 +14,10 @@
 //! Journal chứa bản gốc có thể là bí mật (khóa Wi-Fi cũ trong `undo`), nên mỗi lần mở, thư mục
 //! journal và `backup/` được khóa chỉ cho Administrators + SYSTEM (`FsOps::protect_dir`, ADR 0007
 //! mục 5, ADR 0008 mục 6) **trước khi** tạo hay đọc file nào trong đó. Khóa lỗi thì không mở.
+//!
+//! `FileJournal` còn sống = giữ quyền áp độc quyền của máy (ADR 0018): `journal.jsonl` mở không
+//! chia sẻ, nên tiến trình thứ hai mở cùng thư mục journal bị từ chối tới khi lần này bỏ journal
+//! hoặc lưu trữ nó. Việc chỉ được làm khi đang áp (dọn staging cũ) nhận `&FileJournal` làm bằng.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,6 +33,21 @@ const BACKUP_DIR: &str = "backup";
 /// Lỗi nhập/xuất kèm đường dẫn, cho người dùng biết file nào.
 pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ModelError + '_ {
     move |e| ModelError::Other(format!("lỗi nhập/xuất ở {}: {e}", path.display()))
+}
+
+/// `ERROR_SHARING_VIOLATION`: tiến trình khác đang giữ journal mở.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Lỗi mở `journal.jsonl`: đang bị giữ → nói rõ có lần chuyển khác đang chạy.
+fn busy_or_io(path: &Path, e: io::Error) -> ModelError {
+    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+        return ModelError::Other(format!(
+            "máy này đang có một lần chuyển hoặc hoàn tác khác chạy (journal {} đang mở ở \
+             Transfer OS khác hoặc tos-cli); chờ lần đó xong rồi thử lại",
+            path.display()
+        ));
+    }
+    io_at(path)(e)
 }
 
 fn sync_dir(dir: &Path) -> Result<(), ModelError> {
@@ -211,13 +230,14 @@ impl FileJournal {
             fs::create_dir_all(&backup).map_err(io_at(&backup))?;
         }
         let path = dir.join(JOURNAL_FILE);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(io_at(&path))?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        // Khóa áp độc quyền của máy (ADR 0018): mở không chia sẻ, giữ tới khi journal được bỏ hay
+        // lưu trữ. Tiến trình thứ hai (agent của GUI khác, `tos-cli`) không mở được journal nên
+        // không áp, không hoàn tác và không dọn staging trong lúc lần này đang chạy.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0);
+        let mut file = opts.open(&path).map_err(|e| busy_or_io(&path, e))?;
         sync_dir(dir)?; // journal.jsonl có thể vừa được tạo
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io_at(&path))?;
@@ -877,6 +897,27 @@ mod tests {
         let archived = j.finish().unwrap();
         assert!(archived.ends_with("journal.finished.0.jsonl"));
         assert!(FileJournal::start(dir.path()).unwrap().entries().is_empty());
+    }
+
+    /// Quyền áp độc quyền (ADR 0018): journal đang mở thì lần mở thứ hai (tiến trình khác, hay
+    /// handle khác cùng tiến trình) bị từ chối với lời báo rõ; bỏ hay lưu trữ journal là nhả.
+    #[cfg(windows)]
+    #[test]
+    fn open_journal_is_exclusive_until_dropped_or_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = FileJournal::start(dir.path()).unwrap();
+        j.record(entry("rec", "a")).unwrap();
+        let err = FileJournal::resume(dir.path()).err().unwrap().to_string();
+        assert!(err.contains("đang có một lần chuyển"), "{err}");
+        assert!(FileJournal::start(dir.path()).is_err());
+        drop(j);
+        let j = FileJournal::resume(dir.path()).unwrap();
+        assert_eq!(j.entries(), [entry("rec", "a")]);
+        let held = FileJournal::resume(dir.path());
+        assert!(held.is_err());
+        j.finish().unwrap();
+        let j = FileJournal::start(dir.path()).unwrap();
+        assert!(j.entries().is_empty());
     }
 
     #[test]

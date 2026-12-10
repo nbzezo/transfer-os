@@ -1,0 +1,16 @@
+# Cấu hình chung của công ty cho `tos-cli run` (ADR 0017). Mẫu phòng ban ghi `base = "chung.toml"`
+# rồi chỉ ghi phần khác. Không ghi mật khẩu trong file này.
+version = 1
+unattended = true
+
+[source]
+mode = "export"
+to = 'E:\TransferOS'
+
+[target]
+mode = "import"
+from = 'E:\TransferOS'
+on_conflict = "keep-both"
+
+[report]
+dir = 'C:\IT\bao-cao-chuyen-may'

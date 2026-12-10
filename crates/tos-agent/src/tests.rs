@@ -12,7 +12,7 @@ use tos_model::{
     LogicalPath, MachineInfo, PathRoot, SCHEMA_VERSION, SettingItem, SettingKind, UserMapping,
     UserProfile,
 };
-use tos_package::write_package;
+use tos_package::{is_encrypted_blob, write_package, write_package_encrypted};
 use tos_transport::FileSink;
 
 use super::*;
@@ -331,6 +331,16 @@ fn write_test_package_with(root: &Path, extra: Vec<Item>) -> PathBuf {
 
 /// Gói thử mang mã `id`, trong `<root>\usb\<id>`.
 fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
+    write_package_keyed(root, id, extra, None)
+}
+
+/// Như [`write_package_as`]; `key` có → gói mã hóa (ADR 0015).
+fn write_package_keyed(
+    root: &Path,
+    id: &str,
+    extra: Vec<Item>,
+    key: Option<&PackageKey>,
+) -> PathBuf {
     let p = || PathRoot::Profile(Sid(OLD.into()));
     let item = |id, kind| Item {
         id: ItemId(id),
@@ -341,6 +351,8 @@ fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
     };
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: id.into(),
         created_unix: 0,
         source: machine_info(19045),
@@ -380,7 +392,12 @@ fn write_package_as(root: &Path, id: &str, extra: Vec<Item>) -> PathBuf {
     };
     let usb = root.join("usb");
     let mut sink = FileSink::create(&usb, id).unwrap();
-    write_package(&manifest, |_| Ok(Mem(CONTENT.to_vec())), &mut sink).unwrap();
+    let data = |_: &Item| Ok(Mem(CONTENT.to_vec()));
+    match key {
+        Some(key) => write_package_encrypted(&manifest, data, &mut sink, key),
+        None => write_package(&manifest, data, &mut sink),
+    }
+    .unwrap();
     usb.join(id)
 }
 
@@ -404,6 +421,8 @@ fn load(l: &mut Lab, account: &str) {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
         },
     );
     ok(
@@ -606,9 +625,18 @@ fn every_call() -> Vec<Call> {
         },
         Call::Preflight,
         Call::TargetInfo,
-        Call::ExportTo { dir: "x".into() },
-        Call::ImportFrom { dir: "x".into() },
-        Call::Start,
+        Call::ExportTo {
+            dir: "x".into(),
+            base_dir: None,
+            presync: false,
+            password: None,
+        },
+        Call::ImportFrom {
+            dir: "x".into(),
+            base_dir: None,
+            password: None,
+        },
+        Call::Start(None),
         Call::Pause,
         Call::Resume,
         Call::Cancel,
@@ -749,7 +777,7 @@ fn cancel_pair_generations_and_lock() {
     // `start` bị từ chối không khóa cancel_pair.
     ok(&mut l.agent, pair);
     assert_eq!(
-        fails(&mut l.agent, Call::Start).code,
+        fails(&mut l.agent, Call::Start(None)).code,
         ErrorCode::InvalidState
     );
     ok(&mut l.agent, Call::CancelPair);
@@ -795,7 +823,7 @@ fn no_network_pairing_fails_clearly() {
 fn start_applies_in_background_then_rollback() {
     let mut l = lab();
     load(&mut l, "an");
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     let evs = until_finished(&mut l);
     assert!(
         evs.iter().any(|e| matches!(e, Event::Progress(p)
@@ -868,15 +896,16 @@ fn start_creates_missing_profile_and_journals_it() {
             .any(|c| c.code == CheckCode::ProfileCreate && c.severity == CheckSeverity::Info)
     );
     assert!(!l.profile.exists(), "preflight không tạo hồ sơ");
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     until_finished(&mut l);
     assert_eq!(
         fs::read(l.profile.join(r"Documents\a.txt")).unwrap(),
         CONTENT
     );
-    let j = FileJournal::resume(&l.root.join(r"data\journal")).unwrap();
+    // Agent còn giữ journal (quyền áp độc quyền, ADR 0018): đọc qua chính nó.
+    let j = l.agent.journal.lock().unwrap();
     assert_eq!(
-        j.entries()[0],
+        j.as_ref().unwrap().entries()[0],
         JournalEntry {
             owner: "profile".into(),
             user: Some(Sid(NEW.into())),
@@ -903,7 +932,7 @@ fn start_creates_missing_profile_and_journals_it() {
 fn start_refused_by_errors_changes_nothing() {
     let mut l = lab();
     load(&mut l, "khach");
-    let e = fails(&mut l.agent, Call::Start);
+    let e = fails(&mut l.agent, Call::Start(None));
     assert_eq!(e.code, ErrorCode::InvalidState);
     assert_eq!(e.message, "Máy mới chưa có tài khoản khach");
     assert!(!l.root.join(r"data\journal").exists(), "chưa mở journal");
@@ -944,6 +973,8 @@ fn start_stops_on_profile_read_error() {
         &mut a,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
         },
     );
     ok(
@@ -952,7 +983,7 @@ fn start_stops_on_profile_read_error() {
             plan: test_plan("an"),
         },
     );
-    let e = fails(&mut a, Call::Start);
+    let e = fails(&mut a, Call::Start(None));
     assert_eq!(e.code, ErrorCode::Failed, "{e:?}");
     assert!(
         FileJournal::resume(&l.root.join(r"data2\journal"))
@@ -997,6 +1028,45 @@ fn pause_resume_cancel_control_running_job() {
     assert_eq!(seen.recv().unwrap(), (false, true));
 }
 
+/// ADR 0016: tùy chọn gửi trước / tăng dần chưa cài (P6-1b) bị từ chối rõ, không lặng lẽ thành gói đầy đủ.
+#[test]
+fn incremental_options_are_refused_until_implemented() {
+    let mut l = lab();
+    for call in [
+        Call::ExportTo {
+            dir: "x".into(),
+            base_dir: Some("y".into()),
+            presync: false,
+            password: None,
+        },
+        Call::ExportTo {
+            dir: "x".into(),
+            base_dir: None,
+            presync: true,
+            password: None,
+        },
+        Call::ImportFrom {
+            dir: "x".into(),
+            base_dir: Some("y".into()),
+            password: None,
+        },
+        Call::Start(Some(tos_ipc::StartOptions {
+            base: Some("goi-nen".into()),
+            presync: false,
+            password: None,
+        })),
+        Call::Start(Some(tos_ipc::StartOptions {
+            base: None,
+            presync: true,
+            password: None,
+        })),
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, ErrorCode::BadRequest, "{e:?}");
+        assert!(e.message.contains("chưa hỗ trợ"), "{e:?}");
+    }
+}
+
 #[test]
 fn source_side_calls_fail_clearly() {
     let mut l = lab();
@@ -1005,14 +1075,25 @@ fn source_side_calls_fail_clearly() {
         ErrorCode::Failed
     );
     assert_eq!(
-        fails(&mut l.agent, Call::ExportTo { dir: "x".into() }).code,
+        fails(
+            &mut l.agent,
+            Call::ExportTo {
+                dir: "x".into(),
+                base_dir: None,
+                presync: false,
+                password: None,
+            }
+        )
+        .code,
         ErrorCode::Failed
     );
     assert_eq!(
         fails(
             &mut l.agent,
             Call::ImportFrom {
-                dir: r"C:\khong\CON".into()
+                dir: r"C:\khong\CON".into(),
+                base_dir: None,
+                password: None,
             }
         )
         .code,
@@ -1093,6 +1174,7 @@ fn journal_record_rules() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     assert_ne!(apply, collect, "task_id không dùng lại");
@@ -1125,9 +1207,21 @@ fn journal_record_rules() {
     );
     let dir = l.root.join("j");
     *l.agent.journal.lock().unwrap() = Some(FileJournal::resume(&dir).unwrap());
+    // Applier không có trong bảng phiên user: BadRequest, không ghi.
+    let mut unknown = good.clone();
+    unknown.owner = "la".into();
+    assert_eq!(
+        fails(&mut l.agent, record(apply, unknown)).code,
+        ErrorCode::BadRequest
+    );
     ok(&mut l.agent, record(apply, good.clone()));
     *l.agent.journal.lock().unwrap() = None;
-    assert_eq!(FileJournal::resume(&dir).unwrap().entries(), [good]);
+    // ADR 0007 mục 3, 7: bước GUI ghi lưu với owner `session:<applier>`.
+    let stored = JournalEntry {
+        owner: "session:env_var".into(),
+        ..good
+    };
+    assert_eq!(FileJournal::resume(&dir).unwrap().entries(), [stored]);
 }
 
 #[test]
@@ -1154,6 +1248,7 @@ fn reserve_backup_and_user_task_done_rules() {
             item: Box::new(env_item()),
             data_file: None,
             stream_files: vec![],
+            app: None,
         },
     );
     // Chưa có hàm DACL theo SID (W2-2): báo lỗi, không tạo file.
@@ -1237,12 +1332,14 @@ fn settings_go_through_applier_table_and_roll_back() {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
     plan.selected.extend([ItemId(3), ItemId(4), ItemId(5)]);
     ok(&mut l.agent, Call::SetPlan { plan });
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     until_finished(&mut l);
     let Reply::Report(r) = ok(
         &mut l.agent,
@@ -1292,6 +1389,8 @@ fn import(l: &mut Lab, dir: &Path) -> Response {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
         },
     )
 }
@@ -1328,6 +1427,8 @@ fn import_from_emits_package_ready_and_replaces_package() {
             id: 7,
             call: Call::ImportFrom {
                 dir: a.to_string_lossy().into_owned(),
+                base_dir: None,
+                password: None,
             },
         })
         .unwrap();
@@ -1340,7 +1441,11 @@ fn import_from_emits_package_ready_and_replaces_package() {
             source,
             total_items,
             total_bytes,
+            base,
+            presync,
+            encrypted,
         } => {
+            assert_eq!((base, presync, encrypted), (None, false, false));
             assert_eq!(package_id, PKG);
             assert_eq!(source, machine_info(19045));
             assert_eq!(total_items, 2);
@@ -1406,7 +1511,7 @@ fn target_set_plan_follows_package_stage() {
             },
         );
     }
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     until_finished(&mut l);
     let e = fails(
         &mut l.agent,
@@ -1416,7 +1521,7 @@ fn target_set_plan_follows_package_stage() {
     );
     assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
     assert_eq!(
-        fails(&mut l.agent, Call::Start).code,
+        fails(&mut l.agent, Call::Start(None)).code,
         ErrorCode::InvalidState
     );
     // Gói mới (sau khi áp xong) mở lại được và nhận lựa chọn mới.
@@ -1435,6 +1540,29 @@ struct FakeStage {
     dir: PathBuf,
     log: Arc<Mutex<Vec<String>>>,
     fail: bool,
+    /// Số lần [`LazyStaging`] mở staging này.
+    opens: Arc<AtomicUsize>,
+}
+
+impl FakeStage {
+    /// Staging mở lười trả chính staging này, đếm số lần mở. `clean`: như máy thật, mở là dọn mọi
+    /// run cũ trong thư mục `staging\` đó (`cleanup_stale`).
+    fn lazy(&self, clean: Option<&Path>) -> Option<Arc<LazyStaging>> {
+        let (me, clean) = (self.clone(), clean.map(Path::to_path_buf));
+        Some(Arc::new(LazyStaging::new(move |_journal| {
+            me.opens.fetch_add(1, Ordering::SeqCst);
+            if let Some(root) = &clean {
+                for e in fs::read_dir(root)? {
+                    fs::remove_dir_all(e?.path())?;
+                }
+            }
+            Ok(Arc::new(me.clone()) as Arc<dyn StageArea>)
+        })))
+    }
+
+    fn opened(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
 }
 
 impl StageArea for FakeStage {
@@ -1525,12 +1653,14 @@ fn start_with_user_items(l: &mut Lab) {
         &mut l.agent,
         Call::ImportFrom {
             dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
         },
     );
     let mut plan = test_plan("an");
     plan.selected.extend([ItemId(3), ItemId(4)]);
     ok(&mut l.agent, Call::SetPlan { plan });
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
 }
 
 /// Đợi `Event::UserTask` kế tiếp.
@@ -1567,8 +1697,7 @@ fn user_items_go_through_user_tasks_with_staging() {
         dir: l.root.join("staging"),
         ..Default::default()
     };
-    l.agent
-        .set_session(Some(Sid(NEW.into())), Some(Arc::new(stage.clone())));
+    l.agent.set_session(Some(Sid(NEW.into())), stage.lazy(None));
     start_with_user_items(&mut l);
 
     let (task, user, op) = next_user_task(&mut l);
@@ -1577,6 +1706,7 @@ fn user_items_go_through_user_tasks_with_staging() {
         item,
         data_file,
         stream_files,
+        ..
     } = op
     else {
         panic!("{op:?}")
@@ -1631,6 +1761,7 @@ fn user_items_go_through_user_tasks_with_staging() {
         *stage.log.lock().unwrap(),
         [format!("giải {task} {NEW}"), "dọn".to_string()]
     );
+    assert_eq!(stage.opened(), 1, "mở ở mục có luồng đầu tiên");
     let e = fails(
         &mut l.agent,
         Call::UserTaskDone {
@@ -1662,8 +1793,7 @@ fn user_items_cancel_other_user_and_staging_errors() {
         dir: l.root.join("staging"),
         ..Default::default()
     };
-    l.agent
-        .set_session(Some(Sid(NEW.into())), Some(Arc::new(stage.clone())));
+    l.agent.set_session(Some(Sid(NEW.into())), stage.lazy(None));
     start_with_user_items(&mut l);
     let (task, _, op) = next_user_task(&mut l);
     let UserOp::Apply { stream_files, .. } = op else {
@@ -1695,19 +1825,20 @@ fn user_items_cancel_other_user_and_staging_errors() {
             fail,
             ..Default::default()
         };
-        l.agent
-            .set_session(Some(Sid(gui.into())), Some(Arc::new(stage.clone())));
+        l.agent.set_session(Some(Sid(gui.into())), stage.lazy(None));
         let dir = write_test_package_with(&l.root, vec![wallpaper(3)]);
         ok(
             &mut l.agent,
             Call::ImportFrom {
                 dir: dir.to_string_lossy().into_owned(),
+                base_dir: None,
+                password: None,
             },
         );
         let mut plan = test_plan("an");
         plan.selected.push(ItemId(3));
         ok(&mut l.agent, Call::SetPlan { plan });
-        ok(&mut l.agent, Call::Start);
+        ok(&mut l.agent, Call::Start(None));
         let evs = until_finished(&mut l);
         assert!(
             !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
@@ -1715,6 +1846,8 @@ fn user_items_cancel_other_user_and_staging_errors() {
         );
         assert_eq!(report_status(&mut l, 3).0, want, "gui {gui}");
         assert!(stage.log.lock().unwrap().is_empty());
+        // Mục của user khác thành việc làm tay trước khi cần staging: không mở.
+        assert_eq!(stage.opened(), usize::from(fail), "gui {gui}");
     }
 }
 
@@ -1876,7 +2009,16 @@ fn source_scan_choose_and_export() {
     );
     // Đang quét: chỉ lệnh được phép khi bận.
     assert_eq!(
-        fails(&mut l.agent, Call::ExportTo { dir: "x".into() }).code,
+        fails(
+            &mut l.agent,
+            Call::ExportTo {
+                dir: "x".into(),
+                base_dir: None,
+                presync: false,
+                password: None,
+            }
+        )
+        .code,
         ErrorCode::InvalidState
     );
     let mine = tos_model::Collected {
@@ -1962,7 +2104,7 @@ fn source_scan_choose_and_export() {
         },
     );
     assert_eq!(
-        fails(&mut l.agent, Call::Start).code,
+        fails(&mut l.agent, Call::Start(None)).code,
         ErrorCode::InvalidState,
         "chưa ghép đôi"
     );
@@ -1972,6 +2114,9 @@ fn source_scan_choose_and_export() {
         &mut l.agent,
         Call::ExportTo {
             dir: out.to_string_lossy().into_owned(),
+            base_dir: None,
+            presync: false,
+            password: None,
         },
     );
     let evs = until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2012,9 +2157,14 @@ fn source_scan_choose_and_export() {
 
 /// Đợi tới sự kiện thỏa `stop`; trả mọi sự kiện đã thấy.
 fn until(l: &mut Lab, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    until_within(l, Duration::from_secs(30), stop)
+}
+
+/// Như [`until`], chờ mỗi sự kiện tối đa `wait` (Argon2 64 MiB ở bản dev chạy trước sự kiện đầu tiên).
+fn until_within(l: &mut Lab, wait: Duration, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
     let mut seen = Vec::new();
     loop {
-        let e = l.events.recv_timeout(Duration::from_secs(30)).unwrap();
+        let e = l.events.recv_timeout(wait).unwrap();
         let end = stop(&e);
         seen.push(e);
         if end {
@@ -2084,7 +2234,7 @@ fn start_send(l: &mut Lab, m: &Manifest) {
             },
         },
     );
-    ok(&mut l.agent, Call::Start);
+    ok(&mut l.agent, Call::Start(None));
     assert!(l.agent.source_sending());
 }
 
@@ -2197,6 +2347,9 @@ fn source_scan_released_on_every_path() {
         &mut l.agent,
         Call::ExportTo {
             dir: l.root.join("usb-xuat").to_string_lossy().into_owned(),
+            base_dir: None,
+            presync: false,
+            password: None,
         },
     );
     until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
@@ -2344,4 +2497,1136 @@ fn source_scan_warns_onedrive_pending_uploads() {
         warnings.iter().all(|w| !w.contains("lỗi giả")),
         "không trích lỗi"
     );
+}
+
+/// Áp xong một lần có một bước phiên user do GUI (user `NEW`) ghi.
+fn applied_user_step(l: &mut Lab) {
+    l.agent.set_session(Some(Sid(NEW.into())), None);
+    start_with_user_items(l);
+    let (task, _, _) = next_user_task(l);
+    ok(
+        &mut l.agent,
+        Call::JournalRecord {
+            task_id: task,
+            entry: setting_entry(NEW, SettingKind::Personalization),
+        },
+    );
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Applied(ItemResult {
+                id: ItemId(3),
+                status: ItemStatus::Done,
+                message: None,
+            }),
+        },
+    );
+    let (task2, _, _) = next_user_task(l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task2,
+            outcome: UserTaskOutcome::Failed {
+                message: "bỏ".into(),
+            },
+        },
+    );
+    until_finished(l);
+}
+
+fn rollback(l: &mut Lab) {
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+}
+
+/// Đợi `Event::UserTask { Undo }` kế tiếp; trả số task và bước.
+fn next_undo(l: &mut Lab) -> (u64, JournalEntry) {
+    match next_user_task(l) {
+        (task, user, UserOp::Undo { entry }) => {
+            assert_eq!(user, Sid(NEW.into()));
+            (task, entry)
+        }
+        (_, _, op) => panic!("{op:?}"),
+    }
+}
+
+/// ADR 0007 mục 7: bước phiên user hoàn tác qua `UserTask { Undo }` trong phiên của đúng user,
+/// với owner gốc; GUI xong → hoàn tác xong, journal lưu trữ.
+#[test]
+fn rollback_sends_user_steps_to_gui() {
+    let mut l = lab();
+    applied_user_step(&mut l);
+    rollback(&mut l);
+    let (task, entry) = next_undo(&mut l);
+    assert_eq!(entry, setting_entry(NEW, SettingKind::Personalization));
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::Rollback {
+                package_id: PKG.into()
+            }
+        )
+        .code,
+        ErrorCode::InvalidState,
+        "đã hoàn tác xong"
+    );
+}
+
+/// GUI của tài khoản khác (hoặc không có GUI): không gửi việc, không chạy bằng quyền admin, báo
+/// cần đăng nhập, giữ journal. GUI báo lỗi hoặc người dùng dừng: giữ journal. Lần sau xong.
+#[test]
+fn rollback_user_steps_need_that_user_and_keep_journal() {
+    let mut l = lab();
+    applied_user_step(&mut l);
+    let warnings = |evs: &[Event]| -> Vec<String> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::Warning { message } => Some(message.clone()),
+                Event::UserTask { .. } => panic!("không gửi việc cho GUI của user khác"),
+                _ => None,
+            })
+            .collect()
+    };
+
+    l.agent.set_session(Some(Sid(OLD.into())), None);
+    rollback(&mut l);
+    let w = warnings(&until_finished(&mut l));
+    assert!(
+        w.iter()
+            .any(|m| m.contains(&format!("cần đăng nhập tài khoản {NEW}"))),
+        "{w:?}"
+    );
+    // ADR 0007 mục 7 ý 4: dòng tổng cuối cùng, đếm đủ các bước lỗi báo trước nó.
+    assert_eq!(
+        w.last().unwrap(),
+        &format!(
+            "Hoàn tác chưa xong: còn {} bước lỗi (lý do từng bước ở trên). Lần chuyển này vẫn \
+             hoàn tác lại được: xử lý các lỗi đó rồi bấm hoàn tác lần nữa.",
+            w.len() - 1
+        ),
+        "{w:?}"
+    );
+    assert_eq!(
+        w.iter()
+            .filter(|m| m.starts_with("Hoàn tác chưa xong"))
+            .count(),
+        1
+    );
+    assert!(
+        !l.machine
+            .settings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|x| x == "undo GOPATH"),
+        "applier quyền admin không hoàn tác bước của user"
+    );
+
+    l.agent.set_session(Some(Sid(NEW.into())), None);
+    rollback(&mut l);
+    let (task, _) = next_undo(&mut l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Failed {
+                message: "không gỡ được hình nền".into(),
+            },
+        },
+    );
+    let w = warnings(&until_finished(&mut l));
+    assert!(
+        w.iter().any(|m| m.contains("không gỡ được hình nền")),
+        "{w:?}"
+    );
+
+    rollback(&mut l);
+    let (task, _) = next_undo(&mut l);
+    ok(&mut l.agent, Call::Cancel);
+    let w = warnings(&until_finished(&mut l));
+    assert!(w.iter().any(|m| m.contains("đã dừng hoàn tác")), "{w:?}");
+    assert_eq!(
+        fails(
+            &mut l.agent,
+            Call::UserTaskDone {
+                task_id: task,
+                outcome: UserTaskOutcome::Undone,
+            }
+        )
+        .code,
+        ErrorCode::InvalidState,
+        "task đã đóng khi dừng"
+    );
+
+    rollback(&mut l);
+    let (task, _) = next_undo(&mut l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    let w = warnings(&until_finished(&mut l));
+    assert!(w.is_empty(), "{w:?}");
+}
+
+/// Bảng phiên user phủ mọi applier cài đặt thật (applier mới phải thêm vào bảng).
+#[test]
+fn session_owners_cover_setting_appliers() {
+    for a in tos_core::win::setting_appliers() {
+        assert!(
+            SESSION_OWNERS
+                .iter()
+                .any(|&(o, n)| o == a.name() && n == format!("session:{o}")),
+            "{}",
+            a.name()
+        );
+    }
+}
+
+/// Nơi giữ chỗ sao lưu giả (thay `tos_win::user_backup::UserBackups`): ghi lại các lần gọi.
+#[derive(Clone, Default)]
+struct FakeBackups {
+    dir: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
+    in_use: Arc<AtomicBool>,
+}
+
+impl UserBackupArea for FakeBackups {
+    fn reserve(&self, task_id: u64, user: &Sid) -> Result<PathBuf, BackupError> {
+        let mut log = self.log.lock().unwrap();
+        let path = self.dir.join(format!("u-{task_id}-{}", log.len()));
+        fs::create_dir_all(&self.dir).unwrap();
+        fs::write(&path, b"").unwrap();
+        log.push(format!("reserve {task_id} {}", user.0));
+        Ok(path)
+    }
+    fn seal(&self, path: &Path, user: &Sid) -> Result<(), BackupError> {
+        if self.in_use.load(Ordering::SeqCst) {
+            return Err(BackupError::InUse);
+        }
+        let name = path.file_name().unwrap().to_string_lossy();
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("seal {name} {}", user.0));
+        Ok(())
+    }
+    fn remove(&self, path: &Path) -> Result<(), String> {
+        let _ = fs::remove_file(path);
+        let name = path.file_name().unwrap().to_string_lossy();
+        self.log.lock().unwrap().push(format!("remove {name}"));
+        Ok(())
+    }
+}
+
+/// ADR 0007 mục 5, 6, 8: giữ chỗ khi journal đã mở; `JournalRecord` niêm phong mọi file đã giữ
+/// chỗ trước khi ghi (GUI còn mở file → `InvalidState`, không ghi); `UserTaskDone` xóa file chưa
+/// niêm phong, giữ file đã niêm phong.
+#[test]
+fn reserve_backup_seals_before_journal_and_removes_unsealed() {
+    let mut l = lab();
+    let area = FakeBackups {
+        dir: l.root.join("j").join("backup"),
+        ..Default::default()
+    };
+    l.agent.set_user_backups(Arc::new(area.clone()));
+    let apply = l.agent.open_user_task(
+        Sid(NEW.into()),
+        UserOp::Apply {
+            item: Box::new(env_item()),
+            data_file: None,
+            stream_files: vec![],
+            app: None,
+        },
+    );
+    let reserve = |l: &mut Lab| match ok(&mut l.agent, Call::ReserveBackup { task_id: apply }) {
+        Reply::BackupPath { path } => PathBuf::from(path),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(
+        fails(&mut l.agent, Call::ReserveBackup { task_id: apply }).code,
+        ErrorCode::InvalidState,
+        "chưa mở journal"
+    );
+    let dir = l.root.join("j");
+    *l.agent.journal.lock().unwrap() = Some(FileJournal::resume(&dir).unwrap());
+    let a = reserve(&mut l);
+    let b = reserve(&mut l);
+    assert!(a.exists() && b.exists() && a != b);
+
+    let record = Call::JournalRecord {
+        task_id: apply,
+        entry: setting_entry(NEW, SettingKind::EnvVar),
+    };
+    area.in_use.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fails(&mut l.agent, record.clone()).code,
+        ErrorCode::InvalidState,
+        "GUI còn mở file sao lưu"
+    );
+    assert!(
+        l.agent
+            .journal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .entries()
+            .is_empty(),
+        "chưa niêm phong thì không ghi journal"
+    );
+    area.in_use.store(false, Ordering::SeqCst);
+    ok(&mut l.agent, record.clone());
+    assert_eq!(
+        l.agent
+            .journal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .entries()
+            .len(),
+        1
+    );
+    // Đã niêm phong hết: ghi bước nữa không niêm phong lại.
+    ok(&mut l.agent, record);
+
+    let c = reserve(&mut l);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: apply,
+            outcome: UserTaskOutcome::Undone,
+        },
+    );
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        *area.log.lock().unwrap(),
+        [
+            format!("reserve {apply} {NEW}"),
+            format!("reserve {apply} {NEW}"),
+            format!("seal {} {NEW}", name(&a)),
+            format!("seal {} {NEW}", name(&b)),
+            format!("reserve {apply} {NEW}"),
+            format!("remove {}", name(&c)),
+        ]
+    );
+    assert!(a.exists() && b.exists() && !c.exists());
+}
+
+// ---- Staging mở lười, quyền áp độc quyền (ADR 0018) ------------------------------------------
+
+/// Cây dưới `dir`: (đường dẫn tương đối, nội dung, thời điểm sửa), để kiểm "không tạo, sửa, xóa".
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let path = e.unwrap().path();
+            let meta = fs::metadata(&path).unwrap();
+            let bytes = if meta.is_dir() {
+                todo.push(path.clone());
+                Vec::new()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+            out.push((rel, bytes, meta.modified().unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Thư mục `staging\` trong thư mục dữ liệu của agent, có sẵn một run cũ (`cu\1\0`).
+fn old_staging(l: &Lab) -> PathBuf {
+    let root = l.root.join("data").join("staging");
+    fs::create_dir_all(root.join("cu").join("1")).unwrap();
+    fs::write(root.join("cu").join("1").join("0"), b"run cu").unwrap();
+    root
+}
+
+/// GUI trả `Applied Done` cho mọi việc phiên user tới khi lần áp xong; trả số việc.
+fn answer_user_tasks(l: &mut Lab) -> usize {
+    answer_tasks(&mut l.agent, &l.events)
+}
+
+/// Như [`answer_user_tasks`], cho agent bất kỳ (cả việc hoàn tác: trả `Undone`).
+fn answer_tasks(agent: &mut Agent, events: &mpsc::Receiver<Event>) -> usize {
+    let mut n = 0;
+    loop {
+        match events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::UserTask {
+                task_id,
+                op: UserOp::Apply { item, .. },
+                ..
+            } => {
+                n += 1;
+                ok(
+                    agent,
+                    Call::UserTaskDone {
+                        task_id,
+                        outcome: UserTaskOutcome::Applied(ItemResult {
+                            id: item.id,
+                            status: ItemStatus::Done,
+                            message: None,
+                        }),
+                    },
+                );
+            }
+            Event::UserTask {
+                task_id,
+                op: UserOp::Undo { .. },
+                ..
+            } => {
+                ok(
+                    agent,
+                    Call::UserTaskDone {
+                        task_id,
+                        outcome: UserTaskOutcome::Undone,
+                    },
+                );
+            }
+            Event::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    while agent.is_busy() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    n
+}
+
+/// ADR 0018, máy đích: `Hello`, `Pair`, `TargetInfo`, `ImportFrom`, `SetPlan`, `Preflight` trên
+/// thư mục dữ liệu có sẵn `staging\` (run cũ) không tạo, sửa, xóa gì trong đó và không mở staging.
+/// Lần áp có hai mục user có luồng mở staging đúng một lần (lúc đó mới dọn run cũ).
+#[test]
+fn staging_opens_once_and_only_for_apply_with_streams() {
+    let mut l = lab();
+    let root = old_staging(&l);
+    let stage = FakeStage {
+        dir: root.join("moi"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), stage.lazy(Some(&root)));
+    let before = tree(&root);
+
+    let _ = send(
+        &mut l.agent,
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    );
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    ok(&mut l.agent, Call::CancelPair);
+    ok(&mut l.agent, Call::TargetInfo);
+    let dir = write_test_package_with(
+        &l.root,
+        vec![
+            wallpaper(3),
+            setting(4, RunContext::User, SettingKind::Personalization, "Màu"),
+            wallpaper(5),
+        ],
+    );
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4), ItemId(5)]);
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Preflight);
+    assert_eq!(tree(&root), before, "lệnh không áp không chạm staging");
+    assert_eq!(stage.opened(), 0);
+
+    ok(&mut l.agent, Call::Start(None));
+    assert_eq!(answer_user_tasks(&mut l), 3);
+    assert_eq!(stage.opened(), 1, "hai mục có luồng, mở một lần");
+    assert!(!root.join("cu").exists(), "mở lúc áp mới dọn run cũ");
+    assert_eq!(report_status(&mut l, 5).0, ItemStatus::Done);
+}
+
+/// ADR 0018: lần áp không có mục user có luồng không mở staging; `Rollback` không cần staging.
+#[test]
+fn apply_without_streams_and_rollback_leave_staging_alone() {
+    let mut l = lab();
+    let root = old_staging(&l);
+    let stage = FakeStage {
+        dir: root.join("moi"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), stage.lazy(Some(&root)));
+    let before = tree(&root);
+    let dir = write_test_package_with(
+        &l.root,
+        vec![setting(
+            4,
+            RunContext::User,
+            SettingKind::Personalization,
+            "Màu",
+        )],
+    );
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.push(ItemId(4));
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    assert_eq!(answer_user_tasks(&mut l), 1);
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    until_finished(&mut l);
+    assert_eq!(stage.opened(), 0);
+    assert_eq!(tree(&root), before);
+}
+
+/// ADR 0018, máy nguồn: `Scan`, `SetPlan`, `ExportTo` không chạm `staging\` và không mở staging.
+#[test]
+fn source_calls_leave_staging_alone() {
+    let mut l = lab();
+    let root = old_staging(&l);
+    let replies = source_lab(&mut l);
+    let stage = FakeStage {
+        dir: root.join("moi"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(OLD.into())), stage.lazy(Some(&root)));
+    let before = tree(&root);
+    let m = scan_done(&mut l, &replies);
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: m.items.iter().map(|i| i.id).collect(),
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let out = l.root.join("usb-nguon");
+    ok(
+        &mut l.agent,
+        Call::ExportTo {
+            dir: out.to_string_lossy().into_owned(),
+            base_dir: None,
+            presync: false,
+            password: None,
+        },
+    );
+    until(&mut l, |e| matches!(e, Event::PackageSent { .. }));
+    idle(&mut l);
+    assert_eq!(stage.opened(), 0);
+    assert_eq!(tree(&root), before);
+}
+
+/// Agent thứ hai: cùng thư mục dữ liệu và máy, GUI của `NEW`, staging `stage` (mở là dọn `root`);
+/// đã nhập gói `PKG` có mục user 3 (có luồng), 4 và chọn chúng.
+fn second_agent(l: &Lab, stage: &FakeStage, root: &Path) -> (Agent, mpsc::Receiver<Event>) {
+    let (tx, events) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let mut second = Agent::new(
+        Config {
+            data_dir: l.root.join("data"),
+            elevated: true,
+        },
+        l.machine.clone(),
+        Box::new(FakePairing::default()),
+        Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        }),
+    );
+    ok(
+        &mut second,
+        Call::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    );
+    second.set_session(Some(Sid(NEW.into())), stage.lazy(Some(root)));
+    let dir = write_test_package_with(
+        &l.root,
+        vec![
+            wallpaper(3),
+            setting(4, RunContext::User, SettingKind::Personalization, "Màu"),
+        ],
+    );
+    ok(
+        &mut second,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4)]);
+    ok(&mut second, Call::SetPlan { plan });
+    (second, events)
+}
+
+/// ADR 0018 (lead chính): agent thứ hai (GUI đích thứ hai) không giữ được quyền áp trong lúc agent
+/// thứ nhất đang áp: `Start` và `Rollback` của nó bị từ chối, nó không mở staging nên không dọn
+/// run của agent đang áp.
+#[test]
+fn second_agent_does_not_clean_staging_of_applying_agent() {
+    let mut l = lab();
+    let root = l.root.join("data").join("staging");
+    fs::create_dir_all(&root).unwrap();
+    let first = FakeStage {
+        dir: root.join("mot"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), first.lazy(Some(&root)));
+    start_with_user_items(&mut l);
+    let (task, _, op) = next_user_task(&mut l);
+    let UserOp::Apply { stream_files, .. } = op else {
+        panic!("{op:?}")
+    };
+    let staged = PathBuf::from(&stream_files[0].path);
+    assert!(staged.starts_with(root.join("mot")) && staged.is_file());
+
+    let other = FakeStage {
+        dir: root.join("hai"),
+        ..Default::default()
+    };
+    let (mut second, _events) = second_agent(&l, &other, &root);
+    let e = fails(&mut second, Call::Start(None));
+    assert!(e.message.contains("đang có một lần chuyển"), "{e:?}");
+    let e = fails(
+        &mut second,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    assert!(e.message.contains("đang có một lần chuyển"), "{e:?}");
+    assert_eq!(other.opened(), 0);
+    assert!(staged.is_file(), "run của agent đang áp còn nguyên");
+
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Applied(ItemResult {
+                id: ItemId(3),
+                status: ItemStatus::Done,
+                message: None,
+            }),
+        },
+    );
+    answer_user_tasks(&mut l);
+    assert_eq!(first.opened(), 1);
+}
+
+/// ADR 0018 mục 2: staging theo lần áp, không theo tiến trình. A áp có mục luồng rồi nhả journal
+/// (hoàn tác) → agent thứ hai áp có mục luồng (mở staging là dọn run của A) → A áp lần nữa trong
+/// cùng tiến trình: mở lại staging (lần thứ hai), mục có luồng `Done`.
+#[test]
+fn staging_reopens_for_each_apply() {
+    let mut l = lab();
+    let root = l.root.join("data").join("staging");
+    fs::create_dir_all(&root).unwrap();
+    let first = FakeStage {
+        dir: root.join("mot"),
+        ..Default::default()
+    };
+    l.agent
+        .set_session(Some(Sid(NEW.into())), first.lazy(Some(&root)));
+    start_with_user_items(&mut l);
+    assert_eq!(answer_user_tasks(&mut l), 2);
+    assert_eq!(first.opened(), 1);
+    assert!(root.join("mot").is_dir(), "run của A");
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    answer_user_tasks(&mut l);
+
+    let other = FakeStage {
+        dir: root.join("hai"),
+        ..Default::default()
+    };
+    let (mut second, events) = second_agent(&l, &other, &root);
+    ok(&mut second, Call::Start(None));
+    assert_eq!(answer_tasks(&mut second, &events), 2);
+    assert_eq!(other.opened(), 1);
+    assert!(!root.join("mot").exists(), "B mở staging là dọn run của A");
+    ok(
+        &mut second,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    answer_tasks(&mut second, &events);
+    drop(second);
+
+    // A áp lần nữa trong cùng tiến trình (gói mới).
+    let dir = write_package_as(&l.root, "goi-hai", vec![wallpaper(3)]);
+    assert!(matches!(import(&mut l, &dir), Response::Ok { .. }));
+    let mut plan = test_plan("an");
+    plan.package_id = "goi-hai".into();
+    plan.selected.push(ItemId(3));
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    let (task, _, op) = next_user_task(&mut l);
+    let UserOp::Apply { stream_files, .. } = op else {
+        panic!("{op:?}")
+    };
+    assert_eq!(stream_files.len(), 1, "giải được luồng vào run mới");
+    assert_eq!(fs::read(&stream_files[0].path).unwrap(), CONTENT);
+    ok(
+        &mut l.agent,
+        Call::UserTaskDone {
+            task_id: task,
+            outcome: UserTaskOutcome::Applied(ItemResult {
+                id: ItemId(3),
+                status: ItemStatus::Done,
+                message: None,
+            }),
+        },
+    );
+    answer_user_tasks(&mut l);
+    assert_eq!(first.opened(), 2, "lần áp thứ hai của A mở lại staging");
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: "goi-hai".into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    let x = r.results.iter().find(|x| x.id == ItemId(3)).unwrap();
+    assert_eq!(x.status, ItemStatus::Done, "{:?}", x.message);
+}
+
+// ---- Mật khẩu gói qua IPC (ADR 0015 mục 7, P6-2b) --------------------------------------------
+
+/// Mật khẩu thử sinh lúc chạy: không có mật khẩu hằng số trong mã (ADR 0015).
+fn test_password() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let a = RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("thu-{a:016x}")
+}
+
+fn key_for(password: &str, id: &str) -> PackageKey {
+    PackageKey::derive(&Password::new(password.to_owned()).unwrap(), id).unwrap()
+}
+
+fn import_with(l: &mut Lab, dir: &Path, password: Option<&str>) -> Response {
+    send(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: password.map(|p| Secret::new(p.to_owned())),
+        },
+    )
+}
+
+fn error_of(r: Response) -> IpcError {
+    match r {
+        Response::Err { error, .. } => error,
+        Response::Ok { result, .. } => panic!("không lỗi: {result:?}"),
+    }
+}
+
+/// `{:?}` của mọi lời trả lời và sự kiện không chứa mật khẩu nào (ADR 0008, ADR 0015 mục 2).
+fn assert_hidden(texts: &[String], secrets: &[&str]) {
+    for t in texts {
+        for s in secrets {
+            assert!(!t.contains(s), "lộ mật khẩu: {t}");
+        }
+    }
+}
+
+/// Gói mã hóa: không mật khẩu → `PasswordRequired` (không `PackageReady`); sai → `WrongPassword` đúng câu của
+/// ADR; sai 3 lần → `InvalidState` trước khi đọc gói (kể cả mật khẩu đúng, kể cả đổi hoa/thường mã gói).
+#[test]
+fn encrypted_import_needs_password_and_stops_after_three_wrong() {
+    let mut l = lab();
+    let pw = test_password();
+    let wrong = format!("{pw}-sai");
+    let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key_for(&pw, PKG)));
+    let mut seen = Vec::new();
+
+    let r = import_with(&mut l, &dir, None);
+    seen.push(format!("{r:?}"));
+    let e = error_of(r);
+    assert_eq!(e.code, ErrorCode::PasswordRequired, "{e:?}");
+    l.agent.after_reply();
+    assert!(l.events.try_recv().is_err(), "chưa có PackageReady");
+
+    for _ in 0..3 {
+        let r = import_with(&mut l, &dir, Some(&wrong));
+        seen.push(format!("{r:?}"));
+        let e = error_of(r);
+        assert_eq!(e.code, ErrorCode::WrongPassword);
+        assert_eq!(
+            e.message,
+            "Mật khẩu không đúng, hoặc thông tin khóa trong gói bị hỏng."
+        );
+    }
+    l.agent.after_reply();
+    assert!(l.events.try_recv().is_err());
+
+    // Lần thứ tư: từ chối trước khi đọc gói (thư mục đã dời đi, vẫn `InvalidState`), kể cả mật khẩu đúng.
+    let moved = l.root.join("usb-doi");
+    fs::rename(dir.parent().unwrap(), &moved).unwrap();
+    for d in [dir.clone(), dir.with_file_name(PKG.to_ascii_uppercase())] {
+        let r = import_with(&mut l, &d, Some(&pw));
+        seen.push(format!("{r:?}"));
+        let e = error_of(r);
+        assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+        assert!(e.message.contains("sai mật khẩu 3 lần"), "{e:?}");
+    }
+    // Không mật khẩu vẫn chỉ hỏi mật khẩu (không phải lần thử).
+    fs::rename(&moved, dir.parent().unwrap()).unwrap();
+    assert_eq!(
+        error_of(import_with(&mut l, &dir, None)).code,
+        ErrorCode::PasswordRequired
+    );
+    assert!(manifest_of(&mut l, PKG).is_err(), "chưa mở gói nào");
+    assert_hidden(&seen, &[&pw, &wrong]);
+}
+
+/// Nhập gói mã hóa đúng mật khẩu: lỗi trước đó giữ gói đang mở; thành công → `PackageReady { encrypted }`,
+/// thay gói và khóa cùng lúc; áp đọc gói bằng khóa đó tới `Done`.
+#[test]
+fn encrypted_import_replaces_package_and_applies() {
+    let mut l = lab();
+    load(&mut l, "an");
+    l.agent.after_reply();
+    let _ = until(&mut l, |e| matches!(e, Event::PackageReady { .. }));
+    let pw = test_password();
+    let id = "goi-ma-hoa";
+    let dir = write_package_keyed(&l.root, id, vec![], Some(&key_for(&pw, id)));
+
+    let e = error_of(import_with(&mut l, &dir, Some(&format!("{pw}-sai"))));
+    assert_eq!(e.code, ErrorCode::WrongPassword);
+    assert!(manifest_of(&mut l, PKG).is_ok(), "lỗi giữ gói đang mở");
+
+    let r = import_with(&mut l, &dir, Some(&pw));
+    assert!(matches!(r, Response::Ok { .. }), "{r:?}");
+    l.agent.after_reply();
+    let mut seen = vec![format!("{r:?}")];
+    match l.events.try_recv().unwrap() {
+        Event::PackageReady {
+            package_id,
+            encrypted,
+            ..
+        } => assert_eq!((package_id.as_str(), encrypted), (id, true)),
+        e => panic!("{e:?}"),
+    }
+    assert!(manifest_of(&mut l, PKG).is_err(), "đã thay gói");
+    assert_eq!(manifest_of(&mut l, id).unwrap().items.len(), 2);
+
+    let mut plan = test_plan("an");
+    plan.package_id = id.into();
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    seen.extend(evs.iter().map(|e| format!("{e:?}")));
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        fs::read(l.profile.join(r"Documents\a.txt")).unwrap(),
+        CONTENT
+    );
+    assert_hidden(&seen, &[&pw]);
+}
+
+/// Gói rõ mà GUI gửi mật khẩu: vẫn mở, `encrypted = false` để GUI hiện "Gói KHÔNG mã hóa".
+#[test]
+fn plain_import_with_password_reports_not_encrypted() {
+    let mut l = lab();
+    let dir = write_test_package(&l.root);
+    let r = import_with(&mut l, &dir, Some(&test_password()));
+    assert!(matches!(r, Response::Ok { .. }), "{r:?}");
+    l.agent.after_reply();
+    assert!(matches!(
+        l.events.try_recv().unwrap(),
+        Event::PackageReady {
+            encrypted: false,
+            ..
+        }
+    ));
+}
+
+/// Gói bị tráo sau `import_from` (thành gói rõ cùng mã, hoặc bản mã hóa khác cùng khóa): `start` không áp mục
+/// nào, báo nhập lại.
+#[test]
+fn swapped_package_after_import_is_not_applied() {
+    let pw = test_password();
+    let key = key_for(&pw, PKG);
+    for swap in ["rõ", "bản khác"] {
+        let mut l = lab();
+        let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key));
+        assert!(matches!(
+            import_with(&mut l, &dir, Some(&pw)),
+            Response::Ok { .. }
+        ));
+        ok(
+            &mut l.agent,
+            Call::SetPlan {
+                plan: test_plan("an"),
+            },
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        match swap {
+            "rõ" => write_package_as(&l.root, PKG, vec![]),
+            _ => write_package_keyed(&l.root, PKG, vec![wallpaper(3)], Some(&key)),
+        };
+        ok(&mut l.agent, Call::Start(None));
+        let evs = until_finished(&mut l);
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::Warning { message } if message.contains("Không đọc được gói"))),
+            "{swap}: {evs:?}"
+        );
+        assert!(!l.profile.join("Documents").exists(), "{swap}: đã áp");
+    }
+}
+
+/// Gói mã hóa nhận qua mạng: P6-2 không hỏi mật khẩu (ADR 0015 mục 1) → cảnh báo, không `PackageReady`.
+#[test]
+fn encrypted_package_received_over_network_is_not_opened() {
+    let mut l = lab();
+    let pw = test_password();
+    let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key_for(&pw, PKG)));
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(g, PairingEvent::Received { dir }));
+    match l.events.try_recv().unwrap() {
+        Event::Warning { message } => assert!(message.contains("đã mã hóa"), "{message}"),
+        e => panic!("{e:?}"),
+    }
+    assert!(manifest_of(&mut l, PKG).is_err());
+}
+
+/// Máy nguồn: mã gói 32 hex ngẫu nhiên; `export_to` mật khẩu ngắn → `BadRequest`, lần quét còn nguyên; có mật
+/// khẩu → gói trên ổ mã hóa (manifest là bản mã, chỉ mở được bằng mật khẩu đó).
+#[test]
+fn source_export_with_password_writes_encrypted_package() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let m = scan_done(&mut l, &replies);
+    assert!(
+        m.package_id.len() == 32
+            && m.package_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{}",
+        m.package_id
+    );
+    let a = m
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with("a.txt")))
+        .unwrap()
+        .id;
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: vec![a],
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let pw = test_password();
+    let out = l.root.join("usb-nguon");
+    let export = |password: &str| Call::ExportTo {
+        dir: out.to_string_lossy().into_owned(),
+        base_dir: None,
+        presync: false,
+        password: Some(Secret::new(password.to_owned())),
+    };
+    let short: String = pw.chars().take(7).collect();
+    let e = fails(&mut l.agent, export(&short));
+    assert_eq!(e.code, ErrorCode::BadRequest, "{e:?}");
+    assert!(!e.message.contains(&short));
+
+    // Bỏ sự kiện của bước quét (cảnh báo thu trong phiên).
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(&pw));
+    let evs = until_within(&mut l, Duration::from_secs(300), |e| {
+        matches!(e, Event::PackageSent { .. } | Event::Warning { .. })
+    });
+    assert!(
+        matches!(evs.last(), Some(Event::PackageSent { package_id }) if package_id == &m.package_id),
+        "{evs:?}"
+    );
+    assert_hidden(
+        &evs.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+        &[&pw],
+    );
+    let manifest = fs::read(out.join(&m.package_id).join("manifest.json")).unwrap();
+    assert!(is_encrypted_blob(&manifest));
+    assert_eq!(
+        FileSink::create(&out, &m.package_id)
+            .unwrap()
+            .verify()
+            .unwrap(),
+        Completeness::ReceivedUnverified
+    );
+    let mut src = FileSource::open(&out, &m.package_id).unwrap();
+    assert!(PackageReader::open(FileSource::open(&out, &m.package_id).unwrap()).is_err());
+    let key = tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap();
+    let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
+    let ids: Vec<ItemId> = got.items.iter().map(|i| i.id).collect();
+    assert_eq!(ids, [a]);
+}
+
+/// ADR 0015 mục 7: máy đích nhận `start` có mật khẩu → `BadRequest` (mở khóa ở `import_from`), lời báo không chứa
+/// mật khẩu, không áp gì.
+#[test]
+fn target_start_with_password_is_refused() {
+    let pw = test_password();
+    let mut l = lab();
+    load(&mut l, "an");
+    let e = fails(
+        &mut l.agent,
+        Call::Start(Some(StartOptions {
+            password: Some(Secret::new(pw.clone())),
+            ..StartOptions::default()
+        })),
+    );
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(
+        e.message.contains("lúc mở gói") && !e.message.contains(&pw),
+        "{e:?}"
+    );
+    assert!(!l.profile.join("Documents").exists());
+}
+
+/// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi chưa có `prune`
+/// (như `NetSink` tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
+/// và ghi được gói chỉ mở bằng mật khẩu đó. Mật khẩu ngắn → `BadRequest`, lần quét còn nguyên.
+#[test]
+fn source_network_send_with_password_encrypts() {
+    let pw = test_password();
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let m = scan_done(&mut l, &replies);
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some("may-moi".into()),
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(
+        g,
+        PairingEvent::Paired {
+            peer: "may-moi".into()
+        }
+    ));
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: m.items.iter().map(|i| i.id).collect(),
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let start = |password: &str| {
+        Call::Start(Some(StartOptions {
+            password: Some(Secret::new(password.to_owned())),
+            ..StartOptions::default()
+        }))
+    };
+    let short: String = pw.chars().take(7).collect();
+    let e = fails(&mut l.agent, start(&short));
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(!e.message.contains(&short));
+    ok(&mut l.agent, start(&pw));
+    assert!(l.agent.source_sending());
+
+    let mut order = l
+        .pairing
+        .1
+        .lock()
+        .unwrap()
+        .take()
+        .expect("đã giao việc gửi");
+    let puts = Arc::new(AtomicUsize::new(0));
+    match (order.pack)(&mut CountSink(puts.clone())) {
+        Err(SendError::Fatal(m)) => {
+            assert!(m.contains("mã hóa qua mạng") && !m.contains(&pw), "{m}")
+        }
+        Err(SendError::Sink(e)) => panic!("thử lại mãi: {e}"),
+        r => panic!("{:?}", r.is_ok()),
+    }
+    assert!(puts.load(Ordering::SeqCst) > 0, "đã ghi khối mã hóa");
+
+    let out = l.root.join("nhan");
+    let mut sink = FileSink::create(&out, &m.package_id).unwrap();
+    assert!((order.pack)(&mut sink).is_ok());
+    let blob = fs::read(out.join(&m.package_id).join("manifest.json")).unwrap();
+    assert!(is_encrypted_blob(&blob));
+    let mut src = FileSource::open(&out, &m.package_id).unwrap();
+    let key = tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap();
+    let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
+    assert_eq!(got.items.len(), m.items.len());
 }

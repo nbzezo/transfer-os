@@ -37,6 +37,8 @@ pub fn run(
             item,
             data_file,
             stream_files,
+            // ADR 0014 mục 9: ngữ cảnh tầng B chỉ dùng khi có applier shortcut/class_registration phiên user (PR U).
+            app: _,
         } => apply(item, data_file.is_some(), stream_files, me, tables, journal),
         UserOp::Undo { entry } => undo(entry, me, tables),
         // ADR 0013 mục 4.7: chạy winget trong phiên user là việc của P4-10. Tới đó trả `WingetUnavailable`, agent để
@@ -44,6 +46,8 @@ pub fn run(
         UserOp::Winget { .. } => UserTaskOutcome::WingetUnavailable {
             message: "Bản Transfer OS này chưa cài được ứng dụng trong phiên người dùng.".into(),
         },
+        // ADR 0014 mục 9: chạy thử là việc của PR U (gọi `tos_win::launch::launch_check`).
+        UserOp::LaunchCheck { .. } => failed("Bản Transfer OS này chưa hỗ trợ chạy thử ứng dụng."),
     }
 }
 
@@ -485,6 +489,7 @@ pub(crate) mod tests {
             item: Box::new(item),
             data_file: None,
             stream_files,
+            app: None,
         }
     }
 
@@ -598,6 +603,7 @@ pub(crate) mod tests {
             item: Box::new(item(SettingKind::Printer, &[])),
             data_file: Some(r"C:\x".into()),
             stream_files: vec![],
+            app: None,
         };
         assert!(message(run(&op, &me(), &t, &mut Steps::default())).contains("dữ liệu kèm theo"));
         let op = apply_op(item(SettingKind::Vpn, &[]), vec![]);

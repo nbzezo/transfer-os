@@ -125,6 +125,8 @@ mod tests {
     fn writes_json_and_escaped_html() {
         let manifest = Manifest {
             schema_version: SCHEMA_VERSION,
+            base: None,
+            presync: false,
             package_id: "p1".into(),
             created_unix: 0,
             source: MachineInfo {

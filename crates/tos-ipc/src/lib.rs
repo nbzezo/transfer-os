@@ -5,10 +5,13 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
 use tos_model::{
-    AppId, AppOutcome, Collected, Item, ItemResult, JournalEntry, MachineInfo, Manifest, Plan,
-    Preflight, Report, Sid, UninstallEntry,
+    AppId, AppOutcome, Collected, Item, ItemResult, JournalEntry, LaunchOutcome, MachineInfo,
+    Manifest, Plan, Preflight, Report, Sid, UninstallEntry,
 };
+use zeroize::Zeroizing;
 
 /// Tăng khi đổi giao thức theo cách bản cũ không hiểu. Hai bên chào nhau bằng `Call::Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -72,12 +75,33 @@ pub enum Call {
     /// Máy nguồn: ghi gói ra thư mục (ổ rời) thay vì gửi qua mạng.
     ExportTo {
         dir: String,
+        /// Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_dir: Option<String>,
+        /// Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        presync: bool,
+        /// Mật khẩu mã hóa gói (ADR 0015 mục 7). `None` = gói **không** mã hóa: GUI chỉ gửi `None` khi người dùng đã
+        /// chọn rõ "Không mã hóa gói". Ngắn hơn 8 ký tự → `BadRequest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
     },
     /// Máy đích: đọc gói từ thư mục (ổ rời).
     ImportFrom {
         dir: String,
+        /// Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong
+        /// `manifest.base` cạnh `dir` (cùng thư mục cha).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_dir: Option<String>,
+        /// Mật khẩu mở gói mã hóa (ADR 0015 mục 7). Gói mã hóa mà `None` → `PasswordRequired`; sai →
+        /// `WrongPassword`. Gói không mã hóa thì bỏ qua (`PackageReady::encrypted = false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
     },
-    Start,
+    /// Máy nguồn: gửi gói qua mạng; máy đích: bắt đầu áp. Trên dây `params` có thể thiếu hoặc `null` (= `None`,
+    /// gói đầy đủ, như trước ADR 0016). Tùy chọn chỉ dành cho máy nguồn; máy đích nhận `Some` khác mặc định →
+    /// `BadRequest`.
+    Start(#[serde(default)] Option<StartOptions>),
     Pause,
     Resume,
     Cancel,
@@ -104,6 +128,23 @@ pub enum Call {
     },
 }
 
+/// Tùy chọn gửi qua mạng của máy nguồn (ADR 0016 mục 7). Đặt ở `Start`, không ở `SetPlan`: mã gói nền chỉ biết sau
+/// khi ghép đôi (`TargetInfo::base_candidates` theo thông điệp `info` của máy đích), còn `Plan` là lựa chọn nội dung,
+/// dùng cả ở máy đích.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartOptions {
+    /// Mã gói nền ở máy đích (một `BaseCandidate::package_id`): gửi gói tăng dần. `None` = gói đầy đủ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Gửi trước (ADR 0016 mục 5). Không cùng bật với `base` (agent trả `BadRequest`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presync: bool,
+    /// Mật khẩu mã hóa gói gửi qua mạng (ADR 0015 mục 1, 7): chỉ máy nguồn dùng để mã hóa, **không bao giờ đi qua dây**
+    /// (giao thức `tos-transport` không mang `Secret`). Máy đích nhận `start` có `password` → `BadRequest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
+}
+
 /// Việc phải chạy trong phiên user (ổ mạng, máy in mạng, Credential Manager, chứng chỉ...).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -120,6 +161,11 @@ pub enum UserOp {
         /// user của task chỉ đọc được (ADR 0010 mục 6). Thiếu trong JSON = rỗng.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stream_files: Vec<StreamFile>,
+        /// Ngữ cảnh tầng B do agent dựng (ADR 0014 mục 2.2, 9); chỉ có với mục `shortcut`/`class_registration` của
+        /// user. GUI đặt `ApplyContext.{package_id, run_id, app_files, install_dir}` đúng từ đây, không tự suy ra.
+        /// Thiếu = rỗng (applier tầng B khi đó trả `Failed`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<AppApplyContext>,
     },
     Undo {
         entry: JournalEntry,
@@ -131,6 +177,36 @@ pub enum UserOp {
         winget_id: String,
         action: WingetAction,
     },
+    /// Máy đích, sau khi áp xong app chép nguyên khối: chạy thử exe chính trong phiên user này (ADR 0014 mục 9).
+    /// `exe`: đường dẫn tuyệt đối do agent đặt; GUI kiểm lại (tuyệt đối, cục bộ, `.exe`, không reparse point).
+    /// Kết quả: `UserTaskOutcome::Launched`.
+    LaunchCheck {
+        app: AppId,
+        exe: String,
+        timeout_secs: u32,
+    },
+}
+
+/// Ngữ cảnh áp mục tầng B trong phiên user (ADR 0014 mục 9); mục user luôn pha `Create`. Agent là bên tin cậy của pipe;
+/// GUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
+pub struct AppApplyContext {
+    pub package_id: String,
+    pub run_id: String,
+    /// Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.
+    pub app_files: Vec<String>,
+    /// Như `ApplyContext::install_dir`.
+    pub install_dir: String,
+}
+
+/// `Debug` chỉ in số file: đường dẫn trong hồ sơ user lộ tên app và user (ADR 0008).
+impl std::fmt::Debug for AppApplyContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppApplyContext")
+            .field("package_id", &self.package_id)
+            .field("app_files", &self.app_files.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `Debug` che mã winget của `Winget` (ADR 0013 mục 9: log không lộ danh sách app).
@@ -145,17 +221,27 @@ impl std::fmt::Debug for UserOp {
                 item,
                 data_file,
                 stream_files,
+                app,
             } => f
                 .debug_struct("Apply")
                 .field("item", item)
                 .field("data_file", data_file)
                 .field("stream_files", stream_files)
+                .field("app", app)
                 .finish(),
             UserOp::Undo { entry } => f.debug_struct("Undo").field("entry", entry).finish(),
             UserOp::Winget { app, action, .. } => f
                 .debug_struct("Winget")
                 .field("app", app)
                 .field("action", action)
+                .finish_non_exhaustive(),
+            // Đường dẫn exe lộ tên app (ADR 0013 mục 9): chỉ in app và thời gian chờ.
+            UserOp::LaunchCheck {
+                app, timeout_secs, ..
+            } => f
+                .debug_struct("LaunchCheck")
+                .field("app", app)
+                .field("timeout_secs", timeout_secs)
                 .finish_non_exhaustive(),
         }
     }
@@ -213,6 +299,8 @@ pub enum UserTaskOutcome {
     WingetUnavailable {
         message: String,
     },
+    /// Kết quả `UserOp::LaunchCheck` (ADR 0014 mục 9).
+    Launched(LaunchOutcome),
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +359,20 @@ pub struct TargetInfo {
     pub profiles_drive: char,
     /// Ổ journal: bản gốc của file bị ghi đè được sao lưu vào đây.
     pub journal_drive: char,
+    /// Gói gửi trước máy đích đang giữ, dùng làm gói nền được (ADR 0016 mục 6): gói đủ, `presync`, **mã hóa**, chưa
+    /// áp hoặc đã hoàn tác. Trên máy nguồn: chỉ khi kết nối đã ghép bằng mã 6 số. Thiếu trong JSON = rỗng.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_candidates: Vec<BaseCandidate>,
+}
+
+/// Một gói gửi trước dùng làm gói nền được (ADR 0016 mục 6).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct BaseCandidate {
+    pub package_id: String,
+    /// Như `Manifest::created_unix`.
+    pub created_unix: i64,
+    /// Tên máy nguồn ghi lúc nhận (`state.json`), chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.
+    pub source_hostname: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -300,6 +402,18 @@ pub enum ErrorCode {
     InvalidState,
     Cancelled,
     Failed,
+    /// Gói tăng dần mà không có gói nền (thiếu thư mục, thiếu blob, khối nền mất). ADR 0016;
+    /// `ModelError::BaseMissing`, `UnlockError::BaseMissing`.
+    BaseMissing,
+    /// Gói nền có mà không đúng gói tăng dần tham chiếu (băm khác, khối nền bị sửa). ADR 0016;
+    /// `ModelError::BaseMismatch`, `UnlockError::BaseMismatch`.
+    BaseMismatch,
+    /// Gói nền đang áp hoặc đã áp trên máy đích: không làm gói nền được (ADR 0016 mục 5).
+    BaseAlreadyApplied,
+    /// Gói mã hóa mà chưa có mật khẩu: GUI hỏi mật khẩu rồi gọi lại (ADR 0015 mục 7).
+    PasswordRequired,
+    /// Mật khẩu sai **hoặc** thông tin khóa trong gói hỏng; không phân biệt được (ADR 0015 mục 2, 7).
+    WrongPassword,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -345,8 +459,19 @@ pub enum Event {
         /// `Manifest::source` của gói.
         source: MachineInfo,
         total_items: u64,
-        /// Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.
+        /// Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest: byte **sẽ áp**, gồm cả phần mượn
+        /// gói nền (ADR 0016 mục 7).
         total_bytes: u64,
+        /// Mã gói nền khi gói là gói tăng dần (`Manifest::base`). Thiếu = gói đầy đủ.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        /// Gói gửi trước (`Manifest::presync`): GUI hiện màn chờ, không mở bước chọn/áp (ADR 0016 mục 5).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        presync: bool,
+        /// Gói đã mở bằng mật khẩu (ADR 0015). Luôn ghi, kể cả `false`: màn nhập hiện rõ "Gói đã mã hóa" / "Gói KHÔNG
+        /// mã hóa" (mã hóa không xác thực người tạo gói, ADR 0015 mục 1). Thiếu trong JSON (agent cũ) = `false`.
+        #[serde(default)]
+        encrypted: bool,
     },
     /// Máy nguồn: máy đích đã nhận và kiểm gói (trả `done`).
     PackageSent {
@@ -369,6 +494,8 @@ pub enum AppState {
     },
     /// Đang chép thành phần của app.
     Applying,
+    /// Đang chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9).
+    Checking,
     Done {
         outcome: AppOutcome,
     },
@@ -415,6 +542,59 @@ pub enum LinkKind {
     /// Cáp USB bridge / Thunderbolt / USB4 (Windows thấy như card mạng).
     Cable,
     Other,
+}
+
+/// Bí mật đi qua pipe: mật khẩu gói (ADR 0015 mục 7). Trên dây là chuỗi JSON thường; trong bộ nhớ nằm trong
+/// `Zeroizing` (xóa khi drop). `Debug` in `<ẩn>` (kể cả trong `{:?}` của `Call`/`Frame` bao ngoài), không có
+/// `Display`. Khung mang `Secret` không được ghi log (ADR 0008).
+///
+/// Giới hạn đã biết: bộ đệm đọc khung của pipe, chuỗi JS ở GUI và bộ đệm tạm của serde (chuỗi có ký tự thoát)
+/// không được xóa.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    /// Chuỗi bí mật, để chuyển ngay sang kiểu tự xóa của nơi dùng (ví dụ `tos_package::Password`). Không log,
+    /// không ghép vào thông báo.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<ẩn>")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(Self::new)
+    }
+}
+
+impl JsonSchema for Secret {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Secret".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
 }
 
 /// Một dòng trên pipe → Frame. Dòng hỏng trả lỗi, không làm sập agent.
@@ -629,6 +809,7 @@ mod tests {
                     item: Box::new(item),
                     data_file: None,
                     stream_files: vec![],
+                    app: None,
                 },
             }),
         ];

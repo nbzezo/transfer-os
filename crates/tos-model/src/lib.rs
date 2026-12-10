@@ -1,6 +1,8 @@
 //! Kiểu dữ liệu chung (Manifest, Item, AppRecord, Plan, Report) và trait Collector/Applier/Journal —
 //! hợp đồng giữa các crate. Làn M. Đổi gì ở đây phải qua ADR (xem `docs/adr/0001-hop-dong.md`).
 
+use std::path::PathBuf;
+
 mod apply;
 mod apps;
 mod manifest;
@@ -28,6 +30,18 @@ pub enum ModelError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    /// `undo` không gỡ được vì thứ còn sống đang dùng các đường dẫn này (tuyệt đối, đã chuẩn hóa). Lõi không hoàn tác
+    /// các bản ghi file cũ hơn nằm dưới `keep`, mọi bản ghi khác vẫn hoàn tác (ADR 0014 mục 2.4).
+    #[error("{reason}")]
+    UndoBlocked { reason: String, keep: Vec<PathBuf> },
+    /// Gói tăng dần cần gói nền mà bên gọi không đưa, hoặc không tìm thấy `index.json`/`manifest.json` của gói nền
+    /// (ADR 0016 mục 4). Làn C ánh xạ sang `ErrorCode::BaseMissing`. Nội dung: lý do cố định hoặc mã gói.
+    #[error("thiếu gói nền: {0}")]
+    BaseMissing(String),
+    /// Gói nền có mà không đúng gói tăng dần tham chiếu (sai băm `index.json`/`manifest.json`, sai mã gói, hoặc
+    /// gói nền lại là gói tăng dần). Ánh xạ sang `ErrorCode::BaseMismatch`.
+    #[error("gói nền không khớp với gói tăng dần: {0}")]
+    BaseMismatch(String),
 }
 
 /// `u64` ghi dạng chuỗi thập phân trong JSON (số > 2^53 mất chính xác trong JavaScript).

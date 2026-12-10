@@ -9,7 +9,8 @@ use crate::LogicalPath;
 /// 2: mục cài đặt có luồng dữ liệu trong gói (`SettingItem::streams`, ADR 0010).
 /// 3: trường mới của `AppRecord` (ADR 0013; ADR 0014 dùng chung số này). Bản cũ phải từ chối gói 3, không âm thầm
 /// bỏ `blocks`/`sensitive` (`AppRecord` không `deny_unknown_fields`).
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: `Manifest::base`, `Manifest::presync` và đoạn mượn khối của gói nền trong index (ADR 0016).
+pub const SCHEMA_VERSION: u32 = 4;
 /// Bản cũ nhất bên đọc còn nhận (1: nội dung file của cài đặt nằm trong payload dạng base64).
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 /// Trần payload JSON (tuần tự hóa gọn) của một `SettingItem`, áp cho manifest bản ≥ 2.
@@ -28,6 +29,25 @@ pub struct Manifest {
     pub users: Vec<UserProfile>,
     pub items: Vec<Item>,
     pub apps: Vec<AppRecord>,
+    /// Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường. Chỉ bản ≥ 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<BaseRef>,
+    /// Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5). Chỉ bản ≥ 4; không cùng
+    /// bật với `base`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presync: bool,
+}
+
+/// Gói nền mà gói tăng dần mượn khối (ADR 0016 mục 2). Cả hai băm là blake3 hex **chữ thường** trên byte blob đúng
+/// như lưu; đổi gói nền (kể cả chỉ manifest) thì bên đọc báo không khớp.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct BaseRef {
+    /// Mã gói nền (cùng dạng `package_id`), khác mã gói này kể cả khi so không phân biệt hoa thường.
+    pub package_id: String,
+    /// blake3 của `index.json` của gói nền (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).
+    pub index_blake3: String,
+    /// blake3 của `manifest.json` của gói nền (gói mã hóa: bản mã).
+    pub manifest_blake3: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -296,6 +316,27 @@ pub enum SettingKind {
     Vpn,
     Certificate,
     Credential,
+    /// Service Win32 của app tầng B (không bao giờ là driver). ADR 0014 mục 3.
+    Service,
+    /// Scheduled task (XML của Task Scheduler) của app tầng B. ADR 0014 mục 4.
+    ScheduledTask,
+    /// Shortcut `.lnk` trong Start Menu hoặc Desktop. ADR 0014 mục 5.
+    Shortcut,
+    /// Một gốc đăng ký trong `Software\Classes`: CLSID, ProgID, TypeLib hoặc đuôi file. ADR 0014 mục 6.
+    ClassRegistration,
+}
+
+impl SettingKind {
+    /// Bốn loại thành phần thực thi của app chép nguyên khối (ADR 0014 mục 1, 7).
+    pub fn is_tier_b(self) -> bool {
+        matches!(
+            self,
+            SettingKind::Service
+                | SettingKind::ScheduledTask
+                | SettingKind::Shortcut
+                | SettingKind::ClassRegistration
+        )
+    }
 }
 
 #[derive(
@@ -344,6 +385,25 @@ pub struct AppRecord {
     /// Ghi chú của quy tắc cho người dùng (tiếng Việt); máy đích chép thành việc làm tay.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Mã winget của runtime app tầng B cần (VC++ redist, .NET Desktop Runtime, Java, WebView2). Tối đa
+    /// `MAX_APP_RUNTIMES`, không trùng, mỗi mã đúng dạng mã winget. Máy đích chỉ cài mã có trong bảng tin cậy của chính
+    /// nó (ADR 0014 mục 9). Thiếu trong JSON = rỗng.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
+    /// Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử (ADR 0014 mục 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_exe: Option<LogicalPath>,
+    /// Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng ADR 0014 mục 8).
+    /// `files == 0` (kể cả gói cũ thiếu trường) = app không chép nguyên khối được.
+    #[serde(default)]
+    pub install_tree: InstallTree,
+}
+
+/// Số mục `File`/`Directory` dưới thư mục cài của app trên manifest đầy đủ của máy nguồn (ADR 0014 mục 9).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallTree {
+    pub files: u32,
+    pub dirs: u32,
 }
 
 /// Planner chỉ đề xuất `Reinstall` khi `WingetMatch::confidence` ≥ mức này (ADR 0013 mục 1).
@@ -354,6 +414,8 @@ pub const MAX_APP_NOTES: usize = 8;
 pub const MAX_APP_NOTE_CHARS: usize = 500;
 /// Trần ký tự `AppRecord::rule`.
 pub const MAX_APP_RULE_CHARS: usize = 128;
+/// Trần số mã `AppRecord::runtimes` (ADR 0014 mục 9).
+pub const MAX_APP_RUNTIMES: usize = 8;
 
 /// App cài cho cả máy hay trong hồ sơ một user. Tag kề: `{"type":"machine"}`, `{"type":"user","user":"S-…"}`.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -428,6 +490,9 @@ pub enum AppBlock {
     System,
     /// Gói Store/MSIX: không chép nguyên khối được.
     Packaged,
+    /// Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,
+    /// vẫn cài lại được (ADR 0014 mục 7).
+    InstallDirUnmapped,
 }
 
 /// Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật, nhưng là dữ liệu riêng

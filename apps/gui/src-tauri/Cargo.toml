@@ -30,3 +30,6 @@ winreg = "0.56"
 tos-win = { path = "../../../crates/tos-win" }
 # Appliers shared with the agent and tos-cli (`tos_core::win::setting_appliers`), for user tasks (ADR 0007).
 tos-core = { path = "../../../crates/tos-core" }
+# Message box before any Tauri window exists (missing WebView2, P6-6). Same rfd as tauri-plugin-dialog;
+# custom button labels need common-controls-v6 (Tauri embeds the matching manifest).
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }

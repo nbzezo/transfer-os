@@ -1,17 +1,20 @@
 //! Bên ghi gói: nối mọi luồng dữ liệu thành một dòng byte, cắt mỗi `CHUNK_SIZE` (file nhỏ tự
 //! nằm chung khối, file lớn tự bị chia), nén zstd, băm blake3 trên blob đã nén.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 
-use tos_model::{Item, ItemData, ItemKind, Manifest, ModelError, SCHEMA_VERSION};
+use tos_model::{
+    FileItem, Item, ItemData, ItemKind, Manifest, ModelError, PathRoot, SCHEMA_VERSION,
+};
 use zeroize::Zeroizing;
 
 use crate::crypt::{seal_chunk, seal_manifest};
 use crate::{
-    CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, PackageIndex, PackageKey, PackageSink,
-    Segment, chunk_name, validate,
+    BaseInput, CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, MAX_CHUNK, MAX_SEGMENTS, PackageIndex,
+    PackageKey, PackageSink, Segment, chunk_name, validate, validate_manifest,
 };
 
 /// Mức zstd. Đổi mức (hoặc phiên bản zstd) làm blob khác băm → lần tiếp tục sau đó gửi lại hết.
@@ -45,7 +48,46 @@ pub fn write_package_encrypted<D: ItemData>(
     sink: &mut (impl PackageSink + Send),
     key: &PackageKey,
 ) -> Result<PackageIndex, ModelError> {
-    write_core(manifest, open, sink, CHUNK_SIZE as usize, Some(key))
+    write_core(manifest, open, sink, CHUNK_SIZE as usize, Some(key), None)
+}
+
+/// Ghi **gói tăng dần** trên gói nền `base` (ADR 0016 mục 4). `manifest` là manifest đầy đủ của lần quét mới với
+/// `manifest.base == Some(base.base_ref())` (bên gọi đặt) và không `presync`. Mục `File` **không đổi** so với gói nền
+/// — gói nền có mục `File` cùng gốc và `rel` (không phân biệt hoa thường), cùng `size`, `modified_ft`, và đoạn luồng
+/// chính trong index nền phủ liền đủ `size` — không bị đọc lại luồng chính: index mượn đoạn của gói nền
+/// (`Segment::base`). `open(item)` chỉ được gọi cho mục còn luồng phải đọc (file đổi/mới, ADS, luồng cài đặt).
+///
+/// Giới hạn đã chấp nhận (ADR 0016 mục 8): file đổi nội dung mà giữ cỡ và ngày sửa bị coi là không đổi. Nếu cả hai
+/// bên đều có `FileItem::blake3` mà khác nhau thì file được đọc lại.
+///
+/// Mọi kiểm chạy trước khi đọc hay ghi gì: mã gói khác mã gói nền (không phân biệt hoa thường, nên không bao giờ ghi
+/// vào thư mục gói nền theo mã); gói nền mã hóa thì phải dùng `write_package_incremental_encrypted`. Thư mục đích
+/// trùng thư mục gói nền theo đường dẫn: bên gọi/sink kiểm (tos-package không biết đường dẫn).
+pub fn write_package_incremental<D: ItemData>(
+    manifest: &Manifest,
+    open: impl FnMut(&Item) -> Result<D, ModelError>,
+    sink: &mut (impl PackageSink + Send),
+    base: &BaseInput,
+) -> Result<PackageIndex, ModelError> {
+    write_core(manifest, open, sink, CHUNK_SIZE as usize, None, Some(base))
+}
+
+/// Như `write_package_incremental` cho gói mã hóa: gói nền phải mã hóa (một mật khẩu cho cả hai, ADR 0016 mục 4).
+pub fn write_package_incremental_encrypted<D: ItemData>(
+    manifest: &Manifest,
+    open: impl FnMut(&Item) -> Result<D, ModelError>,
+    sink: &mut (impl PackageSink + Send),
+    base: &BaseInput,
+    key: &PackageKey,
+) -> Result<PackageIndex, ModelError> {
+    write_core(
+        manifest,
+        open,
+        sink,
+        CHUNK_SIZE as usize,
+        Some(key),
+        Some(base),
+    )
 }
 
 pub(crate) fn write_with<D: ItemData>(
@@ -54,7 +96,7 @@ pub(crate) fn write_with<D: ItemData>(
     sink: &mut (impl PackageSink + Send),
     chunk_size: usize,
 ) -> Result<PackageIndex, ModelError> {
-    write_core(manifest, open, sink, chunk_size, None)
+    write_core(manifest, open, sink, chunk_size, None, None)
 }
 
 pub(crate) fn write_core<D: ItemData>(
@@ -63,6 +105,7 @@ pub(crate) fn write_core<D: ItemData>(
     sink: &mut (impl PackageSink + Send),
     chunk_size: usize,
     key: Option<&PackageKey>,
+    base: Option<&BaseInput>,
 ) -> Result<PackageIndex, ModelError> {
     if let Some(key) = key
         && !key.package_id().eq_ignore_ascii_case(&manifest.package_id)
@@ -81,7 +124,34 @@ pub(crate) fn write_core<D: ItemData>(
             manifest.schema_version
         )));
     }
-    validate(manifest, &index)?;
+    // Gồm: mã gói, `base` khác mã gói này (không phân biệt hoa thường), không cùng `presync`.
+    validate_manifest(manifest)?;
+    let reuse = match (base, &manifest.base) {
+        (None, None) => Reuse::default(),
+        (None, Some(_)) => {
+            return Err(ModelError::Other(
+                "gói tăng dần phải ghi bằng write_package_incremental".into(),
+            ));
+        }
+        (Some(_), None) => {
+            return Err(ModelError::Other(
+                "manifest không tham chiếu gói nền đã đưa".into(),
+            ));
+        }
+        (Some(b), Some(r)) => {
+            if *r != b.base_ref() {
+                return Err(ModelError::Other(
+                    "manifest tham chiếu gói nền khác gói nền đã đưa".into(),
+                ));
+            }
+            if key.is_some() != b.encrypted() {
+                return Err(ModelError::Other(
+                    "gói tăng dần và gói nền phải cùng mã hóa hoặc cùng không mã hóa".into(),
+                ));
+            }
+            Reuse::from_base(b)
+        }
+    };
 
     let (tx, rx) = sync_channel::<Blob>(1);
     let (packed, sent) = thread::scope(|s| {
@@ -97,12 +167,33 @@ pub(crate) fn write_core<D: ItemData>(
         let mut packer = Packer::new(chunk_size, tx, key)?;
         let packed = manifest.items.iter().try_for_each(|item| match &item.kind {
             ItemKind::File(f) => {
-                let streams = std::iter::once((None, f.size)).chain(
-                    f.alt_streams
-                        .iter()
-                        .map(|s| (Some(s.name.as_str()), s.size)),
-                );
-                packer.add(item, &f.path.rel, streams, &mut open, &mut index)
+                let ads = f
+                    .alt_streams
+                    .iter()
+                    .map(|s| (Some(s.name.as_str()), s.size));
+                match reuse.segments(f) {
+                    // Không đổi: mượn đoạn luồng chính của gói nền, chỉ đọc ADS (nếu có).
+                    Some(segments) => {
+                        for s in segments {
+                            push_segment(
+                                &mut index,
+                                Segment {
+                                    item: item.id,
+                                    base: true,
+                                    ..(*s).clone()
+                                },
+                            )?;
+                        }
+                        if f.alt_streams.is_empty() {
+                            return Ok(());
+                        }
+                        packer.add(item, &f.path.rel, ads, &mut open, &mut index)
+                    }
+                    None => {
+                        let streams = std::iter::once((None, f.size)).chain(ads);
+                        packer.add(item, &f.path.rel, streams, &mut open, &mut index)
+                    }
+                }
             }
             ItemKind::Setting(s) if !s.streams.is_empty() => {
                 let what = format!("cài đặt \"{}\"", s.name);
@@ -121,7 +212,8 @@ pub(crate) fn write_core<D: ItemData>(
     // Luồng gửi lỗi thì bên đóng gói chỉ thấy "kênh đã đóng": báo lỗi gốc của luồng gửi.
     sent?;
     packed?;
-    debug_assert!(validate(manifest, &index).is_ok());
+    // Kiểm cả trong bản release: phủ đủ mọi luồng (bản ≥ 4), đoạn mượn nằm trong khối nền, trần số đoạn.
+    validate(manifest, &index, base.map(BaseInput::index))?;
 
     let index_json = to_json(&index)?;
     sink.put(INDEX, &index_json)?;
@@ -192,14 +284,18 @@ impl<'k> Packer<'k> {
                         io::ErrorKind::UnexpectedEof => changed(),
                         _ => e.into(),
                     })?;
-                index.segments.push(Segment {
-                    item: item.id,
-                    stream: name.map(Into::into),
-                    chunk: index.chunks.len() as u32,
-                    offset: start as u64,
-                    len,
-                    file_offset,
-                });
+                push_segment(
+                    index,
+                    Segment {
+                        item: item.id,
+                        stream: name.map(Into::into),
+                        chunk: index.chunks.len() as u32,
+                        offset: start as u64,
+                        len,
+                        file_offset,
+                        base: false,
+                    },
+                )?;
                 file_offset += len;
             }
             if r.read(&mut [0])? != 0 {
@@ -235,6 +331,66 @@ impl<'k> Packer<'k> {
         self.tx
             .send((chunk_name(n), hash, stored))
             .map_err(|_| ModelError::Other("luồng gửi đã dừng".into()))
+    }
+}
+
+/// Thêm đoạn, dừng sớm khi vượt `MAX_SEGMENTS` (không gom hết rồi mới bị `validate` từ chối).
+fn push_segment(index: &mut PackageIndex, s: Segment) -> Result<(), ModelError> {
+    if index.segments.len() >= MAX_SEGMENTS {
+        return Err(ModelError::Other(
+            "dữ liệu quá nhiều đoạn cho một gói".into(),
+        ));
+    }
+    index.segments.push(s);
+    Ok(())
+}
+
+/// Mục `File` của gói nền dùng lại được, theo (gốc, `rel` viết thường) như `validate` so trùng đường dẫn.
+#[derive(Default)]
+struct Reuse<'b> {
+    files: BTreeMap<(PathRoot, String), (&'b FileItem, Vec<&'b Segment>)>,
+}
+
+impl<'b> Reuse<'b> {
+    fn from_base(base: &'b BaseInput) -> Self {
+        let mut main: BTreeMap<_, Vec<&Segment>> = BTreeMap::new();
+        for s in &base.index().segments {
+            // Gói nền không tăng dần (`BaseInput` đã kiểm), nhưng không bao giờ mượn lại đoạn mượn.
+            if s.stream.is_none() && !s.base {
+                main.entry(s.item).or_default().push(s);
+            }
+        }
+        let mut files = BTreeMap::new();
+        for item in &base.manifest().items {
+            let ItemKind::File(f) = &item.kind else {
+                continue;
+            };
+            let mut segments = main.remove(&item.id).unwrap_or_default();
+            segments.sort_by_key(|s| s.file_offset);
+            // Chỉ dùng lại khi đoạn luồng chính phủ liền đúng `size` (gói nền có thể thiếu mục đã chọn bớt).
+            let mut next = 0u64;
+            let covers = segments.iter().all(|s| {
+                let ok = s.file_offset == next;
+                next = next.saturating_add(s.len);
+                ok
+            }) && next == f.size;
+            if covers {
+                let key = (f.path.root.clone(), f.path.rel.to_lowercase());
+                files.insert(key, (f, segments));
+            }
+        }
+        Self { files }
+    }
+
+    /// Đoạn luồng chính của gói nền nếu `f` không đổi so với gói nền.
+    fn segments(&self, f: &FileItem) -> Option<&[&'b Segment]> {
+        let (old, segments) = self
+            .files
+            .get(&(f.path.root.clone(), f.path.rel.to_lowercase()))?;
+        let hash_differs =
+            matches!((&old.blake3, &f.blake3), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b));
+        (old.size == f.size && old.modified_ft == f.modified_ft && !hash_differs)
+            .then_some(segments.as_slice())
     }
 }
 

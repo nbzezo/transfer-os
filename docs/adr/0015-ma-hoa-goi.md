@@ -1,6 +1,7 @@
 # ADR 0015 — Mã hóa gói lưu trên đĩa (P6-2)
 
-Trạng thái: đã duyệt · 2026-12-10 · lead chính; sửa sau phản biện lần 3 (2026-12-10) · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-package/src/{crypt,write,read,lib}.rs`,
+Trạng thái: đã duyệt · 2026-12-10 · lead chính; sửa sau phản biện lần 3 (2026-12-10); sửa mục 1, 7 cho gói mã hóa qua
+mạng theo ADR 0016 mục 6 (2026-12-10, Lead-P6 đề xuất, lead chính duyệt) · làn M (+ cài đặt ở làn T, C, U) · mã: `crates/tos-package/src/{crypt,write,read,lib}.rs`,
 sau đó `crates/tos-transport/src/{lib,file}.rs`, `crates/tos-ipc/src/lib.rs`, `crates/tos-cli`, `crates/tos-agent`, `crates/tos-win`, `apps/gui`
 
 ## Bối cảnh
@@ -30,10 +31,18 @@ Ràng buộc từ mã hiện có:
 
 - **Xuất ra ổ rời và thư mục đồng bộ (P6-3): mặc định mã hóa**, người dùng đặt mật khẩu. Tắt được nhưng phải chọn rõ
   (CLI `--no-encrypt`, GUI ô "Không mã hóa gói (không khuyến nghị)"); khi tắt, cảnh báo ADR 0008 mục 5 vẫn hiện.
-- **Mạng (LAN/cáp): không mã hóa gói.** Đường truyền đã có TLS + mã 6 số (ADR 0004); gói nằm trong
+- **Mạng (LAN/cáp): gói thường mặc định không mã hóa.** Đường truyền đã có TLS + mã 6 số (ADR 0004); gói nằm trong
   `incoming\<id>` trên ổ của chính máy đích và bị xóa sau khi xong (R-P1-9). Cảnh báo ADR 0008 mục 5 khi nhận qua mạng
-  giữ nguyên. Định dạng cho phép gói mã hóa đi qua mạng (đường truyền chỉ thấy blob), nhưng P6-2 không thêm luồng hỏi
-  mật khẩu cho `send`/`receive`.
+  giữ nguyên. Định dạng cho phép gói mã hóa đi qua mạng (đường truyền chỉ thấy blob).
+- **Mạng, gói gửi trước và gói tăng dần (ADR 0016 mục 6): mã hóa được và là điều kiện để dùng làm gói nền qua mạng**
+  (sửa 2026-12-10, lead chính duyệt). Gói gửi trước nằm trên máy đích nhiều ngày, nên chỉ gói gửi trước **đã mã hóa**
+  mới làm gói nền qua mạng được; gói tăng dần dựng trên nó cũng mã hóa. Vì vậy:
+  - Máy nguồn nhận mật khẩu ở `Start` (mục 7) và mã hóa gói như khi xuất ra ổ rời. **Mật khẩu không bao giờ đi qua dây
+    mạng**: không thông điệp nào của giao thức mạng (`tos-transport`) mang mật khẩu hay khóa. Máy đích nhận, giữ và kiểm
+    đủ gói mã hóa mà không cần mật khẩu (`check_complete` → `ReceivedUnverified`); người dùng nhập lại mật khẩu ở máy
+    đích lúc áp (`unlock`), như gói trên ổ rời.
+  - Dọn khối thừa của lần ghi trước qua mạng bằng thông điệp `Prune` của giao thức bản 4 (mục 7).
+  - `send`/`receive` của `tos-cli` hỏi mật khẩu cho gửi trước/tăng dần theo ADR 0017 và mục 7 (P6-1b).
 - Mã hóa bảo vệ **bí mật và toàn vẹn đối với người không có mật khẩu**. Nó không xác thực người tạo gói: kẻ có ổ vẫn
   tạo được một gói **không mã hóa** khác. Vì vậy máy đích phải hiện rõ gói có mã hóa hay không (mục 7).
 
@@ -213,8 +222,19 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
   sẽ tiếp). Gói rõ: `Unsupported` được bỏ qua (giữ hành vi cũ), lỗi khác là lỗi ghi gói. Sink lưu bền (`FileSink`)
   phải cài `prune`. `FileSink::prune` (làn T) chỉ xóa `chunks/*.zst` **không được index tham
   chiếu** và mọi `*.tmp`, rồi bỏ dòng tương ứng khỏi `received.jsonl`; **không bao giờ** xóa `manifest.json`,
-  `index.json`, `received.jsonl`, `tos-export.log` hay file ngoài thư mục gói. `NetSink` giữ mặc định (`Unsupported`):
-  gói mã hóa qua mạng chưa hỗ trợ ở P6-2 (mục 1) và báo lỗi rõ thay vì để sót khối.
+  `index.json`, `received.jsonl`, `tos-export.log` hay file ngoài thư mục gói.
+- **`NetSink::prune` qua mạng** (giao thức bản 4 của ADR 0016, cùng lần nâng với `Fetch`; sửa 2026-12-10, lead chính
+  duyệt): `NetSink::prune` gửi thông điệp `Prune` (S→R) **không mang dữ liệu** rồi chờ trả lời; máy gửi không chỉ định
+  được giữ hay xóa gì. Máy nhận:
+  - chỉ nhận `Prune` trên kết nối đã ghép bằng mã 6 số, sau `index.json` đã nhận và kiểm băm trong **chính kết nối
+    này**, trước `manifest.json` (đúng thứ tự writer); tối đa một lần cho mỗi index đã kiểm; gói mã hóa mà
+    `manifest.json` tới trước `Prune` thì từ chối;
+  - dọn theo index đó bằng đúng `FileSink::prune` ở trên, **chỉ** trong thư mục gói của `package_id` của kết nối
+    trong `incoming\`; **không bao giờ** đụng thư mục gói nền (khối mượn nằm ở gói nền, ADR 0016 mục 3);
+  - từ chối (`Nack`, cắt kết nối) khi chưa có index, khi gói đang áp/đã áp, hoặc gói đang là gói nền của một lần nhận
+    khác (theo `state.json`, ADR 0016 mục 5);
+  - log chỉ ghi `package_id`, số file và số byte đã xóa.
+  Bản mạng cũ (giao thức bản 3) không có `Prune`: dừng ở `hello` vì sai bản (ADR 0011), không gửi gói mã hóa thiếu dọn.
 - **IPC** (`tos-ipc`, đổi hợp đồng): `ExportTo { dir, password: Option<Secret> }` (None = không mã hóa, GUI chỉ gửi
   None khi người dùng đã chọn rõ), `ImportFrom { dir, password: Option<Secret> }`; thêm `ErrorCode::PasswordRequired`
   và `ErrorCode::WrongPassword` để GUI hỏi lại. `Event::PackageReady` thêm `encrypted: bool`. `Secret` là kiểu mới
@@ -222,7 +242,12 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
   dùng kiểu lá tự che, nên `{:?}` của `Request` bao ngoài cũng không lộ. Test: `format!("{:?}")` của `Request::ExportTo`
   và của khung IPC chứa nó không có mật khẩu giả. Khung IPC mang mật khẩu thuộc danh sách không được log (ADR 0008). Mật khẩu trong GUI (chuỗi JS) không xóa được khỏi bộ nhớ: chấp nhận, GUI
   không lưu nó vào state lâu hơn một lần gọi. **Phần này đổi `tos-ipc`/schema nên gộp sau PR hợp đồng của ADR 0013 và
-  0014, trước 0016.**
+  0014, trước 0016.** (Thực tế: PR hợp đồng của 0016 (#117) gộp trước; P6-2b rebase lên đó.)
+- **Mật khẩu cho gửi qua mạng** (sửa 2026-12-10, lead chính duyệt; mục 1): `StartOptions { .., password:
+  Option<Secret> }` (`Call::Start`, ADR 0016 mục 7), cùng kiểu `Secret` và cùng điều kiện như `ExportTo.password` (che
+  `Debug`/`Display`, zeroize, không log, khung chứa nó không được log). Chỉ máy nguồn dùng để mã hóa; máy đích nhận
+  `Start` có `password` → `BadRequest`. Test: không thông điệp nào của `tos-transport` mang `Secret` (kiểm bằng kiểu
+  hoặc test). GUI bật mã hóa mặc định cho "Gửi trước" trên mọi đường (ADR 0016 mục 6).
 - **Cảnh báo ADR 0008 mục 5** được thay bằng: (a) gói mã hóa → không cảnh báo "chưa mã hóa"; hiện một lần lúc đặt mật
   khẩu: "Không có cách lấy lại mật khẩu. Quên mật khẩu = không mở được gói."; (b) gói không mã hóa (chọn tắt, hoặc nhận
   qua mạng) → cảnh báo cũ giữ nguyên. Máy đích hiện rõ "Gói đã mã hóa" / "Gói KHÔNG mã hóa" ở màn nhập (mục 1: mã hóa
@@ -244,8 +269,8 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
 |---|---|
 | M (`tos-package`) | P6-2a: `crypt.rs`, writer/reader mã hóa, `check_complete`, `blob_raw_len`, `PackageSink::prune` mặc định + writer gọi trước manifest, test (mục Kiểm tra). Không đổi `tos-model`, schema. Không phải chờ thứ tự hợp đồng; rebase khi `Cargo.lock` xung đột. |
 | W (`tos-win`) | `take_env_var_at_startup` (mục 7). Trước P6-2c. |
-| T (`tos-transport`) | `raw_len_of` gọi `blob_raw_len`; `FileSink::verify` dùng `check_complete` (gói rõ giữ nguyên mức kiểm, băm byte thật); `FileSink::prune` (ghi đè phương thức mặc định của trait); chờ đồng bộ P6-3 dùng index như cũ (index vẫn rõ). Sau P6-2a và sau P6-3. |
-| M (`tos-ipc`, schema) | P6-2b: các trường/mã lỗi mục 7, sau PR hợp đồng của 0013, 0014. |
+| T (`tos-transport`) | `raw_len_of` gọi `blob_raw_len`; `FileSink::verify` dùng `check_complete` (gói rõ giữ nguyên mức kiểm, băm byte thật); `FileSink::prune` (ghi đè phương thức mặc định của trait); chờ đồng bộ P6-3 dùng index như cũ (index vẫn rõ). Sau P6-2a và sau P6-3. P6-1c: `NetSink::prune` bằng thông điệp `Prune` của giao thức bản 4 (mục 7). |
+| M (`tos-ipc`, schema) | P6-2b: các trường/mã lỗi mục 7, gồm `StartOptions.password`; sau PR hợp đồng của 0013, 0014, 0016. |
 | C (`tos-cli`, `tos-agent`) | P6-2c: hỏi/đọc mật khẩu, `--no-encrypt`, `--password-file`, `TOS_PACKAGE_PASSWORD`; agent nối IPC. Sau P6-2b và sau khi C-4 (#69) gộp. |
 | U (`apps/gui`) | P6-2d: ô mật khẩu (hai lần) ở màn xuất, hỏi mật khẩu khi nhập, nhãn mã hóa, chuỗi `vi.json`. Sau P6-2b. |
 

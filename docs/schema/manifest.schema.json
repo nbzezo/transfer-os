@@ -10,6 +10,17 @@
         "$ref": "#/$defs/AppRecord"
       }
     },
+    "base": {
+      "description": "Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường. Chỉ bản ≥ 4.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BaseRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "created_unix": {
       "type": "integer",
       "format": "int64"
@@ -23,6 +34,10 @@
     "package_id": {
       "description": "Ngẫu nhiên, hex; dùng để nối lại khi đứt và để hoàn tác đúng lần chuyển.",
       "type": "string"
+    },
+    "presync": {
+      "description": "Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5). Chỉ bản ≥ 4; không cùng\nbật với `base`.",
+      "type": "boolean"
     },
     "schema_version": {
       "type": "integer",
@@ -94,6 +109,11 @@
           "description": "Gói Store/MSIX: không chép nguyên khối được.",
           "type": "string",
           "const": "packaged"
+        },
+        {
+          "description": "Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,\nvẫn cài lại được (ADR 0014 mục 7).",
+          "type": "string",
+          "const": "install_dir_unmapped"
         }
       ]
     },
@@ -150,6 +170,25 @@
             }
           ]
         },
+        "install_tree": {
+          "description": "Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng ADR 0014 mục 8).\n`files == 0` (kể cả gói cũ thiếu trường) = app không chép nguyên khối được.",
+          "$ref": "#/$defs/InstallTree",
+          "default": {
+            "dirs": 0,
+            "files": 0
+          }
+        },
+        "main_exe": {
+          "description": "Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử (ADR 0014 mục 9).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogicalPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -179,6 +218,13 @@
             "string",
             "null"
           ]
+        },
+        "runtimes": {
+          "description": "Mã winget của runtime app tầng B cần (VC++ redist, .NET Desktop Runtime, Java, WebView2). Tối đa\n`MAX_APP_RUNTIMES`, không trùng, mỗi mã đúng dạng mã winget. Máy đích chỉ cài mã có trong bảng tin cậy của chính\nnó (ADR 0014 mục 9). Thiếu trong JSON = rỗng.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "scope": {
           "description": "Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):\napp `Reinstall` thành việc làm tay, không tự đoán scope.",
@@ -285,6 +331,29 @@
         "x64",
         "arm64",
         "x86"
+      ]
+    },
+    "BaseRef": {
+      "description": "Gói nền mà gói tăng dần mượn khối (ADR 0016 mục 2). Cả hai băm là blake3 hex **chữ thường** trên byte blob đúng\nnhư lưu; đổi gói nền (kể cả chỉ manifest) thì bên đọc báo không khớp.",
+      "type": "object",
+      "properties": {
+        "index_blake3": {
+          "description": "blake3 của `index.json` của gói nền (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).",
+          "type": "string"
+        },
+        "manifest_blake3": {
+          "description": "blake3 của `manifest.json` của gói nền (gói mã hóa: bản mã).",
+          "type": "string"
+        },
+        "package_id": {
+          "description": "Mã gói nền (cùng dạng `package_id`), khác mã gói này kể cả khi so không phân biệt hoa thường.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "package_id",
+        "index_blake3",
+        "manifest_blake3"
       ]
     },
     "DirItem": {
@@ -396,6 +465,26 @@
             "user"
           ]
         }
+      ]
+    },
+    "InstallTree": {
+      "description": "Số mục `File`/`Directory` dưới thư mục cài của app trên manifest đầy đủ của máy nguồn (ADR 0014 mục 9).",
+      "type": "object",
+      "properties": {
+        "dirs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "files",
+        "dirs"
       ]
     },
     "Item": {
@@ -910,21 +999,45 @@
       ]
     },
     "SettingKind": {
-      "type": "string",
-      "enum": [
-        "wifi_profile",
-        "printer",
-        "mapped_drive",
-        "env_var",
-        "personalization",
-        "regional",
-        "power_plan",
-        "font",
-        "hosts",
-        "proxy",
-        "vpn",
-        "certificate",
-        "credential"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "wifi_profile",
+            "printer",
+            "mapped_drive",
+            "env_var",
+            "personalization",
+            "regional",
+            "power_plan",
+            "font",
+            "hosts",
+            "proxy",
+            "vpn",
+            "certificate",
+            "credential"
+          ]
+        },
+        {
+          "description": "Service Win32 của app tầng B (không bao giờ là driver). ADR 0014 mục 3.",
+          "type": "string",
+          "const": "service"
+        },
+        {
+          "description": "Scheduled task (XML của Task Scheduler) của app tầng B. ADR 0014 mục 4.",
+          "type": "string",
+          "const": "scheduled_task"
+        },
+        {
+          "description": "Shortcut `.lnk` trong Start Menu hoặc Desktop. ADR 0014 mục 5.",
+          "type": "string",
+          "const": "shortcut"
+        },
+        {
+          "description": "Một gốc đăng ký trong `Software\\Classes`: CLSID, ProgID, TypeLib hoặc đuôi file. ADR 0014 mục 6.",
+          "type": "string",
+          "const": "class_registration"
+        }
       ]
     },
     "SettingStream": {
