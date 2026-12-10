@@ -117,6 +117,13 @@ giữ nguyên bản chụp VSS, manifest đã thu hẹp và thứ tự đóng g�
 khởi động lại hoặc người dùng quét lại → mã gói mới, gửi lại từ đầu; máy nhận nhận gói mới từ máy đã ghim khi gói cũ
 chưa xong và xóa thư mục gói cũ chưa xong (mục 3).
 
+- **Lệch đã chấp nhận (2026-12-10, C-4 #82)**: agent nguồn chụp VSS lúc `scan`, không phải lúc `start`/`export_to`.
+  Lý do: manifest người dùng chọn phải khớp đúng dữ liệu sẽ gửi (kích thước, băm, ACL); nếu chụp lúc `start`, máy cũ có
+  thể đã đổi từ lúc quét. Bản chụp đi cùng bản quét và được bỏ trên mọi đường: quét lại, quét lỗi, dừng quét, gửi/xuất
+  xong, gửi lỗi hẳn, máy đích hủy, dừng gửi, GUI đóng kết nối (`shutdown`). Agent tắt đột ngột thì Windows tự bỏ bản
+  chụp không bền (`VSS_CTX_BACKUP`). Có test `source_scan_released_on_every_path`. Bảo đảm của mục này không đổi: từ
+  `start`/`export_to` vẫn giữ nguyên bản chụp, manifest thu hẹp và thứ tự đóng gói qua các lần nối lại.
+
 **Thu manifest theo lựa chọn** (máy nguồn, hàm thuần ở `tos-model`):
 
 ```rust

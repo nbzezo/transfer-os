@@ -1,6 +1,6 @@
 # ADR 0013 — Ứng dụng tầng A: bản ghi app, cài winget, kết quả từng app, lý do chặn
 
-Trạng thái: đã duyệt · 2026-12-10 · lead chính (mục 7 chờ người dùng, tạm (b)); bổ sung 10 ý của phiên điều phối sau duyệt; `SCHEMA_VERSION` 3 · Lead-P4 · làn M (+ cài đặt ở làn A, C, U, W) · mã: `crates/tos-model/src/{manifest,plan,apply,narrow}.rs`,
+Trạng thái: đã duyệt · 2026-12-10 · lead chính (mục 7: người dùng chốt (b), 2026-12-10); bổ sung 10 ý của phiên điều phối sau duyệt; `SCHEMA_VERSION` 3 · Lead-P4 · làn M (+ cài đặt ở làn A, C, U, W) · mã: `crates/tos-model/src/{manifest,plan,apply,narrow}.rs`,
 `crates/tos-ipc/src/lib.rs`, `crates/tos-package/src/lib.rs` (một lời gọi kiểm), `docs/schema/`
 
 ## Bối cảnh
@@ -222,7 +222,8 @@ pub enum AppState {
    - `scope = None` ⇒ `Manual`.
 3. **Lệnh** (luôn kèm `--exact --source winget --accept-source-agreements --disable-interactivity` và `--scope`):
    `list --id <id>` (dò), `install --id <id> --version <V> --silent --accept-package-agreements` (`V` từ (f) mục 4.5;
-   không có `V` thì bỏ `--version`), `uninstall --product-code <mã> --silent` (chỉ agent, app `Machine`, mục 4.5; không gỡ
+   không có `V` thì bỏ `--version`), `download --id <id> --version V --download-directory <thư mục tạm>` (lấy manifest V,
+   mục 4.5), `uninstall --product-code <mã> --silent` (chỉ agent, app `Machine`, mục 4.5; không gỡ
    theo `--id`). Chạy bằng đường dẫn exe tuyệt đối đã phân giải, mảng đối số, không qua
    shell. Mọi ngữ cảnh chạy (agent và GUI) đều kiểm `is_winget_id` ngay trước khi dựng đối số. Quyết định chỉ bằng mã thoát
    và file JSON (AGENTS.md), theo **bảng mã riêng cho từng lệnh** ở `tos-apps/src/install.rs`, lấy từ `returnCodes.md` của
@@ -263,16 +264,19 @@ pub enum AppState {
      scope, và mục đó khớp app; không có mục cũ nào đổi; (e) tên khóa của mục mới (là `ProductCode` winget dùng cho ARP:
      mã MSI `{GUID}` hoặc tên khóa) **là duy nhất** trong ảnh sau cài của cả scope, mọi view, và qua
      `tos_ipc::is_product_code` (dùng được làm bộ chọn gỡ); (f) **bằng chứng cấu trúc từ manifest, không qua suy đoán
-     tên**: trước khi cài, agent lấy qua API COM của winget (`Microsoft.Management.Deployment`) từ **catalog từ xa** của
-     nguồn `winget` đã kiểm (mục 4.3), không phải catalog cục bộ/ghép, đúng gói `winget_id` (khớp `Id` chính xác, đúng một
-     kết quả; không, nhiều hay mơ hồ ⇒ (f) không đạt) và **một phiên bản cụ thể** `V` (`PackageVersionInfo`); `install` chạy
-     với `--version V --scope machine`. (f) đạt khi `ProductCodes` của **chính `PackageVersionInfo` V đó** (khai trong
-     manifest: `ProductCode`/`AppsAndFeaturesEntries` của các installer) không rỗng và chứa **đúng** tên khóa mới. Không đọc
-     `ProductCodes` của bản đã cài (bản đó do winget ghép tên–publisher, tự xác nhận lại suy đoán). (b)–(e) chỉ là điều kiện
-     cần (ảnh chụp ARP không chứng minh không có installer khác chạy cùng lúc; gói MSIX không tạo khóa ARP); (f) mới là bằng
-     chứng. Không gọi được API COM, manifest không khai mã, hay lệch ⇒ `reversible = false`. Thiếu một điều kiện ⇒ không ghi
-     `AppInstalled`, `reversible = false`, có việc làm tay "gỡ <app> nếu không cần" khi hoàn tác. Chỉ khớp tên không bao giờ
-     đủ. (API COM: P4-6 làm, chờ thử máy thật; tới khi có, mọi bản cài là `reversible = false`.)
+     tên**: trước khi cài, agent chọn **một phiên bản cụ thể** `V` của gói `winget_id` từ **nguồn `winget` đã kiểm** (mục
+     4.3; khớp `Id` chính xác, đúng một kết quả; không, nhiều hay mơ hồ ⇒ (f) không đạt), rồi lấy **manifest của đúng V**
+     bằng `winget download --id <id> --version V --exact --source winget --scope machine --download-directory <thư mục tạm
+     mục 6>` (winget ghi manifest YAML của V cạnh installer; đọc file, không đọc chữ in ra). `install` chạy với `--version V
+     --scope machine`. (f) đạt khi mã khai trong manifest V **của installer khớp scope và kiến trúc đã cài**
+     (`ProductCode` và `AppsAndFeaturesEntries[].ProductCode` của installer đó) không rỗng và chứa **đúng** tên khóa mới.
+     **Không** dùng `ProductCodes` của API COM: với catalog chưa nạp manifest, nó trả mã từ chỉ mục của **mọi** phiên bản
+     (Codex vòng 7), và với bản đã cài nó là kết quả winget ghép tên–publisher. (b)–(e) chỉ là điều kiện cần (ảnh chụp ARP
+     không chứng minh không có installer khác chạy cùng lúc; gói MSIX không tạo khóa ARP); (f) mới là bằng chứng. Không lấy
+     được manifest V, YAML lỗi, manifest không khai mã, nhiều installer khớp mà khai mã khác nhau, hay lệch ⇒ `reversible =
+     false`. Thiếu một điều kiện ⇒ không ghi `AppInstalled`, `reversible = false`, có việc làm tay "gỡ <app> nếu không cần"
+     khi hoàn tác. Chỉ khớp tên không bao giờ đủ. (P4-6 làm; bộ đọc YAML là phụ thuộc mới cần duyệt, chưa có thì mọi bản cài
+     là `reversible = false`; chờ thử máy thật.)
    - **Chỉ app `InstallScope::Machine` được tự hoàn tác.** App `User` luôn `reversible = false`, không ghi `AppInstalled`
      (chỉ `AppInstallStarted`), hoàn tác là việc làm tay "gỡ <app> trong tài khoản <user> nếu không cần". Lý do: gỡ trong
      phiên user phải chạy ở GUI, GUI không có bằng chứng độc lập gắn bản cài với đúng lần chuyển (Codex vòng 5–6); tự gỡ
@@ -443,9 +447,9 @@ bỏ cả tập + cảnh báo (nguồn bị thay); thiếu nguồn hay JSON hỏ
   (kiểu hiện có). Nhãn do `tos-win` cấp, không chứa đường dẫn.
 - File OneDrive chờ tải lên: `Event::Warning` trên máy nguồn (một dòng tóm tắt số file, dung lượng).
 - Journal `ShadowID` của đường dự phòng WMI là file riêng của `tos-win` (định dạng nội bộ, không vào `tos-model`);
-  bên gọi truyền đường dẫn. **Chờ người dùng quyết; mặc định tắt đường WMI (b).** `tos-win` chỉ dùng WMI khi bên gọi bật
+  bên gọi truyền đường dẫn. **Người dùng chốt (b), 2026-12-10: tắt đường WMI.** Không có PR làn C nào bật nó; `cleanup_stale_shadows` giữ nguyên, chưa gọi. (a) dưới đây là phương án dự phòng, chỉ mở lại sau đợt thử máy thật, khi có PR làn C truyền `Some(journal)` và ADR mới hoặc sửa ADR này. `tos-win` chỉ dùng WMI khi bên gọi bật
   rõ (`SnapshotOptions::wmi_fallback = Some(đường dẫn journal)`; mặc định `None`). Hai phương án:
-  - (a) **Đề xuất**: `%ProgramData%\TransferOS\vss\shadows.json` trên máy nguồn, ngoại lệ hẹp của luật "máy nguồn chỉ
+  - (a) **Dự phòng (chưa dùng)**: `%ProgramData%\TransferOS\vss\shadows.json` trên máy nguồn, ngoại lệ hẹp của luật "máy nguồn chỉ
     đọc": **chỉ ghi khi đường COM lỗi và phải dùng WMI**. Thư mục DACL chỉ Administrators + SYSTEM (như journal ADR 0007),
     mở không theo reparse point, khóa file khi ghi (hai phiên không ghi chồng), ghi bền (ghi file tạm + flush + đổi tên),
     flush ID **ngay khi `Create` trả về và trước khi dùng** bản chụp, giữ ID khi xóa bản chụp lỗi, xóa file khi rỗng.
@@ -530,6 +534,11 @@ không có `Uninstall`; `check_apps` từ chối `blocks` có `Driver`/`Antiviru
 được cạnh tag `op` (trường `action`); vòng tuần tự hóa `AppResult`, `Event::App`, `UserTaskOutcome::{WingetRan,
 WingetProbe}` (phân biệt `entries: None` với rỗng), `UninstallEntry::last_write` dạng chuỗi; schema sinh lại khớp file.
 
+Test bắt buộc ở P4-6 (runner giả, kiểm danh sách lệnh đã chạy): app `User` cài thành công vẫn `reversible = false`, không
+ghi `AppInstalled`; hoàn tác `AppInstalled` có `scope` khác `Machine` không chạy lệnh gỡ nào; không có `V` hay không lấy
+được manifest V thì vẫn cài nhưng `reversible = false`; manifest V không chứa mã của khóa mới (dù mã đó có ở phiên bản
+khác) ⇒ `reversible = false`; khóa tên `-VendorApp` ⇒ `reversible = false`.
+
 ## Hệ quả
 
 - GUI có đủ dữ liệu cho sheet app mà không suy đoán từ chuỗi `reasons`.
@@ -593,7 +602,7 @@ Codex vòng 4 (2026-12-10, phần sửa sau duyệt) — 4 ý chặn, đã sửa
 | Ý | Xử lý |
 |---|---|
 | `WingetAction::Uninstall` thiếu danh tính để GUI gỡ đúng | Vòng 6: bỏ hẳn `WingetAction::Uninstall`; app `User` không tự hoàn tác (`reversible = false`, việc làm tay); chỉ agent gỡ app `Machine` (mục 4.5, 4.7) |
-| "Khóa mới + khớp tên" chưa chứng minh sở hữu | Điều kiện (a)–(f); vòng 6: (f) lấy `ProductCodes` khai trong manifest của đúng phiên bản `V` từ catalog từ xa của nguồn đã kiểm (cài bằng `--version V`), không đọc bản đã cài do winget ghép tên; thiếu ⇒ `reversible = false`; (e) đòi `is_product_code` (mục 4.5) |
+| "Khóa mới + khớp tên" chưa chứng minh sở hữu | Điều kiện (a)–(f); vòng 6–7: (f) lấy mã khai trong manifest YAML của đúng phiên bản `V` (`winget download`, nguồn đã kiểm; cài bằng `--version V`), không dùng `ProductCodes` của API COM; thiếu ⇒ `reversible = false`; (e) đòi `is_product_code` (mục 4.5) |
 | `--id --version` cho nhiều khóa không xác định duy nhất | Bỏ; chỉ gỡ khi đúng một khóa, bằng `--product-code`, tên khóa duy nhất mọi view (mục 4.5) |
 | `winget source export` in từng đối tượng, không phải mảng | `source export -n winget`, đúng một đối tượng, stdout chuyển thẳng vào file tạm bằng handle (mục 4.3) |
 
@@ -603,6 +612,10 @@ bảng trên; ý nên sửa mới (`reversible = true` với tên khóa không d
 Codex vòng 6: (f) theo bản đã cài chỉ xác nhận lại phép ghép tên–publisher của winget; sổ cài của GUI không gắn lần
 chuyển ⇒ đổi (f) sang `ProductCodes` của manifest phiên bản `V` (catalog từ xa) và bỏ tự gỡ app user (bỏ
 `WingetAction::Uninstall`, `product_code`, sổ cài của GUI); ý nên sửa về cửa ghi sổ hết đối tượng.
+
+Codex vòng 7: đã đóng ý về sổ cài GUI; ý chặn mới — `ProductCodes` của `PackageVersionInfo` có thể lấy từ chỉ mục mọi
+phiên bản — ⇒ (f) đọc manifest YAML của đúng V do `winget download` ghi ra, chỉ mã của installer khớp scope/kiến trúc;
+ý nên sửa về test chính sách mới ⇒ thêm "Test bắt buộc ở P4-6".
 
 Ý nên sửa cũng đã xử lý: nhóm mã rời nhau + thứ tự xét bảng (mục 4.3, 4.5); `Debug` che trường app (mục 9); từ chối
 khóa tổ tiên của khóa cấm và kiểm lại khi hoàn tác (làn W); test tích hợp manifest 2; kiểm rỗng trước khi hoàn tác.

@@ -98,11 +98,20 @@ pub enum PairingEvent {
     Received {
         dir: PathBuf,
     },
-    /// Tiến độ nhận theo byte dữ liệu gốc (ADR 0011 mục 2); phía mạng đã giãn nhịp (≤ 4 lần/giây).
+    /// Tiến độ nhận (máy đích) hoặc gửi (máy nguồn) theo byte dữ liệu gốc (ADR 0011 mục 2); phía
+    /// mạng đã giãn nhịp (≤ 4 lần/giây).
     Progress {
         done_bytes: u64,
         total_bytes: u64,
     },
+    /// Máy nguồn: `info` của máy đích (JSON `TargetInfo`, chưa kiểm) khi ghép đôi/nối lại.
+    TargetInfo(Vec<u8>),
+    /// Máy nguồn: máy đích đã nhận và kiểm xong gói (`done`).
+    Sent {
+        package_id: String,
+    },
+    /// Máy nguồn: gửi dừng hẳn (máy đích từ chối hoặc hủy, mất kết nối quá lâu...).
+    SendFailed(String),
 }
 
 /// Đưa kết quả ghép đôi từ luồng mạng về [`Agent::pairing_event`] (qua [`pairing_channel`]),
@@ -142,7 +151,39 @@ pub trait Pairing: Send {
     /// Gửi thông điệp hủy nếu đã có kết nối, dừng dò mDNS, đóng cổng nghe, gỡ luật tường lửa, bỏ
     /// mã ghép đôi. Lặp lại được.
     fn cancel(&mut self, generation: u64) -> Result<(), String>;
+    /// Máy nguồn đã ghép đôi: gửi gói theo `order` trên kết nối đã ghép; đứt thì nối lại máy đã ghim
+    /// (không hỏi mã) và gửi tiếp. Kết cục báo bằng `PairingEvent::{Sent, SendFailed}`.
+    fn send(&mut self, _generation: u64, _order: SendOrder) -> Result<(), String> {
+        Err("Bản agent này chưa gửi gói qua mạng được; xuất gói ra ổ rời.".into())
+    }
 }
+
+/// Nơi ghi gói của máy nguồn (mạng hoặc thư mục).
+pub trait SendSink: tos_package::PackageSink + Send {}
+impl<T: tos_package::PackageSink + Send> SendSink for T {}
+
+/// Đóng gói một lần thất bại.
+#[derive(Debug)]
+pub enum SendError {
+    /// Một mục đọc lỗi đã bị bỏ khỏi gói (có cảnh báo): mở lại nơi ghi rồi đóng gói lại.
+    Retry,
+    /// Nơi ghi hoặc mạng lỗi (phân loại bằng `tos_transport::net::EventKind::of`).
+    Sink(std::io::Error),
+    /// Dừng hẳn.
+    Fatal(String),
+}
+
+/// Việc gửi gói của máy nguồn giao cho phía mạng (ADR 0011 mục 1: bản chụp, manifest đã thu hẹp
+/// và thứ tự đóng gói giữ nguyên qua các lần nối lại).
+pub struct SendOrder {
+    pub package_id: String,
+    /// Tổng byte dữ liệu gốc (gửi trong `open`: tiến độ, kiểm chỗ trống ở máy nhận).
+    pub total_bytes: u64,
+    pub pack: PackFn,
+}
+
+/// Đóng gói một lần vào nơi ghi (mạng); phía mạng gọi lại sau mỗi lần nối lại.
+pub type PackFn = Box<dyn FnMut(&mut dyn SendSink) -> Result<(), SendError> + Send>;
 
 /// Không có mạng (test, hoặc khi không mở được mạng): `pair` báo lỗi rõ. Bản thật: `real::NetPairing`.
 pub struct NoPairing;
@@ -160,6 +201,9 @@ impl Pairing for NoPairing {
 }
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Gửi lời trả lời **sau** khi request đã rời vòng lặp pipe (`scan` chờ việc phiên user, ADR 0011).
+pub type Respond = Arc<dyn Fn(Response) + Send + Sync>;
 
 pub struct Config {
     /// `%ProgramData%\TransferOS`: `journal\`, `reports\<gói>\` (chung với `tos-cli`).
@@ -285,6 +329,15 @@ pub struct Agent {
     /// đích này được áp trong phiên GUI; của tài khoản khác thành việc làm tay.
     gui_user: Option<Sid>,
     staging: Option<Arc<dyn StageArea>>,
+    /// Vai của lần `pair` gần nhất.
+    role: Option<Role>,
+    /// Máy nguồn đã ghép đôi: `TargetInfo` máy đích gửi (ADR 0011 mục 3).
+    peer_info: Option<TargetInfo>,
+    respond: Option<Respond>,
+    /// Máy nguồn đang gửi qua mạng: tạm dừng/dừng của việc gửi (luồng mạng kiểm giữa hai khối).
+    send_ctrl: Option<Arc<Control>>,
+    #[cfg(windows)]
+    source: Option<source::Source>,
     /// Kết quả `user_task_done` cho phần định tuyến việc phiên user (C-2b).
     pub task_results: BTreeMap<u64, UserTaskOutcome>,
 }
@@ -365,22 +418,61 @@ impl Agent {
             })),
             gui_user: None,
             staging: None,
+            role: None,
+            peer_info: None,
+            respond: None,
+            send_ctrl: None,
+            #[cfg(windows)]
+            source: None,
             task_results: BTreeMap::new(),
         }
     }
 
     /// Một khung từ pipe → khung trả lời. Khung hỏng → `BadRequest`, không sập (ADR 0001 mục 8).
     /// Lỗi giải mã không trích nội dung khung (ADR 0008 mục 2). `id` lấy được thì giữ, không thì 0.
-    pub fn handle_frame(&mut self, bytes: &[u8]) -> Frame {
+    /// `None`: lời trả lời gửi sau qua [`Respond`] (`scan`).
+    pub fn handle_frame(&mut self, bytes: &[u8]) -> Option<Frame> {
         let line = match std::str::from_utf8(bytes) {
             Ok(s) => s,
-            Err(_) => return Frame::Response(bad_frame(0, "khung không phải UTF-8")),
+            Err(_) => return Some(Frame::Response(bad_frame(0, "khung không phải UTF-8"))),
         };
         match tos_ipc::decode(line) {
-            Ok(Frame::Request(req)) => Frame::Response(self.handle(req)),
-            Ok(_) => Frame::Response(bad_frame(peek_id(line), "agent chỉ nhận khung request")),
-            Err(e) => Frame::Response(bad_frame(peek_id(line), &e.to_string())),
+            Ok(Frame::Request(req)) => self.handle(req).map(Frame::Response),
+            Ok(_) => Some(Frame::Response(bad_frame(
+                peek_id(line),
+                "agent chỉ nhận khung request",
+            ))),
+            Err(e) => Some(Frame::Response(bad_frame(peek_id(line), &e.to_string()))),
         }
+    }
+
+    /// Nơi gửi lời trả lời trễ (`scan`). Không đặt thì `scan` báo lỗi.
+    pub fn set_responder(&mut self, respond: Respond) {
+        self.respond = Some(respond);
+    }
+
+    /// Vai máy nguồn (ADR 0011 phần C): quét, chọn, gửi/xuất.
+    #[cfg(windows)]
+    pub fn set_source(&mut self, env: Arc<dyn source::SourceEnv>) {
+        self.source = Some(source::Source::new(env));
+    }
+
+    /// Đang gửi/xuất gói của máy nguồn.
+    fn source_sending(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(src) = &self.source {
+            return src.stage() == source::Stage::Sending;
+        }
+        false
+    }
+
+    /// Máy này đang ở vai nguồn: đã quét (`set_plan`/`start` theo quy tắc máy nguồn).
+    fn source_active(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(src) = &self.source {
+            return src.stage() != source::Stage::Idle;
+        }
+        false
     }
 
     /// Phiên GUI: user của client pipe và nơi giải luồng cho applier phiên user (ADR 0010 mục 6).
@@ -398,11 +490,182 @@ impl Agent {
         }
     }
 
-    pub fn handle(&mut self, req: Request) -> Response {
+    pub fn handle(&mut self, req: Request) -> Option<Response> {
         let id = req.id;
-        match self.call(req.call) {
+        if let Call::Scan { users } = req.call {
+            return match self
+                .gate(&Call::Scan { users: None })
+                .and_then(|()| self.scan(id, users))
+            {
+                Ok(()) => None,
+                Err(error) => Some(Response::Err { id, error }),
+            };
+        }
+        Some(match self.call(req.call) {
             Ok(result) => Response::Ok { id, result },
             Err(error) => Response::Err { id, error },
+        })
+    }
+
+    /// Đã chào hỏi; có việc đang chạy thì chỉ nhận lệnh trong [`allowed_while_busy`].
+    fn gate(&mut self, call: &Call) -> Result<(), IpcError> {
+        if !self.greeted && !matches!(call, Call::Hello { .. } | Call::Ping) {
+            return Err(invalid("Chưa chào hỏi agent (hello)."));
+        }
+        if self.busy() && !allowed_while_busy(call) {
+            return Err(invalid(
+                "Đang có việc chạy; đợi xong hoặc dừng việc đó trước.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `scan` (máy nguồn): quét trên luồng riêng; lời trả lời (`Manifest`) gửi sau qua [`Respond`],
+    /// vì trong lúc quét GUI còn phải trả `user_task_done` cho việc thu trong phiên user.
+    #[cfg(windows)]
+    fn scan(&mut self, id: u64, users: Option<Vec<Sid>>) -> Result<(), IpcError> {
+        let (Some(src), Some(respond)) = (&self.source, self.respond.clone()) else {
+            return Err(failed("Bản agent này chưa quét được máy nguồn."));
+        };
+        if self.stage != Stage::Empty {
+            return Err(invalid(
+                "Máy này đã mở gói của máy cũ (máy mới); không quét để gửi được.",
+            ));
+        }
+        if src.stage() == source::Stage::Sending {
+            return Err(invalid("Đang gửi gói; dừng gửi trước khi quét lại."));
+        }
+        {
+            // Quét lại: bỏ bản quét cũ (và bản chụp của nó), mã gói mới.
+            let mut st = lock(&src.state);
+            st.stage = source::Stage::Scanning;
+            st.prep = None;
+            st.plan = None;
+        }
+        let ctrl = Arc::new(Control::default());
+        let cx = self.source_ctx(src, ctrl.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let handle = std::thread::spawn(move || {
+            let reply = match source::scan(&cx, users, source::new_package_id()) {
+                Ok(m) => Response::Ok {
+                    id,
+                    result: Reply::Manifest(Box::new(m)),
+                },
+                Err(error) => Response::Err { id, error },
+            };
+            finished.store(true, Ordering::Release);
+            respond(reply);
+        });
+        self.job = Some(Running { ctrl, done, handle });
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn scan(&mut self, _id: u64, _users: Option<Vec<Sid>>) -> Result<(), IpcError> {
+        Err(failed("Bản agent này chưa quét được máy nguồn."))
+    }
+
+    #[cfg(windows)]
+    fn source_ctx(&self, src: &source::Source, ctrl: Arc<Control>) -> source::Ctx {
+        source::Ctx {
+            env: src.env.clone(),
+            state: src.state.clone(),
+            tasks: self.tasks.clone(),
+            emit: self.emit.clone(),
+            gui_user: self.gui_user.clone(),
+            ctrl,
+        }
+    }
+
+    /// `export_to` (máy nguồn): kiểm ổ, thu gói về lựa chọn, ghi trên luồng riêng.
+    #[cfg(windows)]
+    fn export_to(&mut self, dir: &str) -> Result<Reply, IpcError> {
+        let Some(src) = &self.source else {
+            return Err(failed("Bản agent này chưa xuất gói được."));
+        };
+        let root = PathBuf::from(dir);
+        src.check_export_dir(&root)?;
+        let prep = src.take_for_send()?;
+        let ctrl = Arc::new(Control::default());
+        let cx = self.source_ctx(src, ctrl.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let handle = std::thread::spawn(move || {
+            source::export(&cx, prep, &root);
+            finished.store(true, Ordering::Release);
+        });
+        self.job = Some(Running { ctrl, done, handle });
+        Ok(Reply::Ok)
+    }
+
+    #[cfg(not(windows))]
+    fn export_to(&mut self, _dir: &str) -> Result<Reply, IpcError> {
+        Err(failed("Bản agent này chưa xuất gói được."))
+    }
+
+    /// `start` của máy nguồn: thu gói về lựa chọn rồi giao cho kết nối đã ghép (ADR 0011 mục 1).
+    #[cfg(windows)]
+    fn source_start(&mut self) -> Result<Reply, IpcError> {
+        if self.role != Some(Role::Source) || self.pair != PairState::Paired {
+            return Err(invalid(
+                "Chưa ghép đôi với máy mới; ghép đôi trước, hoặc xuất gói ra ổ rời.",
+            ));
+        }
+        let Some(src) = &self.source else {
+            return Err(failed("Bản agent này chưa gửi gói được."));
+        };
+        let prep = src.take_for_send()?;
+        let id = prep.manifest.package_id.clone();
+        let ctrl = Arc::new(Control::default());
+        let order = source::send_order(prep, self.emit.clone(), ctrl.clone());
+        if let Err(e) = self.pairing.send(self.generation, order) {
+            lock(&src.state).stage = source::Stage::Done;
+            return Err(failed(e));
+        }
+        self.send_ctrl = Some(ctrl);
+        tracing::info!(package = %id, "sending package");
+        Ok(Reply::Ok)
+    }
+
+    #[cfg(not(windows))]
+    fn source_start(&mut self) -> Result<Reply, IpcError> {
+        Err(failed("Bản agent này chưa gửi gói được."))
+    }
+
+    #[cfg(windows)]
+    fn source_set_plan(&mut self, plan: Plan) -> Result<Reply, IpcError> {
+        match &self.source {
+            Some(src) => src.set_plan(plan),
+            None => Err(invalid("Chưa quét máy này.")),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn source_set_plan(&mut self, _plan: Plan) -> Result<Reply, IpcError> {
+        Err(invalid("Chưa quét máy này."))
+    }
+
+    /// Hủy ghép đôi/kết nối. Máy nguồn đang gửi: gỡ tạm dừng và báo dừng trước, để luồng mạng
+    /// đang chờ giữa hai khối thoát ra được (`Pairing::cancel` chờ luồng đó kết thúc).
+    fn cancel_pairing(&mut self, generation: u64) -> Result<(), String> {
+        self.stop_send();
+        self.pairing.cancel(generation)
+    }
+
+    fn stop_send(&mut self) {
+        if let Some(c) = self.send_ctrl.take() {
+            c.cancel.store(true, Ordering::Release);
+            c.paused.store(false, Ordering::Release);
+        }
+    }
+
+    /// Kết cục gửi của máy nguồn: lần quét này xong (quét lại để gửi lại).
+    fn source_done(&mut self) {
+        self.stop_send();
+        #[cfg(windows)]
+        if let Some(src) = &self.source {
+            lock(&src.state).stage = source::Stage::Done;
         }
     }
 
@@ -419,14 +682,7 @@ impl Agent {
     }
 
     fn call(&mut self, call: Call) -> Result<Reply, IpcError> {
-        if !self.greeted && !matches!(call, Call::Hello { .. } | Call::Ping) {
-            return Err(invalid("Chưa chào hỏi agent (hello)."));
-        }
-        if self.busy() && !allowed_while_busy(&call) {
-            return Err(invalid(
-                "Đang có việc chạy; đợi xong hoặc dừng việc đó trước.",
-            ));
-        }
+        self.gate(&call)?;
         match call {
             Call::Hello { protocol } => {
                 if protocol != PROTOCOL_VERSION {
@@ -448,6 +704,7 @@ impl Agent {
             Call::Pair { role, peer } => self.pair(role, peer.as_deref()),
             Call::ConfirmCode { matches } => self.confirm_code(matches),
             Call::CancelPair => self.cancel_pair(),
+            Call::SetPlan { plan } if self.source_active() => self.source_set_plan(plan),
             Call::SetPlan { plan } => match self.stage {
                 // Máy đích: chỉ ánh xạ và bỏ bớt; mục/ứng dụng lạ, cách chuyển ngoài bảng là
                 // `PlanInvalid` của planner ở `preflight`/`start` (ADR 0011 mục 1).
@@ -464,13 +721,38 @@ impl Agent {
                 let job = self.plan_now()?;
                 Ok(Reply::Preflight(Box::new(job.preflight())))
             }
+            // Máy nguồn: chỗ trống của máy đích đã ghép (ADR 0011 mục 3).
+            Call::TargetInfo if self.role == Some(Role::Source) => match &self.peer_info {
+                Some(t) => Ok(Reply::TargetInfo(t.clone())),
+                None => Err(invalid("Chưa ghép đôi với máy mới.")),
+            },
             Call::TargetInfo => self.target_info(),
             Call::ImportFrom { dir } => {
                 let ready = self.import_from(Path::new(&dir))?;
                 self.deferred.push(ready);
                 Ok(Reply::Ok)
             }
+            Call::Start if self.source_active() => self.source_start(),
             Call::Start => self.start(),
+            // Gửi qua mạng chạy ở phía mạng (không phải việc của agent): dừng = hủy kết nối.
+            Call::Cancel if self.job.is_none() && self.source_sending() => {
+                let _ = self.cancel_pairing(self.generation);
+                self.pair = PairState::Idle;
+                self.source_done();
+                (self.emit)(Event::Warning {
+                    message: "Đã dừng gửi gói; quét lại để gửi lại.".into(),
+                });
+                Ok(Reply::Ok)
+            }
+            // Gửi qua mạng: tạm dừng giữa hai khối; máy nhận chờ khối kế tiếp tới `idle` (30 phút),
+            // quá thì đứt và nối lại khi tiếp tục.
+            Call::Pause | Call::Resume if self.job.is_none() && self.source_sending() => {
+                if let Some(c) = &self.send_ctrl {
+                    c.paused
+                        .store(matches!(call, Call::Pause), Ordering::Release);
+                }
+                Ok(Reply::Ok)
+            }
             Call::Pause | Call::Resume | Call::Cancel => {
                 let Some(job) = &self.job else {
                     return Err(invalid("Không có việc nào đang chạy."));
@@ -503,10 +785,9 @@ impl Agent {
                 }
                 Ok(Reply::Ok)
             }
-            // TODO(C-3): quét và xuất gói trên máy nguồn bằng agent (hiện chỉ `tos-cli`).
-            Call::Scan { .. } | Call::ExportTo { .. } => Err(failed(
-                "Bản agent này chưa quét/xuất gói được; dùng tos-cli trên máy cũ.",
-            )),
+            // `scan` trả lời trễ, xử lý ở `handle`.
+            Call::Scan { .. } => Err(failed("Lệnh quét đi đường khác.")),
+            Call::ExportTo { dir } => self.export_to(&dir),
             Call::GetManifest { package_id } => self.get_manifest(&package_id),
         }
     }
@@ -514,11 +795,11 @@ impl Agent {
     // ---- Ghép đôi (ADR 0009 mục 2) -----------------------------------------------------------
 
     fn pair(&mut self, role: Role, peer: Option<&str>) -> Result<Reply, IpcError> {
-        if self.accepted {
+        if self.accepted || self.source_sending() {
             return Err(invalid("Đang chuyển dữ liệu; không ghép đôi lại được."));
         }
         if self.pair != PairState::Idle {
-            self.pairing.cancel(self.generation).map_err(failed)?;
+            self.cancel_pairing(self.generation).map_err(failed)?;
             self.pair = PairState::Idle;
         }
         self.generation += 1;
@@ -526,6 +807,8 @@ impl Agent {
             .start(self.generation, role, peer)
             .map_err(failed)?;
         self.pair = PairState::Pairing;
+        self.role = Some(role);
+        self.peer_info = None;
         Ok(Reply::Ok)
     }
 
@@ -543,7 +826,7 @@ impl Agent {
     }
 
     fn cancel_pair(&mut self) -> Result<Reply, IpcError> {
-        if self.accepted {
+        if self.accepted || self.source_sending() {
             return Err(invalid("Đang chuyển dữ liệu; dùng Dừng chuyển."));
         }
         if self.pair != PairState::Idle {
@@ -553,7 +836,7 @@ impl Agent {
     }
 
     fn unpair(&mut self) -> Result<(), IpcError> {
-        self.pairing.cancel(self.generation).map_err(failed)?;
+        self.cancel_pairing(self.generation).map_err(failed)?;
         self.pair = PairState::Idle;
         Ok(())
     }
@@ -575,16 +858,50 @@ impl Agent {
                     // Gói đã nhận xong (việc đã được nhận): kết nối cũ không còn liên quan.
                     return false;
                 }
-                let _ = self.pairing.cancel(generation);
+                let _ = self.cancel_pairing(generation);
                 self.pair = PairState::Idle;
+                if self.source_sending() {
+                    // Máy đích hủy giữa lúc gửi: lần quét này xong, quét lại để gửi lại.
+                    self.source_done();
+                }
                 Event::Unpaired { reason }
             }
             PairingEvent::Interrupted(why) => Event::Warning {
-                message: format!("Kết nối với máy cũ bị gián đoạn ({why}); đang chờ nối lại."),
+                message: if self.role == Some(Role::Source) {
+                    format!("Kết nối với máy mới bị gián đoạn ({why}); đang nối lại.")
+                } else {
+                    format!("Kết nối với máy cũ bị gián đoạn ({why}); đang chờ nối lại.")
+                },
             },
+            PairingEvent::TargetInfo(bytes) => match serde_json::from_slice::<TargetInfo>(&bytes) {
+                Ok(t) => {
+                    self.peer_info = Some(t);
+                    return true;
+                }
+                // ADR 0008 mục 2: không trích nội dung `info`.
+                Err(_) => Event::Warning {
+                    message: "Không đọc được chỗ trống của máy mới; vẫn chuyển được nhưng không \
+                              kiểm trước chỗ trống."
+                        .into(),
+                },
+            },
+            PairingEvent::Sent { package_id } => {
+                self.source_done();
+                tracing::info!(package = %package_id, "package sent");
+                Event::PackageSent { package_id }
+            }
+            PairingEvent::SendFailed(why) => {
+                self.source_done();
+                (self.emit)(Event::Warning { message: why });
+                let _ = self.cancel_pairing(generation);
+                self.pair = PairState::Idle;
+                Event::Unpaired {
+                    reason: UnpairReason::ConnectionLost,
+                }
+            }
             PairingEvent::Failed(why) => {
                 (self.emit)(Event::Warning { message: why });
-                let _ = self.pairing.cancel(generation);
+                let _ = self.cancel_pairing(generation);
                 self.pair = PairState::Idle;
                 Event::Unpaired {
                     reason: UnpairReason::ConnectionLost,
@@ -948,7 +1265,16 @@ impl Agent {
             let _ = job.handle.join();
         }
         if self.pair != PairState::Idle {
+            // Máy nguồn đang gửi: dừng luồng mạng, bỏ việc gửi (và bản chụp đi kèm).
             let _ = self.unpair();
+        }
+        // Bản quét chờ chọn giữ bản chụp VSS: GUI đóng thì bỏ (ADR 0011, lệch đã chấp nhận).
+        #[cfg(windows)]
+        if let Some(src) = &self.source {
+            let mut st = lock(&src.state);
+            st.prep = None;
+            st.plan = None;
+            st.stage = source::Stage::Idle;
         }
     }
 
@@ -1252,6 +1578,8 @@ fn unix_now() -> i64 {
 
 #[cfg(windows)]
 pub mod real;
+#[cfg(windows)]
+pub mod source;
 
 #[cfg(test)]
 mod tests;

@@ -2,7 +2,8 @@
 //!
 //! - [`profile`]: liệt kê user, hồ sơ và Known Folders (P1-1).
 //! - [`walk`]: duyệt file một gốc ra `FileItem`/`DirItem` (P1-2).
-//! - [`backup`], [`privilege`], [`vss`]: đọc/ghi giữ metadata, đặc quyền, bản chụp VSS (P1-3).
+//! - [`backup`], [`privilege`], [`vss`]: đọc/ghi giữ metadata, đặc quyền, bản chụp VSS (P1-3;
+//!   dự phòng WMI, journal ShadowID, tiến độ từng bước: P4-12).
 //! - [`system`] (thông tin máy, chống ngủ), [`disk`] (ổ, bus USB), [`net`] (card mạng),
 //!   [`firewall`] (luật tạm cho cổng nhận): phần nối cho `tos-cli` (P1-11).
 //! - [`pipe`]: named pipe GUI ↔ agent, khởi động agent qua UAC (ADR 0003, R-P3-3).
@@ -11,18 +12,21 @@
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 //! - [`access`]: token user ở đầu kia pipe, kiểm quyền đọc thay user (ADR 0010 mục 4).
 //! - [`staging`]: file tạm cho mục cài đặt phiên user, tạo/xóa bằng handle (ADR 0010 mục 6).
+//! - [`onedrive`]: file OneDrive chưa tải lên, để cảnh báo trước khi chuyển (P4-12).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
 compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối tiến trình 32-bit.");
 
 pub mod access;
+pub mod apps;
 pub mod backup;
 pub mod disk;
 pub mod firewall;
 pub mod locks;
 pub mod net;
 pub mod nofollow;
+pub mod onedrive;
 pub mod pipe;
 pub mod privilege;
 pub mod profile;

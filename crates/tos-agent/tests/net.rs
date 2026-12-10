@@ -82,7 +82,9 @@ fn call(l: &Lab, call: Call) -> Result<(), tos_ipc::IpcError> {
 /// Như vòng lặp pipe: trả lời rồi phát sự kiện hoãn.
 fn reply(l: &Lab, call: Call) -> Result<tos_ipc::Reply, tos_ipc::IpcError> {
     let mut agent = l.agent.lock().unwrap();
-    let r = agent.handle(Request { id: 1, call });
+    let r = agent
+        .handle(Request { id: 1, call })
+        .expect("lệnh trả lời ngay");
     agent.after_reply();
     match r {
         Response::Ok { result, .. } => Ok(result),
@@ -303,4 +305,196 @@ fn cancel_pair_closes_port_and_pairs_again() {
     call(&l, Call::CancelPair).unwrap();
     assert!(sender.join().unwrap().is_err());
     assert!(l.events.recv_timeout(Duration::from_millis(500)).is_err());
+}
+
+// ---- Hai agent: máy nguồn gửi, máy đích nhận (ADR 0011 phần C) --------------------------------
+
+/// Máy nguồn giả: một user có hồ sơ là thư mục tạm, không collector, không VSS.
+struct FakeSource {
+    user: UserProfile,
+}
+
+impl tos_agent::source::SourceEnv for FakeSource {
+    fn profiles(
+        &self,
+        _: &mut dyn tos_core::source::Notes,
+    ) -> Result<Vec<(UserProfile, Vec<tos_win::profile::KnownFolder>)>, ModelError> {
+        let folders = tos_win::profile::known_folders(None, &self.user);
+        Ok(vec![(self.user.clone(), folders)])
+    }
+    fn cloud(&self, _: &[UserProfile]) -> Vec<tos_win::settings::cloud::CloudFolder> {
+        vec![]
+    }
+    fn collectors(&self) -> Vec<Box<dyn tos_model::Collector>> {
+        vec![]
+    }
+    fn vss(&self) -> bool {
+        false
+    }
+    fn user_token(&self, _: &Sid) -> Option<tos_win::access::UserToken> {
+        None
+    }
+    fn system_drive(&self) -> Option<char> {
+        None
+    }
+}
+
+/// Đợi tới sự kiện thỏa `stop`; trả mọi sự kiện đã thấy.
+fn until(l: &Lab, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let e = next(l);
+        let end = stop(&e);
+        seen.push(e);
+        if end {
+            return seen;
+        }
+    }
+}
+
+/// ADR 0011 (danh sách test làn C): ghép đôi → quét → `target_info` ở máy nguồn là chỗ trống máy
+/// đích → `set_plan` → `start` → máy đích nhận tiến độ rồi đúng một `PackageReady` → `get_manifest`
+/// bằng manifest thu hẹp → máy nguồn nhận `PackageSent`. `set_plan` nguồn có `user_map` →
+/// `BadRequest`; sau `start` → `InvalidState`.
+#[test]
+fn source_agent_sends_narrowed_package_to_target_agent() {
+    let t = lab();
+    let s = lab();
+    let home = s._tmp.path().join("nguon");
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    std::fs::write(home.join("Documents").join("a.txt"), b"du lieu a").unwrap();
+    std::fs::write(
+        home.join("Documents").join("b.txt"),
+        b"du lieu b khong chon",
+    )
+    .unwrap();
+    let (tx, replies) = mpsc::channel();
+    {
+        let mut a = s.agent.lock().unwrap();
+        a.set_responder(Arc::new(move |r| {
+            let _ = tx.send(r);
+        }));
+        a.set_source(Arc::new(FakeSource {
+            user: UserProfile {
+                sid: Sid(OLD.into()),
+                account: r"MAY-CU\an".into(),
+                profile_dir: home.to_string_lossy().into_owned(),
+                is_domain: false,
+            },
+        }));
+    }
+
+    // Ghép đôi: máy đích nghe, máy nguồn nối tới; hai bên đồng ý mã.
+    let addr = pair(&t);
+    call(
+        &s,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some(addr.to_string()),
+        },
+    )
+    .unwrap();
+    let code = |l: &Lab| match until(l, |e| matches!(e, Event::PairingCode { .. })).pop() {
+        Some(Event::PairingCode { code }) => code,
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(code(&t), code(&s), "hai máy hiện cùng mã");
+    call(&t, Call::ConfirmCode { matches: true }).unwrap();
+    call(&s, Call::ConfirmCode { matches: true }).unwrap();
+    until(&t, |e| matches!(e, Event::Paired { .. }));
+    until(&s, |e| matches!(e, Event::Paired { .. }));
+
+    // Quét (trả lời trễ) rồi chọn.
+    let r = s.agent.lock().unwrap().handle(Request {
+        id: 5,
+        call: Call::Scan { users: None },
+    });
+    assert!(r.is_none());
+    let m = match replies.recv_timeout(Duration::from_secs(30)).unwrap() {
+        Response::Ok {
+            id: 5,
+            result: tos_ipc::Reply::Manifest(m),
+        } => *m,
+        r => panic!("{r:?}"),
+    };
+    // `info` tới cùng `Paired`; thử lại ít lần nếu luồng giao sự kiện chưa kịp.
+    let info = (0..50)
+        .find_map(|_| match reply(&s, Call::TargetInfo) {
+            Ok(tos_ipc::Reply::TargetInfo(i)) => Some(i),
+            _ => {
+                std::thread::sleep(Duration::from_millis(100));
+                None
+            }
+        })
+        .expect("máy nguồn có chỗ trống của máy đích");
+    assert!(!info.drives.is_empty(), "{info:?}");
+    let a = m
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with("a.txt")))
+        .unwrap()
+        .id;
+    let plan = tos_model::Plan {
+        package_id: m.package_id.clone(),
+        selected: vec![a],
+        user_map: vec![],
+        apps: vec![],
+        on_conflict: tos_model::ConflictPolicy::default(),
+    };
+    let mut mapped = plan.clone();
+    mapped.user_map.push(tos_model::UserMapping {
+        source: Sid(OLD.into()),
+        target_account: "an".into(),
+    });
+    assert_eq!(
+        call(&s, Call::SetPlan { plan: mapped }).unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+    call(&s, Call::SetPlan { plan: plan.clone() }).unwrap();
+    call(&s, Call::Start).unwrap();
+    assert_eq!(
+        call(&s, Call::SetPlan { plan: plan.clone() })
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidState
+    );
+
+    // Máy đích: tiến độ rồi đúng một `PackageReady`.
+    let seen = until(&t, |e| matches!(e, Event::PackageReady { .. }));
+    let Some(Event::PackageReady {
+        package_id,
+        total_items,
+        total_bytes,
+        ..
+    }) = seen.last()
+    else {
+        unreachable!()
+    };
+    assert_eq!(package_id, &m.package_id);
+    assert_eq!((*total_items, *total_bytes), (1, 9));
+    assert!(
+        seen.iter()
+            .all(|e| !matches!(e, Event::Progress(p) if p.done_bytes > p.total_bytes)),
+        "{seen:?}"
+    );
+    match reply(
+        &t,
+        Call::GetManifest {
+            package_id: m.package_id.clone(),
+        },
+    )
+    .unwrap()
+    {
+        tos_ipc::Reply::Manifest(got) => assert_eq!(*got, m.narrowed(&plan).unwrap()),
+        r => panic!("{r:?}"),
+    }
+    // Máy nguồn: `PackageSent` sau khi máy đích đã kiểm (`done`).
+    let sent = until(&s, |e| matches!(e, Event::PackageSent { .. }));
+    assert!(
+        matches!(sent.last(), Some(Event::PackageSent { package_id }) if package_id == &m.package_id)
+    );
+    assert!(
+        t.events.recv_timeout(Duration::from_millis(300)).is_err(),
+        "chỉ một PackageReady"
+    );
 }

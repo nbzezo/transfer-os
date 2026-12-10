@@ -41,12 +41,18 @@ windows = { version = "0.62", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_Credentials",
+    # Trạng thái đồng bộ file OneDrive (P4-12): CfGetPlaceholderInfo, CfGetSyncRootInfoByPath.
+    "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Vss",
     "Win32_System_Com",
+    # BSTR từ VARIANT (kết quả WMI).
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    # VARIANT (kết quả WMI) cần cả Ole.
+    "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",
@@ -54,6 +60,9 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    # Đường dự phòng WMI `Win32_ShadowCopy` (ADR 0002, P4-12).
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
