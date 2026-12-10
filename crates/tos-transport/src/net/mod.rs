@@ -581,6 +581,14 @@ pub struct NetReceiver {
     /// Phiên hiện tại đã tới bước ghép đôi (nonce) hoặc là máy đã ghim: xem [`SessionEvent::peer`].
     engaged: bool,
     pub timeouts: Timeouts,
+    /// Chỉ cho test: thời hạn của từng phiên, theo thứ tự kết nối. Phiên cố ý treo dùng thời hạn
+    /// ngắn mà các phiên thật sau nó không phải đua với thời hạn đó.
+    #[cfg(test)]
+    pub(crate) session_timeouts: Option<Box<dyn FnMut() -> Timeouts + Send>>,
+    /// Chỉ cho test: thời hạn chờ `agreed` khi ghép đôi, thay `timeouts.confirm`. Test kiểm một bước
+    /// khác với `confirm` ngắn mà không bắt máy gửi đua trả `agreed` trong thời hạn ngắn đó.
+    #[cfg(test)]
+    pub(crate) pair_confirm: Option<Duration>,
 }
 
 /// Kết cục một phiên: lỗi mạng/ghép đôi thì chờ kết nối khác; lỗi đĩa, dữ liệu xấu, hủy thì dừng hẳn.
@@ -617,6 +625,10 @@ impl NetReceiver {
             progress: None,
             engaged: false,
             timeouts: Timeouts::default(),
+            #[cfg(test)]
+            session_timeouts: None,
+            #[cfg(test)]
+            pair_confirm: None,
         })
     }
 
@@ -691,6 +703,10 @@ impl NetReceiver {
             };
             let tcp = self.wait(async { Ok(listener.accept().await?.0) })?;
             self.engaged = false;
+            #[cfg(test)]
+            if let Some(next) = &mut self.session_timeouts {
+                self.timeouts = next();
+            }
             match self.session(&acceptor, tcp, root, confirm) {
                 Ok(dir) => return Ok(dir),
                 Err(Stop::Fatal(e)) => return Err(e),
@@ -969,6 +985,17 @@ impl NetReceiver {
         }
     }
 
+    fn pair_timeouts(&self) -> Timeouts {
+        #[cfg(test)]
+        if let Some(confirm) = self.pair_confirm {
+            return Timeouts {
+                confirm,
+                ..self.timeouts
+            };
+        }
+        self.timeouts
+    }
+
     /// Ghép đôi tới khi người dùng hai máy cùng đồng ý (đã nhận `agreed`).
     fn pair(
         &mut self,
@@ -977,7 +1004,7 @@ impl NetReceiver {
         ekm: &[u8; 32],
         confirm: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), Stop> {
-        let t = self.timeouts;
+        let t = self.pair_timeouts();
         let nr = proto::random32().map_err(Stop::Fatal)?;
         let hello = Msg::Hello {
             version: proto::VERSION,
