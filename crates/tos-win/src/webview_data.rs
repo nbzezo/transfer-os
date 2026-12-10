@@ -49,6 +49,9 @@ const ID_BYTES: usize = 16;
 /// này: lần chạy khác có thể đang ở đúng khoảnh khắc đó.
 const NO_LOCK_GRACE: Duration = Duration::from_secs(10 * 60);
 
+/// Thời gian chờ tối đa để tên mục con đã xóa biến mất hẳn trước khi xóa thư mục gốc.
+const SETTLE: Duration = Duration::from_secs(2);
+
 /// Độ sâu tối đa khi xóa (`EBWebView\Default\Service Worker\CacheStorage\…` sâu 7–8 cấp; dư cho bản sau).
 const MAX_DEPTH: usize = 32;
 
@@ -144,15 +147,9 @@ impl WebviewDataDir {
     pub fn remove(self) -> std::result::Result<(), Vec<String>> {
         let Self { dir, lock, path } = self;
         let mut errors = Vec::new();
-        if let Err(e) = delete_opened(&lock) {
-            errors.push(format!("{}: {e}", path.join(LOCK_FILE).display()));
-        }
-        drop(lock);
         empty_dir(&dir, &path, &mut errors);
-        if errors.is_empty()
-            && let Err(e) = delete_opened(&dir)
-        {
-            errors.push(format!("{}: {e}", path.display()));
+        if errors.is_empty() {
+            finish(&dir, lock, &path, &mut errors);
         }
         if errors.is_empty() {
             Ok(())
@@ -246,22 +243,52 @@ fn remove_if_stale(
         }
         Err(e) => return Err(e),
     };
-    if let Some(lock) = lock {
-        delete_opened(&lock).ctx(format!("xóa {}", shown.join(LOCK_FILE).display()))?;
-    }
+    // `.lock` còn giữ tới khi mọi thứ khác đã xóa: xóa dở thì lần chạy sau vẫn thấy `.lock` và dọn tiếp ngay,
+    // không phải chờ hạn của thư mục chưa có `.lock`.
     let before = errors.len();
     empty_dir(&dir, shown, errors);
     if errors.len() == before {
-        delete_opened(&dir).ctx(format!("xóa {}", shown.display()))?;
+        match lock {
+            Some(lock) => finish(&dir, lock, shown, errors),
+            None => delete_settled(&dir).ctx(format!("xóa {}", shown.display()))?,
+        }
     }
     Ok(())
 }
 
-/// Xóa mọi mục trong `dir` theo handle (thư mục thật đi xuống, liên kết xóa chính liên kết).
+/// Thư mục đã rỗng trừ `.lock`: xóa `.lock` (tên chỉ mất khi đóng handle) rồi xóa thư mục, theo handle.
+fn finish(dir: &File, lock: File, shown: &Path, errors: &mut Vec<String>) {
+    let deleted = delete_opened(&lock);
+    drop(lock);
+    if let Err(e) = deleted {
+        errors.push(format!("{}: {e}", shown.join(LOCK_FILE).display()));
+    } else if let Err(e) = delete_settled(dir) {
+        errors.push(format!("{}: {e}", shown.display()));
+    }
+}
+
+/// Xóa thư mục gốc đã dọn hết: tên của mục con vừa xóa có thể còn một lúc khi tiến trình khác (quét virus,
+/// đánh chỉ mục) đang giữ handle, nên "không rỗng" thì chờ và thử lại, tối đa [`SETTLE`].
+fn delete_settled(dir: &File) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match delete_opened(dir) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    && start.elapsed() < SETTLE =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Xóa mọi mục trong `dir` trừ `.lock` theo handle (thư mục thật đi xuống, liên kết xóa chính liên kết).
 fn empty_dir(dir: &File, shown: &Path, errors: &mut Vec<String>) {
     match list_children(dir) {
         Ok(children) => {
-            for c in &children {
+            for c in children.iter().filter(|c| c.name != LOCK_FILE) {
                 crate::staging::remove_tree(dir, c, &shown.join(&c.name), 0, MAX_DEPTH, errors);
             }
         }
@@ -490,6 +517,42 @@ mod tests {
         fs::write(path.join(r"EBWebView\Default\Preferences"), b"{}").unwrap();
         drop(wv); // tiến trình bị giết: handle đóng, thư mục còn đó
         assert!(path.exists());
+        assert!(cleanup_stale_as(&tmp.0, &me(), SystemTime::now()).is_empty());
+        assert!(names(&tmp.0).is_empty());
+    }
+
+    /// Mở file không chia sẻ xóa, như tiến trình WebView2 chưa thoát hẳn còn giữ file.
+    fn hold(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn interrupted_removal_keeps_lock_so_next_start_retries_at_once() {
+        let tmp = TempDir::new("tos-test-wv").unwrap();
+        let wv = WebviewDataDir::create(&tmp.0).unwrap();
+        let path = wv.path().to_path_buf();
+        let busy = path.join(r"EBWebView\Default\Cookies");
+        fs::create_dir_all(busy.parent().unwrap()).unwrap();
+        fs::write(&busy, b"x").unwrap();
+        fs::write(path.join(r"EBWebView\Local State"), b"{}").unwrap();
+
+        // Đóng app: một file còn bị giữ → xóa dở, `.lock` vẫn còn.
+        let held = hold(&busy);
+        assert!(wv.remove().is_err());
+        assert!(path.join(LOCK_FILE).exists());
+        assert!(!path.join(r"EBWebView\Local State").exists());
+
+        // Lần mở sau, file vẫn bị giữ: lại dở, `.lock` vẫn còn (không thành "thư mục chưa có `.lock`").
+        assert!(!cleanup_stale_as(&tmp.0, &me(), SystemTime::now()).is_empty());
+        assert!(path.join(LOCK_FILE).exists());
+
+        // File được nhả: lần mở kế tiếp dọn ngay, không chờ hạn 10 phút.
+        drop(held);
         assert!(cleanup_stale_as(&tmp.0, &me(), SystemTime::now()).is_empty());
         assert!(names(&tmp.0).is_empty());
     }
