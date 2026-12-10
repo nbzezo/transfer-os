@@ -300,22 +300,48 @@ fn bad_blob_name_and_bad_hash_are_refused() {
     assert!(!root.join("evil.zst").exists() && !root.parent().unwrap().join("evil.zst").exists());
 }
 
+/// Thời hạn theo phiên: phiên đầu dùng `first`, các phiên sau dùng `rest`. Thời hạn ngắn chỉ đặt
+/// cho đúng phiên đang kiểm nó; nếu mọi phiên cùng dùng thì phiên thật (bắt tay TLS, nonce) đua với
+/// nó và trượt trên máy chậm hoặc tải nặng (máy nhận cắt kết nối, máy gửi nhận 10053/10054).
+fn first_session(first: Timeouts, rest: Timeouts) -> Box<dyn FnMut() -> Timeouts + Send> {
+    let mut n = 0u32;
+    Box::new(move || {
+        n += 1;
+        if n == 1 { first } else { rest }
+    })
+}
+
 #[test]
 fn hung_peers_time_out() {
     let t = Timeouts {
-        handshake: Duration::from_secs(3),
+        handshake: Duration::from_millis(300),
         ..quick()
     };
-    // Kết nối TCP rồi im lặng không được chặn máy nhận mãi.
+    // Kết nối TCP rồi im lặng không được chặn máy nhận mãi: bị cắt sau `handshake`, báo sự kiện.
     let root = tmpdir("net-hung");
-    let (addr, _, h) = receiver(&root, true, t);
-    let _hung = std::net::TcpStream::connect(addr).unwrap();
-    let mut snd = sender();
+    let (addr, _, seen, h) = watched_receiver(
+        &root,
+        quick(),
+        |r| r.session_timeouts = Some(first_session(t, quick())),
+        answers([true]),
+    );
     let started = Instant::now();
+    let _hung = std::net::TcpStream::connect(addr).unwrap();
+    let ev = wait_events(&seen, 1);
+    // Bị cắt bởi chính thời hạn `handshake` (không sớm hơn), và không bị giữ lâu. Giới hạn đặt trên
+    // bước cắt, không trên cả luồng: ghép đôi phía sau chạy theo tốc độ máy, không thuộc điều đang kiểm.
+    let cut = started.elapsed();
+    assert!(
+        cut >= t.handshake && cut < Duration::from_secs(5),
+        "{cut:?}"
+    );
+    let kinds: Vec<(EventKind, bool)> = ev.iter().map(|e| (e.kind.clone(), e.peer)).collect();
+    assert_eq!(kinds, [(EventKind::TimedOut("bắt tay TLS"), false)]);
+    // Máy nhận vẫn chờ: ghép đôi thật vẫn được.
+    let mut snd = sender();
     let mut sink = snd.connect(addr, "p", &mut |_| true).unwrap();
     seal(&mut sink, "p", &[]);
     h.join().unwrap().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(10));
 
     // Máy nhận treo (nhận TCP, không bắt tay TLS) → máy gửi báo hết giờ.
     let silent = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -649,8 +675,9 @@ fn finishes_within<T: Send + 'static>(
 
 #[test]
 fn session_errors_are_reported_not_swallowed() {
+    // Chỉ phiên đầu (kết nối treo) dùng `handshake` ngắn; xem `first_session`.
     let t = Timeouts {
-        handshake: Duration::from_secs(3),
+        handshake: Duration::from_secs(1),
         ..quick()
     };
     let root = tmpdir("net-events");
@@ -659,8 +686,8 @@ fn session_errors_are_reported_not_swallowed() {
     let mut ans = answers([true, false, true]);
     let (addr, _, seen, h) = watched_receiver(
         &root,
-        t,
-        |_| {},
+        quick(),
+        |r| r.session_timeouts = Some(first_session(t, quick())),
         move |code| {
             c.lock().unwrap().push(code.into());
             ans(code)
@@ -1126,26 +1153,42 @@ fn open_may_come_late_but_not_after_idle() {
         ..quick()
     };
     let root = tmpdir("net-idle");
-    let (addr, _, seen, h) = watched_receiver(&root, t, |_| {}, answers([true]));
+    let (addr, _, seen, h) = watched_receiver(
+        &root,
+        t,
+        |r| {
+            // Đang kiểm bước chờ `open`, không phải bước chờ `agreed`: nếu `agreed` cũng chỉ có
+            // 300 ms thì máy gửi đua với nó và trượt khi máy bận (máy nhận cắt, ConnectionAborted).
+            r.pair_confirm = Some(quick().confirm);
+            // Phiên đầu kiểm `confirm`, không kiểm `idle`: chờ `open` theo `idle` thường để khoảng
+            // ngủ dưới đây không phải đua với `idle` ngắn.
+            let first = Timeouts {
+                idle: quick().idle,
+                ..t
+            };
+            r.session_timeouts = Some(first_session(first, t));
+        },
+        answers([true]),
+    );
     let mut snd = sender();
     // Người dùng máy gửi quét, chọn lâu hơn 2 × `confirm`: vẫn được.
     let link = snd.pair(addr, &mut |_| true).unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(2 * t.confirm + Duration::from_millis(400));
     let mut sink = link.open("p", 0).unwrap();
     sink.put(&meta("p", &[])[0].0, &meta("p", &[])[0].1)
         .unwrap();
     drop(sink);
 
-    // Quá `idle` mà không `open`: máy nhận đóng kết nối, báo sự kiện, vẫn giữ ghim.
+    // Quá `idle` mà không `open`: máy nhận đóng kết nối, báo sự kiện, vẫn giữ ghim. Chờ sự kiện
+    // (không ngủ đoán giờ) rồi mới `open`: lúc đó kết nối chắc chắn đã đóng.
     let link = snd.pair(addr, &mut no_prompt).unwrap();
-    std::thread::sleep(Duration::from_secs(4));
-    assert!(link.open("p", 0).is_err());
     let ev = wait_events(&seen, 2);
     assert!(
         ev.iter()
             .any(|e| e.peer && e.kind == EventKind::TimedOut("máy gửi mở gói")),
         "{ev:?}"
     );
+    assert!(link.open("p", 0).is_err());
     let mut sink = snd
         .pair(addr, &mut no_prompt)
         .unwrap()
