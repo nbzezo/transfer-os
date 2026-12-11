@@ -148,7 +148,8 @@ enum Cmd {
         /// Máy cũ `mode = "send"`: gửi tăng dần trên bản gửi trước có mã này; ghi đè bảng `[transfer]` của file.
         #[arg(long, value_name = "MÃ_GÓI")]
         base: Option<String>,
-        /// Máy cũ `mode = "send"`: gửi trước (máy mới giữ, chưa chép); ghi đè bảng `[transfer]` của file.
+        /// Máy cũ `mode = "send"` hoặc `"export"`: gửi trước (máy mới giữ, chưa chép); ghi đè cả bảng `[transfer]` của
+        /// file (kể cả `base_dir`).
         #[arg(long, conflicts_with = "base")]
         presync: bool,
         #[command(flatten)]
