@@ -25,7 +25,8 @@ Một phiên cloud cố định, tiêu đề **"Lead cloud quản lý phiên"**.
 
 Không làm:
 
-- Không gộp vào `main` (AGENTS.md: chỉ lead chính gộp) trừ khi người dùng cho phép từng PR.
+- Không gộp PR, không đề nghị gộp trực tiếp với lead chính. Lead cloud chỉ **bàn giao chi tiết cho PM**;
+  PM tự liên hệ lead chính để thống nhất PR (duyệt, thứ tự gộp, sửa).
 - Không sửa `docs/TIEN-DO.md`, không viết mã làn (việc mã giao phiên con).
 - Không xóa worktree, nhánh hay phiên của local.
 
@@ -79,15 +80,15 @@ Sau khi đăng tin lên issue, bên gửi nhắn phiên bên kia một dòng: `S
 Tin nhắn chỉ để đánh thức; nội dung chính thức là bình luận trên issue. Phiên đích không chạy hoặc tin bị
 mất → lượt kiểm định kỳ vẫn bắt được.
 
-- Cloud → local: Lead cloud nhắn phiên lead chính local (phiên gọi `pm`).
-- Local → cloud: lead chính nhắn phiên Lead cloud; không nhắn được thì chỉ cần đăng issue.
+- Cloud → local: Lead cloud nhắn phiên local **"Cập nhật tiến độ dự án"** (phiên chạy `pm`).
+- Local → cloud: phiên đó nhắn phiên Lead cloud; không nhắn được thì chỉ cần đăng issue.
 
 ### 3. Lượt kiểm định kỳ
 
 - Lead cloud: lịch kiểm mỗi giờ (tác vụ hẹn giờ vào chính phiên này) và sau mỗi sự kiện của phiên con:
   đọc issue từ mốc lần trước, PR mở, CI, `list_sessions`; `ack` tin mới; gửi `bao-cao-phien` gộp.
-- Local: lead chính chạy `pm` `tong-hop` như hiện nay; trước đó đọc issue, chuyển các `bao-cao-phien` của
-  cloud cho `pm`, rồi đăng `ack` và một tin `trang-thai`.
+- Local: phiên "Cập nhật tiến độ dự án" đọc issue, chuyển các `bao-cao-phien` của cloud cho `pm`, đăng `ack`;
+  sau `tong-hop` đăng một tin `trang-thai`.
 
 ## Nhận việc (chống làm trùng)
 
@@ -103,6 +104,7 @@ Một task hoặc một thư mục làn chỉ một phiên giữ tại một th�
 
 ## Gộp và thứ tự
 
-- Lead chính local gộp (cả PR cloud). Lead cloud đề xuất thứ tự gộp trong `bao-cao-phien` (hợp đồng làn M
-  trước), và rebase PR cloud khi `main` đổi.
+- Lead chính local gộp (cả PR cloud). Lead cloud chỉ bàn giao cho PM: mỗi PR cloud có trạng thái CI, phần
+  chưa kiểm trên Windows, phụ thuộc, sửa ngoài làn, đề xuất thứ tự (hợp đồng làn M trước). PM thống nhất với
+  lead chính rồi báo lại bằng `trang-thai` (PR nào cần sửa/rebase); Lead cloud giao phiên con làm.
 - Sau khi gộp, local đăng `trang-thai` có SHA `main` mới; phiên cloud đang chạy rebase lên SHA đó.
