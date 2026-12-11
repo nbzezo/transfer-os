@@ -7,6 +7,7 @@ mod applier;
 #[cfg(test)]
 mod applier_tests;
 mod journal;
+pub mod outlook;
 mod planner;
 mod profile;
 pub mod received;

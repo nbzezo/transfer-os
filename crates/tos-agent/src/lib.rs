@@ -2048,12 +2048,14 @@ fn apply_job(
     }
     let cancelled = ctrl.cancel.load(Ordering::Acquire);
     let all_ok = !cancelled && results.iter().all(|r| r.status != ItemStatus::Failed);
+    // P4-9: mục Outlook đã chép → việc làm tay chung (không email/máy chủ).
+    let manual_tasks = tos_core::outlook::manual_tasks(&job.items, &results);
     let report = Report {
         package_id: id.to_string(),
         started_unix: started,
         finished_unix: unix_now(),
         results,
-        manual_tasks: vec![],
+        manual_tasks,
         apps: vec![],
     };
     if let Err(e) = tos_core::write_report(&ctx.reports.join(id), &report, &manifest) {

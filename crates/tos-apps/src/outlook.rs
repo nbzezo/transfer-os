@@ -17,8 +17,11 @@
 //!
 //! Outlook mới (`olk.exe`) chỉ có `post` trong quy tắc của nó, module này không đọc gì.
 //!
-//! ## Điều kiện khi nối vào manifest
-//! - `.pst` đọc từ **bản chụp VSS** (ADR 0002) và dừng [`STOP_PROCESSES`] trước (quy tắc có `stop_processes`).
+//! ## Nối vào manifest (P4-9, `tos_core::outlook`)
+//! - `.pst` đọc từ **bản chụp VSS** (ADR 0002). Máy nguồn **không** dừng [`STOP_PROCESSES`]: `.pst` đang bị giữ chỉ
+//!   thành một cảnh báo "nên đóng Outlook trước khi chuyển" (lead chính, 2026-12-11; bản chụp nhất quán kiểu sau mất
+//!   điện). Không có bản chụp: vẫn chép, file bị giữ thành lỗi "Hãy đóng Outlook rồi chạy lại". Đóng nhẹ ở máy đích
+//!   (ADR 0013 mục 4.7) theo `AppRecord::rule`, P5-1b.
 //! - Người dùng chọn từng `.pst` (GUI hiện [`Pst::bytes`]).
 //! - [`scan_user`] chỉ đọc, không ghi, không log. Email, máy chủ, đường dẫn không vào log: [`Account`] và
 //!   [`Pst`] không in nội dung qua `Debug`.
@@ -31,7 +34,8 @@ use tos_model::{LogicalPath, ManualTask, PathRoot, UserProfile};
 use crate::browser::{Probe, probe, probe_dir_under};
 use crate::rules::FileTarget;
 
-/// Tiến trình phải dừng trước khi đọc `.pst` (khớp `stop_processes` của quy tắc Outlook).
+/// Tiến trình giữ `.pst` (khớp `stop_processes` của quy tắc Outlook): máy đích đóng nhẹ trước khi chép (ADR 0013
+/// mục 4.7); máy nguồn chỉ cảnh báo.
 pub const STOP_PROCESSES: &[&str] = &["outlook.exe"];
 
 /// Phiên bản Office có hồ sơ Outlook dưới `Software\Microsoft\Office\<ver>\Outlook\Profiles` (2013 trở lên).
