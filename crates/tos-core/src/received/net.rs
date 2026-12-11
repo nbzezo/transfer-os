@@ -215,12 +215,13 @@ pub fn use_base(store: &ReceivedStore, incoming: &Path, base: &str) -> Result<Ba
 /// gói này làm gói nền cho một lần nhận qua mạng không (khóa dùng `held.lock`, [`hold_base`]). Thử khóa dọn rồi nhả
 /// ngay. Thứ tự "ghi trước, đọc sau", đối xứng với `hold_base` (lấy khóa dùng rồi mới đọc `state.json`): bên nhận đã
 /// cầm khóa → ở đây không lấy được khóa dọn (`Busy`); bên nhận lấy khóa sau → đọc thấy `applying` → từ chối làm nền.
-/// Lỗi khóa khác (`Lock`) cũng phải từ chối. Chỉ với gói có `state.json` nhận qua mạng; gói khác → `Ok` (không gì có
-/// thể giữ nó làm nền). Trong cùng tiến trình agent còn kiểm `held` trong RAM.
+/// Lỗi khóa khác (`Lock`) cũng phải từ chối. Bỏ qua chỉ khi không có `state.json` hay gói không nhận qua mạng (không
+/// gì có thể giữ nó làm nền); `state.json` đọc lỗi thì vẫn thử khóa. Trong cùng tiến trình agent còn kiểm `held`.
 pub fn not_held_elsewhere(store: &ReceivedStore, id: &str) -> Result<(), NotUsable> {
     match store.read(id) {
-        Load::Found(s) if s.via == Via::Network => {}
-        _ => return Ok(()),
+        Load::Missing => return Ok(()),
+        Load::Found(s) if s.via != Via::Network => return Ok(()),
+        Load::Found(_) | Load::Corrupt => {}
     }
     match store.lock(id, LockMode::Clean) {
         Ok(Some(_probe)) => Ok(()),
