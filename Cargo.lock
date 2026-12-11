@@ -1559,6 +1559,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tos-apps",
  "tos-model",
  "tos-package",
  "tos-win",

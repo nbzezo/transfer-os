@@ -654,11 +654,13 @@ pub fn apply(
             println!("  {}/{} mục", n + 1, job.items.len());
         }
     }
-    let manual_tasks = settings::manual_tasks(&manual_items, |owner| {
+    let mut manual_tasks = settings::manual_tasks(&manual_items, |owner| {
         owner
             .and_then(|o| plan.user_map.iter().find(|m| &m.source == o))
             .map_or_else(|| "của bạn".to_string(), |m| m.target_account.clone())
     });
+    // P4-9: mục Outlook đã chép → mở lại .pst, tự điền, thêm lại tài khoản (không email/máy chủ).
+    manual_tasks.extend(tos_core::outlook::manual_tasks(&job.items, &results));
     let report = Report {
         package_id: manifest.package_id.clone(),
         started_unix: started,
