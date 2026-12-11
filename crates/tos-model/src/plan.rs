@@ -1,3 +1,5 @@
+use std::fmt;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -135,11 +137,23 @@ pub enum ItemStatus {
     Manual,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+// Việc người dùng tự làm. `title`, `detail` có thể chứa email, tên máy chủ, đường dẫn (P4-9 Outlook),
+// nên `Debug` viết tay chỉ in độ dài (ADR 0008 mục 1).
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
 pub struct ManualTask {
     pub title: String,
     pub detail: String,
     pub app: Option<AppId>,
+}
+
+impl fmt::Debug for ManualTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManualTask")
+            .field("title", &crate::redacted::Chars(&self.title))
+            .field("detail", &crate::redacted::Chars(&self.detail))
+            .field("app", &self.app)
+            .finish()
+    }
 }
 
 /// Kết quả kiểm tra trước trên máy đích cho `Plan` hiện tại (ADR 0009 mục 1).
