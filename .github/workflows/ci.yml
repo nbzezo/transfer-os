@@ -25,6 +25,7 @@ jobs:
       gui: ${{ steps.any.outputs.gui }}
       testlab: ${{ steps.any.outputs.testlab }}
       workflows: ${{ steps.any.outputs.workflows }}
+      deny: ${{ steps.any.outputs.deny }}
     steps:
       - uses: actions/checkout@v5
       - id: any
@@ -54,6 +55,11 @@ jobs:
             workflows:
               - .github/workflows/**
               - scripts/**
+            deny:
+              - *ci
+              - deny.toml
+              - '**/Cargo.toml'
+              - '**/Cargo.lock'
       # Mã Rust của workspace gốc: mọi file trừ tài liệu và các thư mục có job riêng.
       - id: code
         uses: dorny/paths-filter@v3
@@ -215,10 +221,26 @@ jobs:
           }
           exit $fail
 
+  # cargo-deny (deny.toml): giấy phép, lỗ hổng RustSec, crate bị yank, nguồn crate, cho workspace gốc và GUI. Chỉ đọc
+  # Cargo.lock, không build. Đẩy vào main luôn chạy: advisory mới làm main đỏ để xử lý ngay.
+  deny:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: cargo deny check (workspace gốc)
+        uses: EmbarkStudios/cargo-deny-action@v2
+      # Cấu hình: deny.toml ở gốc (cargo-deny tìm ngược lên từ thư mục manifest).
+      - name: cargo deny check (apps/gui/src-tauri)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: apps/gui/src-tauri/Cargo.toml
+
   # Một check duy nhất để đặt làm "required": xanh khi mọi job cần chạy đều xanh, job bị skip vì không
   # liên quan không tính là hỏng. Hỏng hoặc bị hủy ở bất kỳ job nào (kể cả `changes`) thì đỏ.
   ci-ok:
-    needs: [changes, rust, spikes, gui, testlab, workflows]
+    needs: [changes, rust, spikes, gui, testlab, workflows, deny]
     if: always()
     runs-on: ubuntu-latest
     steps:
