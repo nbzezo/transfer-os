@@ -50,7 +50,8 @@ Tiến độ dự án và các phiên nằm ở `docs/TIEN-DO.md`, chỉ agent *
 ## Phiên cloud
 
 Phiên chạy trên cloud (container Linux) theo `docs/DONG-BO-CLOUD.md`: báo cáo qua phiên **Lead cloud**, không
-gọi `pm`, **không commit `docs/TIEN-DO.md`**, nhận việc qua kênh đồng bộ trước khi làm.
+gọi `pm`, **không commit `docs/TIEN-DO.md`**, nhận việc qua kênh đồng bộ trước khi làm, mỗi PR có mục
+"Bàn giao", không sửa `AGENTS.md`, `CLAUDE.md`, `.github/`, cấu hình lint/CI trừ khi được giao rõ.
 
 ## Cấm
 
