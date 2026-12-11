@@ -161,6 +161,8 @@ khẩu sai báo một lỗi chung như ADR 0015.
     `opened`. `opened` **chỉ để hiển thị** (`ListReceived`, tên máy trong danh sách gói nền), không dùng để chọn gói
     nền (mục 6). Nhận lại cùng mã không đặt lại `apply`; gói đang áp/đã áp hoặc đang là nền của lần nhận dở thì không
     nhận đè.
+  - Chặn nhận đè gói đang áp/đã áp hiện xảy ra **sau khi nhận xong** (agent/CLI không mở, không áp bản vừa nhận, giữ
+    nguyên `state.json`, `Warning` câu cố định chỉ kèm mã gói); chặn ngay ở `Open` chờ làn T thêm `set_open_check(id)`.
   - Mở khóa sớm ở máy đích là **tùy chọn** (lead chính, 2026-12-11): nhận xong gói mã hóa, GUI hiện "Đã nhận gói (đã mã
     hóa)" (`Event::PackageLocked`), không bắt hỏi mật khẩu ngày gửi trước; người dùng mở bằng `Unlock` khi muốn xem
     hoặc áp. Ngày bàn giao, máy đích nhập mật khẩu **một lần** cho gói tăng dần (`unlock_with_base` mở cả gói nền).
@@ -193,7 +195,9 @@ từ nơi gói nền đang nằm:
     trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ."
   - Chỉ khi đã ghép bằng mã, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói có thể làm nền** (phương án B,
     lead chính duyệt 2026-12-11; máy đích không cần mở khóa trước): theo `state.json` (mục 5) gói `via = network`,
-    **mã hóa**, `base = None` (không tăng dần), gói đủ, `apply` là `none`/`rolled_back`; tối đa 64 gói, mới nhận trước.
+    **mã hóa**, `base = None` (không tăng dần), gói đủ, `apply` là `none`/`rolled_back`; tối đa 16 gói (`MAX_BASE_CANDIDATES`), mới nhận trước
+    (`ListReceived` vẫn tối đa 64). Agent cắt ở 16 trước khi đưa transport; transport vẫn từ chối danh sách vượt 16 và
+    agent báo câu cố định (không để ghép đôi dừng mà không rõ lý do).
     Máy đích chưa mở khóa thì không biết `presync`: máy nguồn kiểm (gạch dưới). Mỗi gói
     `{package_id, created_unix, source_hostname}`: có `opened` thì lấy từ đó; chưa mở thì `created_unix =
     received_unix`, `source_hostname = ""` (GUI máy nguồn hiện tên từ manifest nó tự giải mã). Chỉ để người dùng nhận
@@ -329,7 +333,8 @@ callback mới nhận ngữ cảnh kết nối (danh sách rỗng), nên agent c
   ngày bàn giao máy nguồn `Fetch`, giải mã bằng mật khẩu của `Start`, gửi tăng dần → máy đích `Unlock` một lần → áp
   thành công. Máy nguồn: mật khẩu khác, manifest không `presync`, có `base`, hoặc mã không khớp danh sách → `Warning`
   câu cố định rồi gửi bản đầy đủ, bộ đếm sai của máy đích không đổi; danh sách gồm gói mã hóa chưa mở với
-  `source_hostname` rỗng, không gồm gói tăng dần, gói rõ, gói đang áp/đã áp, tối đa 64; `state.json` hỏng → coi như
+  `source_hostname` rỗng, không gồm gói tăng dần, gói rõ, gói đang áp/đã áp, tối đa 16 (`MAX_BASE_CANDIDATES`), mới
+  nhận trước; `state.json` hỏng → coi như
   không có, không panic; `state.json` không chứa mật khẩu thử (test tìm chuỗi).
 - P6-1b, không Argon2 khi giữ kết nối: qua agent thật với `idle` của máy nhận ngắn (ví dụ 30 giây, ngắn hơn thời gian
   dẫn xuất khóa trong bản debug), gửi tăng dần thành công; chứng minh không dẫn xuất khóa trong lúc máy nhận đang chờ

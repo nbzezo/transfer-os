@@ -322,6 +322,12 @@ impl ReceivedStore {
     }
 }
 
+/// Nhận lại gói đang áp/đã áp (ADR 0016 mục 5): câu cố định cho agent và CLI, chỉ kèm mã gói. Không mở, không áp bản
+/// vừa nhận và không ghi đè `state.json` (giữ `apply` và `opened` cũ).
+pub fn already_applied(id: &str) -> String {
+    format!("Gói {id} đang được áp hoặc đã áp trên máy này; không mở bản vừa nhận.")
+}
+
 /// Băm BLAKE3 (hex) byte của file `path`, đọc theo dòng.
 pub fn file_blake3(path: &Path) -> io::Result<String> {
     let mut h = blake3::Hasher::new();

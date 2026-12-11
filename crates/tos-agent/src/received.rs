@@ -162,9 +162,8 @@ impl Agent {
         let store = self.store();
         let apply = match store.read(&id) {
             Load::Found(s) if !s.apply.not_applied() => {
-                return warn(format!(
-                    "Gói {id} đã được áp trên máy này; không mở bản vừa nhận."
-                ));
+                tracing::warn!(package = %id, "nhận lại gói đang/đã áp; không mở");
+                return warn(tos_core::received::already_applied(&id));
             }
             Load::Found(s) => s.apply,
             Load::Missing => Apply::None,

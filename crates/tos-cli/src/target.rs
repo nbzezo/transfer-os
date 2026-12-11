@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tos_core::received::{Apply, Load, NoPrune, PackageState, ReceivedStore, Via};
+use tos_core::received::{Apply, Load, NoPrune, PackageState, ReceivedStore, Via, already_applied};
 use tos_core::win::{WinFs, WinProbe, WinProfiles, WinSleep, detect_target};
 use tos_core::{
     AwakeGuard, FileApplier, FileJournal, Job, ProfileApplier, TargetMachine, fmt_bytes,
@@ -204,10 +204,7 @@ pub fn receive(
     // không áp lại bản vừa nhận.
     let apply_state = match store.read(&id) {
         Load::Found(s) if !s.apply.not_applied() => {
-            return Err(fail(
-                EXIT_BLOCKED,
-                format!("gói {id} đã được áp trên máy này; không áp lại bản vừa nhận"),
-            ));
+            return Err(fail(EXIT_BLOCKED, already_applied(&id)));
         }
         Load::Corrupt => {
             return Err(fail(

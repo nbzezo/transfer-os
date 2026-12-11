@@ -75,6 +75,15 @@ enum Cmd {
         /// Gửi tiếp gói của lần trước (mã gói in ra khi bắt đầu gửi).
         #[arg(long)]
         resume: Option<String>,
+        /// Chưa hỗ trợ (P6-2c): có cờ là báo lỗi, không bỏ qua. Giá trị (nếu ai lỡ gõ) không bao giờ được in.
+        #[arg(long, num_args = 0..=1, hide = true)]
+        password: Option<Option<String>>,
+        /// Chưa hỗ trợ (P6-2c).
+        #[arg(long, hide = true)]
+        base: Option<String>,
+        /// Chưa hỗ trợ (P6-2c).
+        #[arg(long, hide = true)]
+        presync: bool,
     },
     /// Máy mới: chờ máy cũ gửi qua mạng rồi chép vào máy này.
     Receive {
@@ -173,7 +182,22 @@ fn main() -> ExitCode {
     }
 }
 
+/// `send` với tùy chọn chưa làm (P6-2c): lỗi `EXIT_USAGE` câu cố định, trước khi đụng gì.
+fn refuse_unsupported(cmd: &Cmd) -> anyhow::Result<()> {
+    if let Cmd::Send {
+        password,
+        base,
+        presync,
+        ..
+    } = cmd
+    {
+        source::refuse_send_options(password.is_some(), base.is_some(), *presync)?;
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> anyhow::Result<()> {
+    refuse_unsupported(&cli.cmd)?;
     if !matches!(cli.cmd, Cmd::Report { .. }) && !tos_win::privilege::is_elevated()? {
         return Err(fail(
             EXIT_NOT_ADMIN,
@@ -198,6 +222,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             users,
             retry_minutes,
             resume,
+            ..
         } => source::send(
             &mut env,
             &to,
@@ -261,5 +286,34 @@ fn print_addresses(addr: SocketAddr) {
                 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P6-2c chưa làm: `send --password/--base/--presync` báo lỗi rõ (mã 2, câu cố định), không bỏ qua; giá trị lỡ gõ
+    /// sau `--password` không lọt vào lời báo.
+    #[test]
+    fn send_refuses_unsupported_options() {
+        let typed = "khong-bao-gio-in-ra";
+        for (args, flag) in [
+            (vec!["--password"], "--password"),
+            (vec!["--password", typed], "--password"),
+            (vec!["--base", "goi-nen-1"], "--base"),
+            (vec!["--presync"], "--presync"),
+        ] {
+            let mut argv = vec!["tos-cli", "send", "--to", "may-moi"];
+            argv.extend(&args);
+            let cli = Cli::try_parse_from(&argv).expect("cú pháp hợp lệ");
+            let e = refuse_unsupported(&cli.cmd).unwrap_err();
+            assert_eq!(exit_code(&e), tos_cli::EXIT_USAGE, "{args:?}");
+            let text = format!("{e:#}");
+            assert!(text.contains(flag), "{text}");
+            assert!(!text.contains(typed), "{text}");
+        }
+        let cli = Cli::try_parse_from(["tos-cli", "send", "--to", "may-moi"]).unwrap();
+        refuse_unsupported(&cli.cmd).unwrap();
     }
 }

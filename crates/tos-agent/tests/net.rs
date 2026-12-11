@@ -176,6 +176,95 @@ fn send(
     })
 }
 
+/// Mật khẩu thử sinh lúc chạy (không cố định trong mã).
+fn test_password() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let a = RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("thu-{a:016x}")
+}
+
+/// `prune` thật qua agent với gói **mã hóa** (P6-1b b1): máy gửi bật `enable_prune`, agent đích trả lời bằng
+/// `set_prune_check` theo `state.json` (gói mới → cho dọn) nên gửi xong không lỗi; agent ghi `state.json` rồi phát
+/// `PackageLocked`; `Unlock` thật bằng IPC mở được gói (`PackageReady`), sai mật khẩu thì không. `state.json` không
+/// chứa mật khẩu.
+#[test]
+fn encrypted_send_with_prune_then_unlock() {
+    let pw = test_password();
+    let l = lab();
+    let addr = pair(&l);
+    let key_pw = pw.clone();
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let key = tos_package::PackageKey::derive(
+            &tos_package::Password::new(key_pw).map_err(io::Error::other)?,
+            PKG,
+        )
+        .map_err(io::Error::other)?;
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        let mut sink = link.open(PKG, 1)?;
+        sink.enable_prune();
+        tos_package::write_package_encrypted(&manifest(), |_| Ok(NoData), &mut sink, &key)
+            .map(|_| ())
+            .map_err(io::Error::other)
+    });
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    assert!(matches!(next(&l), Event::Paired { .. }));
+    sender
+        .join()
+        .unwrap()
+        .expect("gửi xong, prune được máy đích cho phép");
+    let locked = until(&l, |e| matches!(e, Event::PackageLocked { .. }));
+    assert!(
+        !locked
+            .iter()
+            .any(|e| matches!(e, Event::PackageReady { .. })),
+        "{locked:?}"
+    );
+    assert!(
+        matches!(locked.last(), Some(Event::PackageLocked { package_id }) if package_id == PKG)
+    );
+    let st = ReceivedStore::new(&data_dir(&l))
+        .read(PKG)
+        .found()
+        .expect("state.json");
+    assert_eq!(
+        (st.via, st.encrypted, st.apply),
+        (Via::Network, true, Apply::None)
+    );
+
+    let unlock = |p: &str| {
+        reply(
+            &l,
+            Call::Unlock {
+                package_id: PKG.into(),
+                password: Some(tos_ipc::Secret::new(p.to_owned())),
+            },
+        )
+    };
+    let e = unlock(&format!("{pw}-sai")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::WrongPassword, "{e:?}");
+    unlock(&pw).expect("Unlock đúng mật khẩu");
+    match next(&l) {
+        Event::PackageReady {
+            package_id,
+            encrypted,
+            ..
+        } => assert_eq!((package_id.as_str(), encrypted), (PKG, true)),
+        ev => panic!("{ev:?}"),
+    }
+    let st = ReceivedStore::new(&data_dir(&l)).read(PKG).found().unwrap();
+    assert!(st.opened.is_some(), "Unlock ghi opened");
+    let raw = std::fs::read(data_dir(&l).join("packages").join(PKG).join("state.json")).unwrap();
+    let utf16: Vec<u8> = pw.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for needle in [pw.as_bytes(), utf16.as_slice()] {
+        assert!(
+            !raw.windows(needle.len()).any(|w| w == needle),
+            "state.json chứa mật khẩu"
+        );
+    }
+}
+
 fn data_dir(l: &Lab) -> std::path::PathBuf {
     l._tmp.path().join("data")
 }

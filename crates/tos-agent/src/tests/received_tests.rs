@@ -1,7 +1,9 @@
 //! P6-1b máy đích: `state.json`, `PackageLocked`, `Unlock`, `ListReceived`, điều kiện gói nền và `prune` (ADR 0015
 //! mục 7, ADR 0016 mục 5–6). Gói thật trên đĩa trong `<data>\incoming`, ghép đôi giả; mật khẩu sinh lúc chạy.
 
-use tos_core::received::{Apply, Load, PackageState, ReceivedStore, Via};
+use tos_core::received::{
+    Apply, Load, PackageState, ReceivedStore, Via, already_applied, opened_on_disk,
+};
 use tos_ipc::{ApplyState, ReceivedPackage};
 use tos_package::BaseInput;
 use tos_transport::net::{FetchRefusal, PruneRefusal};
@@ -162,7 +164,7 @@ fn received_packages_write_state_then_lock_or_open() {
     );
 }
 
-/// Nhận lại cùng mã không đặt lại `apply`; gói đang/đã áp hay `state.json` hỏng thì không mở bản vừa nhận.
+/// Nhận lại cùng mã không đặt lại `apply`; `state.json` hỏng thì không mở bản vừa nhận và không đoán lại.
 #[test]
 fn receiving_again_keeps_apply_state() {
     let pw = test_password();
@@ -170,18 +172,9 @@ fn receiving_again_keeps_apply_state() {
     let m = test_manifest(PKG, vec![]);
     let key = key_for(&pw, PKG);
     receive(&mut l, &m, Some(&key), None);
-    let ops = WinFs;
-    store(&l).set_apply(PKG, Apply::RolledBack, &ops).unwrap();
+    store(&l).set_apply(PKG, Apply::RolledBack, &WinFs).unwrap();
     receive(&mut l, &m, Some(&key), None);
     assert_eq!(state_of(&l, PKG).apply, Apply::RolledBack);
-    for apply in [Apply::Applying, Apply::Applied] {
-        store(&l).set_apply(PKG, apply, &ops).unwrap();
-        match receive(&mut l, &m, Some(&key), None) {
-            Event::Warning { message } => assert!(message.contains("đã được áp"), "{message}"),
-            e => panic!("{e:?}"),
-        }
-        assert_eq!(state_of(&l, PKG).apply, apply);
-    }
     let path = l.root.join(r"data\packages").join(PKG).join("state.json");
     fs::write(&path, b"{").unwrap();
     match receive(&mut l, &m, Some(&key), None) {
@@ -193,6 +186,70 @@ fn receiving_again_keeps_apply_state() {
         b"{",
         "file hỏng không bị đoán lại"
     );
+}
+
+/// ADR 0016 mục 5: nhận lại (đè byte) gói đang áp / đã áp → không mở, không áp, `state.json` giữ nguyên từng byte
+/// (`apply`, `opened` cũ), Warning câu cố định chỉ kèm mã gói, không xóa gì (gói khác còn nguyên). Byte gói đã đổi nên
+/// băm trong `opened` không còn khớp: lần đọc sau coi như chưa mở.
+///
+/// Ca `applying` qua mạng ngoài đời chỉ xảy ra khi `state.json` còn `applying` (áp dở rồi agent khởi động lại): đang áp
+/// thì agent bận, không ghép đôi được. Test đặt thẳng `applying` vào `state.json` để kiểm nhánh đó.
+#[test]
+fn receiving_over_applying_or_applied_keeps_state() {
+    let pw = test_password();
+    for apply in [Apply::Applying, Apply::Applied] {
+        let mut l = lab();
+        let key = key_for(&pw, PKG);
+        receive(&mut l, &test_manifest(PKG, vec![]), Some(&key), None);
+        assert!(matches!(
+            unlock(&mut l, PKG, Some(&pw)),
+            Response::Ok {
+                result: Reply::Ok,
+                ..
+            }
+        ));
+        while l.events.try_recv().is_ok() {}
+        receive(&mut l, &presync_manifest("goi-khac"), None, None);
+        store(&l).set_apply(PKG, apply, &WinFs).unwrap();
+        let path = l.root.join(r"data\packages").join(PKG).join("state.json");
+        let before = fs::read(&path).unwrap();
+        let old = state_of(&l, PKG);
+        assert!(
+            opened_on_disk(&old, &incoming(&l).join(PKG)).is_some(),
+            "trước khi nhận lại: đã mở"
+        );
+
+        let newer = Manifest {
+            created_unix: 99,
+            ..test_manifest(PKG, vec![])
+        };
+        let ev = receive(&mut l, &newer, Some(&key), None);
+        assert_eq!(
+            ev,
+            Event::Warning {
+                message: already_applied(PKG)
+            },
+            "{apply:?}"
+        );
+        assert!(
+            l.events.try_recv().is_err(),
+            "không PackageLocked/PackageReady"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "{apply:?}: state.json giữ nguyên"
+        );
+        let s = state_of(&l, PKG);
+        assert_eq!((s.apply, &s.opened), (apply, &old.opened));
+        assert!(
+            opened_on_disk(&s, &incoming(&l).join(PKG)).is_none(),
+            "{apply:?}: byte đã đổi → coi như chưa mở"
+        );
+        assert!(incoming(&l).join(PKG).is_dir());
+        assert!(incoming(&l).join("goi-khac").is_dir());
+        assert!(store(&l).read("goi-khac").found().is_some());
+    }
 }
 
 /// ADR 0016 Kiểm tra: gói gửi trước mã hóa **chưa từng mở** → gói tăng dần → `Unlock` **một lần** → áp được; xong thì
