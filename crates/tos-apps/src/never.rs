@@ -58,8 +58,11 @@ pub fn parts(path: &str) -> Vec<String> {
         ("HKEY_CURRENT_USER", "HKCU"),
         ("HKEY_LOCAL_MACHINE", "HKLM"),
     ] {
-        if p.len() >= var.len() && p[..var.len()].eq_ignore_ascii_case(var) {
-            p = format!("{full}{}", &p[var.len()..]);
+        // `get`: cắt theo byte giữa một ký tự nhiều byte (`é`) thì không khớp, không panic.
+        if let (Some(head), Some(rest)) = (p.get(..var.len()), p.get(var.len()..))
+            && head.eq_ignore_ascii_case(var)
+        {
+            p = format!("{full}{rest}");
         }
     }
     p.split('\\')

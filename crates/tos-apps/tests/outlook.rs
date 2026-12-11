@@ -224,6 +224,8 @@ fn profile_pst_paths_are_checked() {
         r"C:\Users\an\..\binh\x.pst",
         r"C:\Users\an\Documents\mat.pst",
         r"C:\Users\an\AppData\Local\Microsoft\Outlook\an@vi.du.ost",
+        // Tên ngắn 8.3 có thể là bí danh thư mục cấm: tự chép.
+        r"C:\Users\an\AppData\Local\MICROS~1\CREDEN~1\bidanh.pst",
     ]);
     let f = scan_user(&user(), &t.0, &reg);
     assert_eq!(
@@ -241,6 +243,7 @@ fn profile_pst_paths_are_checked() {
             pst("binh.pst", PstSkip::Outside),
             pst("x.pst", PstSkip::Outside),
             pst("mat.pst", PstSkip::Missing),
+            pst("bidanh.pst", PstSkip::Outside),
         ]
     );
     assert_never_copied(&f);
@@ -250,10 +253,17 @@ fn profile_pst_paths_are_checked() {
         .iter()
         .map(|t| format!("{}\n{}\n", t.title, t.detail))
         .collect();
-    for bad in ["may-chu", r"D:\", r"Mail\", r"Users\", r"binh\"] {
+    for bad in ["may-chu", r"D:\", r"Mail\", r"Users\", r"binh\", "CREDEN~1"] {
         assert!(!text.contains(bad), "{bad}: {text}");
     }
-    for name in ["chung.pst", "cu.pst", "binh.pst", "mat.pst", "2019.pst"] {
+    for name in [
+        "chung.pst",
+        "cu.pst",
+        "binh.pst",
+        "mat.pst",
+        "2019.pst",
+        "bidanh.pst",
+    ] {
         assert!(text.contains(name), "{name}");
     }
 }
@@ -285,8 +295,18 @@ fn accounts_without_passwords() {
     }
     let tasks = manual_tasks(&f);
     assert_eq!(tasks.len(), 2);
-    assert!(tasks[0].title.contains("an@vi.du"));
+    assert_eq!(tasks[0].title, "Thêm lại tài khoản email 1 trong Outlook");
+    assert!(tasks[0].detail.contains("an@vi.du"));
     assert!(tasks[0].detail.contains("imap.vi.du") && tasks[0].detail.contains("smtp.vi.du"));
+    assert!(tasks[1].detail.contains("an@congty.vn"));
+    // Email và máy chủ không bao giờ nằm trong tiêu đề.
+    for t in &tasks {
+        assert!(
+            !t.title.contains("vi.du") && !t.title.contains("congty"),
+            "{}",
+            t.title
+        );
+    }
     let text = format!("{tasks:?} {f:?}");
     assert!(!text.contains("BI-MAT"));
     // Debug của kết quả không in email hay máy chủ (không vào log nếu ai đó log nó).

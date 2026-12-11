@@ -300,14 +300,15 @@ pub fn scan_user(user: &UserProfile, root: &Path, reg: &dyn ProfileReader) -> Fo
 /// Việc làm tay cho người dùng từ kết quả [`scan_user`] (tiếng Việt). `app` để trống: gắn `AppId` khi nối manifest.
 pub fn manual_tasks(found: &Found) -> Vec<ManualTask> {
     let mut tasks = Vec::new();
-    for a in &found.accounts {
+    // Email và máy chủ chỉ nằm trong `detail`, không trong `title` (lead chính, #132).
+    for (i, a) in found.accounts.iter().enumerate() {
         let servers = if a.servers.is_empty() {
             String::new()
         } else {
             format!(" Máy chủ trên máy cũ: {}.", a.servers.join(", "))
         };
         tasks.push(ManualTask {
-            title: format!("Thêm lại tài khoản {} trong Outlook", a.email),
+            title: format!("Thêm lại tài khoản email {} trong Outlook", i + 1),
             detail: format!(
                 "Mở Outlook trên máy mới, chọn Tệp → Thêm tài khoản và nhập {}.{servers} Mật khẩu không được chép: \
                  nhập lại khi Outlook hỏi.",
@@ -659,6 +660,12 @@ pub fn pst_rel(path: &str, profile_dir: &str) -> Option<String> {
         .strip_prefix('\\')
         .filter(|r| !r.is_empty())?;
     LogicalPath::new(PathRoot::Drive('C'), rel).ok()?;
+    // Tên ngắn 8.3 (`MICROS~1`) có thể là bí danh của thư mục cấm, so tên không bắt được. Như W0: thành phần nào có
+    // `~` cũng coi như có thể chạm thư mục cấm, không chép, thành việc tự chép (lead chính, #132). Vị trí mặc định đọc
+    // tên thật bằng `read_dir`, không qua hàm này.
+    if rel.split('\\').any(|part| part.contains('~')) {
+        return None;
+    }
     Some(rel.to_string())
 }
 
@@ -739,6 +746,10 @@ mod tests {
             r"C:\Users\an\a.pst.",
             r"C:\Users\an\CON\a.pst",
             r"%USERPROFILE%\a.pst",
+            r"C:\Users\an\AppData\Local\MICROS~1\CREDEN~1\a.pst",
+            r"C:\Users\an\Documents\LUUTRU~1.PST",
+            r"C:\Users\an\Documents\Ban sao ~ 2.pst",
+            r"C:\Users\an\~\a.pst",
             "C:/Users/an/a.pst",
             r"Documents\a.pst",
             "",
@@ -757,6 +768,9 @@ mod tests {
         ] {
             assert!(allowed(rel), "{rel}");
         }
+        // Tên có dấu: không panic khi so tiền tố biến hồ sơ.
+        assert!(allowed("éé.pst"));
+        assert!(allowed(r"Tài liệu\Thư.pst"));
         for rel in [
             r"AppData\Local\Microsoft\Credentials\a.pst",
             r"AppData\Roaming\Microsoft\Protect\a.pst",
