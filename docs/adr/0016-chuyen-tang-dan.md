@@ -207,6 +207,16 @@ gói nền nằm trong manifest đã mã hóa, nên bên nhập chưa biết gó
   - Nằm dưới thư mục dữ liệu của agent (`%ProgramData%\TransferOS\packages\<mã>\state.json`, không trong thư mục gói),
     DACL như journal: chỉ Administrators + SYSTEM (ADR 0007, 0008). Ghi bền: file tạm cùng thư mục, flush, đổi tên đè.
     Không chứa gì ngoài các trường trên: không mật khẩu, khóa hay thứ gì dẫn xuất từ mật khẩu.
+  - **Mọi lần ghi qua `ReceivedStore::update`** (sửa 2026-12-12, P6-3 (a2)): đọc–sửa–ghi dưới khóa độc quyền theo
+    mã, `packages\<mã>\state.lock` (file rỗng, mở như bên dọn của `held.lock`: đọc + ghi, chia sẻ 0, không đi theo
+    reparse point). Bận thì thử lại tới 2 s rồi báo bận ("đang được chương trình khác ghi"); không bao giờ ghi khi
+    chưa có khóa. `set_apply`, `set_opened`, `record_received`, dấu dọn của `remove_received` chỉ đổi trường của mình
+    trên bản đọc **dưới khóa**, nên agent và `tos-cli` (hay hai luồng) ghi cùng gói không làm mất trường của nhau.
+    `record_received` kiểm lại "đang/đã áp, hay `state.json` hỏng" dưới khóa (từ chối, không xóa thư mục gói) và giữ
+    `apply` đang có; chỉ xóa thư mục gói tăng dần vừa nhận khi đã kiểm dưới khóa mà lần ghi lỗi, bận
+    thì giữ. Thứ tự khóa: journal (ADR 0018) → `held.lock` → `state.lock`; `state.lock` luôn trong cùng, chỉ giữ
+    trong lúc đọc–sửa–ghi: trong đó không lấy khóa khác, không chạy Argon2, không gọi mạng. `state.lock` khác
+    `held.lock`: giữ cái này không chặn lấy cái kia. Đọc không cần khóa (file được thay nguyên tử).
   - Đọc hỏng hoặc thiếu → coi như không có `state.json` (không panic) và **coi như có thể đã áp** (không làm gói nền
     được, không có trong `ListReceived`, `Unlock` từ chối), không đoán `none`. Ngoại lệ duy nhất: gói
     **nhập từ ổ rời** (chưa từng có `state.json` trên máy này) **và** marker `journal\package.txt` không chỉ gói đó →

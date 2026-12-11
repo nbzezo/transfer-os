@@ -172,7 +172,7 @@ impl Agent {
             Ok(_) => false,
             Err(e) => return warn(format!("Đã nhận gói nhưng không mở được: {e}")),
         };
-        let mut state = PackageState {
+        let state = PackageState {
             via: Via::Network,
             received_unix: unix_now(),
             encrypted,
@@ -191,11 +191,10 @@ impl Agent {
         }
         match self.import_from(dir, None) {
             Ok(ready) => {
-                if let Some(m) = &self.manifest {
-                    state.opened = opened_of(dir, m);
-                    if let Err(e) = store.write(&id, &state, self.machine.fs()) {
-                        tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
-                    }
+                if let Some(m) = &self.manifest
+                    && let Err(e) = store.set_opened(&id, opened_of(dir, m), self.machine.fs())
+                {
+                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
                 }
                 ready
             }
@@ -229,7 +228,7 @@ impl Agent {
         // 3. `state.json` (nhận qua mạng) và `incoming\<mã>`; không bao giờ nhận đường dẫn.
         let store = self.store();
         let not_here = || invalid(format!("Không có gói {id} nhận qua mạng trên máy này."));
-        let mut state = match store.read(id) {
+        let state = match store.read(id) {
             Load::Found(s) if s.via == Via::Network => s,
             _ => return Err(not_here()),
         };
@@ -314,8 +313,7 @@ impl Agent {
             let ready = self.import_from(&dir, None)?;
             if let Some(m) = &self.manifest {
                 // `opened` chỉ để hiển thị (ADR 0016 mục 5): ghi lỗi thì gói vẫn mở, lần sau hiện như chưa mở.
-                state.opened = opened_of(&dir, m);
-                if let Err(e) = store.write(id, &state, self.machine.fs()) {
+                if let Err(e) = store.set_opened(id, opened_of(&dir, m), self.machine.fs()) {
                     tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
                 }
             }
@@ -407,10 +405,12 @@ impl Agent {
             self.unlock_failures.remove(&b.to_ascii_lowercase());
         }
         // 8. `opened` bền trước khi đổi gói đang mở.
-        state.opened = opened_of(&dir, &manifest);
-        store
-            .write(id, &state, self.machine.fs())
+        let written = store
+            .set_opened(id, opened_of(&dir, &manifest), self.machine.fs())
             .map_err(|e| failed(format!("Không ghi được trạng thái gói {id}: {e}")))?;
+        if !written {
+            return Err(not_here());
+        }
         // 9. Thay gói, manifest và hai khóa cùng lúc.
         let ready = package_ready(&manifest, true);
         tracing::info!(

@@ -28,6 +28,10 @@ pub const STATE_FILE: &str = "state.json";
 const TEMP_FILE: &str = "state.json.tmp";
 /// Khóa giữ gói (làm gói nền, đang dọn) trong `packages\<mã>\`, file rỗng (ADR 0016 mục 5; [`BaseLock`]).
 pub const LOCK_FILE: &str = "held.lock";
+/// Khóa đọc–sửa–ghi `state.json` trong `packages\<mã>\`, file rỗng, độc quyền ([`ReceivedStore::update`]).
+pub const STATE_LOCK_FILE: &str = "state.lock";
+/// `update` chờ khóa [`STATE_LOCK_FILE`] tối đa chừng này rồi báo bận.
+pub const STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// `state.json` thật dưới 2 KiB; lớn hơn trần này là file lạ.
 const MAX_STATE_BYTES: u64 = 16 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -242,9 +246,40 @@ impl ReceivedStore {
         }
     }
 
-    /// Ghi bền `state.json` của gói `id`: khóa `packages` và `packages\<id>` (chỉ Administrators + SYSTEM; thư mục con
-    /// có sẵn với DACL riêng cũng bị khóa lại), từ chối liên kết, ghi file tạm, flush, đổi tên đè, flush thư mục.
+    /// Ghi đè cả `state.json` của gói `id` bằng `state`, qua [`update`](Self::update) (dưới `state.lock`). Chỉ cho
+    /// trạng thái dựng hẳn từ đầu (test, mục mới); sửa một trường của trạng thái đang có thì dùng `update`, để không
+    /// mất trường bên khác vừa ghi.
     pub fn write(&self, id: &str, state: &PackageState, ops: &dyn FsOps) -> Result<(), ModelError> {
+        self.update(id, ops, |_| Ok::<_, ModelError>(Some(state.clone())))
+            .map(drop)
+    }
+
+    /// Đọc–sửa–ghi `state.json` của gói `id` dưới khóa độc quyền theo mã (`packages\<mã>\state.lock`, P6-3 (a2)):
+    /// tạo và khóa thư mục như [`write`](Self::write) → lấy khóa (bận thì thử lại tới [`STATE_LOCK_WAIT`] rồi báo
+    /// bận, **không** ghi khi chưa có khóa) → đọc → `f(đọc được)` → `Some(trạng thái mới)` thì ghi bền (file tạm, flush,
+    /// đổi tên đè, flush thư mục) → nhả khóa. `None`: không ghi. Trả trạng thái đã ghi.
+    ///
+    /// Thứ tự khóa: journal (ADR 0018) → `held.lock` ([`lock`](Self::lock)) → `state.lock`. `state.lock` luôn trong
+    /// cùng và chỉ giữ trong lúc đọc–sửa–ghi: trong `f` không lấy khóa nào khác, không chạy Argon2, không gọi mạng,
+    /// không gọi `update`/`write` (cùng hay khác mã). Đọc (`read`, `list`) không cần khóa: file được thay nguyên tử.
+    pub fn update<E: From<ModelError>>(
+        &self,
+        id: &str,
+        ops: &dyn FsOps,
+        f: impl FnOnce(Load) -> Result<Option<PackageState>, E>,
+    ) -> Result<Option<PackageState>, E> {
+        let dir = self.prepare_dir(id, ops)?;
+        let _lock = state_lock(id, &dir.join(STATE_LOCK_FILE))?;
+        let Some(state) = f(self.read(id))? else {
+            return Ok(None);
+        };
+        write_state(&dir, &state)?;
+        Ok(Some(state))
+    }
+
+    /// Tạo `packages` và `packages\<id>` (chỉ Administrators + SYSTEM; thư mục con có sẵn với DACL riêng cũng bị khóa
+    /// lại), từ chối liên kết.
+    fn prepare_dir(&self, id: &str, ops: &dyn FsOps) -> Result<PathBuf, ModelError> {
         let dir = self
             .package_dir(id)
             .ok_or_else(|| ModelError::Other(format!("mã gói không hợp lệ: {id}")))?;
@@ -268,39 +303,55 @@ impl ReceivedStore {
             )));
         }
         ops.protect_dir(&dir)?;
-        let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| ModelError::Other(format!("state.json: {e}")))?;
-        let tmp = dir.join(TEMP_FILE);
-        // File tạm còn sót (hay liên kết ai đó đặt sẵn): xóa trước, rồi tạo mới hẳn.
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_at(&tmp)(e)),
-        }
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(io_at(&tmp))?;
-        f.write_all(&bytes).map_err(io_at(&tmp))?;
-        f.sync_all().map_err(io_at(&tmp))?;
-        drop(f);
-        let path = dir.join(STATE_FILE);
-        fs::rename(&tmp, &path).map_err(io_at(&path))?;
-        sync_dir(&dir)
+        Ok(dir)
     }
 
-    /// Đổi `apply` của gói `id` nếu đã có `state.json` đọc được. `Ok(false)`: không có (gói từ ổ rời) hoặc hỏng.
+    /// Đổi `apply` của gói `id` nếu đã có `state.json` đọc được, giữ mọi trường khác như đang có lúc ghi.
+    /// `Ok(false)`: không có (gói từ ổ rời) hoặc hỏng; khi đó không tạo gì.
     pub fn set_apply(&self, id: &str, apply: Apply, ops: &dyn FsOps) -> Result<bool, ModelError> {
-        let Load::Found(mut s) = self.read(id) else {
+        // Đọc trước không khóa: gói từ ổ rời không có thư mục trong `packages`, không tạo thư mục rỗng cho nó.
+        if !matches!(self.read(id), Load::Found(_)) {
             return Ok(false);
-        };
-        if s.apply == apply {
-            return Ok(true);
         }
-        s.apply = apply;
-        self.write(id, &s, ops)?;
-        Ok(true)
+        let mut found = false;
+        self.update(id, ops, |load| {
+            let Load::Found(mut s) = load else {
+                return Ok::<_, ModelError>(None);
+            };
+            found = true;
+            if s.apply == apply {
+                return Ok(None);
+            }
+            s.apply = apply;
+            Ok(Some(s))
+        })?;
+        Ok(found)
+    }
+
+    /// Đặt `opened` (chỉ để hiển thị, ADR 0016 mục 5) của gói `id` nếu đã có `state.json` đọc được, giữ mọi trường
+    /// khác như đang có lúc ghi (`apply` bên áp vừa đổi không bị ghi đè). `Ok(false)`: không có hoặc hỏng.
+    pub fn set_opened(
+        &self,
+        id: &str,
+        opened: Option<Opened>,
+        ops: &dyn FsOps,
+    ) -> Result<bool, ModelError> {
+        if !matches!(self.read(id), Load::Found(_)) {
+            return Ok(false);
+        }
+        let mut found = false;
+        self.update(id, ops, |load| {
+            let Load::Found(mut s) = load else {
+                return Ok::<_, ModelError>(None);
+            };
+            found = true;
+            if s.opened == opened {
+                return Ok(None);
+            }
+            s.opened = opened;
+            Ok(Some(s))
+        })?;
+        Ok(found)
     }
 
     /// Dọn khối thừa của gói `id` đang nhận được không: không khi gói đang/đã áp (hay `state.json` hỏng), không khi gói
@@ -404,6 +455,13 @@ impl ReceivedStore {
     /// quyền) thấy gói vừa nhận. Ghi lỗi mà gói là gói tăng dần: xóa thư mục gói vừa nhận `dir` trước khi nhả (không có
     /// `state.json` thì gói không mở được nữa, phải nhận lại), để không còn gói tăng dần nào trên ổ mà gói nền của nó có
     /// thể bị dọn.
+    ///
+    /// Ghi qua [`update`](Self::update): `apply` lấy theo `state.json` đang có lúc ghi (nhận lại không đặt lại
+    /// `apply`), không theo `state.apply` bên gọi đọc trước đó. Gói đã thành đang/đã áp trong lúc nhận, hay
+    /// `state.json` hỏng → từ chối ([`already_applied`]) và **không** xóa thư mục gói (bên áp đang dùng nó). Chỉ xóa
+    /// khi đã kiểm dưới `state.lock` rằng gói chưa áp mà lần ghi sau đó lỗi; lỗi trước khi kiểm được (bận quá
+    /// [`STATE_LOCK_WAIT`], không tạo được thư mục `packages`) thì giữ thư mục gói: chưa biết bên áp có đang dùng nó
+    /// không. Gói giữ lại như vậy không có `state.json` mới nên không mở được, lần nhận sau ghi đè.
     pub fn record_received<H>(
         &self,
         id: &str,
@@ -412,13 +470,41 @@ impl ReceivedStore {
         ops: &dyn FsOps,
         hold: H,
     ) -> Result<(), ModelError> {
-        let written = self.write(id, state, ops);
-        if written.is_err()
-            && state.base.is_some()
-            && let Err(e) = fs::remove_dir_all(dir)
-        {
-            tracing::warn!(package = %id, os_code = ?e.raw_os_error(), "không xóa được gói tăng dần vừa nhận");
+        enum Refused {
+            Applied,
+            Store(ModelError),
         }
+        impl From<ModelError> for Refused {
+            fn from(e: ModelError) -> Self {
+                Self::Store(e)
+            }
+        }
+        let mut checked = false;
+        let written = self.update(id, ops, |load| {
+            let apply = match load {
+                Load::Found(s) if s.apply.not_applied() => s.apply,
+                Load::Missing => Apply::None,
+                Load::Found(_) | Load::Corrupt => return Err(Refused::Applied),
+            };
+            checked = true;
+            Ok(Some(PackageState {
+                apply,
+                ..state.clone()
+            }))
+        });
+        let written = match written {
+            Ok(_) => Ok(()),
+            Err(Refused::Applied) => Err(ModelError::Other(already_applied(id))),
+            Err(Refused::Store(e)) => {
+                if checked
+                    && state.base.is_some()
+                    && let Err(e) = fs::remove_dir_all(dir)
+                {
+                    tracing::warn!(package = %id, os_code = ?e.raw_os_error(), "không xóa được gói tăng dần vừa nhận");
+                }
+                Err(e)
+            }
+        };
         drop(hold);
         written
     }
@@ -437,14 +523,25 @@ impl ReceivedStore {
         if self.base_of_unapplied(id) {
             return Removal::Kept(Kept::BaseOfUnapplied);
         }
-        let Load::Found(mut state) = self.read(id) else {
+        if !matches!(self.read(id), Load::Found(_)) {
             return Removal::Kept(Kept::NoState);
-        };
-        if state.removed_unix.is_none() {
-            state.removed_unix = Some(unix_now());
-            if self.write(id, &state, ops).is_err() {
-                return Removal::Kept(Kept::Error(LockError { os_code: None }));
+        }
+        let mut found = false;
+        let marked = self.update(id, ops, |load| {
+            let Load::Found(mut state) = load else {
+                return Ok::<_, ModelError>(None);
+            };
+            found = true;
+            if state.removed_unix.is_some() {
+                return Ok(None);
             }
+            state.removed_unix = Some(unix_now());
+            Ok(Some(state))
+        });
+        match marked {
+            Err(_) => return Removal::Kept(Kept::Error(LockError { os_code: None })),
+            Ok(_) if !found => return Removal::Kept(Kept::NoState),
+            Ok(_) => {}
         }
         match is_link(pkg_dir) {
             Ok(false) => {}
@@ -592,6 +689,72 @@ fn open_lock(path: &Path, _mode: LockMode) -> io::Result<File> {
         .open(path)
 }
 
+/// Câu báo khi `state.lock` của gói `id` bận quá [`STATE_LOCK_WAIT`].
+pub fn state_busy(id: &str) -> String {
+    format!("Trạng thái gói {id} đang được chương trình khác ghi; thử lại sau ít giây.")
+}
+
+/// Lấy khóa độc quyền `state.lock` ở `path`, thử lại tới [`STATE_LOCK_WAIT`]. Hết giờ → lỗi bận ([`state_busy`]).
+fn state_lock(id: &str, path: &Path) -> Result<File, ModelError> {
+    let deadline = std::time::Instant::now() + STATE_LOCK_WAIT;
+    loop {
+        match open_state_lock(path) {
+            Ok(Some(f)) => return Ok(f),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => return Err(ModelError::Other(state_busy(id))),
+            Err(e) => return Err(io_at(path)(e)),
+        }
+    }
+}
+
+/// Windows: như `held.lock` của bên dọn (đọc + ghi, chia sẻ 0, không đi theo reparse point); sharing violation → bận.
+#[cfg(windows)]
+fn open_state_lock(path: &Path) -> io::Result<Option<File>> {
+    match open_lock(path, LockMode::Clean) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if is_sharing_violation(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ngoài Windows (test Linux): khóa file độc quyền của hệ điều hành, để `update` vẫn tuần tự khi chạy test ở đó.
+#[cfg(not(windows))]
+fn open_state_lock(path: &Path) -> io::Result<Option<File>> {
+    let f = open_lock(path, LockMode::Clean)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Ghi bền `state.json` vào thư mục gói `dir` (đã qua `prepare_dir`, đang cầm `state.lock`): file tạm, flush, đổi
+/// tên đè, flush thư mục.
+fn write_state(dir: &Path, state: &PackageState) -> Result<(), ModelError> {
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| ModelError::Other(format!("state.json: {e}")))?;
+    let tmp = dir.join(TEMP_FILE);
+    // File tạm còn sót (hay liên kết ai đó đặt sẵn): xóa trước, rồi tạo mới hẳn.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_at(&tmp)(e)),
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io_at(&tmp))?;
+    f.write_all(&bytes).map_err(io_at(&tmp))?;
+    f.sync_all().map_err(io_at(&tmp))?;
+    drop(f);
+    let path = dir.join(STATE_FILE);
+    fs::rename(&tmp, &path).map_err(io_at(&path))?;
+    sync_dir(dir)
+}
+
 fn is_sharing_violation(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
@@ -729,6 +892,195 @@ mod tests {
     }
 
     /// ADR 0016 mục 5: nhận đè bị chặn ngay ở `open` theo `state.json`.
+    /// Hai luồng cùng `update` một mã (đọc–sửa–ghi, mỗi luồng cộng 1 vào `received_unix` 100 lần): không mất lần ghi
+    /// nào. Song song đó `set_apply` và `set_opened` đua nhau trên mã khác: trường của mỗi bên còn nguyên.
+    #[test]
+    fn concurrent_updates_lose_no_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let ops = Ops::default();
+        store.write("goi-1", &state(0), &ops).unwrap();
+        store.write("goi-2", &state(0), &ops).unwrap();
+        let opened = Opened {
+            manifest_blake3: "a".repeat(64),
+            index_blake3: "b".repeat(64),
+            source_hostname: "MAY-CU".into(),
+            created_unix: 7,
+            presync: false,
+        };
+        std::thread::scope(|sc| {
+            for _ in 0..2 {
+                sc.spawn(|| {
+                    for _ in 0..100 {
+                        store
+                            .update("goi-1", &ops, |load| {
+                                let Load::Found(mut s) = load else {
+                                    panic!("phải có state.json")
+                                };
+                                s.received_unix += 1;
+                                Ok::<_, ModelError>(Some(s))
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+            sc.spawn(|| {
+                for i in 0..50 {
+                    let a = if i % 2 == 0 {
+                        Apply::Applying
+                    } else {
+                        Apply::None
+                    };
+                    assert!(store.set_apply("goi-2", a, &ops).unwrap());
+                }
+                assert!(store.set_apply("goi-2", Apply::Applied, &ops).unwrap());
+            });
+            sc.spawn(|| {
+                for i in 0..50 {
+                    let o = (i % 2 == 0).then(|| opened.clone());
+                    assert!(store.set_opened("goi-2", o, &ops).unwrap());
+                }
+                assert!(
+                    store
+                        .set_opened("goi-2", Some(opened.clone()), &ops)
+                        .unwrap()
+                );
+            });
+        });
+        assert_eq!(store.read("goi-1").found().unwrap().received_unix, 200);
+        let s2 = store.read("goi-2").found().unwrap();
+        assert_eq!((s2.apply, s2.opened), (Apply::Applied, Some(opened)));
+    }
+
+    /// `state.lock` đang bị giữ: `update` chờ tới `STATE_LOCK_WAIT` rồi báo bận, không gọi `f`, không ghi. Nhả thì ghi
+    /// được. `set_apply`/`set_opened` trên gói chưa có `state.json` không tạo thư mục.
+    #[test]
+    fn busy_state_lock_reports_busy_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let ops = Ops::default();
+        store.write("goi-1", &state(5), &ops).unwrap();
+        let lock_path = tmp
+            .path()
+            .join("packages")
+            .join("goi-1")
+            .join(STATE_LOCK_FILE);
+        let held = open_state_lock(&lock_path).unwrap().expect("khóa rảnh");
+        let started = std::time::Instant::now();
+        let err = store
+            .update("goi-1", &ops, |_| -> Result<_, ModelError> {
+                panic!("không được gọi f khi chưa có khóa")
+            })
+            .unwrap_err();
+        assert!(started.elapsed() >= STATE_LOCK_WAIT);
+        assert_eq!(
+            err.to_string(),
+            ModelError::Other(state_busy("goi-1")).to_string()
+        );
+        let err = store.set_apply("goi-1", Apply::Applying, &ops).unwrap_err();
+        assert!(
+            err.to_string().contains("đang được chương trình khác ghi"),
+            "{err}"
+        );
+        assert_eq!(store.read("goi-1"), Load::Found(state(5)));
+        drop(held);
+        assert!(store.set_apply("goi-1", Apply::Applying, &ops).unwrap());
+        assert!(!store.set_apply("khac", Apply::Applying, &ops).unwrap());
+        assert!(!store.set_opened("khac", None, &ops).unwrap());
+        assert!(!tmp.path().join("packages").join("khac").exists());
+    }
+
+    /// `state.lock` và `held.lock` là hai khóa riêng: giữ một không chặn lấy khóa kia (thứ tự khóa: `held.lock` rồi
+    /// mới `state.lock`, ví dụ `remove_received` ghi dấu dọn khi đang cầm khóa dọn).
+    #[test]
+    fn state_lock_and_held_lock_are_independent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let ops = Ops::default();
+        store.write("goi-1", &state(5), &ops).unwrap();
+        let lock_path = tmp
+            .path()
+            .join("packages")
+            .join("goi-1")
+            .join(STATE_LOCK_FILE);
+        let held_state = open_state_lock(&lock_path).unwrap().expect("khóa rảnh");
+        let clean = store.lock("goi-1", LockMode::Clean).unwrap();
+        assert!(clean.is_some(), "state.lock không chặn held.lock");
+        drop(held_state);
+        assert!(
+            store.set_apply("goi-1", Apply::Applied, &ops).unwrap(),
+            "held.lock không chặn update"
+        );
+    }
+
+    /// Gói thành đang áp trong lúc nhận lại (sau lần đọc của bên nhận, trước lần ghi): `record_received` kiểm lại dưới
+    /// `state.lock`, từ chối, không ghi đè `apply`, không xóa thư mục gói (bên áp đang dùng nó). Nhận lại gói chưa áp:
+    /// giữ `apply` đang có (`rolled_back`), không theo `state.apply` bên gọi đưa vào.
+    #[test]
+    fn record_received_rechecks_apply_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let ops = Ops::default();
+        let dir = tmp.path().join("incoming").join("goi-1");
+        fs::create_dir_all(&dir).unwrap();
+        let mut incoming = state(9);
+        incoming.base = Some("nen-1".into());
+        store
+            .write(
+                "goi-1",
+                &PackageState {
+                    apply: Apply::RolledBack,
+                    ..state(1)
+                },
+                &ops,
+            )
+            .unwrap();
+        store
+            .record_received("goi-1", &incoming, &dir, &ops, ())
+            .unwrap();
+        let s = store.read("goi-1").found().unwrap();
+        assert_eq!((s.received_unix, s.apply), (9, Apply::RolledBack));
+        for apply in [Apply::Applying, Apply::Applied] {
+            assert!(store.set_apply("goi-1", apply, &ops).unwrap());
+            let err = store
+                .record_received(
+                    "goi-1",
+                    &PackageState {
+                        received_unix: 10,
+                        ..incoming.clone()
+                    },
+                    &dir,
+                    &ops,
+                    (),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                ModelError::Other(already_applied("goi-1")).to_string()
+            );
+            let s = store.read("goi-1").found().unwrap();
+            assert_eq!((s.received_unix, s.apply), (9, apply));
+            assert!(dir.is_dir(), "không xóa thư mục gói đang áp");
+        }
+        // `state.lock` bận (bên áp đang ghi): chưa kiểm được trạng thái → báo bận, giữ thư mục gói tăng dần.
+        assert!(store.set_apply("goi-1", Apply::RolledBack, &ops).unwrap());
+        let lock_path = tmp
+            .path()
+            .join("packages")
+            .join("goi-1")
+            .join(STATE_LOCK_FILE);
+        let held = open_state_lock(&lock_path).unwrap().expect("khóa rảnh");
+        let err = store
+            .record_received("goi-1", &incoming, &dir, &ops, ())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            ModelError::Other(state_busy("goi-1")).to_string()
+        );
+        assert!(dir.is_dir(), "không xóa khi chưa kiểm được trạng thái");
+        drop(held);
+    }
+
     #[test]
     fn open_refusal_follows_state() {
         let tmp = tempfile::tempdir().unwrap();
