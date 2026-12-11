@@ -89,11 +89,11 @@ enum Cmd {
         resume: Option<String>,
         #[command(flatten)]
         secret: WriteSecret,
-        /// Chưa hỗ trợ: có cờ là báo lỗi, không bỏ qua.
-        #[arg(long, hide = true)]
+        /// Gửi tăng dần: chỉ gửi phần thay đổi so với bản gửi trước có mã này trên máy mới (gói mã hóa, cùng mật khẩu).
+        #[arg(long, value_name = "MÃ_GÓI")]
         base: Option<String>,
-        /// Chưa hỗ trợ.
-        #[arg(long, hide = true)]
+        /// Gửi trước: máy mới giữ gói, chưa chép; ngày bàn giao gửi lại kèm --base (gói mã hóa).
+        #[arg(long, conflicts_with = "base")]
         presync: bool,
     },
     /// Máy mới: chờ máy cũ gửi qua mạng rồi chép vào máy này.
@@ -278,9 +278,6 @@ fn refuse_unsupported(cmd: &Cmd) -> anyhow::Result<()> {
     if password {
         return Err(fail(EXIT_USAGE, PASSWORD_ARG_REFUSED));
     }
-    if let Cmd::Send { base, presync, .. } = cmd {
-        source::refuse_send_options(base.is_some(), *presync)?;
-    }
     Ok(())
 }
 
@@ -315,15 +312,17 @@ fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
             retry_minutes,
             resume,
             secret,
-            ..
+            base,
+            presync,
         } => {
             secret.apply(&mut env);
-            source::send(
+            source::send_with(
                 &mut env,
                 &to,
                 &users,
                 Duration::from_secs(retry_minutes * 60),
                 resume.as_deref(),
+                &source::SendMode { base, presync },
             )
         }
         Cmd::Import {
@@ -549,22 +548,24 @@ mod tests {
         assert!(!found(&["scan"]));
     }
 
-    /// `send --base/--presync` chưa làm: báo lỗi rõ (mã 2, câu cố định), không bỏ qua.
+    /// `send --base/--presync` được nhận; dùng cùng nhau là lỗi cú pháp (clap, mã 2).
     #[test]
-    fn send_refuses_unsupported_options() {
-        for (args, flag) in [
-            (vec!["--base", "goi-nen-1"], "--base"),
-            (vec!["--presync"], "--presync"),
-        ] {
+    fn send_accepts_base_or_presync_not_both() {
+        for args in [vec!["--base", "goi-nen-1"], vec!["--presync"]] {
             let mut argv = vec!["tos-cli", "send", "--to", "may-moi"];
             argv.extend(&args);
             let cli = Cli::try_parse_from(&argv).expect("cú pháp hợp lệ");
-            let e = refuse_unsupported(&cli.cmd).unwrap_err();
-            assert_eq!(exit_code(&e), tos_cli::EXIT_USAGE, "{args:?}");
-            let text = format!("{e:#}");
-            assert!(text.contains(flag), "{text}");
+            refuse_unsupported(&cli.cmd).unwrap();
         }
-        let cli = Cli::try_parse_from(["tos-cli", "send", "--to", "may-moi"]).unwrap();
-        refuse_unsupported(&cli.cmd).unwrap();
+        let both = [
+            "tos-cli",
+            "send",
+            "--to",
+            "may-moi",
+            "--presync",
+            "--base",
+            "x",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 }

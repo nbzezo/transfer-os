@@ -114,9 +114,26 @@ Mật khẩu gói (sửa 2026-12-11, P6-2c; ADR 0015 mục 7):
   không người hoặc `require_encrypted` → mã 9, không hỏi. `receive` gói mã hóa cần mật khẩu như `import`; thiếu hay
   sai thì gói vẫn nằm trong `incoming\` để `import` sau.
 
+Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5–7), bám đúng trình tự của agent nguồn (b2):
+
+- `send --presync`: gói đầy đủ có `presync = true`; máy mới (agent) giữ, chưa áp. `send --base <mã gói>`: gói tăng
+  dần trên bản gửi trước đó, chỉ gửi phần đã đổi. Cả hai bắt buộc mã hóa: đi cùng `--no-encrypt`/`encrypt = false`
+  → mã 2. `--presync` cùng `--base` → mã 2 (clap, và kiểm lại trong `send_with`). `--base` không phải mã gói, hoặc
+  trùng mã của chính lần gửi (`--resume`) → mã 2. Mọi kiểm này chạy trước khi nối mạng.
+- Argon2 cho gói mới chạy trước khi nối. `--base`: ghép bằng mã; gói nền không có trong danh sách máy mới cho dùng ở
+  lần ghép bằng mã → mã 9 câu cố định, hủy ghép, không gửi gì (như `start` của agent trả `BASE_NOT_LISTED`). Có thì
+  `fetch` `index.json` + `manifest.json`, **bỏ kết nối**, mở gói nền bằng chính mật khẩu lần này (Argon2 theo mã gói
+  nền) khi không giữ kết nối, rồi nối lại máy đã ghim và `open` gói tăng dần. Mật khẩu chỉ giữ tới lúc đó rồi xóa.
+- Gói nền không dùng được (khác mật khẩu, không phải bản gửi trước, mã khác), hoặc máy mới từ chối gói nền về sau
+  (không còn trong danh sách khi nối lại, `BaseRefused` khác `Applied`) → một câu cảnh báo cố định, gửi bản đầy đủ,
+  mã 0 (như agent). Máy mới báo gói nền **đã áp** (`BaseRefused(Applied)`, lúc `fetch` hay `open`) → dừng mã 2 với lý
+  do cố định của làn T (ADR 0016 mục 7), không gửi bản đầy đủ thay; agent thì gửi bản đầy đủ vì GUI có người xem.
+- `tos-cli receive` chưa cho gói nền (danh sách rỗng): `--base` tới máy mới chạy `tos-cli receive` luôn mã 9.
+  `tos-cli receive` nhận bản gửi trước (`presync` trong manifest đã xác thực): giữ gói trong `incoming\`, không áp,
+  không xóa, mã 0 (ADR 0016 mục 5); `import --from` gói đó vẫn áp như gói thường (máy cũ hỏng).
+
 Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua):
 
-- `send --base`, `send --presync` (gửi tăng dần, gửi trước qua mạng): sau P6-5 b2.
 - `[cloud]` trên máy mới: tới khi P6-3 (`tos_transport::cloud`) gộp. Máy cũ: bỏ qua (Lead-P6, quyết định 5).
 - `[apps]`: tới khi ADR 0013 gộp; sau đó theo ghi chú Lead-P4 (`default = "suggested"`, `[apps.choose]`).
 
@@ -161,7 +178,8 @@ Mã 7 gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu (P6-2c): `tos-p
 `ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Mã gói trong manifest khác tên thư mục (`target.rs`) → 9.
 `send`: máy mới từ chối theo trạng thái gói trên máy đó (`OpenRefused`: đang áp, đã áp, đang làm nền; `PruneRefused`;
 ADR 0015 mục 7, ADR 0016 mục 5) → `Fail(4)` với lý do cố định của làn T, dừng ngay, không thử nối lại tới hết
-`--retry-minutes`.
+`--retry-minutes`. `send --base` mà gói nền không có trên máy mới (lần ghép bằng mã) → `Fail(9)`; máy mới báo gói nền
+đã áp → `Fail(2)` (ADR 0016 mục 7).
 
 ### 8. Mã gói
 

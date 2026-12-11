@@ -53,7 +53,7 @@ pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpt
     }
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
-    apply(env, &id, source, opts, Origin::Import)
+    apply(env, &id, source, opts, Origin::Import).map(drop)
 }
 
 /// Gói đến từ đâu: `import` hỏi rõ trước khi nhập gói không mã hóa (ADR 0015 mục 7); `receive` đã cảnh báo gói rõ
@@ -302,7 +302,7 @@ pub fn receive(
         .write(&id, &state, &WinFs)
         .with_context(|| format!("ghi trạng thái gói {id}"))?;
     // `apply` đổi `applying`/`applied` (chỉ khi đã có `state.json`), cả khi áp tiếp bằng `import`.
-    apply(
+    let outcome = apply(
         env,
         &id,
         FileSource::open(&incoming, &id)?,
@@ -318,6 +318,15 @@ pub fn receive(
             );
         }
     })?;
+    if outcome == Outcome::Held {
+        println!(
+            "Máy này giữ bản gửi trước {id} ở {}, chưa chép gì. Đến ngày bàn giao, máy cũ gửi lại kèm --base {id}. Nếu \
+             máy cũ hỏng, chạy `tos-cli import --from \"{}\"` để áp bản này.",
+            dir.display(),
+            dir.display()
+        );
+        return Ok(());
+    }
     match fs::remove_dir_all(&dir) {
         Ok(()) => println!("Đã xóa gói đã nhận ({}).", dir.display()),
         Err(e) => eprintln!(
@@ -364,13 +373,22 @@ pub fn open_check(
 }
 
 /// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
+/// Kết cục của [`apply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Đã chạy bước áp (hoặc chạy thử).
+    Applied,
+    /// `receive` nhận bản gửi trước (`presync`, ADR 0016 mục 5): giữ gói, không áp, không xóa.
+    Held,
+}
+
 pub fn apply(
     env: &mut Env,
     id: &str,
     source: impl PackageSource,
     opts: &ApplyOpts,
     origin: Origin,
-) -> Result<()> {
+) -> Result<Outcome> {
     let (manifest, mut reader) = open_package(env, id, source, origin, opts.dry_run)?;
     // Manifest không tin cậy: mã gói được nối vào đường dẫn báo cáo và journal.
     tos_transport::file::check_package_id(&manifest.package_id)?;
@@ -382,6 +400,15 @@ pub fn apply(
                 manifest.package_id
             ),
         ));
+    }
+    // ADR 0016 mục 5: bản gửi trước nhận qua mạng chỉ được giữ, chờ ngày bàn giao (`presync` đọc từ manifest đã xác
+    // thực). `import` (người dùng chủ động, ví dụ máy cũ hỏng) vẫn áp như gói thường.
+    if origin == Origin::Receive && manifest.presync {
+        println!(
+            "Đã nhận bản gửi trước {id} từ máy {}; chưa chép gì.",
+            manifest.source.hostname
+        );
+        return Ok(Outcome::Held);
     }
     println!(
         "Gói {} từ máy {} ({}), {} mục.",
@@ -501,7 +528,7 @@ pub fn apply(
             fmt_bytes(job.total_bytes),
             job.estimate_secs.div_ceil(60)
         );
-        return Ok(());
+        return Ok(Outcome::Applied);
     }
     fs::create_dir_all(&journal_dir).with_context(|| format!("tạo {}", journal_dir.display()))?;
     // Trước khi hỏi và tạo hồ sơ: còn lần chuyển dở của gói khác thì dừng khi chưa đổi gì.
@@ -658,7 +685,7 @@ pub fn apply(
             format!("{failed} mục không chép được (xem báo cáo)"),
         ));
     }
-    Ok(())
+    Ok(Outcome::Applied)
 }
 
 /// In kiểm tra trước theo mức (đã sắp sẵn: lỗi → cảnh báo → lưu ý → đạt).
