@@ -47,6 +47,11 @@ Tiến độ dự án và các phiên nằm ở `docs/TIEN-DO.md`, chỉ agent *
 - **Lead**: gọi `pm` chế độ `tong-hop` trước khi giao việc mới hoặc gộp PR; commit `docs/TIEN-DO.md`
   cùng lúc gộp. PM luôn ghi vào bản ở checkout chính nên các worktree không xung đột.
 
+## Phiên cloud
+
+Phiên chạy trên cloud (container Linux) theo `docs/DONG-BO-CLOUD.md`: báo cáo qua phiên **Lead cloud**, không
+gọi `pm`, **không commit `docs/TIEN-DO.md`**, nhận việc qua kênh đồng bộ trước khi làm.
+
 ## Cấm
 
 - Nới hoặc xóa test cho qua; `#[allow(...)]` để né clippy mà không ghi lý do một dòng.
