@@ -36,6 +36,7 @@ pub mod devconfig;
 pub mod drive;
 pub mod env;
 pub mod font;
+pub mod guard;
 pub(crate) mod hive;
 pub mod hosts;
 pub mod personalization;
@@ -49,3 +50,5 @@ pub(crate) mod stream;
 pub mod task;
 pub mod vpn;
 pub mod wifi;
+
+pub use guard::{runs_elevated, sddl_secure};
