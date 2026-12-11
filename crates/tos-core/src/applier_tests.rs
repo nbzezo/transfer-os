@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 
 use proptest::prelude::*;
 use tos_model::{
-    AltStream, Applier, ApplyContext, ConflictPolicy, DirItem, FileItem, Item, ItemData, ItemId,
-    ItemKind, ItemStatus, Journal, JournalAction, JournalEntry, LogicalPath, ModelError, PathRoot,
+    Applier, ApplyContext, ConflictPolicy, DirItem, FileItem, Item, ItemData, ItemId, ItemKind,
+    ItemStatus, Journal, JournalAction, JournalEntry, LogicalPath, ModelError, PathRoot,
     RunContext, Sid, remap_sddl,
 };
+
+#[cfg(windows)] // chỉ test chỉ-Windows dùng
+use tos_model::AltStream;
 
 use crate::FileJournal;
 use crate::applier::fake::FakeOps;
@@ -83,6 +86,7 @@ fn dir_item(id: u64, rel: &str, sddl: &str) -> Item {
     }
 }
 
+#[cfg(windows)] // chỉ test chỉ-Windows dùng
 fn ctx(root: &Path) -> ApplyContext {
     ctx_p(root, ConflictPolicy::KeepBoth)
 }
@@ -192,6 +196,8 @@ fn snapshot(e: &Env) -> BTreeMap<String, String> {
     out
 }
 
+/// Chỉ Windows: luồng ADS đi theo file khi đổi tên từ file tạm; nơi khác `a:b` là file riêng.
+#[cfg(windows)]
 #[test]
 fn new_file_with_parents_ads_times_and_acl() {
     let e = env();
@@ -250,6 +256,8 @@ fn new_file_with_parents_ads_times_and_acl() {
 }
 
 /// Có băm trong manifest: cùng ngày sửa và kích thước mà khác băm thì không phải cùng file.
+/// Chỉ Windows: nhận file giống hệt cần `file_time` (FILETIME), nơi khác luôn `None`.
+#[cfg(windows)]
 #[test]
 fn identical_checks_hash_when_known() {
     let e = env();
@@ -273,6 +281,8 @@ fn identical_checks_hash_when_known() {
     assert!(e.root.join("a (máy cũ).txt").exists());
 }
 
+/// Chỉ Windows: nhận file giống hệt cần `file_time` (FILETIME), nơi khác luôn `None`.
+#[cfg(windows)]
 #[test]
 fn keep_both_names_and_skip_and_identical() {
     let e = env();
@@ -429,8 +439,10 @@ fn existing_dir_metadata_change_is_undone() {
 }
 
 /// Dữ liệu đứt giữa chừng (mất kết nối, gói hỏng).
+#[cfg(windows)] // chỉ test chỉ-Windows dùng
 struct Broken;
 
+#[cfg(windows)] // chỉ test chỉ-Windows dùng
 impl ItemData for Broken {
     fn stream(&mut self, _: Option<&str>) -> Result<Box<dyn Read + '_>, ModelError> {
         struct Half(bool);
@@ -448,6 +460,8 @@ impl ItemData for Broken {
 }
 
 /// Ghi dở không để lại file mang tên thật; chạy lại ghi đúng tên, không đẻ bản "(máy cũ)".
+/// Chỉ Windows: lần chạy lại `Skipped` cần `file_time` (FILETIME), nơi khác luôn `None`.
+#[cfg(windows)]
 #[test]
 fn partial_write_never_takes_final_name() {
     let e = env();
