@@ -4,10 +4,13 @@ File này do agent **PM** (`.claude/agents/pm.md`) cập nhật. Người và ag
 muốn ghi tiến độ thì gọi PM (xem `AGENTS.md`, mục "Báo cáo tiến độ"). Trạng thái task lấy từ PR/CI,
 không lấy từ lời tự khai.
 
-Cập nhật lần cuối: 2026-12-10 15:00 (PM, bao-cao-phien Lead-P5/#103 mở, gui đỏ; không đổi tổng quan); trước đó: 2026-12-10 14:41 (PM, bao-cao-phien W-5/#102 mở; không đổi tổng quan vì không thuộc task Pn-m); trước đó: 2026-12-10 (PM, tong-hop + ra-soat-ton-dong P1-P3 trên origin/main c6f1169: #66, #67, #69, #71, #75, #82, #83, #85, #90, #91, #92, #93, #68, #87, #95 và P4 #70, #77, #79, #80, #86, #89, P6 #72, #74, #88 đã gộp; P4-1, P4-12 Xong); trước đó: 2026-12-10 07:55 (PM, tong-hop: #87 đã gộp, #89 mở cho P4-1, #83 đã gộp; #76 gui đỏ; tính lại tổng quan, thêm mục Đang dừng chờ người dùng); trước đó: 2026-12-10 07:44 (PM, tong-hop P4-P6: #77, #80 đã gộp; #79, #81, #84, #86, #88 mở; tổng quan tính lại); trước đó: 2026-12-10 05:15 (PM, U-4/#83 việc phiên user thật; CI `gui` đang chạy); trước đó: 2026-12-10 (PM, ra-soat-ton-dong P4-P6); trước đó: 2026-12-10 00:48 (PM, tong-hop: #44..#65 đã gộp; #66, #67 mở; tính lại tổng quan); trước đó: 2026-12-10 (PM, tong-hop P2: #55, #62 đã gộp, P2-2/3/10/11 Xong, tổng quan dưới đây chưa tính lại); trước đó: 2026-12-10 00:31 (PM, U-3/#65 ADR 0011 phần U; CI `gui` đang chạy); trước đó 2026-12-10 00:21 (PM, W-4/#63 khung pipe ADR 0011 mục 4 phần W; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 22:56 (PM, M-7/#60 cài ADR 0011 phần M; #57, #58 đã gộp); trước đó 2026-12-09 22:20 (PM, M-6/#58 ADR 0012 chứng chỉ PFX, đã duyệt, chỉ tài liệu); trước đó 2026-12-09 22:16 (PM, M-5/#57 ADR 0011 đề xuất, chỉ tài liệu); trước đó 2026-12-09 22:00 (PM, Q-3/#54 CI job gui chạy cargo test src-tauri; #48 đã gộp 250e611); trước đó 2026-12-09 20:55 (PM, W-ADR10/#50 font/hình nền sang luồng; CI `rust`, `gui` đang chạy); trước đó 20:49 (PM, Q-2/#48 CI gọn + Playwright; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
+Cập nhật lần cuối: 2026-12-11 10:01 (PM, tong-hop P4-P6 sau #116 gộp; tổng 54/70); trước đó: 2026-12-11 08:16 (PM, bao-cao-phien Lead-P4/#128 mở; chưa tính lại tổng quan); trước đó: 2026-12-10 15:00 (PM, bao-cao-phien Lead-P5/#103 mở, gui đỏ; không đổi tổng quan); trước đó: 2026-12-10 14:41 (PM, bao-cao-phien W-5/#102 mở; không đổi tổng quan vì không thuộc task Pn-m); trước đó: 2026-12-10 (PM, tong-hop + ra-soat-ton-dong P1-P3 trên origin/main c6f1169: #66, #67, #69, #71, #75, #82, #83, #85, #90, #91, #92, #93, #68, #87, #95 và P4 #70, #77, #79, #80, #86, #89, P6 #72, #74, #88 đã gộp; P4-1, P4-12 Xong); trước đó: 2026-12-10 07:55 (PM, tong-hop: #87 đã gộp, #89 mở cho P4-1, #83 đã gộp; #76 gui đỏ; tính lại tổng quan, thêm mục Đang dừng chờ người dùng); trước đó: 2026-12-10 07:44 (PM, tong-hop P4-P6: #77, #80 đã gộp; #79, #81, #84, #86, #88 mở; tổng quan tính lại); trước đó: 2026-12-10 05:15 (PM, U-4/#83 việc phiên user thật; CI `gui` đang chạy); trước đó: 2026-12-10 (PM, ra-soat-ton-dong P4-P6); trước đó: 2026-12-10 00:48 (PM, tong-hop: #44..#65 đã gộp; #66, #67 mở; tính lại tổng quan); trước đó: 2026-12-10 (PM, tong-hop P2: #55, #62 đã gộp, P2-2/3/10/11 Xong, tổng quan dưới đây chưa tính lại); trước đó: 2026-12-10 00:31 (PM, U-3/#65 ADR 0011 phần U; CI `gui` đang chạy); trước đó 2026-12-10 00:21 (PM, W-4/#63 khung pipe ADR 0011 mục 4 phần W; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 22:56 (PM, M-7/#60 cài ADR 0011 phần M; #57, #58 đã gộp); trước đó 2026-12-09 22:20 (PM, M-6/#58 ADR 0012 chứng chỉ PFX, đã duyệt, chỉ tài liệu); trước đó 2026-12-09 22:16 (PM, M-5/#57 ADR 0011 đề xuất, chỉ tài liệu); trước đó 2026-12-09 22:00 (PM, Q-3/#54 CI job gui chạy cargo test src-tauri; #48 đã gộp 250e611); trước đó 2026-12-09 20:55 (PM, W-ADR10/#50 font/hình nền sang luồng; CI `rust`, `gui` đang chạy); trước đó 20:49 (PM, Q-2/#48 CI gọn + Playwright; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
 
 ## Tổng quan
 
+- **[2026-12-11 10:01, tong-hop P4-P6, theo gh/git sau #116 gộp abc58df]: 54/70 task Xong (77,1%).** P0 10/10, P1 11/12 (P1-12 chờ máy thật), P2 14/14, P3 7/7, **P4 7/12 (58%)** + 2 Xong một phần (P4-3, P4-7) + 3 Chờ (P4-9, P4-10, P4-11), **P5 3/7 (43%)** (P5-2, P5-3 mới xong lớp API) + 3 Chờ (P5-1, P5-5, P5-6) + 1 Chặn (P5-7), **P6 2/7 (29%, không tính P6-8)** + 2 Xong một phần (P6-2, P6-6) + 1 Đang làm (P6-1) + 2 Chờ (P6-4, P6-7); P6-8 ngoài phạm vi. Mới Xong so với dòng bên dưới: P4-4 #115, P4-5 #100/#114, P4-6 #112, P4-8 #124, P6-3 #98, P6-5 #97. Các dòng "Tổng quan" dưới đây là lịch sử, đã cũ.
+- PR mở thuộc P4-P6: #128 (P4-7, CI `rust`/`gui` đang chạy), #127 (P6-1d, P6-2d, CI xanh), #123 (W0 của P5, nháp, `rust` ĐỎ lần chạy cũ), cùng #111 (T, sửa test mạng, CI xanh, không thuộc Pn-m).
+- **Rủi ro chưa lưu lên GitHub:** (1) `lane/c-p6-1b-b-agent-cli` (worktree `c-p6-5-cli-it-3ec35b`, Lead-P6): 2 commit chưa push, còn file sửa chưa commit, nhánh chưa có trên origin; (2) `lane/t-p6-open-check` (worktree `t-p6-3-cloud-folder-588c86`): 1 commit chưa push, chưa có trên origin; (3) #123 (`lane/w-p5-w0-guard`): commit `75f3840` chưa push, CI đỏ ở lần chạy trước.
 - **Cập nhật Lead-P5 (sau tạm dừng):** #78 P5-2 ĐÃ GỘP (832c0aa) → P5 3 Xong/0 Review/4 Chặn (43%), tổng **48/70 (68,6%)** theo pm của Lead-P5; W0 `guard.rs` đã giao agent (nhánh `lane/w-p5-w0-guard`, PR draft, đặc tả qua 2 lượt Codex). Các dòng tổng dưới chưa tính lại cho #94..#115.
 - **47/70 task Xong (67,1%)** (2026-12-10 17:31: P5-3 #84 đã gộp 52a8856, gh xác nhận; #103 đã gộp be1e67b theo Lead-P5, không thuộc task Pn-m); 2 Review (P5-2 #78 draft, P6-6 #94); 2 Xong một phần (P4-3: còn nối `tos-core` registry; P6-2: còn P6-2b, P6-2c); 2 Đang làm (P6-3, P6-5: worktree mới `claude/...`, chưa PR); 4 Chặn (P5-1, P5-5, P5-6, P5-7); 12 Chờ (P1-12, P4-4..P4-11, P6-1, P6-4, P6-7); 1 ngoài phạm vi (P6-8). P2 14/14, P3 7/7 Xong.
 - Phase hiện tại: **P4 (3/12 Xong, 1 một phần) song song P5, P6**; P1 còn P1-12 (hoãn tới lượt VM).
@@ -15,6 +18,8 @@ Cập nhật lần cuối: 2026-12-10 15:00 (PM, bao-cao-phien Lead-P5/#103 mở
 
 
 ## Ghi chú tạm dừng 2026-12-10
+
+**ĐÃ CHẠY LẠI 2026-12-11** (người dùng báo; #116 gộp abc58df). Nội dung dưới là lịch sử, trạng thái phiên/nhánh đã cũ: xem "Phiên đang chạy (2026-12-11)".
 
 Lập 2026-12-10 ~18:10 (PM) trước khi người dùng dừng mọi phiên. Số liệu: `git fetch` + `gh` + `git status` từng worktree lúc lập; trạng thái phiên là lời tự khai của phiên báo qua phiên điều phối. Phiên nào chưa báo ghi "chờ phiên báo".
 
@@ -90,10 +95,10 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | P1 | 12 | 11 | 0 | 0 | 1 | 92% |
 | P2 | 14 | 14 | 0 | 0 | 0 | 100% |
 | P3 | 7 | 7 | 0 | 0 | 0 | 100% |
-| P4 | 12 | 3 | 0 | 0 | 9 (8 Chờ + 1 Xong một phần: P4-3) | 25% |
-| P5 | 7 | 3 | 0 | 0 | 4 | 43% |
-| P6 | 8 | 0 | 1 | 2 | 5 (1 Xong một phần: P6-2; 3 Chờ; 1 ngoài phạm vi: P6-8) | 0% |
-| **Tổng** | **70** | **47** | **2** | **2** | **19** | **67,1%** |
+| P4 | 12 | 7 | 0 | 0 | 5 (2 Xong một phần: P4-3, P4-7; 3 Chờ: P4-9, P4-10, P4-11) | 58% |
+| P5 | 7 | 3 | 0 | 0 | 4 (3 Chờ: P5-1, P5-5, P5-6; 1 Chặn: P5-7) | 43% |
+| P6 | 8 | 2 | 0 | 1 (P6-1) | 5 (2 Xong một phần: P6-2, P6-6; 2 Chờ: P6-4, P6-7; 1 ngoài phạm vi: P6-8) | 29% (2/7, không tính P6-8) |
+| **Tổng** | **70** | **54** | **0** | **1** | **15** | **77,1%** |
 
 ## Bảng task
 
@@ -144,29 +149,29 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | P3-7 | Test Playwright chế độ mock | U | Xong | #37 | Gộp 2026-12-09 04:02 UTC. CI chưa chạy Playwright (chờ làn Q thêm bước vào job `gui`). Narrator/NVDA thật và cửa sổ Tauri thật: chờ thử máy thật (R-P3-9) |
 | P4-1 | Quét ứng dụng | A | Xong | #89 (gộp 2026-12-10 02:33 UTC, 526a62e) | Uninstall HKLM/WOW/HKCU, MSI, Appx, winget export. Test `scan_windows.rs` 2 `#[ignore]` chờ thử máy thật. Mở P5-1 (còn chờ ADR 0014) |
 | P4-2 | Tìm mã winget | A | Xong | #77 (gộp 2026-12-09 21:55 UTC) | CI xanh (rust/gui). Còn: P4-5, P4-6 hết chặn bởi P4-2 |
-| P4-3 | Engine quy tắc | A | Xong một phần | #80 (A, gộp 22:21 UTC) · #86 (W regkey, gộp 05:02 UTC, 3509415) · #87 (CI admin) | Xong: engine, thu/áp khóa registry (`tos-win`). Còn: nối `ItemKind::RegistryKey` vào `tos-core` (làn C, chưa giao). P4-4, P4-7..P4-10 hết chặn mã |
-| P4-4 | Heuristic app chưa có quy tắc | A | Chờ | — | Sau P4-3 |
-| P4-5 | Phân loại Xanh/Vàng/Đỏ | A | Chờ | — | Sau P4-2 |
-| P4-6 | Cài trên máy đích bằng winget | A | Chờ | — | Sau P4-2 |
-| P4-7 | Quy tắc 30 app ưu tiên | A | Chờ | — | Hợp giao Codex (5–6 app/agent) khi P4-3 xong |
-| P4-8 | Trình duyệt | A | Chờ | — | Song song, sau P4-3 |
-| P4-9 | Outlook PST/OST qua VSS | A | Chờ | — | Song song, sau P4-3 |
-| P4-10 | GUI sheet chọn thư mục/khóa app | U | Chờ | — | Nên sau P3-4 (đã xong) và P4-3 |
+| P4-3 | Engine quy tắc | A | Xong một phần | #80 (A) · #86 (W regkey) · #87 (CI admin), đã gộp | Xong: engine, thu/áp khóa registry (`tos-win`). Còn: nối `ItemKind::RegistryKey` vào `tos-core` (làn C, chưa giao) |
+| P4-4 | Heuristic app chưa có quy tắc | A | Xong | #115 (gộp 2026-12-10, gh xác nhận) | |
+| P4-5 | Phân loại Xanh/Vàng/Đỏ | A | Xong | #100 · #114 (sửa tiếp), đã gộp | App hệ thống không vào manifest, lệch kiến trúc chỉ cảnh báo |
+| P4-6 | Cài trên máy đích bằng winget | A | Xong (logic) | #112 (gộp 2026-12-10) | Đối số, bảng mã, bảng quyết định, hoàn tác. Chạy winget thật chờ máy thật (lượt VM) |
+| P4-7 | Quy tắc 30 app ưu tiên | A | Xong một phần | #120 (8 app VN) · #125 (vá quy tắc đăng nhập) đã gộp · **#128 mở** (rà soát nhóm A/B/C, 189 file; CI `rust`/`gui` đang chạy lúc 2026-12-11 10:00, các job khác xanh) | Chờ CI rồi lead chính duyệt #128. Chưa đủ 30 app |
+| P4-8 | Trình duyệt | A | Xong | #124 (gộp 2026-12-10) | Chép theo danh sách cho phép, không mật khẩu/cookie |
+| P4-9 | Outlook PST/OST qua VSS | A | Chờ | — | Hết chặn, chưa giao |
+| P4-10 | GUI sheet chọn thư mục/khóa app | U | Chờ | — | Hết chặn (P3-4, P4-3 xong), chưa giao |
 | P4-11 | E2E 15 app mẫu | Q | Chờ | — | Cuối phase |
 | P4-12 | Việc sau ADR 0002 | W | Xong | #79 (gộp 2026-12-10 00:52 UTC, WMI tắt mặc định, NTUSER.DAT từ bản chụp) · #92 (C-6: tiến độ VSS lên GUI, cảnh báo OneDrive) | Còn chờ người dùng quyết: bật WMI dự phòng hay không (ADR 0013 mục 7, #76); journal ShadowID chờ ADR 0013 |
-| P5-1 | Thu thập toàn bộ app | A | Chặn | — | Chờ P4-1, P4-3 và hợp đồng ADR 0014 (#73) |
+| P5-1 | Thu thập toàn bộ app | A | Chờ | — | Hết chặn: ADR 0014 (#73) và hợp đồng M (#103) đã gộp, P4-1 xong, P4-3 phần engine xong. Chưa giao |
 | P5-2 | Service của app | W | Xong (lớp API) | #78 (gộp squash 832c0aa) | Rebase lên 12dbb5f, 4 lệnh qua (824 test), CI xanh. Nối `SettingKind::Service` là việc W1; test VM `creates_and_deletes_real_service` chờ máy thật. Worktree `agent-afb09d416c4b3c973` dọn được (không xóa nhánh) |
 | P5-3 | Scheduled task của app | W | Xong (phần lớp API) | #84 (gộp squash 52a8856, 2026-12-10 10:28Z, gh xác nhận) | `tos-win/settings/task.rs`; chưa nối SettingKind (W1 sau W0 `guard.rs`); hàm "trỏ vào thư mục cài" tạm, W0 phải thay. Chờ thử máy thật (gom lượt VM): real_task_register, user khác SID, s4u, máy không tiếng Anh, task còn chạy khi hoàn tác, tên 8.3 |
 | P5-4 | Phát hiện runtime cần | A | Xong | #81 (gộp squash cb1880f, 2026-12-10 05:21Z; CI rust/gui/changes/ci-ok xanh trên head a66a6f2 theo Lead-P5) | `tos-apps/src/runtime.rs` + `rules/runtimes.json`. Nối còn lại: `AppRecord.runtimes` (PR M ADR 0014), cài trên máy đích qua `install.rs` P4-6 có kiểm `is_trusted`; chờ thử máy thật. Worktree `agent-ad0200eb0efc0f9d3` đã cargo clean, giữ nguyên |
-| P5-5 | Chặn trường hợp không an toàn | A | Chặn | — | Chờ P4-5/P4-6, C-4 và ADR 0014 |
-| P5-6 | Kiểm tra sau chép | A | Chặn | — | Chờ P4-6 và ADR 0014 (CheckCode::CopyBlocked, AppState::Checking) |
+| P5-5 | Chặn trường hợp không an toàn | A | Chờ | — | Hết chặn: P4-5 (#100), P4-6 (#112), C-4, #103 đã gộp. Chưa giao |
+| P5-6 | Kiểm tra sau chép | A | Chờ | — | Hết chặn: P4-6 (#112) và #103 đã gộp. Chưa giao |
 | P5-7 | E2E 5 app không có trên winget | Q | Chặn | — | Chờ P5-1..P5-6 và lượt VM gom |
-| P6-1 | Chuyển tăng dần | C | Chờ | — | |
-| P6-2 | Mã hóa gói AES-256-GCM | M | Xong một phần | ADR 0015 #72 + #74; P6-2a #88 (gộp 2026-12-10 03:52 UTC, c02d1e3) | Còn: nối làn T (`blob_raw_len`, `check_complete`, `FileSink::prune`), làn W `take_env_var_at_startup`, P6-2b (IPC, sau ADR 0013/0014), P6-2c. Tới khi có, CLI/GUI cảnh báo gói chưa mã hóa |
-| P6-3 | Đường truyền OneDrive/GDrive | T | Đang làm | worktree `t-p6-3-cloud-folder-588c86` (`claude/t-p6-3-cloud-folder-588c86` @035df08), chưa PR | Worktree mới thay bản đóng băng cũ; cần người dùng xác nhận bản cũ `lane/t-p6-3-cloud-folder` @bb6c5f8 bỏ |
+| P6-1 | Chuyển tăng dần | C | Đang làm | 1a #117 · 1b(a) #126 · 1c #122 đã gộp; **1d #127 mở** (CI xanh, chờ duyệt) | 1b(b1) (`lane/c-p6-1b-b-agent-cli`, 2 commit + file chưa commit) và `open_check` (`lane/t-p6-open-check`, 1 commit) CHƯA PUSH, chưa PR |
+| P6-2 | Mã hóa gói AES-256-GCM | M | Xong một phần | ADR #72, #74, #119 · 2a #88 · 2t #106 · 2b #121 đã gộp; 2d (GUI) nằm trong #127 mở | Còn 2c (mật khẩu ở CLI) chưa giao; `take_env_var_at_startup` (W) chưa thấy PR |
+| P6-3 | Đường truyền OneDrive/GDrive | T | Xong | #98 (gộp 2026-12-10) | Bản cũ `lane/t-p6-3-cloud-folder` @bb6c5f8 bỏ được |
 | P6-4 | Thử cáp USB bridge/Thunderbolt | Q | Chờ | — | Cần máy thật |
-| P6-5 | CLI cho IT | C | Đang làm | worktree `c-p6-5-cli-it-3ec35b` (`claude/c-p6-5-cli-it-3ec35b` @5d3ff93), chưa PR | Worktree mới; người dùng sẽ quyết cách làm P6-5 |
-| P6-6 | Ký số exe, bản chạy từ USB | Q | Review | #94 (mở; `changes`, `workflows`, `testlab`, `spikes` xanh; `rust`, `gui` chưa có kết quả) | Phần chuẩn bị: bản chạy USB, kiểm WebView2, bước ký khi có chứng chỉ. Ký số cần chứng chỉ/secret (người dùng). Worktree `q-p6-6-portable-f18f2e` |
+| P6-5 | CLI cho IT | C | Xong | #97 (gộp 2026-12-10) | `tos-cli run --config`, mẫu phòng ban, chạy không người. Mật khẩu CLI tính ở P6-2c |
+| P6-6 | Ký số exe, bản chạy từ USB | Q | Xong một phần | #94 (chuẩn bị) · #109 (ADR 0018 WebView2) đã gộp | Ký số chờ chứng chỉ code signing (người dùng) |
 | P6-7 | Tài liệu, thử nghiệm 10 máy | Q | Chờ | — | |
 | P6-8 | Hỗ trợ Windows 10 22H2 | W | Ngoài phạm vi | — | Người dùng quyết 2026-12-09: chỉ Win11, Win10 làm khi cần. Gồm T0-2, T0-5 |
 
@@ -174,8 +179,23 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 
 ## Phiên đang chạy
 
+### Phiên đang chạy (2026-12-11 10:01, theo list_sessions + worktree; bảng cũ bên dưới là lịch sử)
+
+| Phiên | Task | Worktree / nhánh | PR | Ghi chú |
+|---|---|---|---|---|
+| Lead-P4 `local_9c91f26d` | P4-7 rà soát quy tắc | `funny-yonath-088685` / `lane/a-ra-soat-quy-tac` | #128 mở, CI đang chạy | Còn P4-9, P4-10, nối RegistryKey (chưa giao) |
+| Lead-P5 `local_177eec25` | W0 `guard.rs` | `cool-satoshi-37e17e` (detached); agent W0 ở `agent-ac8cbf362aa0170d6` / `lane/w-p5-w0-guard` | #123 nháp, `rust` đỏ (lần cũ) | Commit `75f3840` chưa push; sau W0 nối SettingKind, rồi P5-1, P5-5, P5-6 |
+| Lead-P6 `local_d0c4817e` | P6-1/P6-2 | `optimistic-payne-d929e6` / `lane/m-p6-adr0015-mang` (#119 đã gộp) | | Điều phối; mở PR cho 2 nhánh chưa push |
+| P6-5/1b `local_d64a6318` | P6-1b(b1) | `c-p6-5-cli-it-3ec35b` / `lane/c-p6-1b-b-agent-cli` | chưa PR (#126 gộp) | **2 commit chưa push + file chưa commit; nhánh chưa có trên origin** |
+| P6-3/open_check `local_87c7690e` | `NetReceiver::set_open_check` | `t-p6-3-cloud-folder-588c86` / `lane/t-p6-open-check` | chưa PR | **1 commit chưa push; nhánh chưa có trên origin** |
+| P6-6/GUI `local_5dbdd2f1` | P6-1d, P6-2d | `q-p6-6-portable-f18f2e` / `lane/u-p6-1d-gui` | #127 mở, CI xanh | Chờ duyệt |
+| T `local_b5211b3b` | sửa test mạng | `lane-t-p1-9bbc5c` / `lane/t-flaky-tai` | #111 mở, CI xanh | Không thuộc Pn-m |
+
+### Bảng cũ (lịch sử)
+
 | Phiên | Làn | Task | Nhánh / worktree | PR | Trạng thái |
 |---|---|---|---|---|---|
+| Lead-P4 (worktree `funny-yonath-088685`) | A | P4-7: rà soát `rules/apps` nhóm A/B/C (lead chính giao) | `lane/a-ra-soat-quy-tac` @1ef2eb0 (5 commit, 189 file) | #128 (mở, chờ lead chính duyệt; CI lúc 08:16: `rust`, `gui` đang chạy, còn lại xanh) | Chờ review/gộp; worktree đã `cargo clean` (22,6 GiB) |
 | **[tong-hop 07:44] Lead-P4, Lead-P5, Lead-P6** | điều phối | P4, P5, P6 | xem các dòng dưới | #77, #80 gộp; #79, #86, #87 mở (P4); #78, #81, #84 mở (P5); #88 mở (P6) | Cả ba phiên lead hết hạn mức tới 06:40 sáng (Lead-P5 dừng giữa lượt); cần xác nhận đã chạy lại. Dòng dưới là lịch sử, trạng thái PR theo bảng task |
 | C-3 (phiên C-2b) | C | R-P2-9, R-P2-10, R-P2-11 (phần C ADR 0010) | `lane/c-3-adr-0010`, `lane/c-3b-staging` | #66, #67 (ĐÃ GỘP) | Xong, có thể dọn worktree |
 | C-4 (worktree `modest-proskuriakova-71cf82`, nay `lane/c-4c-scan-core` @1b22801) | C | ADR 0011 phần C | `lane/c-4-adr-0011`, `lane/c-4b-user-apply` | #69 (phần 1), #71 (phần 2, 3e8276d) ĐÃ GỘP | Xong hai phần; `lane/c-4c-scan-core` (chưa PR) đang trong worktree này, chưa rõ nội dung |
@@ -227,6 +247,8 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | Các phiên đã gộp xong (P1-5/6, P1-7..10, P1-1..3, P1-4, P0-6, P0-9, P0-7/8, P0-5) | — | — | — | #13, #10, #11, #12, #9, #6, #7, #5, #3 | Idle |
 
 ## Cần lead chú ý
+
+**bao-cao-phien 08:16 (Lead-P4, #128):** #128 (`lane/a-ra-soat-quy-tac`, 189 file) chờ lead chính duyệt; CI `rust`, `gui` chưa xong (gh 08:16), các check khác xanh. Việc: nhóm A (bí mật mang được) `sensitive: true` thu hẹp đúng file; nhóm B (đăng nhập lại qua máy chủ) và C (gắn máy/kho mật khẩu) không chép, có post hướng dẫn. Test `repo_rules_secrets.rs` (bảng GROUPS 168 quy tắc), 83 file `rule_<slug>.rs` do Codex viết theo mẫu, CI chạy test Python script nhập Win11Migrator; Codex phản biện 3 vòng chỉ đọc. Thay đổi so với #120: Zalo không chép. Cần lead: duyệt/gộp #128 khi CI xanh; #125 (vá cùng hướng) đã gộp, lưu ý trùng phạm vi khi rebase.
 
 **bao-cao-phien 18:06 (T, #111):** #111 (`lane/t-flaky-tai`, chỉ `crates/tos-transport/src/net/tests.rs`) mở, chờ review/gộp; CI `changes` xanh, `rust` và `gui` đang chạy (gh 18:06). Để riêng, chưa ai nhận: test `tos-cli` `flow::unreadable_source_file_is_skipped_not_retried` (10054 dưới tải); nếu nguyên nhân là bắt tay 5 s của `Timeouts::default` thì thuộc làn C, cần lead quyết giao. Worktree `lane-t-p1-9bbc5c` giờ giữ nhánh #111, không dọn (dòng dọn #91 ở dưới không còn đúng).
 
@@ -345,21 +367,9 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 
 **Việc kỹ thuật còn mở:** CI chưa chạy `spikes/` và `apps/gui` (làn Q), chưa xếp lịch. Việc để sau của P1-11 (log trên máy cũ, Ctrl+C khi `receive`, dọn `incoming`, test SID khác, ...) ghi ở `docs/TON-DONG.md` (#24). Từ review #18: hoàn tác biến môi trường của user ghi vào HKCU của tiến trình đang chạy, không theo `JournalEntry::user`, cần xử lý khi nối rollback cài đặt; `exclusion_patterns` của P2-14 trộn đường dẫn gốc hồ sơ và gốc ổ, cần tách khi nối vào `tos-cli`; `wlanapi.dll` liên kết trực tiếp (exe không chạy trên Windows Server không có WLAN): sửa ở #34 (R-P2-5), chờ gộp.
 
-## Phân công P4, P5, P6 (rà soát 2026-12-10, đang chuẩn bị giao 3 lead)
+## Phân công P4, P5, P6 (lịch sử)
 
-Cập nhật 2026-12-10 02:10: Lead-P4, Lead-P5, Lead-P6 đã bắt đầu (xem "Phiên đang chạy"); C-3 (#66, #67) và C-4 (#69, #71) đã gộp nên P4-6, P4-10, P5-5, P6-5 hết chặn bởi C-3/C-4. Ghi chú gốc: mọi task P4-1..P6-8 từng "Chờ". Kết quả rà soát (chi tiết ở báo cáo PM gửi lead chính):
-- (Đã cũ, #66, #67, #69, #71 đã gộp.) Chặn chung: #66 (CI `rust`/`gui` xanh, mergeable UNKNOWN), #67 (CI chưa có kết quả) và C-4 (`lane/c-4-adr-0011`, chưa có PR) chưa gộp; P4-6, P4-10, P4-12, P5, P6-1 chạm làn C/agent nên chờ C-3/C-4.
-- Hợp đồng cần ADR trước khi cài: (a) P5-2/P5-3/P5-1 cần loại mục mới cho service, scheduled task, COM, liên kết file, shortcut (`tos-model` hiện chỉ có `File`, `Directory`, `RegistryKey`, `Setting`; 13 `SettingKind`, không có service/task); (b) P4-6/P5-4/P5-6 cần kiểu kết quả cài/kiểm sau chép trong Report/Plan; (c) P6-2 cần ADR mã hóa gói (đổi `tos-package`, thêm AES-256-GCM/Argon2id); (d) P6-1 cần ADR chuyển tăng dần (manifest/Plan có gốc "đã gửi"). Một lead sở hữu `tos-model`/`tos-package`/`tos-ipc`/`schema` cho cả ba phase (đề xuất Lead-P4, làn M gộp một đợt ADR "ứng dụng + tăng dần + mã hóa").
-- P6-8 Win10: ngoài phạm vi, không giao. P6-4 và các E2E (P4-11, P5-7, P6-7 phần 10 máy): máy thật/VM, gom một lượt.
-
-**Chốt phân công (lead chính, 2026-12-10 01:11):**
-- 3 phiên lead đã đề xuất, chờ người dùng bấm khởi động: Lead-P4 (P4-1..P4-12), Lead-P5 (P5-1..P5-7), Lead-P6 (P6-1..P6-7; P6-8 Win10 ngoài phạm vi, không giao). Mỗi lead một worktree; agent con mỗi task một worktree/nhánh `lane/<làn>-p<N>-<mô-tả>`.
-- Số ADR: 0013 "ứng dụng tầng A" (Lead-P4), 0014 "ứng dụng tầng B" (Lead-P5), 0015 "mã hóa gói" (Lead-P6), 0016 "chuyển tăng dần" (Lead-P6).
-- Thứ tự gộp PR chạm `tos-model`/`tos-ipc`/`docs/schema`: 0013 -> 0014 -> 0016. PR chỉ chạm `tos-package` (0015) không phải chờ.
-- Việc đầu của Lead-P4: tách `crates/tos-apps/src/lib.rs` thành module trước khi gọi nhiều agent.
-- P4-6, P4-10, P5-5, P6-5 chờ C-4 và PR #67 gộp.
-- Mỗi lead tự review và gộp PR của phase mình khi CI xanh (rebase trước); lead chính commit `docs/TIEN-DO.md`.
-- VM/máy thật hoãn gom một lượt: P4-11, P5-7, P6-4, P6-6 (chứng chỉ thật), P6-7 (thử 10 máy), phần chạy thật của winget/service/task.
+Đã giao: Lead-P4, Lead-P5, Lead-P6 chạy từ 2026-12-10, chạy lại 2026-12-11. Nội dung rà soát cũ đã bỏ vì lỗi thời; thứ tự gộp PR chạm `tos-model`/`tos-ipc`/`docs/schema` đã áp dụng (0013, 0014, 0016 đều gộp). Việc VM/máy thật gom một lượt: P4-11, P5-7, P6-4, P6-6 (chứng chỉ), P6-7, phần chạy thật winget/service/task.
 
 ## Tồn đọng P1, P2, P3
 
@@ -434,6 +444,21 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 | vòng 3 | W1-3 (R-P2-7, Claude); C-3 (R-P2-10; không còn bị chặn bởi R-P2-11 đã quyết (a); phần còn lại gộp vào C-1 PR 2 hoặc chờ các loại cài đặt user của W1-2/W1-3) | | | |
 
 ## Nhật ký phiên
+
+### 2026-12-11 10:01 · PM · tong-hop P4-P6
+- Nhánh/PR: checkout chính `pm/tong-hop-2026-12-11`; #116 đã gộp (abc58df). Giữ nguyên bao-cao-phien Lead-P4/#128 lúc 08:16.
+- Đã làm: tính lại theo gh/git: 54/70 (77,1%). Chuyển Xong: P4-4 #115, P4-5 #100/#114, P4-6 #112, P4-8 #124, P6-3 #98, P6-5 #97. P4-7 thêm #120/#125 (#128 mở). P5-1, P5-5, P5-6 Chặn thành Chờ. P6-1 Đang làm (#117, #126, #122 gộp; #127 mở). P6-2 thêm #106, #121, #119. P6-6 #94, #109 đã gộp.
+- Kiểm tra: số theo gh (CI #123 `rust` đỏ lần chạy cũ; #127, #111 xanh; #128 đang chạy).
+- Rủi ro: `lane/c-p6-1b-b-agent-cli` (file chưa commit, 2 commit chưa push), `lane/t-p6-open-check` (1 commit chưa push), #123 (commit `75f3840` chưa push).
+- Cần lead: duyệt #127, #128; nhắc Lead-P6 push hai nhánh; dọn nhánh cũ `lane/t-p6-3-cloud-folder` @bb6c5f8 khi phiên đồng ý.
+
+### 2026-12-11 08:16 · Lead-P4 (worktree `funny-yonath-088685`) · làn A · P4-7 (rà soát `rules/apps`)
+- Nhánh/PR: `lane/a-ra-soat-quy-tac` · #128 (mở, chưa có đánh giá review; CI lúc 08:16: `rust`, `gui` đang chạy, `changes`, spikes, testlab, workflows xanh)
+- Đã làm: rà 168 quy tắc theo nhóm A (`sensitive: true`, thu hẹp đúng file) / B (không chép, post đăng nhập lại) / C (không chép, post xuất/nhập kho mật khẩu). Test `repo_rules_secrets.rs` (bảng GROUPS), 83 file `rule_<slug>.rs` (Codex, theo mẫu `rule_winrar.rs`), CI chạy test Python script nhập. Codex phản biện 3 vòng chỉ đọc. Zalo không chép nữa so với #120
+- Kiểm tra: fmt/clippy/test/build — theo CI: đang chạy (tự khai: fmt, clippy, test đạt trên máy)
+- Còn lại / chặn: chờ lead chính duyệt; chờ CI `rust`, `gui`. Đã `cargo clean` worktree (22,6 GiB)
+- Cần lead: duyệt/gộp #128
+
 
 ### 2026-12-10 18:06 · T (worktree `lane-t-p1-9bbc5c`) · làn T · sửa test mạng chập chờn (tiếp #91, không thuộc task Pn-m)
 - Nhánh/PR: `lane/t-flaky-tai` (từ main c6f1169) · #111 (mở, commit ca6576b; CI `changes` xanh, `rust`/`gui` đang chạy lúc 18:06)
