@@ -185,10 +185,17 @@ pub enum NotUsable {
     Applied,
 }
 
-/// Bên áp gói tăng dần nền `base` (bên gọi đã ghi `applying` cho gói tăng dần trước): lấy khóa dùng gói nền, giữ suốt
-/// lần áp, **rồi** kiểm gói nền còn nguyên (chưa có dấu đã dọn, còn `manifest.json` + `index.json`) và chưa áp (kiểm
-/// lại: bên gọi đã kiểm trước khi hỏi người dùng, lần áp khác có thể đã xen vào).
-pub fn use_base(store: &ReceivedStore, incoming: &Path, base: &str) -> Result<BaseLock, NotUsable> {
+/// Bên áp gói tăng dần `applying` nền `base` (bên gọi **đã ghi `applying`** cho `applying`): lấy khóa dùng gói nền,
+/// giữ suốt lần áp, **rồi** kiểm gói nền còn nguyên (chưa có dấu đã dọn, còn `manifest.json` + `index.json`), chưa áp,
+/// và chưa bị gói tăng dần **khác** dùng làm nền (đang áp, đã áp, đã hoàn tác: áp chồng sẽ trộn lẫn, ADR 0016 mục 5).
+/// Kiểm lại vì bên gọi đã kiểm trước khi hỏi người dùng, lần áp khác có thể đã xen vào. Hai gói tăng dần cùng nền đua
+/// nhau: mỗi bên ghi `applying` của mình trước rồi mới kiểm bên kia, nên nhiều nhất một bên đi tiếp.
+pub fn use_base(
+    store: &ReceivedStore,
+    incoming: &Path,
+    applying: &str,
+    base: &str,
+) -> Result<BaseLock, NotUsable> {
     let lock = match store.lock(base, LockMode::Use) {
         Ok(Some(l)) => l,
         Ok(None) => return Err(NotUsable::Busy),
@@ -200,7 +207,9 @@ pub fn use_base(store: &ReceivedStore, incoming: &Path, base: &str) -> Result<Ba
         Load::Corrupt => return Err(NotUsable::Applied),
     };
     let removed = state.removed_unix.is_some();
-    if !removed && !state.apply.not_applied() {
+    if !removed
+        && (!state.apply.not_applied() || store.consumed_as_base_by_other(base, Some(applying)))
+    {
         return Err(NotUsable::Applied);
     }
     let intact = package_dir(incoming, base)

@@ -56,7 +56,7 @@ pub fn use_base(
     id: &str,
     base: &str,
 ) -> Result<BaseLock, IpcError> {
-    tos_core::received::net::use_base(store, incoming, base).map_err(|why| match why {
+    tos_core::received::net::use_base(store, incoming, id, base).map_err(|why| match why {
         NotUsable::Busy => failed(format!(
             "Gói nền {base} đang được dọn hoặc đang bận ở chương trình khác trên máy này; thử lại sau ít phút."
         )),
@@ -65,7 +65,7 @@ pub fn use_base(
             failed(format!("Gói {id}: {e}; chưa thay đổi gì."))
         }
         NotUsable::Applied => failed(format!(
-            "Gói {id}: gói nền {base} đã được áp trên máy này; không áp được, chưa thay đổi gì."
+            "Gói {id}: gói nền {base} đã được áp, hoặc đã làm nền cho một gói tăng dần khác, trên máy này; không áp được, chưa thay đổi gì."
         )),
         NotUsable::Removed => failed(format!(
             "Gói {id}: gói nền {base} đã được dọn khỏi máy này; không áp được, chưa thay đổi gì."
@@ -252,6 +252,16 @@ impl Agent {
                     )
                 };
                 let bs = store.read(&b).found().ok_or_else(missing)?;
+                // Gói nền đã bị gói tăng dần khác dùng làm nền (áp chồng sẽ trộn lẫn, ADR 0016 mục 5): hoàn tác không
+                // giúp gì.
+                if store.consumed_as_base_by_other(&b, Some(&id)) {
+                    return Err(err(
+                        ErrorCode::BaseAlreadyApplied,
+                        format!(
+                            "Gói {id}: gói nền {b} đã làm nền cho một gói tăng dần khác đã áp trên máy này; áp chồng sẽ trộn lẫn. Gửi lại bản đầy đủ từ máy cũ."
+                        ),
+                    ));
+                }
                 if !bs.apply.not_applied() {
                     return Err(err(
                         ErrorCode::BaseAlreadyApplied,

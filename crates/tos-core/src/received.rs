@@ -327,8 +327,10 @@ impl ReceivedStore {
         self.base_of_unapplied(id).then_some(NoOpen::InUseAsBase)
     }
 
-    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này. Gói tăng
-    /// dần đã dọn (`removed_unix`, thư mục gói không còn, không áp lại được) không tính.
+    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này mà **còn áp
+    /// được**. Không tính: gói tăng dần đã dọn (`removed_unix`, thư mục gói không còn), và gói tăng dần mà gói nền đã bị
+    /// một gói tăng dần **khác** dùng ([`Self::consumed_as_base_by_other`]: gói đó không bao giờ áp được nữa, nên không
+    /// giữ gói nền mãi trên ổ).
     pub fn base_of_unapplied(&self, id: &str) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
@@ -336,17 +338,26 @@ impl ReceivedStore {
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
                         && s.apply != Apply::Applied
                         && s.removed_unix.is_none())
+                && !self.consumed_as_base_by_other(id, Some(&other))
         })
     }
 
-    /// Gói `id` là gói nền của một gói tăng dần đang áp/đã áp trên máy này (áp xong sẽ dọn cả gói nền): không cho làm
-    /// gói nền của lần nhận khác nữa (ADR 0016 mục 5–6).
+    /// Gói `id` đã bị một gói tăng dần dùng làm nền để áp (`applying`, `applied` hay `rolled_back`): không cho làm gói
+    /// nền của lần nhận khác nữa (ADR 0016 mục 5–6). Cùng điều kiện với bên áp ([`Self::consumed_as_base_by_other`]).
     pub fn consumed_as_base(&self, id: &str) -> bool {
+        self.consumed_as_base_by_other(id, None)
+    }
+
+    /// Có gói tăng dần nào khác `except` đã dùng gói `id` làm nền để áp: đang áp, đã áp **hay đã hoàn tác** (kể cả đã
+    /// dọn). Gói tăng dần chỉ mang phần khác so với gói nền, không so với gói nền cộng một gói tăng dần khác đã áp, nên
+    /// áp chồng sẽ trộn lẫn (ADR 0016 mục 5, sửa 2026-12-12); hoàn tác cũng chặn cho đơn giản (máy nguồn gửi bản đầy đủ).
+    pub fn consumed_as_base_by_other(&self, id: &str, except: Option<&str>) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
+                && !except.is_some_and(|e| e.eq_ignore_ascii_case(&other))
                 && matches!(load, Load::Found(s)
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
-                        && !s.apply.not_applied())
+                        && s.apply != Apply::None)
         })
     }
 

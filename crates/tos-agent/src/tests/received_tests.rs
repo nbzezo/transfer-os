@@ -804,10 +804,12 @@ fn removed(l: &Lab, id: &str) -> bool {
     state_of(l, id).removed_unix.is_some()
 }
 
-/// Hai gói tăng dần cùng gói nền: áp gói thứ nhất xong, gói nền còn (gói thứ hai chưa áp vẫn cần), gói thứ hai vẫn áp
-/// được; áp gói thứ hai xong mới dọn gói nền. Gói đã dọn có dấu trong `state.json` và không còn trong `ListReceived`.
+/// Hai gói tăng dần cùng gói nền (ADR 0016 mục 5, sửa 2026-12-12): chỉ một gói áp được (gói thứ hai chỉ mang phần
+/// khác so với gói nền, không so với gói nền + gói thứ nhất). Áp gói thứ nhất xong thì gói thứ hai không bao giờ áp được
+/// nữa, nên gói nền được dọn ngay; gói thứ hai bị từ chối `BaseAlreadyApplied` (kể cả sau khi hoàn tác), gói nền không
+/// làm nền được nữa, không còn trong `ListReceived`.
 #[test]
-fn two_incrementals_keep_base_until_last_applied() {
+fn two_incrementals_on_one_base_apply_only_one() {
     let pw = test_password();
     let mut l = lab();
     let base = presync_then_incremental(&mut l, &pw);
@@ -819,15 +821,21 @@ fn two_incrementals_keep_base_until_last_applied() {
     assert!(!incoming(&l).join(PKG).exists());
     assert!(removed(&l, PKG));
     assert!(
-        incoming(&l)
-            .join(BASE)
-            .join(tos_package::MANIFEST)
-            .is_file(),
-        "gói nền còn nguyên"
+        !incoming(&l).join(BASE).exists(),
+        "gói thứ hai không áp được nữa: dọn gói nền"
     );
-    assert!(!removed(&l, BASE));
+    assert!(removed(&l, BASE));
 
-    // Lần chuyển trước phải đóng (hoàn tác) mới áp gói khác. Gói đã dọn rồi hoàn tác không giữ gói nền nữa.
+    let refused = |l: &mut Lab| match unlock(l, TANG_2, Some(&pw)) {
+        Response::Err { error, .. } => error,
+        r => panic!("{r:?}"),
+    };
+    let e = refused(&mut l);
+    assert_eq!(e.code, ErrorCode::BaseAlreadyApplied);
+    assert!(
+        e.message.contains("làm nền cho một gói tăng dần khác"),
+        "{e:?}"
+    );
     ok(
         &mut l.agent,
         Call::Rollback {
@@ -835,13 +843,17 @@ fn two_incrementals_keep_base_until_last_applied() {
         },
     );
     until_finished(&mut l);
-    open_for_start(&mut l, TANG_2, &pw);
-    ok(&mut l.agent, Call::Start(None));
-    until_finished(&mut l);
-    assert_eq!(state_of(&l, TANG_2).apply, Apply::Applied);
-    assert!(!incoming(&l).join(TANG_2).exists());
-    assert!(!incoming(&l).join(BASE).exists());
-    assert!(removed(&l, BASE));
+    assert_eq!(
+        refused(&mut l).code,
+        ErrorCode::BaseAlreadyApplied,
+        "hoàn tác cũng chặn"
+    );
+    assert_eq!(state_of(&l, TANG_2).apply, Apply::None);
+    // Gói nền đã dọn (`Unreadable`); ca còn nguyên mà đã làm nền: `base_used_by_rolled_back_incremental_is_not_offered`.
+    assert_eq!(
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Unreadable)
+    );
     let Reply::Received(list) = ok(&mut l.agent, Call::ListReceived) else {
         panic!()
     };
@@ -852,6 +864,62 @@ fn two_incrementals_keep_base_until_last_applied() {
         r => panic!("{r:?}"),
     };
     assert_eq!(e.message, crate::received::removed_line(BASE));
+}
+
+/// Gói nền đã làm nền cho một gói tăng dần đã hoàn tác (`rolled_back`): `base_candidate`/`hold_base` cùng điều kiện với
+/// bên áp, nên lần nhận mới không nhận trên gói nền đó (máy nguồn gửi bản đầy đủ ngay), không để bị từ chối lúc áp.
+#[test]
+fn base_used_by_rolled_back_incremental_is_not_offered() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    let (st, inc) = (store(&l), incoming(&l));
+    assert!(base_candidate(&st, &inc, BASE).is_ok());
+    st.set_apply(PKG, Apply::RolledBack, &WinFs).unwrap();
+    assert_eq!(
+        base_candidate(&st, &inc, BASE).err(),
+        Some(NotBase::Applied)
+    );
+    assert!(base_candidates(&st, &inc).is_empty());
+    assert_eq!(
+        hold_base(&l.pairing.2, &st, &inc, BASE).err(),
+        Some(NotBase::Applied)
+    );
+    // Chính gói đó áp lại được (không tự chặn mình).
+    assert!(tos_core::received::net::use_base(&st, &inc, PKG, BASE).is_ok());
+}
+
+/// Hai gói tăng dần cùng nền đua nhau (hai luồng, rào chắn, nhiều lượt): mỗi bên ghi `applying` của mình rồi mới
+/// `use_base` (kiểm gói nền đã bị gói khác dùng chưa). Không lượt nào cả hai cùng đi tiếp.
+#[test]
+fn two_incrementals_never_both_use_the_base() {
+    use std::sync::Barrier;
+    let pw = test_password();
+    let mut l = lab();
+    let base = presync_then_incremental(&mut l, &pw);
+    incremental_on(&mut l, &pw, &base, TANG_2);
+    let (st, inc) = (store(&l), incoming(&l));
+    let (q0, r0) = (state_of(&l, PKG), state_of(&l, TANG_2));
+    let mut seen = [0usize; 4];
+    for _ in 0..40 {
+        st.write(PKG, &q0, &WinFs).unwrap();
+        st.write(TANG_2, &r0, &WinFs).unwrap();
+        let gate = Arc::new(Barrier::new(2));
+        let side = |me: &'static str| {
+            let (g, s, i) = (gate.clone(), st.clone(), inc.clone());
+            std::thread::spawn(move || {
+                g.wait();
+                s.set_apply(me, Apply::Applying, &WinFs).unwrap();
+                let ok = tos_core::received::net::use_base(&s, &i, me, BASE).is_ok();
+                ok
+            })
+        };
+        let (q, r) = (side(PKG), side(TANG_2));
+        let (q, r) = (q.join().unwrap(), r.join().unwrap());
+        assert!(!(q && r), "cả hai cùng áp trên một gói nền");
+        seen[usize::from(q) * 2 + usize::from(r)] += 1;
+    }
+    assert_eq!(seen[3], 0, "{seen:?}");
 }
 
 /// Chương trình khác đang dùng gói nền (giữ khóa dùng, như một lần nhận khác): áp vẫn chạy (khóa dùng chung được),
