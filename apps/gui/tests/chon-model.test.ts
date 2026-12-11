@@ -33,7 +33,8 @@ test("groups split files from settings, by group and owner, without app parts", 
   assert.equal(settings[0].owner, null);
   const grouped = [...files, ...settings].flatMap((g) => g.items.map((i) => i.id));
   assert.ok(!grouped.includes(zalo.components[0]), "app parts belong to the app");
-  assert.equal(grouped.length, MANIFEST.items.length - zalo.components.length);
+  const parts = new Set(MANIFEST.apps.flatMap((a) => a.components));
+  assert.equal(grouped.length, MANIFEST.items.length - parts.size);
 });
 
 test("labels show real paths and registry keys", () => {
@@ -47,17 +48,19 @@ test("labels show real paths and registry keys", () => {
   assert.equal(label("Wi-Fi"), "VanPhong-5G");
 });
 
-test("default plan moves everything movable; the old machine's plan has no user map", async () => {
+test("default plan moves everything movable but guessed and sensitive parts; the old machine's plan has no user map", async () => {
   const s = initial(MANIFEST);
   const plan = buildPlan(MANIFEST, "source", s);
   assert.equal(plan.package_id, MANIFEST.package_id);
+  const optIn = new Set(MANIFEST.apps.flatMap((a) => [...(a.guessed ?? []), ...(a.sensitive ?? [])]));
+  assert.ok(optIn.size > 0, "the mock has some");
   assert.deepEqual(
     plan.selected,
-    MANIFEST.items.map((i) => i.id),
+    MANIFEST.items.map((i) => i.id).filter((id) => !optIn.has(id)),
   );
   assert.deepEqual(
     plan.apps.map((a) => a.strategy),
-    ["reinstall", "copy_whole", "manual_only"],
+    ["reinstall", "copy_whole", "manual_only", "copy_whole"],
   );
   assert.deepEqual(plan.user_map, []);
   const b = mockBackend({ tick: 0 });

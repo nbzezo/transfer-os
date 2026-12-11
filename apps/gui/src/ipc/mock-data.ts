@@ -82,9 +82,15 @@ const items: Item[] = [
     owner: LAN,
     kind: { type: "setting", kind: "env_var", name: "PATH (user)", payload: {} },
   },
+  // Git: one part from its rule, one sensitive (rule), one guessed (heuristic), one both (ADR 0013 mục 1).
+  file("Git", LAN, ".gitconfig", 1_800),
+  file("Git", LAN, ".git-credentials", 120),
+  dir("Git", LAN, ".config\\git"),
+  dir("Git", LAN, ".ssh"),
 ];
 
 const zaloKey = items.find((i) => i.group === "Zalo")!.id;
+const [gitConfig, gitCredentials, gitDir, sshDir] = items.filter((i) => i.group === "Git").map((i) => i.id);
 
 export const MANIFEST: Manifest = {
   schema_version: 1,
@@ -111,6 +117,8 @@ export const MANIFEST: Manifest = {
       publisher: "VNG Corp.",
       sources: ["uninstall_key", "winget"],
       winget_id: "VNG.ZaloPC",
+      winget_match: { how: "rule", confidence: 100 },
+      rule: "zalo",
       tier: "green",
       reasons: ["Có trên winget và có quy tắc chép cài đặt"],
       strategy: "reinstall",
@@ -138,6 +146,25 @@ export const MANIFEST: Manifest = {
       reasons: ["Phần mềm diệt virus có driver, phải cài lại bằng tay"],
       strategy: "manual_only",
       components: [],
+    },
+    {
+      id: 4,
+      name: "Git",
+      version: "2.47.1",
+      publisher: "The Git Development Community",
+      install_dir: { root: { kind: "program_files" }, rel: "Git" },
+      sources: ["uninstall_key", "program_files"],
+      // Found by name only: below the planner's threshold, so the GUI says "chưa xác minh".
+      winget_id: "Git.Git",
+      winget_match: { how: "fuzzy", confidence: 60 },
+      rule: "git",
+      tier: "yellow",
+      reasons: ["Mã winget tìm theo tên, chưa chắc đúng", "Sẽ chép nguyên khối chương trình"],
+      strategy: "copy_whole",
+      components: [gitConfig, gitCredentials, gitDir, sshDir],
+      guessed: [gitDir, sshDir],
+      sensitive: [gitCredentials, sshDir],
+      notes: ["Đăng nhập lại GitHub trong Git Credential Manager sau khi chuyển."],
     },
   ],
 };
