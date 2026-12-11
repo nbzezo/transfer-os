@@ -1058,9 +1058,11 @@ impl tos_model::Collector for FakeRegCollector {
     }
 }
 
-/// Applier khóa registry giả: ghi `JournalAction::RegistryKey` trước khi "sửa máy".
+/// Applier khóa registry giả: ghi `JournalAction::RegistryKey` trước khi "sửa máy". Khóa
+/// `blocked` bị từ chối như khóa trong danh sách chặn của applier thật: `Failed`, không journal.
 #[derive(Default)]
 struct FakeRegApplier {
+    blocked: Option<&'static str>,
     applied: Mutex<Vec<String>>,
     undone: Mutex<Vec<String>>,
 }
@@ -1084,6 +1086,13 @@ impl tos_model::Applier for FakeRegApplier {
         let tos_model::ItemKind::RegistryKey(r) = &item.kind else {
             unreachable!()
         };
+        if self.blocked == Some(r.key.as_str()) {
+            return tos_model::ItemResult {
+                id: item.id,
+                status: tos_model::ItemStatus::Failed,
+                message: Some("khóa nằm trong danh sách chặn".into()),
+            };
+        }
         journal
             .record(tos_model::JournalEntry {
                 owner: "registry".into(),
@@ -1165,6 +1174,52 @@ fn registry_keys_apply_and_roll_back() {
         *fake.undone.lock().unwrap(),
         [r"Software\Acme\Sub", r"Software\Acme"]
     );
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// Một khóa bị applier từ chối (`Failed`) không dừng lượt áp: khóa sau vẫn áp, báo cáo ghi
+/// đúng mục lỗi, lệnh trả `EXIT_PARTIAL`; hoàn tác chỉ chạy các bước đã ghi.
+#[test]
+fn blocked_registry_key_fails_but_run_continues() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let fake = Arc::new(FakeRegApplier {
+        blocked: Some(r"Software\Acme"),
+        ..Default::default()
+    });
+    lab.machine.collectors = vec![Arc::new(FakeRegCollector { owner: None })];
+    lab.machine.appliers = vec![fake.clone()];
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    let err = target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_PARTIAL, "{err:#}");
+    check_transferred(&lab);
+    assert_eq!(*fake.applied.lock().unwrap(), [r"Software\Acme\Sub"]);
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    let failed: Vec<_> = report
+        .results
+        .iter()
+        .filter(|r| r.status == ItemStatus::Failed)
+        .map(|r| r.message.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(failed, ["khóa nằm trong danh sách chặn"], "{json}");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(*fake.undone.lock().unwrap(), [r"Software\Acme\Sub"]);
     assert_eq!(tree(&lab.dst), before);
 }
 
