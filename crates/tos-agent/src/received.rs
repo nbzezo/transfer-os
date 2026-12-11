@@ -35,6 +35,21 @@ pub const NOT_ENCRYPTED: &str = "Gói này không mã hóa.";
 
 /// `start` gói tăng dần `id` nhận qua mạng, gói nền `base`: lấy khóa dùng gói nền (giữ suốt lần áp), **rồi** kiểm gói
 /// nền còn nguyên (chưa có dấu đã dọn, còn `manifest.json` + `index.json`). Bên gọi đã ghi `applying` cho `id` trước.
+/// [`tos_core::received::net::not_held_elsewhere`] cho `Start`: gói `id` đang là gói nền của một lần nhận ở chương
+/// trình khác → [`crate::HELD_AS_BASE`] như khi bị giữ trong agent; lỗi khóa → `Failed`.
+pub fn not_held_elsewhere(store: &ReceivedStore, id: &str) -> Result<(), IpcError> {
+    tos_core::received::net::not_held_elsewhere(store, id).map_err(|why| match why {
+        NotUsable::Busy => invalid(crate::HELD_AS_BASE),
+        NotUsable::Lock(e) => {
+            tracing::warn!(package = %id, os_code = ?e.os_code, "không khóa được gói để áp");
+            failed(format!("Gói {id}: {e}; chưa thay đổi gì."))
+        }
+        NotUsable::Applied | NotUsable::Removed => {
+            failed(format!("Gói {id}: không áp được; chưa thay đổi gì."))
+        }
+    })
+}
+
 pub fn use_base(
     store: &ReceivedStore,
     incoming: &Path,

@@ -1528,16 +1528,22 @@ impl Agent {
                 tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
                 return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
             }
-            // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held` rồi mới kiểm `state.json`): đã ghi
-            // `applying` rồi mới đọc `held`, nên mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia.
-            if held(self.pairing.as_ref()) {
+            // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held`, lấy khóa dùng rồi mới kiểm
+            // `state.json`): đã ghi `applying` rồi mới đọc `held` (trong agent) và thử khóa dọn của gói (chương trình
+            // khác), nên mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia.
+            let refused = if held(self.pairing.as_ref()) {
+                Some(invalid(HELD_AS_BASE))
+            } else {
+                received::not_held_elsewhere(store, &id).err()
+            };
+            if let Some(err) = refused {
                 if let Some(prev) = before
                     && let Err(e) = store.set_apply(&id, prev, self.machine.fs())
                 {
                     tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
                 }
                 *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
-                return Err(invalid(HELD_AS_BASE));
+                return Err(err);
             }
             // Gói nền: khóa dùng (`held.lock`, chia sẻ đọc) giữ suốt lần áp, rồi mới kiểm còn nguyên (chưa bị dọn).
             // Bên dọn của chương trình khác đang giữ, hay gói nền đã dọn → trả `apply` về cũ, không đụng máy.

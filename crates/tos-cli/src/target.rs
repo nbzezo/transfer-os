@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tos_core::received::net::{NotUsable, package_dir, use_base};
+use tos_core::received::net::{NotUsable, not_held_elsewhere, package_dir, use_base};
 use tos_core::received::{
     Apply, BaseLock, Kept, Load, NoOpen, PackageState, ReceivedStore, Removal, Via, already_applied,
 };
@@ -690,23 +690,26 @@ pub fn apply<S: PackageSource>(
             .set_apply(id, Apply::Applying, &WinFs)
             .with_context(|| format!("ghi trạng thái gói {id}"))?;
     }
-    // Gói tăng dần: `applying` đã bền (gói nền không còn được cho làm nền), giờ mới lấy khóa dùng gói nền, giữ tới hết
-    // lần áp: bên dọn (agent hay tos-cli khác) không xóa được gói nền đang áp dở (ADR 0016 mục 5, "ghi trước, đọc sau").
+    // `applying` đã bền, giờ mới ("ghi trước, đọc sau", ADR 0016 mục 5):
+    // - gói đã nhận: thử khóa dọn của chính gói, nhả ngay; chương trình khác (agent, tos-cli khác) đang giữ nó làm gói
+    //   nền cho một lần nhận → dừng (lần nhận đó lấy khóa sau thì đọc thấy `applying` và từ chối);
+    // - gói tăng dần: lấy khóa dùng gói nền, giữ tới hết lần áp: bên dọn không xóa được gói nền đang áp dở.
+    let restore = |err: anyhow::Error| -> anyhow::Error {
+        match before.map(|a| store.set_apply(id, a, &WinFs)) {
+            Some(Err(e)) => err.context(format!(
+                "không trả được trạng thái gói {id} về như cũ ({e}); gói có thể bị coi là đang áp"
+            )),
+            _ => err,
+        }
+    };
+    if received && let Err(why) = not_held_elsewhere(&store, id) {
+        return Err(restore(held_elsewhere(id, why)));
+    }
     let _base_lock = match &base_id {
         None => None,
         Some(b) => match use_base(&store, &env.incoming_dir(), b) {
             Ok(l) => Some(l),
-            Err(why) => {
-                let err = base_unusable(id, b, why);
-                if let Some(a) = before
-                    && let Err(e) = store.set_apply(id, a, &WinFs)
-                {
-                    return Err(err.context(format!(
-                        "không trả được trạng thái gói {id} về như cũ ({e}); gói có thể bị coi là đang áp"
-                    )));
-                }
-                return Err(err);
-            }
+            Err(why) => return Err(restore(base_unusable(id, b, why))),
         },
     };
     if env.test.is_none() {
@@ -841,6 +844,19 @@ fn same_base(in_manifest: Option<&str>, received: Option<&str>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         _ => false,
+    }
+}
+
+/// Gói đang áp bị chương trình khác giữ làm gói nền ([`not_held_elsewhere`]); chưa thay đổi gì trên máy.
+fn held_elsewhere(id: &str, why: NotUsable) -> anyhow::Error {
+    match why {
+        NotUsable::Lock(e) => fail(EXIT_ERROR, format!("gói {id}: {e}; chưa thay đổi gì")),
+        _ => fail(
+            EXIT_BLOCKED,
+            format!(
+                "gói {id} đang bận: là gói nền của một lần nhận qua mạng ở chương trình khác trên máy này; chờ nhận xong rồi chạy lại. Chưa thay đổi gì"
+            ),
+        ),
     }
 }
 

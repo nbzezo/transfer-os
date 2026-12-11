@@ -944,6 +944,61 @@ fn removed_base_is_refused() {
     assert!(e.message.contains("đã được dọn"), "{e:?}");
 }
 
+/// Chương trình khác (agent khác, `tos-cli receive`) đang giữ gói đầy đủ P làm nền cho một lần nhận (khóa dùng
+/// `held.lock`): `Start` P ghi `applying` rồi thử khóa dọn, không được → từ chối như `held` trong agent, `apply` trở về
+/// cũ. Bên kia nhả thì áp được.
+#[test]
+fn package_held_as_base_elsewhere_is_not_applied() {
+    let pw = test_password();
+    let mut l = lab();
+    let ev = receive(
+        &mut l,
+        &test_manifest(PKG, vec![]),
+        Some(&key_for(&pw, PKG)),
+        None,
+    );
+    assert_eq!(
+        ev,
+        Event::PackageLocked {
+            package_id: PKG.into()
+        }
+    );
+    open_for_start(&mut l, PKG, &pw);
+    let other = store(&l)
+        .lock(PKG, LockMode::Use)
+        .unwrap()
+        .expect("khóa dùng");
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    assert!(e.message.contains("gói nền"), "{e:?}");
+    assert_eq!(state_of(&l, PKG).apply, Apply::None, "trở về cũ");
+    drop(other);
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    assert_eq!(state_of(&l, PKG).apply, Apply::Applied);
+}
+
+/// Bên áp ghi `applying` trước: lần nhận sau đó lấy được khóa dùng nhưng đọc thấy `applying` → `hold_base` từ chối
+/// (`base_refusal` coi `applying` như đã áp), trả `held` về cũ và nhả khóa (bên dọn lấy được ngay).
+#[test]
+fn applying_package_is_not_held_as_base() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    assert!(hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).is_ok());
+    *l.pairing.2.lock().unwrap() = None;
+    store(&l).set_apply(BASE, Apply::Applying, &WinFs).unwrap();
+    assert_eq!(
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Applied)
+    );
+    assert_eq!(*l.pairing.2.lock().unwrap(), None);
+    assert!(
+        store(&l).lock(BASE, LockMode::Clean).unwrap().is_some(),
+        "đã nhả khóa dùng"
+    );
+}
+
 /// Gói nền bị áp xen vào sau khi `Unlock` đã kiểm (P6-3 (a1), Codex): `Start` kiểm lại khi đã cầm khóa dùng, từ chối,
 /// `apply` của gói tăng dần trở về cũ, không đụng máy.
 #[test]
