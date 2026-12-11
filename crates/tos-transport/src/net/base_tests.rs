@@ -1069,3 +1069,98 @@ fn version_3_peers_stop_at_hello_both_ways() {
     seal(&mut sink, "p", &[]);
     h.join().unwrap().0.unwrap();
 }
+
+fn open_refusal<T>(r: io::Result<T>) -> OpenRefusal {
+    let Err(e) = r else {
+        panic!("phải bị từ chối");
+    };
+    match e.get_ref().and_then(|x| x.downcast_ref::<Error>()) {
+        Some(Error::OpenRefused(r)) => {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(e.to_string(), r.to_string(), "máy gửi hiện lời cố định");
+            *r
+        }
+        _ => panic!("không phải OpenRefused: {e}"),
+    }
+}
+
+#[test]
+fn open_is_refused_by_package_state_before_any_byte_is_written() {
+    // ADR 0016 mục 5: gói cùng mã đang áp, đã áp hay đang làm nền của lần nhận dở thì không nhận đè.
+    let root = tmpdir("net-open-check");
+    // Gói "da-ap" còn thư mục từ lần nhận trước: không được đụng tới.
+    let old = root.join("da-ap");
+    fs::create_dir_all(old.join("chunks")).unwrap();
+    fs::write(old.join(INDEX), b"index cu").unwrap();
+    fs::write(old.join("chunks").join("c0.bin"), b"khoi cu").unwrap();
+    let before = snapshot(&old);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let a = asked.clone();
+    let (addr, seen, h) = base_receiver(&root, move |rx| {
+        rx.set_target_info(offer(&[BASE]));
+        rx.set_open_check(move |id| {
+            a.lock().unwrap().push(id.into());
+            match id {
+                "dang-ap" => Err(OpenRefusal::Applying),
+                "da-ap" => Err(OpenRefusal::Applied),
+                "lam-nen" => Err(OpenRefusal::InUseAsBase),
+                _ => Ok(()),
+            }
+        });
+    });
+    let mut snd = sender();
+
+    let link = snd.pair(addr, &mut |_| true).unwrap();
+    assert_eq!(
+        open_refusal(link.open("dang-ap", 10)),
+        OpenRefusal::Applying
+    );
+    let link = snd.pair(addr, &mut no_prompt).unwrap();
+    assert_eq!(open_refusal(link.open("da-ap", 10)), OpenRefusal::Applied);
+    // Gói tăng dần: kiểm theo mã gói chạy trước khi đụng gói nền.
+    let link = snd.pair(addr, &mut no_prompt).unwrap();
+    assert_eq!(
+        open_refusal(link.open_incremental("lam-nen", BASE, 5, 10)),
+        OpenRefusal::InUseAsBase
+    );
+
+    let want = [
+        OpenRefusal::Applying,
+        OpenRefusal::Applied,
+        OpenRefusal::InUseAsBase,
+    ];
+    let ev = wait_until(&seen, |ev| {
+        want.iter()
+            .all(|w| ev.iter().any(|e| e.kind == EventKind::OpenRefused(*w)))
+    });
+    for w in want {
+        assert!(
+            ev.iter().any(|e| e.kind == EventKind::OpenRefused(w)),
+            "{ev:?}"
+        );
+    }
+    // Không ghi byte nào: thư mục gói mới không có, thư mục cũ y nguyên.
+    assert!(!root.join("dang-ap").exists());
+    assert!(!root.join("lam-nen").exists());
+    assert_eq!(snapshot(&old), before);
+    assert_eq!(
+        serde_json::to_string(&Msg::RejectOpen {
+            reason: OpenRefusal::InUseAsBase
+        })
+        .unwrap(),
+        r#"{"t":"reject_open","reason":"in_use_as_base"}"#
+    );
+
+    // Máy nhận vẫn phục vụ; gói được phép thì nhận như thường.
+    let mut sink = snd
+        .pair(addr, &mut no_prompt)
+        .unwrap()
+        .open("moi", 0)
+        .unwrap();
+    seal(&mut sink, "moi", &[]);
+    assert_eq!(h.join().unwrap().0.unwrap(), root.join("moi"));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["dang-ap", "da-ap", "lam-nen", "moi"]
+    );
+}

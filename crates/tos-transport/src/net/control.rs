@@ -96,6 +96,9 @@ pub enum EventKind {
     /// Máy này không dọn khối thừa cho máy gửi (`prune`, ADR 0015 mục 7); kết nối đã cắt.
     #[error("không dọn khối cũ: {0}")]
     PruneRefused(super::PruneRefusal),
+    /// Máy này không nhận gói mã máy gửi mở (`open`, ADR 0016 mục 5); kết nối đã cắt.
+    #[error("không nhận gói: {0}")]
+    OpenRefused(super::OpenRefusal),
     #[error("lỗi kết nối: {0}")]
     Other(String),
 }
@@ -111,6 +114,7 @@ impl EventKind {
                 Error::PeerCancelled(r) => Self::PeerCancelled(r.clone()),
                 Error::BaseRefused(r) => Self::BaseRefused(*r),
                 Error::PruneRefused(r) => Self::PruneRefused(*r),
+                Error::OpenRefused(r) => Self::OpenRefused(*r),
                 other => Self::Other(other.to_string()),
             };
         }
