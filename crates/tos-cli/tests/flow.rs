@@ -92,6 +92,7 @@ fn lab(dst_name: &str) -> Lab {
         collectors: vec![],
         appliers: vec![],
         cloud: vec![],
+        signed_in: vec![],
     };
     Lab {
         _tmp: tmp,
@@ -1064,13 +1065,16 @@ impl tos_model::Collector for FakeRegCollector {
     }
 }
 
-/// Applier khóa registry giả: ghi `JournalAction::RegistryKey` trước khi "sửa máy". Khóa
-/// `blocked` bị từ chối như khóa trong danh sách chặn của applier thật: `Failed`, không journal.
+/// Applier khóa registry giả, giữ trạng thái như applier thật: SID đích = `ctx.sid_map[nguồn]` (không có thì chính SID
+/// nguồn, như tài khoản domain); khóa đã có thì journal mang bản cũ, chưa có thì `backup: None`; hoàn tác trả bản cũ
+/// hoặc xóa. Khóa `blocked` bị từ chối như khóa trong danh sách chặn: `Failed`, không journal.
 #[derive(Default)]
 struct FakeRegApplier {
     blocked: Option<&'static str>,
     applied: Mutex<Vec<String>>,
     undone: Mutex<Vec<String>>,
+    /// (SID user đích hoặc `None` = HKLM, khóa) → số lần đã ghi (giá trị "V").
+    tree: Mutex<std::collections::BTreeMap<(Option<Sid>, String), u32>>,
 }
 
 impl tos_model::Applier for FakeRegApplier {
@@ -1086,9 +1090,10 @@ impl tos_model::Applier for FakeRegApplier {
         &self,
         item: &tos_model::Item,
         _data: Option<&mut dyn tos_model::ItemData>,
-        _ctx: &tos_model::ApplyContext,
+        ctx: &tos_model::ApplyContext,
         journal: &mut dyn tos_model::Journal,
     ) -> tos_model::ItemResult {
+        use tos_model::RegHive;
         let tos_model::ItemKind::RegistryKey(r) = &item.kind else {
             unreachable!()
         };
@@ -1099,18 +1104,31 @@ impl tos_model::Applier for FakeRegApplier {
                 message: Some("khóa nằm trong danh sách chặn".into()),
             };
         }
+        let user = match &r.hive {
+            RegHive::User(src) => Some(ctx.sid_map.get(src).unwrap_or(src).clone()),
+            RegHive::LocalMachine => None,
+        };
+        let slot = (user.clone(), r.key.clone());
+        let old = self.tree.lock().unwrap().get(&slot).copied();
         journal
             .record(tos_model::JournalEntry {
                 owner: "registry".into(),
-                user: None,
+                user: user.clone(),
                 action: tos_model::JournalAction::RegistryKey {
-                    hive: r.hive.clone(),
+                    hive: match &user {
+                        Some(sid) => RegHive::User(sid.clone()),
+                        None => RegHive::LocalMachine,
+                    },
                     key: r.key.clone(),
                     view: r.view,
-                    backup: None,
+                    backup: old.map(|v| v.to_string()),
                 },
             })
             .unwrap();
+        self.tree
+            .lock()
+            .unwrap()
+            .insert(slot, old.map_or(1, |v| v + 1));
         self.applied.lock().unwrap().push(r.key.clone());
         tos_model::ItemResult {
             id: item.id,
@@ -1120,16 +1138,22 @@ impl tos_model::Applier for FakeRegApplier {
     }
 
     fn undo(&self, entry: &tos_model::JournalEntry) -> Result<(), tos_model::ModelError> {
-        let tos_model::JournalAction::RegistryKey { key, .. } = &entry.action else {
+        let tos_model::JournalAction::RegistryKey { key, backup, .. } = &entry.action else {
             unreachable!()
+        };
+        let slot = (entry.user.clone(), key.clone());
+        let mut tree = self.tree.lock().unwrap();
+        match backup {
+            Some(v) => tree.insert(slot, v.parse().unwrap()),
+            None => tree.remove(&slot),
         };
         self.undone.lock().unwrap().push(key.clone());
         Ok(())
     }
 }
 
-/// P4-3: mục `RegistryKey` của máy đi qua applier khóa registry (không qua `FileApplier`), cha
-/// trước con, ghi journal; hoàn tác ngược (con trước cha). Khóa của user là việc làm tay.
+/// P4-3: mục `RegistryKey` đi qua applier khóa registry (không qua `FileApplier`), theo thứ tự manifest, ghi
+/// journal; hoàn tác ngược. Khóa của user (P4-3b) cũng áp bằng quyền admin, vào hive của user đích (ở đây cùng SID).
 #[test]
 fn registry_keys_apply_and_roll_back() {
     use tos_model::{ItemStatus, Report};
@@ -1152,8 +1176,8 @@ fn registry_keys_apply_and_roll_back() {
     check_transferred(&lab);
     assert_eq!(
         *fake.applied.lock().unwrap(),
-        [r"Software\Acme", r"Software\Acme\Sub"],
-        "chỉ khóa của máy được áp, cha trước con"
+        [r"Software\Acme", r"Software\Acme\Sub", r"Software\Acme"],
+        "khóa của máy cha trước con, rồi khóa của user"
     );
     let id = pkg.file_name().unwrap().to_str().unwrap();
     let json = fs::read_to_string(
@@ -1172,15 +1196,89 @@ fn registry_keys_apply_and_roll_back() {
             .all(|r| r.status != ItemStatus::Failed),
         "{json}"
     );
-    assert_eq!(report.manual_tasks.len(), 1, "{json}");
-    assert_eq!(report.manual_tasks[0].title, "Đặt lại cài đặt ứng dụng");
+    assert!(report.manual_tasks.is_empty(), "{json}");
 
     target::rollback(&mut e, true).unwrap();
     assert_eq!(
         *fake.undone.lock().unwrap(),
-        [r"Software\Acme\Sub", r"Software\Acme"]
+        [r"Software\Acme", r"Software\Acme\Sub", r"Software\Acme"]
     );
+    assert!(fake.tree.lock().unwrap().is_empty());
     assert_eq!(tree(&lab.dst), before);
+}
+
+/// P4-3b (điều kiện 4, 5 của lead chính): khóa registry của user áp bằng quyền admin vào **SID đích theo ánh xạ** (SID
+/// nguồn khác SID đích), cây đã có của user đích được giữ bản cũ; user đích đang đăng nhập → cảnh báo trước câu hỏi,
+/// vẫn áp; hoàn tác trả đúng cây trước khi áp; khóa của user khác (SID nguồn, admin) không bị đụng.
+#[test]
+fn user_registry_key_applies_to_mapped_sid_and_rolls_back() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let target_sid = lab.machine.target.users[0].sid.clone();
+    let source_sid = Sid("S-1-5-21-111-222-333-1001".into());
+    assert_ne!(source_sid, target_sid);
+    lab.machine.source_users[0].sid = source_sid.clone();
+    lab.machine.collectors = vec![Arc::new(FakeRegCollector {
+        owner: Some(source_sid.clone()),
+    })];
+    let fake = Arc::new(FakeRegApplier::default());
+    // Máy mới: user đích đã có `Software\Acme` (bản cũ = 7); SID nguồn và HKLM có khóa cùng tên.
+    let before = std::collections::BTreeMap::from([
+        ((Some(target_sid.clone()), r"Software\Acme".to_string()), 7),
+        ((Some(source_sid.clone()), r"Software\Acme".to_string()), 3),
+        ((None, r"Software\Acme".to_string()), 5),
+    ]);
+    *fake.tree.lock().unwrap() = before.clone();
+    lab.machine.appliers = vec![fake.clone()];
+    lab.machine.signed_in = vec![target_sid.clone()];
+    let warned = Arc::new(Mutex::new(vec![]));
+    let mut e = env_warned(&lab, "data", Arc::new(Mutex::new(vec![])), warned.clone());
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    let mut after = before.clone();
+    after.insert((Some(target_sid.clone()), r"Software\Acme".into()), 8);
+    assert_eq!(
+        *fake.tree.lock().unwrap(),
+        after,
+        "chỉ hive của SID đích đổi"
+    );
+    let warned = warned.lock().unwrap().clone();
+    // Tài khoản đích theo ánh xạ của kế hoạch (`--map`/mặc định tên user máy cũ).
+    let expected = format!("Cảnh báo: {}", tos_core::signed_in_warning("olduser"));
+    assert_eq!(
+        warned.iter().filter(|w| **w == expected).count(),
+        1,
+        "{warned:?}"
+    );
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.status == ItemStatus::Done || r.status == ItemStatus::Skipped),
+        "{json}"
+    );
+    assert!(report.manual_tasks.is_empty(), "{json}");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(
+        *fake.tree.lock().unwrap(),
+        before,
+        "hoàn tác về đúng cây trước khi áp"
+    );
 }
 
 /// Một khóa bị applier từ chối (`Failed`) không dừng lượt áp: khóa sau vẫn áp, báo cáo ghi

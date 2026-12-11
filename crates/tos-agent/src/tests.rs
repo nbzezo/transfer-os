@@ -60,8 +60,63 @@ impl ProfileOps for FakeProfiles {
 struct FakeMachine {
     target: Mutex<TargetMachine>,
     profiles: FakeProfiles,
-    /// Các lần gọi applier cài đặt giả: "apply <tên>", "undo <tên>".
+    /// Các lần gọi applier cài đặt giả: "apply <tên>", "undo <tên>"; applier registry giả: "apply registry <SID>".
     settings: Arc<Mutex<Vec<String>>>,
+    /// User đích đang đăng nhập (`Machine::user_signed_in`).
+    signed_in: Mutex<Vec<Sid>>,
+}
+
+/// Applier khóa registry giả (thay `tos_win::regkey::RegistryApplier`): SID đích theo ánh xạ, ghi journal trước.
+struct FakeReg(Arc<Mutex<Vec<String>>>);
+
+impl Applier for FakeReg {
+    fn name(&self) -> &'static str {
+        "registry"
+    }
+    fn can_apply(&self, kind: &ItemKind) -> bool {
+        matches!(kind, ItemKind::RegistryKey(_))
+    }
+    fn apply(
+        &self,
+        item: &Item,
+        _: Option<&mut dyn ItemData>,
+        ctx: &tos_model::ApplyContext,
+        journal: &mut dyn Journal,
+    ) -> ItemResult {
+        let ItemKind::RegistryKey(r) = &item.kind else {
+            unreachable!()
+        };
+        let user = match &r.hive {
+            tos_model::RegHive::User(src) => Some(ctx.sid_map.get(src).unwrap_or(src).clone()),
+            tos_model::RegHive::LocalMachine => None,
+        };
+        journal
+            .record(JournalEntry {
+                owner: "registry".into(),
+                user: user.clone(),
+                action: JournalAction::RegistryKey {
+                    hive: user
+                        .clone()
+                        .map_or(tos_model::RegHive::LocalMachine, tos_model::RegHive::User),
+                    key: r.key.clone(),
+                    view: r.view,
+                    backup: None,
+                },
+            })
+            .unwrap();
+        let who = user.map_or("HKLM".to_string(), |u| u.0);
+        self.0.lock().unwrap().push(format!("apply registry {who}"));
+        ItemResult {
+            id: item.id,
+            status: ItemStatus::Done,
+            message: None,
+        }
+    }
+    fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        let who = entry.user.as_ref().map_or("HKLM", |u| u.0.as_str());
+        self.0.lock().unwrap().push(format!("undo registry {who}"));
+        Ok(())
+    }
 }
 
 /// Applier cài đặt giả cho file hosts: ghi journal trước như applier thật, không sửa máy.
@@ -160,6 +215,12 @@ impl Machine for FakeMachine {
     fn settings(&self) -> Vec<Box<dyn Applier>> {
         vec![Box::new(FakeHosts(self.settings.clone()))]
     }
+    fn apps(&self) -> Vec<Box<dyn Applier>> {
+        vec![Box::new(FakeReg(self.settings.clone()))]
+    }
+    fn user_signed_in(&self, sid: &Sid) -> bool {
+        self.signed_in.lock().unwrap().contains(sid)
+    }
 }
 
 /// Ghi lại các lần gọi ghép đôi; giữ việc gửi của máy nguồn như luồng mạng (hủy thì bỏ).
@@ -257,6 +318,7 @@ fn lab_with(profile_exists: bool) -> Lab {
         target: Mutex::new(target),
         profiles,
         settings: Arc::default(),
+        signed_in: Mutex::default(),
     });
     let pairing = FakePairing::default();
     let (tx, events) = mpsc::channel();
@@ -979,6 +1041,7 @@ fn start_stops_on_profile_read_error() {
             ..Default::default()
         },
         settings: Arc::default(),
+        signed_in: Mutex::default(),
     });
     let mut a = Agent::new(
         Config {
@@ -1407,6 +1470,106 @@ fn settings_go_through_applier_table_and_roll_back() {
         *l.machine.settings.lock().unwrap(),
         [applied, "undo hosts".to_string()]
     );
+}
+
+/// Khóa registry của user (P4-3b): agent (admin) áp qua applier registry vào hive của SID đích theo ánh xạ, không qua
+/// phiên GUI; mục lệch chủ thành việc làm tay; user đích đang đăng nhập → đúng một cảnh báo, vẫn áp; hoàn tác gọi applier
+/// registry với SID đích.
+#[test]
+fn user_registry_keys_apply_as_admin_into_mapped_sid() {
+    let mut l = lab();
+    // Mục 4 lệch chủ: chủ là user đã ánh xạ nhưng khóa nằm trong hive của SID khác (gói tự dựng).
+    let key = |id, hive: &str| Item {
+        id: ItemId(id),
+        group: "Ứng dụng".into(),
+        context: RunContext::User,
+        owner: Some(Sid(OLD.into())),
+        kind: ItemKind::RegistryKey(tos_model::RegistryItem {
+            hive: tos_model::RegHive::User(Sid(hive.into())),
+            key: r"Software\Acme".into(),
+            view: tos_model::RegView::Native,
+            sddl: None,
+            values: vec![],
+        }),
+    };
+    let dir = write_test_package_with(&l.root, vec![key(3, OLD), key(4, NEW)]);
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4)]);
+    ok(&mut l.agent, Call::SetPlan { plan });
+    l.machine.signed_in.lock().unwrap().push(Sid(NEW.into()));
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    let warnings: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings, [tos_core::signed_in_warning("an")], "{evs:?}");
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
+        "không qua phiên GUI: {evs:?}"
+    );
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: PKG.into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    let status = |id| r.results.iter().find(|x| x.id == ItemId(id)).unwrap();
+    assert_eq!(status(3).status, ItemStatus::Done, "{r:?}");
+    assert_eq!(status(4).status, ItemStatus::Manual, "{r:?}");
+    assert_eq!(status(4).message.as_deref(), Some(MANUAL_REGISTRY_KEY));
+    let applied = format!("apply registry {NEW}");
+    assert_eq!(
+        *l.machine.settings.lock().unwrap(),
+        std::slice::from_ref(&applied)
+    );
+
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        *l.machine.settings.lock().unwrap(),
+        [applied, format!("undo registry {NEW}")]
+    );
+}
+
+/// Applier thành phần app (registry) chạy bằng quyền admin: không có trong bảng phiên user, không trùng tên applier
+/// cài đặt (hoàn tác tra theo tên).
+#[test]
+fn app_appliers_stay_out_of_session_table() {
+    let settings: Vec<_> = tos_core::win::setting_appliers()
+        .iter()
+        .map(|a| a.name())
+        .collect();
+    for a in tos_core::win::app_appliers() {
+        assert!(
+            !SESSION_OWNERS.iter().any(|&(o, _)| o == a.name()),
+            "{}",
+            a.name()
+        );
+        assert!(!settings.contains(&a.name()), "{}", a.name());
+    }
 }
 
 // ---- Máy đích theo vai (ADR 0011 mục 1–2) ----------------------------------------------------

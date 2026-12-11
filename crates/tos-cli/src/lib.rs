@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tos_core::TargetMachine;
-use tos_model::UserProfile;
+use tos_model::{Sid, UserProfile};
 
 /// Mã thoát (ADR 0017 mục 7; 0 = xong).
 pub const EXIT_ERROR: i32 = 1;
@@ -145,6 +145,8 @@ pub struct TestMachine {
     pub appliers: Vec<settings::SharedApplier>,
     /// Thư mục đồng bộ đám mây của user máy cũ (máy thật: dò từ registry và file cấu hình).
     pub cloud: Vec<tos_win::settings::cloud::CloudFolder>,
+    /// User đích đang đăng nhập (máy thật: hive đã nạp ở `HKEY_USERS\<SID>`).
+    pub signed_in: Vec<Sid>,
 }
 
 impl Env {

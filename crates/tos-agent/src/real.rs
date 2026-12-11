@@ -85,6 +85,18 @@ impl Machine for WinMachine {
         tos_core::win::setting_appliers()
     }
 
+    fn apps(&self) -> Vec<Box<dyn tos_model::Applier>> {
+        tos_core::win::app_appliers()
+    }
+
+    fn user_signed_in(&self, sid: &tos_model::Sid) -> bool {
+        tos_core::win::user_signed_in(sid)
+    }
+
+    fn unload_stale_hives(&self) {
+        tos_core::win::unload_stale_hives();
+    }
+
     fn fill_setting_space(
         &self,
         target: &mut TargetMachine,

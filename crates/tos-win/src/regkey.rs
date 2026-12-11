@@ -52,8 +52,8 @@ use std::path::Path;
 
 use tos_model::{
     Applier, ApplyContext, ConflictPolicy, Item, ItemData, ItemKind, ItemResult, ItemStatus,
-    Journal, JournalAction, JournalEntry, ModelError, RegData, RegHive, RegValue, RegView,
-    RegistryItem, Sid, UserProfile, remap_sddl,
+    Journal, JournalAction, JournalEntry, ModelError, PathRoot, RegData, RegHive, RegValue,
+    RegView, RegistryItem, Sid, UserProfile, remap_sddl,
 };
 use windows::Wdk::System::Registry::NtDeleteKey;
 use windows::Win32::Foundation::{
@@ -84,7 +84,7 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS};
 use crate::hive_copy::HiveCopy;
 use crate::settings::common::check_sid;
 use crate::settings::env::rewrite_paths;
-use crate::settings::hive::UserHives;
+use crate::settings::hive::{UserHive, UserHives};
 use crate::{Ctx, LocalMem, Result, WinError};
 
 /// `Applier::name()` và `JournalEntry::owner`.
@@ -1475,21 +1475,6 @@ impl Default for RegistryApplier {
     }
 }
 
-/// Gốc hive để ghi: HKLM (mượn) hoặc hive của user (mở riêng, gỡ khi drop).
-enum HiveRoot<'a> {
-    Machine(&'a RegKey),
-    User(RegKey),
-}
-
-impl HiveRoot<'_> {
-    fn key(&self) -> Key<'_> {
-        match self {
-            Self::Machine(k) => Key::borrow(k),
-            Self::User(k) => Key::borrow(k),
-        }
-    }
-}
-
 /// SID user đích của khóa HKCU: `sid_map[nguồn]`, không có thì chính SID nguồn. Khóa HKLM → `None`.
 /// Chủ mục (`Item::owner`) khác SID trong `hive` → lỗi (gói tự dựng không được trỏ sang user khác).
 fn target_user(
@@ -1504,6 +1489,13 @@ fn target_user(
             if owner.is_some_and(|o| o != src) {
                 return Err(ModelError::Other(
                     "khóa HKCU trong gói thuộc user khác chủ của mục".into(),
+                ));
+            }
+            // Ánh xạ đã qua kiểm của planner (`tos_core::admin_applies_user_item`): có gốc hồ sơ của user nguồn.
+            // `sid_map` thiếu khi SID đích trùng SID nguồn (tài khoản domain), nên không dùng nó để kiểm.
+            if !ctx.roots.contains_key(&PathRoot::Profile(src.clone())) {
+                return Err(ModelError::Other(
+                    "chưa ánh xạ tài khoản trên máy mới cho user của khóa này; chưa ghi gì".into(),
                 ));
             }
             let target = ctx.sid_map.get(src).unwrap_or(src).clone();
@@ -1533,10 +1525,14 @@ impl RegistryApplier {
         Self { machine, hives }
     }
 
-    fn root(&self, user: Option<&Sid>) -> Result<HiveRoot<'_>> {
+    /// Gốc để ghi: HKLM (mượn), hoặc hive của user đích mở vào `slot` (nạp `NTUSER.DAT` nếu user chưa đăng nhập).
+    /// Nơi gọi gỡ hive bằng `UserHive::close` sau khi mọi khóa con đã đóng; lỗi mở/nạp → lỗi, chưa ghi gì.
+    fn root<'a>(&'a self, user: Option<&Sid>, slot: &'a mut Option<UserHive>) -> Result<Key<'a>> {
         match user {
-            None => Ok(HiveRoot::Machine(&self.machine)),
-            Some(sid) => Ok(HiveRoot::User(self.hives.open(sid)?)),
+            None => Ok(Key::borrow(&self.machine)),
+            Some(sid) => Ok(Key::borrow(
+                slot.insert(self.hives.open_for_write(sid)?).key(),
+            )),
         }
     }
 
@@ -1545,6 +1541,7 @@ impl RegistryApplier {
         item: &Item,
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
+        hive: &mut Option<UserHive>,
     ) -> std::result::Result<(ItemStatus, String), ModelError> {
         let ItemKind::RegistryKey(r) = &item.kind else {
             return Err(ModelError::Other("mục không phải khóa registry".into()));
@@ -1560,14 +1557,17 @@ impl RegistryApplier {
         }
         let user = target_user(r, item.owner.as_ref(), ctx)?;
         let wanted = self.wanted(r, ctx, &here)?;
-        let sddl = r
-            .sddl
-            .as_deref()
-            .filter(|s| has_explicit_dacl(s))
-            .map(|s| remap_sddl(s, &ctx.sid_map));
+        let explicit = r.sddl.as_deref().filter(|s| has_explicit_dacl(s));
+        // Hive của user: không đặt chủ sở hữu/DACL của máy cũ. Khóa mới kế thừa ACL khóa cha trong hive của user đích
+        // (user đích toàn quyền như khóa app tự tạo); khóa đã có giữ quyền đang có. SID và quyền của máy cũ không đáng tin
+        // ở đây, DACL bảo vệ có thể khóa user ra ngoài, và `RegSetKeySecurity` thay cả DACL, không gộp ACE kế thừa.
+        let sddl = match &user {
+            Some(_) => None,
+            None => explicit.map(|s| remap_sddl(s, &ctx.sid_map)),
+        };
+        let acl_kept = user.is_some() && explicit.is_some();
 
-        let root_holder = self.root(user.as_ref())?;
-        let root = root_holder.key();
+        let root = self.root(user.as_ref(), hive)?;
         let have = existing_prefix(&root, &comps, r.view).map_err(|e| {
             ModelError::Other(if is_link_err(&e) {
                 format!("không ghi khóa {here}: đường dẫn đi qua liên kết registry")
@@ -1634,7 +1634,12 @@ impl RegistryApplier {
                 ));
             }
             let backup = save_backup(&key, journal, &here)?;
-            journal.record(entry(path.clone(), Some(backup)))?;
+            journal.record(entry(path.clone(), Some(backup.clone())))?;
+            let wrote = write_values(&key, &writes, &here);
+            if let Err(e) = wrote {
+                drop(key);
+                return Err(self.revert(&root, r, &comps, Some(&backup), &here, e));
+            }
             (key, writes, set_acl, false)
         } else {
             // Ghi trước: cấp đầu tiên chưa có; hoàn tác xóa nó cùng mọi khóa con. Cấp đó là khóa
@@ -1644,20 +1649,22 @@ impl RegistryApplier {
                 .find(|&j| blocked_comps(&r.hive, &comps[..=j]).is_none())
                 .unwrap_or(comps.len() - 1);
             journal.record(entry(comps[..=first].join("\\"), None))?;
-            let key = create_path(&root, &comps, rw, r.view).map_err(|e| {
-                ModelError::Other(if is_link_err(&e) {
-                    format!("không ghi khóa {here}: đường dẫn đi qua liên kết registry")
-                } else {
-                    format!("không tạo được khóa {here}: {e}")
+            let writes: Vec<&Wanted> = wanted.iter().collect();
+            let created = create_path(&root, &comps, rw, r.view)
+                .map_err(|e| {
+                    ModelError::Other(if is_link_err(&e) {
+                        format!("không ghi khóa {here}: đường dẫn đi qua liên kết registry")
+                    } else {
+                        format!("không tạo được khóa {here}: {e}")
+                    })
                 })
-            })?;
-            (key, wanted.iter().collect(), sddl.is_some(), true)
+                .and_then(|key| write_values(&key, &writes, &here).map(|()| key));
+            let key = match created {
+                Ok(key) => key,
+                Err(e) => return Err(self.revert(&root, r, &comps[..=first], None, &here, e)),
+            };
+            (key, writes, sddl.is_some(), true)
         };
-
-        for w in &writes {
-            set_value(&key, &w.name, w.vtype, &w.data)
-                .ctx(format!("ghi giá trị vào khóa {here}"))?;
-        }
         drop(key);
         let mut message = if created {
             format!("đã tạo khóa {here} với {} giá trị", writes.len())
@@ -1673,8 +1680,30 @@ impl RegistryApplier {
         {
             message.push_str("; chưa đặt được quyền truy cập của khóa");
         }
+        if acl_kept {
+            message.push_str("; quyền truy cập theo khóa cha trong hồ sơ của user trên máy mới");
+        }
         tracing::info!(key = %here, values = writes.len(), created, "registry key applied");
         Ok((ItemStatus::Done, message))
+    }
+
+    /// Ghi lỗi giữa chừng sau khi đã ghi journal: trả ngay khóa về như trước bước đó (cùng cách hoàn tác), để mục
+    /// `Failed` không để lại khóa ghi một nửa. Bước vẫn nằm trong journal; hoàn tác lặp lại được.
+    fn revert(
+        &self,
+        root: &Key,
+        r: &RegistryItem,
+        comps: &[&str],
+        backup: Option<&str>,
+        here: &str,
+        e: ModelError,
+    ) -> ModelError {
+        match undo_at(root, &r.hive, comps, r.view, backup, here) {
+            Ok(()) => ModelError::Other(format!("{e}; đã trả khóa {here} về như trước")),
+            Err(u) => ModelError::Other(format!(
+                "{e}; chưa trả được khóa {here} về như trước ({u}): chạy hoàn tác"
+            )),
+        }
     }
 
     /// Value của gói → byte để ghi (đổi đường dẫn trong chuỗi). Dữ liệu hỏng/kiểu cấm → lỗi.
@@ -1787,9 +1816,16 @@ impl Applier for RegistryApplier {
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
-        let (status, message) = self
-            .apply_inner(item, ctx, journal)
-            .unwrap_or_else(|e| (ItemStatus::Failed, e.to_string()));
+        let mut hive = None;
+        let applied = self.apply_inner(item, ctx, journal, &mut hive);
+        // Mọi khóa con đã đóng khi `apply_inner` trả về: gỡ hive tự nạp, trên mọi đường.
+        let closed = hive.map_or(Ok(()), UserHive::close);
+        let (status, message) = match (applied, closed) {
+            (Ok(done), Ok(())) => done,
+            (Ok((_, m)), Err(u)) => (ItemStatus::Failed, unload_failed(&m, &u)),
+            (Err(e), Ok(())) => (ItemStatus::Failed, e.to_string()),
+            (Err(e), Err(u)) => (ItemStatus::Failed, unload_failed(&e.to_string(), &u)),
+        };
         ItemResult {
             id: item.id,
             status,
@@ -1833,50 +1869,94 @@ impl Applier for RegistryApplier {
                 Some(u)
             }
         };
-        let root_holder = self.root(user)?;
-        let root = root_holder.key();
-        // Lớp kiểm động: xóa/khôi phục thay cả cây hiện có. Có vùng bị chặn, liên kết hoặc không
-        // kiểm hết → từ chối cả bản ghi, không làm một phần.
-        let existing = scan_subtree(&root, &comps, *view, &Limits::default())
-            .ctx(format!("kiểm cây khóa {here} trước khi hoàn tác"))?;
-        if let Some(why) = subtree_refusal(hive, &existing) {
-            let manual = match backup {
-                None => format!(
-                    "Cần làm tay: mở Registry Editor, xem cây {here} và chỉ xóa phần do Transfer OS tạo khi đã chắc chắn"
-                ),
-                Some(file) => format!(
-                    "Cần làm tay: mở Registry Editor, xem cây {here}; bản cũ nằm trong file sao lưu {file} (mở bằng File > Load Hive) để tự chép lại phần cần"
-                ),
-            };
-            return Err(ModelError::Other(format!(
-                "không hoàn tác khóa {here} vì {why}; chưa xóa hay khôi phục gì. {manual}"
-            )));
-        }
-        match backup {
-            None => delete_path(&root, &comps, *view).ctx(format!("xóa khóa {here}"))?,
-            Some(file) => {
-                if !Path::new(file).is_file() {
-                    return Err(ModelError::Other(format!(
-                        "mất file sao lưu của khóa {here}, không hoàn tác được"
-                    )));
-                }
-                crate::privilege::enable_privileges(&[
-                    crate::privilege::BACKUP,
-                    crate::privilege::RESTORE,
-                ])?;
-                let k = create_path(&root, &comps, KEY_READ | KEY_WRITE, *view)
-                    .ctx(format!("mở khóa {here}"))?;
-                // SAFETY: handle is open; file HSTRING NUL-terminated and alive. REG_FORCE_RESTORE
-                // replaces the whole subtree even if other processes hold handles beneath it.
-                win(unsafe {
-                    RegRestoreKeyW(k.h, &HSTRING::from(file.as_str()), REG_FORCE_RESTORE)
-                })
-                .ctx(format!("khôi phục khóa {here}"))?;
-            }
-        }
+        let mut slot = None;
+        let done = self
+            .root(user, &mut slot)
+            .map_err(ModelError::from)
+            .and_then(|root| undo_at(&root, hive, &comps, *view, backup.as_deref(), &here));
+        let closed = slot.map_or(Ok(()), UserHive::close);
+        done?;
+        closed.map_err(|u| ModelError::Other(format!("đã hoàn tác khóa {here} nhưng {u}")))?;
         tracing::info!(key = %here, restored = backup.is_some(), "registry key undone");
         Ok(())
     }
+}
+
+/// Xóa (`backup: None`) hoặc khôi phục từ bản sao lưu cây khóa `comps` dưới `root`: phần chung của hoàn tác và của
+/// tự trả lại khi ghi lỗi giữa chừng. Cây hiện có không qua lớp kiểm động → lỗi, chưa làm gì.
+fn undo_at(
+    root: &Key,
+    hive: &RegHive,
+    comps: &[&str],
+    view: RegView,
+    backup: Option<&str>,
+    here: &str,
+) -> std::result::Result<(), ModelError> {
+    // Lớp kiểm động: xóa/khôi phục thay cả cây hiện có. Có vùng bị chặn, liên kết hoặc không
+    // kiểm hết → từ chối cả bản ghi, không làm một phần.
+    let existing = scan_subtree(root, comps, view, &Limits::default())
+        .ctx(format!("kiểm cây khóa {here} trước khi hoàn tác"))?;
+    if let Some(why) = subtree_refusal(hive, &existing) {
+        let manual = match backup {
+            None => format!(
+                "Cần làm tay: mở Registry Editor, xem cây {here} và chỉ xóa phần do Transfer OS tạo khi đã chắc chắn"
+            ),
+            Some(file) => format!(
+                "Cần làm tay: mở Registry Editor, xem cây {here}; bản cũ nằm trong file sao lưu {file} (mở bằng File > Load Hive) để tự chép lại phần cần"
+            ),
+        };
+        return Err(ModelError::Other(format!(
+            "không hoàn tác khóa {here} vì {why}; chưa xóa hay khôi phục gì. {manual}"
+        )));
+    }
+    match backup {
+        None => delete_path(root, comps, view).ctx(format!("xóa khóa {here}"))?,
+        Some(file) => {
+            if !Path::new(file).is_file() {
+                return Err(ModelError::Other(format!(
+                    "mất file sao lưu của khóa {here}, không hoàn tác được"
+                )));
+            }
+            crate::privilege::enable_privileges(&[
+                crate::privilege::BACKUP,
+                crate::privilege::RESTORE,
+            ])?;
+            let k = create_path(root, comps, KEY_READ | KEY_WRITE, view)
+                .ctx(format!("mở khóa {here}"))?;
+            // SAFETY: handle is open; file HSTRING NUL-terminated and alive. REG_FORCE_RESTORE
+            // replaces the whole subtree even if other processes hold handles beneath it.
+            win(unsafe { RegRestoreKeyW(k.h, &HSTRING::from(file), REG_FORCE_RESTORE) })
+                .ctx(format!("khôi phục khóa {here}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ghi các value vào khóa đã mở.
+fn write_values(key: &Key, writes: &[&Wanted], here: &str) -> std::result::Result<(), ModelError> {
+    for w in writes {
+        set_value(key, &w.name, w.vtype, &w.data).ctx(format!("ghi giá trị vào khóa {here}"))?;
+    }
+    Ok(())
+}
+
+/// Thông điệp khi không gỡ được hive `NTUSER.DAT` đã nạp: mục thành `Failed`.
+fn unload_failed(message: &str, e: &WinError) -> String {
+    format!(
+        "{message}; không gỡ được hồ sơ registry của user đích ({e}): khởi động lại máy trước khi user đó đăng nhập, \
+         rồi hoàn tác hoặc kiểm tra lại mục này"
+    )
+}
+
+/// User đích đang đăng nhập (hive ở `HKEY_USERS\\<SID>`): ứng dụng đang chạy có thể ghi đè khóa vừa áp. Lỗi đọc → lỗi.
+pub fn user_signed_in(sid: &Sid) -> std::result::Result<bool, ModelError> {
+    Ok(crate::settings::hive::user_signed_in(sid)?)
+}
+
+/// Gỡ hive `HKEY_USERS\\TransferOS-<SID>` còn sót do lần áp/hoàn tác trước chết giữa chừng (xem
+/// `settings::hive::unload_stale_hives`). Trả số hive đã gỡ; lỗi từng khóa chỉ ghi warn.
+pub fn unload_stale_hives() -> usize {
+    crate::settings::hive::unload_stale_hives()
 }
 
 #[cfg(test)]
@@ -2310,10 +2390,7 @@ mod tests {
     #[test]
     fn maps_user_hive_through_sid_map() {
         let src = Sid(SOURCE.into());
-        let ctx = ApplyContext {
-            sid_map: BTreeMap::from([(src.clone(), Sid(TARGET.into()))]),
-            ..Default::default()
-        };
+        let ctx = mapped_ctx(&src, Some(TARGET));
         let r = reg(RegHive::User(src.clone()), r"Software\A", vec![]);
         assert_eq!(
             target_user(&r, Some(&src), &ctx).unwrap(),
@@ -2321,9 +2398,15 @@ mod tests {
         );
         // Không có trong sid_map (user domain) → chính SID nguồn.
         assert_eq!(
-            target_user(&r, None, &ApplyContext::default()).unwrap(),
+            target_user(&r, None, &mapped_ctx(&src, None)).unwrap(),
             Some(src.clone())
         );
+        // Chưa ánh xạ (không có gốc hồ sơ), kể cả khi `sid_map` có → lỗi.
+        let only_map = ApplyContext {
+            sid_map: ctx.sid_map.clone(),
+            ..Default::default()
+        };
+        assert!(target_user(&r, Some(&src), &only_map).is_err());
         let m = reg(RegHive::LocalMachine, r"SOFTWARE\A", vec![]);
         assert_eq!(target_user(&m, None, &ctx).unwrap(), None);
         // Chủ mục khác SID trong hive; SID hệ thống; hive lớp `_Classes`; SID đích hỏng → lỗi.
@@ -2594,10 +2677,7 @@ mod tests {
         )]));
         let applier = RegistryApplier::with_roots(hkcu(), hives);
         let src = Sid(SOURCE.into());
-        let ctx = ApplyContext {
-            sid_map: BTreeMap::from([(src.clone(), Sid(TARGET.into()))]),
-            ..Default::default()
-        };
+        let ctx = mapped_ctx(&src, Some(TARGET));
         let r = reg(
             RegHive::User(src.clone()),
             r"Software\Vendor\App",
@@ -3021,9 +3101,9 @@ mod tests {
         );
         let mut journal = RecJournal::new(String::new);
         let res = applier.apply(
-            &item(1, owner, &r),
+            &item(1, owner.clone(), &r),
             None,
-            &ApplyContext::default(),
+            &owner.map_or_else(ApplyContext::default, |s| mapped_ctx(&s, None)),
             &mut journal,
         );
         assert_eq!(res.status, ItemStatus::Done, "{:?}", res.message);
@@ -3182,5 +3262,263 @@ mod tests {
         )
         .unwrap();
         assert!(!tree.items.is_empty());
+    }
+
+    /// Ngữ cảnh có ánh xạ user đã qua kiểm của planner: gốc hồ sơ của `src`, và `sid_map` khi SID đích khác.
+    fn mapped_ctx(src: &Sid, target: Option<&str>) -> ApplyContext {
+        let mut ctx = ApplyContext::default();
+        ctx.roots
+            .insert(PathRoot::Profile(src.clone()), r"C:\Users\dich".into());
+        if let Some(t) = target {
+            ctx.sid_map.insert(src.clone(), Sid(t.into()));
+        }
+        ctx
+    }
+
+    fn user_item(r: &RegistryItem) -> Item {
+        Item {
+            context: RunContext::User,
+            ..item(1, Some(Sid(SOURCE.into())), r)
+        }
+    }
+
+    /// Điều kiện 1 (P4-3b): khóa của user chỉ ghi khi ánh xạ đã qua kiểm (có gốc hồ sơ), kể cả khi `sid_map` có SID.
+    #[test]
+    fn user_key_without_checked_mapping_fails_untouched() {
+        let tk = TestKey::new("regkey-unmapped");
+        let target_root = format!(r"{}\hive", tk.0);
+        let hives = UserHives::Fake(BTreeMap::from([(
+            Sid(TARGET.into()),
+            FakeHive::Loaded(target_root.clone()),
+        )]));
+        let applier = RegistryApplier::with_roots(hkcu(), hives);
+        let r = reg(
+            RegHive::User(Sid(SOURCE.into())),
+            r"Software\Vendor\App",
+            vec![val("V", RegData::Dword(1))],
+        );
+        let ctx = ApplyContext {
+            sid_map: BTreeMap::from([(Sid(SOURCE.into()), Sid(TARGET.into()))]),
+            ..Default::default()
+        };
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(&user_item(&r), None, &ctx, &mut journal);
+        assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
+        assert!(journal.entries.is_empty());
+        assert!(!exists(&format!(r"{target_root}\Software")));
+        // Cùng SID (tài khoản domain, `sid_map` trống) mà có gốc hồ sơ: ghi vào hive của chính SID đó.
+        let same = UserHives::Fake(BTreeMap::from([(
+            Sid(SOURCE.into()),
+            FakeHive::Loaded(target_root.clone()),
+        )]));
+        let applier = RegistryApplier::with_roots(hkcu(), same);
+        let res = applier.apply(
+            &user_item(&r),
+            None,
+            &mapped_ctx(&Sid(SOURCE.into()), None),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Done, "{:?}", res.message);
+        assert_eq!(journal.entries[0].0.user, Some(Sid(SOURCE.into())));
+        assert!(exists(&format!(r"{target_root}\Software\Vendor\App")));
+    }
+
+    /// Điều kiện 2: nạp `NTUSER.DAT` lỗi (file không có; không phải admin thì không bật được đặc quyền nạp) → `Failed`,
+    /// journal không có bước, không ghi gì.
+    #[test]
+    fn user_hive_load_failure_fails_untouched() {
+        let dir = TempDir::new("tos-test-regkey-noload").unwrap();
+        let hives = UserHives::Fake(BTreeMap::from([(
+            Sid(TARGET.into()),
+            FakeHive::Ntuser(dir.0.join("NTUSER.DAT")),
+        )]));
+        let applier = RegistryApplier::with_roots(hkcu(), hives);
+        let r = reg(
+            RegHive::User(Sid(SOURCE.into())),
+            r"Software\Vendor\App",
+            vec![val("V", RegData::Dword(1))],
+        );
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(
+            &user_item(&r),
+            None,
+            &mapped_ctx(&Sid(SOURCE.into()), Some(TARGET)),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
+        assert!(journal.entries.is_empty());
+    }
+
+    /// Điều kiện 3 (đường không cần admin): ở hive của user, DACL của máy cũ không được đặt; khóa mới kế thừa ACL
+    /// của khóa cha trong hive đích (không bảo vệ, không có SID nguồn).
+    #[test]
+    fn user_hive_key_inherits_parent_acl_not_package_acl() {
+        let tk = TestKey::new("regkey-user-acl");
+        let target_root = format!(r"{}\hive", tk.0);
+        tk.key(r"hive\Software");
+        let hives = UserHives::Fake(BTreeMap::from([(
+            Sid(TARGET.into()),
+            FakeHive::Loaded(target_root.clone()),
+        )]));
+        let applier = RegistryApplier::with_roots(hkcu(), hives);
+        let mut r = reg(
+            RegHive::User(Sid(SOURCE.into())),
+            r"Software\Vendor\App",
+            vec![val("V", RegData::Dword(1))],
+        );
+        r.sddl = Some(format!("O:BAD:P(A;;KR;;;{SOURCE})"));
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(
+            &user_item(&r),
+            None,
+            &mapped_ctx(&Sid(SOURCE.into()), Some(TARGET)),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Done, "{:?}", res.message);
+        assert!(
+            res.message.as_deref().unwrap().contains("khóa cha"),
+            "{:?}",
+            res.message
+        );
+        let parent = hkcu()
+            .open_subkey(format!(r"{target_root}\Software"))
+            .unwrap();
+        let child = hkcu()
+            .open_subkey(format!(r"{target_root}\Software\Vendor\App"))
+            .unwrap();
+        let (parent, child) = (
+            key_sddl(&Key::borrow(&parent)).unwrap(),
+            key_sddl(&Key::borrow(&child)).unwrap(),
+        );
+        assert!(!child.contains(SOURCE), "{child}");
+        // Khóa mới mang đúng các ACE kế thừa được của khóa cha (registry không gắn cờ ID khi tạo khóa).
+        let dacl = |s: &str| s[s.find("D:").unwrap()..].to_string();
+        assert_eq!(dacl(&child), dacl(&parent));
+    }
+
+    /// Ghi lỗi giữa chừng sau khi đã ghi journal: tự trả lại ngay, mục `Failed`, cây đích như trước; bước vẫn trong
+    /// journal và hoàn tác lại vẫn đúng.
+    #[test]
+    fn write_failure_after_journal_reverts_at_once() {
+        let tk = TestKey::new("regkey-revert");
+        drop(tk.key("Locked"));
+        let locked = hkcu()
+            .open_subkey_with_flags(format!(r"{}\Locked", tk.0), KEY_READ.0 | WRITE_DAC.0)
+            .unwrap();
+        // Chỉ đọc cho mọi người: tạo khóa con bị từ chối (chủ khóa vẫn đổi lại được DACL khi dọn).
+        set_key_sddl(&Key::borrow(&locked), "D:P(A;;KR;;;WD)", true).unwrap();
+        drop(locked);
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let r = reg(
+            RegHive::LocalMachine,
+            &format!(r"{}\Locked\New\Deep", tk.0),
+            vec![val("V", RegData::Dword(1))],
+        );
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(
+            &item(1, None, &r),
+            None,
+            &ApplyContext::default(),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Failed, "{:?}", res.message);
+        assert!(
+            res.message.as_deref().unwrap().contains("đã trả khóa"),
+            "{:?}",
+            res.message
+        );
+        assert_eq!(journal.entries.len(), 1, "bước đã ghi giữ trong journal");
+        assert!(!exists(&format!(r"{}\Locked\New", tk.0)));
+        applier.undo(&journal.entries[0].0).unwrap();
+        assert!(exists(&format!(r"{}\Locked", tk.0)));
+        let k = hkcu()
+            .open_subkey_with_flags(format!(r"{}\Locked", tk.0), KEY_READ.0 | WRITE_DAC.0)
+            .unwrap();
+        set_key_sddl(&Key::borrow(&k), "D:(A;;KA;;;WD)", true).unwrap();
+    }
+
+    /// Điều kiện 2, 3 trên đường thật: `NTUSER.DAT` nhiều bộ mô tả bảo mật (gốc DACL riêng, khóa con kế thừa) nạp bằng
+    /// `RegLoadKeyW`; khóa mới kế thừa quyền toàn phần của SID user đích, không mang SID/DACL máy cũ; hive được gỡ
+    /// sau khi áp (đổi tên file được) và sau khi hoàn tác.
+    #[test]
+    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
+    fn regkey_admin_ntuser_new_key_inherits_target_acl_and_unloads() {
+        crate::privilege::enable_privileges(&[crate::privilege::BACKUP, crate::privilege::RESTORE])
+            .unwrap();
+        let tk = TestKey::new("regkey-admin-ntuser");
+        drop(tk.key(""));
+        // `TestKey::key` mở với KEY_READ | KEY_WRITE (không có WRITE_DAC): đặt DACL cần mở lại với WRITE_DAC.
+        let root = hkcu()
+            .open_subkey_with_flags(&tk.0, KEY_READ.0 | WRITE_DAC.0)
+            .unwrap();
+        set_key_sddl(
+            &Key::borrow(&root),
+            &format!("D:P(A;OICI;KA;;;{TARGET})(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)"),
+            true,
+        )
+        .unwrap();
+        drop(root);
+        drop(tk.key("Software"));
+        let dir = TempDir::new("tos-test-regkey-ntuser").unwrap();
+        let file = dir.0.join("NTUSER.DAT");
+        {
+            let root = hkcu().open_subkey(&tk.0).unwrap();
+            // SAFETY: handle is open; path HSTRING NUL-terminated and alive; default security.
+            win(unsafe {
+                RegSaveKeyExW(
+                    HKEY(root.raw_handle()),
+                    &HSTRING::from(file.as_os_str()),
+                    None,
+                    REG_LATEST_FORMAT,
+                )
+            })
+            .unwrap();
+        }
+        // Như hồ sơ thật: `NTUSER.DAT` thuộc user đích (`check_hive_file` đòi chủ là user đích, SYSTEM hoặc
+        // Administrators; chủ mặc định của file vừa lưu tùy cấu hình máy CI). Đặt chủ tùy ý cần SeRestorePrivilege (đã bật).
+        crate::backup::set_sddl(&file, &format!("O:{TARGET}")).unwrap();
+        let hives = || {
+            UserHives::Fake(BTreeMap::from([(
+                Sid(TARGET.into()),
+                FakeHive::Ntuser(file.clone()),
+            )]))
+        };
+        let applier = RegistryApplier::with_roots(hkcu(), hives());
+        let mut r = reg(
+            RegHive::User(Sid(SOURCE.into())),
+            r"Software\Vendor\App",
+            vec![val("V", RegData::Dword(1))],
+        );
+        r.sddl = Some(format!("O:BAD:P(A;;KR;;;{SOURCE})"));
+        let mut journal = RecJournal::new(String::new);
+        let res = applier.apply(
+            &user_item(&r),
+            None,
+            &mapped_ctx(&Sid(SOURCE.into()), Some(TARGET)),
+            &mut journal,
+        );
+        assert_eq!(res.status, ItemStatus::Done, "{:?}", res.message);
+        // Đã gỡ: đổi tên được file hive.
+        let moved = dir.0.join("moved.DAT");
+        std::fs::rename(&file, &moved).unwrap();
+        std::fs::rename(&moved, &file).unwrap();
+        // Mở lại như Windows (hive thường) và đọc quyền của khóa mới.
+        let hive = hives().open_for_write(&Sid(TARGET.into())).unwrap();
+        let sddl = {
+            let k = hive.key().open_subkey(r"Software\Vendor\App").unwrap();
+            key_sddl(&Key::borrow(&k)).unwrap()
+        };
+        hive.close().unwrap();
+        assert!(!sddl.contains("D:P"), "{sddl}");
+        assert!(!sddl.contains(SOURCE), "{sddl}");
+        // ACE của SID đích từ gốc hive (OICI) có trên khóa mới, quyền toàn phần (KA).
+        assert!(
+            sddl.split('(').any(|a| a.starts_with("A;")
+                && a.contains(";KA;")
+                && a.ends_with(&format!(";{TARGET})"))),
+            "SID đích phải có quyền toàn phần kế thừa: {sddl}"
+        );
+        applier.undo(&journal.entries[0].0).unwrap();
+        std::fs::rename(&file, &moved).unwrap();
     }
 }

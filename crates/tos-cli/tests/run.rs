@@ -70,6 +70,7 @@ fn lab() -> Lab {
         collectors: vec![],
         appliers: vec![],
         cloud: vec![],
+        signed_in: vec![],
     };
     Lab {
         _tmp: tmp,
