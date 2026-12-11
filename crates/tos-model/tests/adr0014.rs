@@ -147,6 +147,14 @@ fn new_enum_variants_serialize() {
         json!("install_dir_unmapped")
     );
     assert_eq!(
+        serde_json::to_value(AppBlock::ComponentsUnreadable).unwrap(),
+        json!("components_unreadable")
+    );
+    assert_eq!(
+        serde_json::from_value::<AppBlock>(json!("components_unreadable")).unwrap(),
+        AppBlock::ComponentsUnreadable
+    );
+    assert_eq!(
         serde_json::to_value(AppOutcome::Copied).unwrap(),
         json!("copied")
     );
@@ -306,6 +314,11 @@ fn check_rejects_each_tier_b_rule() {
         (
             "có lý do chặn mà CopyWhole",
             |m| m.apps[0].blocks = vec![AppBlock::InstallDirUnmapped],
+            "có lý do chặn",
+        ),
+        (
+            "không đọc được thành phần mà CopyWhole",
+            |m| m.apps[0].blocks = vec![AppBlock::ComponentsUnreadable],
             "có lý do chặn",
         ),
         (

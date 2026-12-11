@@ -10,13 +10,14 @@ use tos_model::{
     MachineInfo, Manifest, SCHEMA_VERSION, Tier, WINGET_CONFIDENT, WingetHow, WingetMatch,
 };
 
-const ALL_BLOCKS: [AppBlock; 6] = [
+const ALL_BLOCKS: [AppBlock; 7] = [
     AppBlock::Driver,
     AppBlock::Antivirus,
     AppBlock::MachineLicense,
     AppBlock::System,
     AppBlock::Packaged,
     AppBlock::InstallDirUnmapped,
+    AppBlock::ComponentsUnreadable,
 ];
 
 fn wm(how: WingetHow, confidence: u8) -> Option<WingetMatch> {
@@ -128,6 +129,29 @@ fn rule_without_confident_winget() {
     }
     let c = classify(&input(true, None, &[AppBlock::Packaged]));
     assert_eq!((c.tier, c.strategy), (Tier::Green, AppStrategy::ManualOnly));
+}
+
+/// `InstallDirUnmapped` và `ComponentsUnreadable` chặn chép nguyên khối nhưng không chặn cài lại, không buộc Đỏ
+/// (ADR 0014 mục 7).
+#[test]
+fn copy_only_blocks_still_reinstall() {
+    for b in [AppBlock::InstallDirUnmapped, AppBlock::ComponentsUnreadable] {
+        assert!(forbids_copy_whole(&[b]), "{b:?}");
+        assert!(!forces_red(&[b]), "{b:?}");
+        let c = classify(&input(true, wm(WingetHow::Catalog, 100), &[b]));
+        assert_eq!(
+            (c.tier, c.strategy),
+            (Tier::Green, AppStrategy::Reinstall),
+            "{b:?}"
+        );
+        assert_eq!(c.blocks, [b]);
+        let c = classify(&input(true, None, &[b]));
+        assert_eq!(c.strategy, AppStrategy::ManualOnly, "{b:?}");
+        assert!(
+            c.reasons.iter().any(|r| r.contains(block_reason(b))),
+            "{b:?}"
+        );
+    }
 }
 
 /// Dòng 5: không quy tắc, không mã tin cậy ⇒ Vàng.
