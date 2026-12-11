@@ -95,7 +95,9 @@ pub enum Call {
     ImportFrom {
         dir: String,
         /// Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong
-        /// `manifest.base` cạnh `dir` (cùng thư mục cha).
+        /// `manifest.base` cạnh `dir` (cùng thư mục cha). Tên thư mục phải là mã gói nền (không phân biệt hoa thường),
+        /// khác → `BaseMismatch`; không có → `BaseMissing`. Mật khẩu đúng với gói tăng dần mà không mở được gói nền →
+        /// `BaseMismatch`, đếm theo mã gói nền (chung với `Unlock`/`ExportTo`). Gói đầy đủ: bỏ qua.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_dir: Option<String>,
         /// Mật khẩu mở gói mã hóa (ADR 0015 mục 7). Gói mã hóa mà `None` → `PasswordRequired`; sai →

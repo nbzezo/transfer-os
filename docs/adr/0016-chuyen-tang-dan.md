@@ -218,11 +218,36 @@ gói nền nằm trong manifest đã mã hóa, nên bên nhập chưa biết gó
     trong lúc đọc–sửa–ghi: trong đó không lấy khóa khác, không chạy Argon2, không gọi mạng. `state.lock` khác
     `held.lock`: giữ cái này không chặn lấy cái kia. Đọc không cần khóa (file được thay nguyên tử).
   - Đọc hỏng hoặc thiếu → coi như không có `state.json` (không panic) và **coi như có thể đã áp** (không làm gói nền
-    được, không có trong `ListReceived`, `Unlock` từ chối), không đoán `none`. Ngoại lệ duy nhất: gói
-    **nhập từ ổ rời** (chưa từng có `state.json` trên máy này) **và** marker `journal\package.txt` không chỉ gói đó →
-    chưa áp trên máy này.
-- Sau khi áp xong gói tăng dần (không lỗi), máy đích dọn cả thư mục gói tăng dần và gói nền như hôm nay dọn gói đã áp.
-  Hoàn tác không cần gói nền.
+    được, không có trong `ListReceived`, `Unlock` từ chối), không đoán `none`. Ngoại lệ duy nhất: **gói ổ rời áp
+    trước (a2)** (thiếu `state.json` vì bản trước chưa ghi mục `drive`) **và** marker `journal\package.txt` không chỉ
+    gói đó → chưa áp trên máy này.
+  - **Mục `via = drive`** (sửa 2026-12-12, P6-3 (a2) PR 3b, phương án A): áp một gói từ ổ rời (CLI `import --from`,
+    agent `Start` sau `ImportFrom` ngoài thư mục nhận), đầy đủ hay tăng dần, ghi `state.json` của chính gói đó qua
+    `update`, **sau khi** đã cầm journal: thiếu → tạo `{ via: drive, received_unix: lúc áp, encrypted, base: mã P
+    (chữ thường) theo manifest đã xác thực, apply: applying, removed_unix: None }`; đã có `via = drive` → giữ mọi
+    trường, chỉ đổi `apply`; `xong` → `applied`, hoàn tác → `rolled_back` như đường mạng. Từ chối trước khi đụng máy
+    thì trả `apply` về đúng giá trị cũ (mục vừa tạo thì xóa, như chưa từng áp). Không bao giờ xóa hay dọn gói trên ổ
+    rời (kể cả gói nền).
+  - **Trùng mã giữa hai đường**, từ chối cả hai chiều: áp từ ổ rời gặp mục `via = network` → mã 2 / `BadRequest` ("đã
+    nhận qua mạng trên máy này; nhập từ thư mục nhận"), không đụng `state.json`; nhận qua mạng gặp mục `via = drive` →
+    `open_check` từ chối (`NoOpen::Applied`), `record_received` kiểm lại dưới khóa (mục `drive` tạo sau `open_check`):
+    từ chối, xóa thư mục gói tăng dần vừa nhận như lần ghi lỗi. `state.json` hỏng → từ chối ở cả hai chiều.
+  - **Kiểm đối xứng** (P6-3 (a2)), cả CLI và agent, cả hai đường, **sau khi** ghi `applying` của chính gói (hai bên đua
+    nhau thì mỗi bên ghi trước rồi mới kiểm, nên nhiều nhất một bên đi tiếp). Gói tăng dần T trên P → mã 2 /
+    `BaseAlreadyApplied` khi `state.json` của P đang áp, đã áp hay hỏng (P đã hoàn tác thì làm nền được, như trên); khi
+    thiếu mà marker journal chỉ P **và** journal còn bước (gói ổ rời áp trước (a2), chưa giữ kết quả hay hoàn tác; marker
+    của journal trống có thể của một lần áp bị từ chối trước khi đụng máy); hoặc P đã làm nền cho gói tăng dần khác. Gói **đầy đủ** P (ổ rời, **và mới cho cả đường
+    mạng**) → mã 2 / `BaseAlreadyApplied` ("áp chồng sẽ trộn lẫn") khi một gói tăng dần đã dùng P làm nền (đang áp, đã
+    áp hay đã hoàn tác). Marker journal đọc **trước khi** mở journal cho lần áp này (mở journal trống ghi mã gói mới vào
+    marker).
+  - **Lọc theo `via`**: giữ dữ liệu trong thư mục nhận (`base_of_unapplied`: chỉ dọn/nhận đè gói nền khi không còn gói
+    tăng dần chưa áp giữ nó) chỉ đếm gói giữ `via = network`, vì mục `drive` không có dữ liệu trong thư mục nhận. Lịch
+    sử áp (`consumed_as_base_by_other`, `settled_base_of_other`) đếm **mọi** `via`, cố ý: cùng mã gói nền là cùng nội
+    dung, áp chồng trộn lẫn bất kể đường nào. `ListReceived`, danh sách gói nền và `Fetch` vẫn chỉ lấy `via = network`.
+  - **Không hồi tố**: gói ổ rời đã áp trước (a2) không có mục `drive`; kiểm đối xứng với các lần áp đó chỉ còn marker
+    journal, mà marker mất sau `accept` hay lần chuyển sau. Không dựng lại mục từ `reports\` hay journal cũ.
+- Sau khi áp xong gói tăng dần (không lỗi), máy đích dọn cả thư mục gói tăng dần và gói nền như hôm nay dọn gói đã áp
+  (chỉ gói trong thư mục nhận; gói trên ổ rời không bao giờ bị dọn). Hoàn tác không cần gói nền.
 
 ### 6. Máy nguồn lấy manifest và index của gói nền từ chỗ gói nền đang nằm (máy nguồn không giữ trạng thái)
 
@@ -329,6 +354,18 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
   đếm (người chạy CLI đọc được ổ, dò mật khẩu ngay trên ổ được). Câu lỗi có đường dẫn chỉ ở lời đáp IPC và màn hình
   CLI; nhật ký chỉ mã P và loại lỗi. Câu lỗi không chép giá trị trong file gói nền (mã gói chỉ in khi hợp lệ, lỗi
   của tos-package thay bằng câu cố định theo loại). Tiến độ xuất tính theo byte phải ghi (bỏ phần mượn).
+  Đã cài phía máy mới ổ rời (sửa 2026-12-12, P6-3 (a2) PR 3b): CLI `import --from` và agent `ImportFrom { dir,
+  base_dir }` nhận gói tăng dần. Gói nền tìm ở `cha(dir)\<P chữ thường>`, hay ở `base_dir` (chỉ agent; tên thư mục phải
+  là P, không phân biệt hoa thường, khác → `BaseMismatch`; gói đầy đủ thì bỏ qua `base_dir`); một hàm chung
+  `tos_core::import_base::find_base` (mã P hợp lệ, không liên kết; thiếu → `BaseMissing` / mã 9). Gói nhập từ thư mục
+  nhận không tìm gói nền cạnh gói (gói nền theo `state.json`). Có dấu `Pin` thì `check_complete_with_base_pinned` băm
+  lại mọi khối của gói tăng dần và mọi khối nền được mượn **trước** `PackageReady` / trước khi áp. Agent giữ `Pin` của
+  lần mở; `Start` mở lại gói theo dấu đó **trước** khi đọc marker, mở journal hay tạo hồ sơ (gói hay gói nền bị tráo
+  → từ chối, báo nhập lại). Mật khẩu gói tăng dần đúng mà không mở được gói nền (`BaseWrongPassword(P)`) → agent đếm
+  theo **mã P** (chung `unlock_failures` với `Unlock`/`ExportTo`, đủ lần thì từ chối trước Argon2 lần hai), báo
+  `BaseMismatch`; mở được thì xóa bộ đếm của cả gói lẫn P. CLI không đếm (như `ExportTo`). Gói `presync` từ ổ rời:
+  agent báo `presync = true` (GUI hiện màn chờ), CLI vẫn áp (máy cũ hỏng, ADR 0017). Nhật ký chỉ mã gói và loại lỗi;
+  câu lỗi không chép giá trị trong file gói.
 - **Hai tổng byte tách nhau**: `Open.total_bytes` hôm nay vừa là tổng tiến độ vừa là đầu vào kiểm chỗ trống. Từ bản
   4: `Open { total_bytes, apply_bytes, .. }` với `total_bytes` = byte gốc **phải truyền** (tiến độ; đoạn mượn không
   tính), `apply_bytes` = byte gốc **sẽ ghi khi áp** (mọi luồng, gồm phần mượn; kiểm chỗ trống). Gói thường: hai số

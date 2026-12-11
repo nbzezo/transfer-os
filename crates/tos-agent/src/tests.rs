@@ -1118,17 +1118,13 @@ fn pause_resume_cancel_control_running_job() {
     assert_eq!(seen.recv().unwrap(), (false, true));
 }
 
-/// ADR 0016: phần máy mới của gói tăng dần trên ổ rời chưa cài (P6-3 (a2) PR 3b) bị từ chối rõ, không lặng lẽ thành
-/// gói đầy đủ. Máy nguồn `ExportTo { base_dir, presync }` đã cài: xem `source_export_presync_then_incremental`.
+/// ADR 0016: gửi trước / tăng dần là tùy chọn `Start` của máy nguồn; máy đích nhận chúng thì từ chối rõ, không lặng lẽ
+/// bỏ qua. Máy đích nhập gói tăng dần ổ rời bằng `ImportFrom { base_dir }` (P6-3 (a2) PR 3b): xem
+/// `drive_tests`.
 #[test]
-fn incremental_options_are_refused_until_implemented() {
+fn target_start_options_are_refused() {
     let mut l = lab();
     for call in [
-        Call::ImportFrom {
-            dir: "x".into(),
-            base_dir: Some("y".into()),
-            password: None,
-        },
         Call::Start(Some(tos_ipc::StartOptions {
             base: Some("goi-nen".into()),
             presync: false,
@@ -3641,8 +3637,8 @@ fn plain_import_with_password_reports_not_encrypted() {
     ));
 }
 
-/// Gói bị tráo sau `import_from` (thành gói rõ cùng mã, hoặc bản mã hóa khác cùng khóa): `start` không áp mục
-/// nào, báo nhập lại.
+/// Gói bị tráo sau `import_from` (thành gói rõ cùng mã, hoặc bản mã hóa khác cùng khóa): `start` đọc lại gói theo
+/// dấu của bản đã mở (`Pin`, P6-3 (a2)) và từ chối trước khi mở journal hay tạo hồ sơ, báo nhập lại.
 #[test]
 fn swapped_package_after_import_is_not_applied() {
     let pw = test_password();
@@ -3665,14 +3661,20 @@ fn swapped_package_after_import_is_not_applied() {
             "rõ" => write_package_as(&l.root, PKG, vec![]),
             _ => write_package_keyed(&l.root, PKG, vec![wallpaper(3)], Some(&key)),
         };
-        ok(&mut l.agent, Call::Start(None));
-        let evs = until_finished(&mut l);
+        let e = fails(&mut l.agent, Call::Start(None));
         assert!(
-            evs.iter()
-                .any(|e| matches!(e, Event::Warning { message } if message.contains("Không đọc được gói"))),
-            "{swap}: {evs:?}"
+            matches!(e.code, ErrorCode::Failed | ErrorCode::BaseMismatch),
+            "{swap}: {e:?}"
+        );
+        assert!(
+            e.message.contains("nhập lại gói") || e.message.contains("đã đổi"),
+            "{swap}: {e:?}"
         );
         assert!(!l.profile.join("Documents").exists(), "{swap}: đã áp");
+        assert!(
+            !l.root.join(r"data\journal").join("package.txt").exists(),
+            "{swap}: chưa mở journal"
+        );
     }
 }
 
@@ -4218,4 +4220,5 @@ fn outgoing_holds_no_password() {
     let _ = fields;
 }
 
+mod drive_tests;
 mod received_tests;

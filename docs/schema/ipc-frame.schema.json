@@ -2967,7 +2967,7 @@
               "type": "object",
               "properties": {
                 "base_dir": {
-                  "description": "Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong\n`manifest.base` cạnh `dir` (cùng thư mục cha).",
+                  "description": "Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong\n`manifest.base` cạnh `dir` (cùng thư mục cha). Tên thư mục phải là mã gói nền (không phân biệt hoa thường),\nkhác → `BaseMismatch`; không có → `BaseMissing`. Mật khẩu đúng với gói tăng dần mà không mở được gói nền →\n`BaseMismatch`, đếm theo mã gói nền (chung với `Unlock`/`ExportTo`). Gói đầy đủ: bỏ qua.",
                   "type": [
                     "string",
                     "null"

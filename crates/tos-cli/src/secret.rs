@@ -199,6 +199,16 @@ fn unlock_error(e: UnlockError, id: &str) -> anyhow::Error {
             EXIT_BAD_PACKAGE,
             format!("gói {id}: {e}; chưa thay đổi gì trên máy này"),
         ),
+        // Gói tăng dần: gói nền thiếu hay không khớp (câu cố định của tos-package / `find_base`, chỉ kèm mã gói nền).
+        UnlockError::BaseMissing(why) | UnlockError::BaseMismatch(why) => fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id}: {why}; chưa thay đổi gì trên máy này"),
+        ),
+        // Lý do kiểm manifest đã giải mã có thể mang tên luồng, đường dẫn trong gói: không chép (P6-3 (a2), như #180).
+        UnlockError::Corrupt(_) => fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id} hỏng hoặc không hợp lệ; chưa thay đổi gì trên máy này"),
+        ),
         other => fail(
             EXIT_BAD_PACKAGE,
             format!("gói {id} hỏng hoặc không hợp lệ: {other}"),

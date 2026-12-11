@@ -1012,7 +1012,8 @@ fn cleaner_blocks_start_and_hold() {
 }
 
 /// Gói nền đã dọn (thiếu `manifest.json`, hay dấu trong `state.json`): không làm nền khi nhận, `Start` gói tăng dần
-/// Failed câu rõ ràng và không áp nửa chừng; `Unlock` báo `BaseMissing`.
+/// từ chối và không áp nửa chừng (thiếu `manifest.json`: đọc lại gói theo dấu báo `BaseMissing` trước khi mở journal);
+/// `Unlock` báo `BaseMissing`.
 #[test]
 fn removed_base_is_refused() {
     let pw = test_password();
@@ -1021,8 +1022,7 @@ fn removed_base_is_refused() {
     open_for_start(&mut l, PKG, &pw);
     fs::remove_file(incoming(&l).join(BASE).join(tos_package::MANIFEST)).unwrap();
     let e = fails(&mut l.agent, Call::Start(None));
-    assert_eq!(e.code, ErrorCode::Failed);
-    assert!(e.message.contains("đã được dọn"), "{e:?}");
+    assert_eq!(e.code, ErrorCode::BaseMissing, "{e:?}");
     assert_eq!(state_of(&l, PKG).apply, Apply::None);
     assert!(!l.profile.join(r"Documents\a.txt").exists());
     assert_eq!(
@@ -1133,8 +1133,9 @@ fn apply_and_hold_never_both_succeed() {
     assert_eq!(seen[3], 0, "{seen:?}");
 }
 
-/// Gói nền bị áp xen vào sau khi `Unlock` đã kiểm (P6-3 (a1), Codex): `Start` kiểm lại khi đã cầm khóa dùng, từ chối,
-/// `apply` của gói tăng dần trở về cũ, không đụng máy.
+/// Gói nền bị áp xen vào sau khi `Unlock` đã kiểm (P6-3 (a1), Codex): `Start` kiểm lại sau khi ghi `applying` (kiểm đối
+/// xứng P6-3 (a2), rồi `use_base` khi đã cầm khóa dùng), từ chối `BaseAlreadyApplied`, `apply` của gói tăng dần trở về
+/// cũ, không đụng máy.
 #[test]
 fn base_applied_after_unlock_is_refused_at_start() {
     let pw = test_password();
@@ -1145,7 +1146,7 @@ fn base_applied_after_unlock_is_refused_at_start() {
     s.apply = Apply::Applied;
     store(&l).write(BASE, &s, &WinFs).unwrap();
     let e = fails(&mut l.agent, Call::Start(None));
-    assert_eq!(e.code, ErrorCode::Failed);
+    assert_eq!(e.code, ErrorCode::BaseAlreadyApplied);
     assert!(e.message.contains("đã được áp"), "{e:?}");
     assert_eq!(state_of(&l, PKG).apply, Apply::None);
     assert!(!l.profile.join(r"Documents\a.txt").exists());
@@ -1268,4 +1269,85 @@ fn receive_hold_outlives_the_state_write() {
             fs::remove_dir_all(&tmp_blocker).unwrap();
         }
     }
+}
+
+/// Kiểm đối xứng cho gói đầy đủ **nhận qua mạng** (P6-3 (a2), mới cho đường mạng): gói tăng dần T trên ổ rời đã dùng
+/// P (cùng mã, cùng byte với gói P đã nhận) làm nền, áp rồi hoàn tác; sau đó `Unlock` P (mạng) rồi `Start` →
+/// `BaseAlreadyApplied` ("áp chồng sẽ trộn lẫn"), `apply` của P trở về cũ, không đụng máy.
+#[test]
+fn received_full_base_is_refused_after_a_drive_incremental_used_it() {
+    let pw = test_password();
+    let mut l = lab();
+    let ev = receive(
+        &mut l,
+        &presync_manifest(BASE),
+        Some(&key_for(&pw, BASE)),
+        None,
+    );
+    assert_eq!(
+        ev,
+        Event::PackageLocked {
+            package_id: BASE.into()
+        }
+    );
+    // Cùng gói P chép ra ổ rời, T tạo trên bản đó.
+    let usb = l.root.join("usb");
+    fs::create_dir_all(usb.join(BASE)).unwrap();
+    for e in fs::read_dir(incoming(&l).join(BASE)).unwrap().flatten() {
+        if e.path().is_file() {
+            fs::copy(e.path(), usb.join(BASE).join(e.file_name())).unwrap();
+        } else {
+            fs::create_dir_all(usb.join(BASE).join(e.file_name())).unwrap();
+            for c in fs::read_dir(e.path()).unwrap().flatten() {
+                fs::copy(
+                    c.path(),
+                    usb.join(BASE).join(e.file_name()).join(c.file_name()),
+                )
+                .unwrap();
+            }
+        }
+    }
+    let base = BaseInput::open_encrypted(
+        &mut FileSource::open(&usb, BASE).unwrap(),
+        &Password::new(pw.clone()).unwrap(),
+    )
+    .unwrap();
+    let m = Manifest {
+        base: Some(base.base_ref()),
+        ..test_manifest(PKG, vec![])
+    };
+    write_manifest(&usb, &m, Some(&key_for(&pw, PKG)), Some(&base));
+    assert!(matches!(
+        import_with(&mut l, &usb.join(PKG), Some(&pw)),
+        Response::Ok { .. }
+    ));
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: test_plan("an"),
+        },
+    );
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    let t = state_of(&l, PKG);
+    assert_eq!((t.via, t.apply), (Via::Drive, Apply::Applied));
+    assert_eq!(
+        state_of(&l, BASE).apply,
+        Apply::None,
+        "mục mạng của P không đổi"
+    );
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    until_finished(&mut l);
+
+    open_for_start(&mut l, BASE, &pw);
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::BaseAlreadyApplied, "{e:?}");
+    assert!(e.message.contains("áp chồng sẽ trộn lẫn"), "{e:?}");
+    assert_eq!(state_of(&l, BASE).apply, Apply::None);
+    assert!(!l.profile.join(r"Documents\a.txt").exists());
 }
