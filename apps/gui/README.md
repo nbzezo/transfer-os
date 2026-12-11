@@ -19,7 +19,12 @@ cd src-tauri && cargo clippy -- -D warnings
 Cài trình duyệt một lần sau `npm install`: `npx playwright install chromium` (thêm `--with-deps` trên Linux/CI).
 
 - `e2e/flows.spec.ts`: 4 luồng (máy cũ/máy mới qua mạng, ổ rời chép ra/nhận vào) đi hết đến Hoàn tác, và cảnh báo
-  gói chưa mã hóa hiện đúng 2 ca ghi gói xuống ổ.
+  gói chưa mã hóa hiện đúng ca ghi gói rõ xuống ổ: máy mới nhận qua mạng (gói ra ổ rời mặc định mã hóa, ADR 0015).
+- `e2e/package.spec.ts` (P6-1d, P6-2d): xuất mặc định mã hóa, mật khẩu ngắn/không khớp bị chặn, bỏ mã hóa thì cảnh báo
+  và không gửi `password`; nhập gói mã hóa hỏi mật khẩu, sai 3 lần thì dừng hẳn; nhãn "Gói đã mã hóa"/"Gói KHÔNG mã
+  hóa"; gói gửi trước hiện màn chờ, "Áp bản này" hỏi xác nhận; bàn giao gửi `base_dir`, lỗi `base_*` dùng lời của GUI
+  (không lộ đường dẫn); qua mạng chưa có lựa chọn mã hóa/gửi trước/bàn giao; mật khẩu không nằm trong storage, URL,
+  trang hay console. Mật khẩu trong test sinh lúc chạy.
 - `e2e/a11y.spec.ts`: axe (`@axe-core/playwright`) không có lỗi mức serious/critical trên mọi màn và sheet, sáng và
   tối; Tab đi tới mọi điều khiển và thấy vòng focus; mã ghép đôi có bản đọc từng số; High Contrast
   (`forcedColors: "active"`). `SCREENSHOTS=1 npm run test:e2e -- a11y` ghi ảnh High Contrast vào
@@ -30,14 +35,25 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   `package_ready` → `get_manifest` → Chọn (ánh xạ, xử lý trùng, cách chuyển theo bảng ADR 0011); máy nguồn `set_plan`
   không có `user_map` → `package_sent`; ghi ra ổ rời sau khi chọn; tải lại trang ở Đang chuyển dựng lại bằng
   `get_manifest`; manifest không nằm trong `sessionStorage`/`localStorage`. Test điều khiển backend giả qua
-  `globalThis.__tosMock` (chỉ có ở chế độ dev): `emit`, `setFree`, `hold`/`deliver` (giữ rồi giao gói), `plan`.
+  `globalThis.__tosMock` (chỉ có ở chế độ dev): `emit`, `setFree`, `hold`/`deliver` (giữ rồi giao gói), `plan`,
+  `nextPackage` (gói tới sau là mã hóa/gửi trước/bàn giao), `failNext` (lỗi `base_*`), `exports` (các `export_to`
+  đã nhận, chỉ ghi có mật khẩu hay không), `setBaseCandidates`.
 - **Gom vào lượt VM** (cần Windows có UAC và `tos-agent.exe`, không chạy trên máy dev/CI): bấm "Có"/"Không" ở UAC lần
   gọi đầu; agent tắt giữa chừng thì lần gọi sau mở UAC lại; hộp chọn thư mục ổ rời; Preflight/TargetInfo/CancelPair
   với agent thật; `user_task` thật trong phiên user (Collect/Apply/Undo cho máy in, ổ mạng, VPN, Credential, PFX,
   font, hình nền; test `real_collect_in_this_session` đang `#[ignore]`). ADR 0011
   với hai máy thật (làn C nối ở C-4): ghép đôi trước rồi quét/chọn, chỗ trống máy đích ở máy nguồn, `package_ready`,
-  `get_manifest` manifest lớn hơn 64 KiB qua cầu Tauri, `package_sent`, nối lại khi đứt.
+  `get_manifest` manifest lớn hơn 64 KiB qua cầu Tauri, `package_sent`, nối lại khi đứt. Gói mã hóa với agent thật:
+  xuất/nhập có mật khẩu, sai 3 lần, hộp chọn thư mục bản gửi trước; gửi trước/bàn giao chờ agent P6-1b.
 - Lỗi để lại trace trong `test-results/` (không đưa vào git): `npx playwright show-trace <đường dẫn>/trace.zip`.
+
+## Gửi trước và bàn giao (ADR 0016)
+
+Máy cũ chọn loại gói trong hộp "Ghi gói ra ổ rời": gói đầy đủ, gửi trước (máy mới giữ, chưa áp) hoặc bàn giao (chỉ
+ghi phần đổi so với bản gửi trước, `base_dir` là thư mục bản gửi trước trong thư mục ghi gói). Mọi loại mặc định mã
+hóa. Giới hạn (ADR 0016 mục 8), màn Bàn giao cũng ghi: tệp đổi nội dung mà giữ nguyên cỡ và ngày sửa bị coi là
+không đổi, máy mới nhận bản cũ của tệp đó. Qua mạng: máy cũ chỉ hiện bản gửi trước máy mới đang giữ, chưa cho chọn
+mã hóa, gửi trước hay bàn giao tới khi agent có `Call::Unlock` (P6-1b).
 
 ## Phát hành
 

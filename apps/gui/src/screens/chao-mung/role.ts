@@ -17,8 +17,9 @@ export const driveDir = () => uiState().drive_dir ?? "";
 export const setDriveDir = (dir: string) => setUiState({ drive_dir: dir });
 
 /**
- * ADR 0008 §5: this machine writes the (still unencrypted, until P6-2) package to disk when the old machine
- * exports to a drive or the new machine receives over the network. Sending over the network writes nothing,
- * and importing from a drive only reads a package that is already there.
+ * ADR 0008 §5: this machine writes the package to disk when the old machine exports to a drive or the new machine
+ * receives over the network. Sending over the network writes nothing, and importing from a drive only reads a
+ * package that is already there. Whether it is in the clear decides the warning: the drive export asks (ExportSheet,
+ * encrypted by default, ADR 0015 mục 7); what comes over the network is in the clear until P6-1b.
  */
 export const writesPackage = (role: Role, link: Link) => (role === "source" ? link === "drive" : link === "network");

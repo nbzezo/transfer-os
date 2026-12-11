@@ -1,6 +1,17 @@
 // Mock agent: answers calls and pushes events like tos-agent would, from sample data. No Tauri, no pipe.
 import { IpcFailure, PROTOCOL, type Backend, type Call, type UiState, type UiStateStore } from "./core.ts";
-import type { Check, CheckSeverity, ErrorCode, Event, Manifest, Phase, Plan, Preflight, Reply } from "./types";
+import type {
+  BaseCandidate,
+  Check,
+  CheckSeverity,
+  ErrorCode,
+  Event,
+  Manifest,
+  Phase,
+  Plan,
+  Preflight,
+  Reply,
+} from "./types";
 import { MANIFEST, report } from "./mock-data.ts";
 
 const fail = (code: ErrorCode, message: string) => Promise.reject(new IpcFailure({ code, message }));
@@ -75,6 +86,31 @@ export function preflight(plan: Plan, free: number): Preflight {
   return { checks, total_bytes: total, estimate_secs: Math.ceil(total / SPEED) };
 }
 
+/** The agent's words (crates/tos-agent/src/lib.rs, tos-package `UnlockError`, `PasswordError`). */
+export const AGENT_TEXT = {
+  passwordRequired: "Gói này đã mã hóa; nhập mật khẩu để mở.",
+  wrongPassword: "Mật khẩu không đúng, hoặc thông tin khóa trong gói bị hỏng.",
+  tooManyWrong: "Đã nhập sai mật khẩu 3 lần cho gói này; đóng rồi mở lại Transfer OS để thử tiếp.",
+  shortPassword: "Mật khẩu phải có ít nhất 8 ký tự.",
+} as const;
+const MAX_UNLOCK_FAILURES = 3;
+
+/** What the next package to arrive is like (tests). `password`: encrypted with it (drive only, like the agent). */
+export interface NextPackage {
+  password?: string;
+  presync?: boolean;
+  /** Base package id: a hand-over package (ADR 0016). */
+  base?: string;
+}
+
+/** An `export_to` the mock accepted. Only whether a password came: the mock keeps none. */
+export interface ExportSeen {
+  dir: string;
+  presync: boolean;
+  base_dir: string | null;
+  encrypted: boolean;
+}
+
 export interface MockBackend extends Backend {
   /** Push an agent event (tests: `unpaired`, `warning`). */
   emit(e: Event): void;
@@ -86,15 +122,35 @@ export interface MockBackend extends Backend {
   hold(): void;
   /** Tests: the last plan `set_plan` accepted. */
   plan(): Plan | null;
+  /** Tests: the next package (drive import or network) is encrypted, pre-sync or a hand-over. */
+  nextPackage(p: NextPackage): void;
+  /** Tests: the next call of this method fails with `code` (the agent's base errors of ADR 0016). */
+  failNext(method: "export_to" | "import_from", code: ErrorCode, message?: string): void;
+  /** Tests: every `export_to` accepted so far. */
+  exports(): ExportSeen[];
+  /** Tests: pre-sync packages the new machine holds (`TargetInfo::base_candidates`). */
+  setBaseCandidates(list: BaseCandidate[]): void;
 }
 
 type Role = "source" | "target";
 /** Agent state by role (ADR 0011 mục 1). */
 type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | "applying";
 
-// Survives a page reload like the real agent does, so a reloaded page can `get_manifest` again. Only ids: the
-// mock rebuilds the manifest from sample data, nothing secret is stored.
+// Survives a page reload like the real agent does, so a reloaded page can `get_manifest` again. Only ids and the
+// pre-sync/hand-over flags: the mock rebuilds the manifest from sample data, nothing secret is stored.
 const STORE = "tos.mock";
+
+/** Manifest of an opened package: the sample data under this id, pre-sync or hand-over as it came. */
+function opened(pkg: string, kind: NextPackage = {}): Manifest {
+  return {
+    ...MANIFEST,
+    package_id: pkg,
+    ...(kind.presync && { presync: true }),
+    ...(kind.base && {
+      base: { package_id: kind.base, index_blake3: "0".repeat(64), manifest_blake3: "1".repeat(64) },
+    }),
+  };
+}
 const storage = () => (typeof sessionStorage === "undefined" ? null : sessionStorage);
 
 /** sessionStorage keys of the mock's stand-in for the src-tauri screen state; e2e tests seed them directly. */
@@ -140,7 +196,8 @@ export function mockUiState(): UiStateStore {
 export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   const listeners = new Set<(e: Event) => void>();
   const emit = (e: Event) => listeners.forEach((l) => l(e));
-  const saved = JSON.parse(storage()?.getItem(STORE) ?? "null") as { role: Role; pkg: string } | null;
+  const saved = JSON.parse(storage()?.getItem(STORE) ?? "null") as
+    ({ role: Role; pkg: string } & Pick<NextPackage, "presync" | "base">) | null;
   let free = 64 * GIB;
   let timers: ReturnType<typeof setTimeout>[] = [];
   let role: Role | null = saved?.role ?? null;
@@ -149,8 +206,21 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   let scans = 0;
   let held = false;
   let importing = false;
+  let next: NextPackage = {};
+  let unlockFailures = 0;
+  let candidates: BaseCandidate[] = [];
+  const exportsSeen: ExportSeen[] = [];
+  const failures = new Map<string, { code: ErrorCode; message: string }>();
+  let pendingImport: NextPackage & { encrypted: boolean } = { encrypted: false };
+  /** The failure a test asked for, once. */
+  function failure(method: string) {
+    const f = failures.get(method);
+    if (!f) return null;
+    failures.delete(method);
+    return fail(f.code, f.message);
+  }
   /** Old machine: manifest of the last scan. New machine: manifest of the open package. */
-  let manifest: Manifest | null = saved ? { ...MANIFEST, package_id: saved.pkg } : null;
+  let manifest: Manifest | null = saved ? opened(saved.pkg, saved) : null;
   let plan: Plan | null = null;
   let job: { timer?: ReturnType<typeof setTimeout>; paused: boolean; resume: () => void } | null = null;
   const later = (f: () => void, ticks = 1) => timers.push(setTimeout(f, tick * ticks));
@@ -191,16 +261,24 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   }
 
   /** New machine: a package is complete and checked; announce it (ADR 0011 mục 2). */
-  function open(pkg: string) {
+  function open(pkg: string, kind: NextPackage & { encrypted?: boolean } = {}) {
     role = "target";
     state = "opened";
     plan = null;
-    const m: Manifest = { ...MANIFEST, package_id: pkg };
+    const m = opened(pkg, kind);
     manifest = m;
-    storage()?.setItem(STORE, JSON.stringify({ role, pkg }));
+    storage()?.setItem(STORE, JSON.stringify({ role, pkg, presync: kind.presync, base: kind.base }));
     emit({
       event: "package_ready",
-      data: { package_id: pkg, source: m.source, total_items: m.items.length, total_bytes: bytesOf(m) },
+      data: {
+        package_id: pkg,
+        source: m.source,
+        total_items: m.items.length,
+        total_bytes: bytesOf(m),
+        encrypted: kind.encrypted === true,
+        ...(kind.presync && { presync: true }),
+        ...(kind.base && { base: kind.base }),
+      },
     });
   }
 
@@ -208,7 +286,12 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   function receive() {
     if (job || state === "applying") return;
     state = "receiving";
-    run(["transferring"], bytesOf(MANIFEST), MANIFEST.items.length, () => open(`mock-pkg-${Date.now()}`));
+    // Over the network the package comes in the clear until P6-1b (ADR 0015 mục 1).
+    const { presync, base } = next;
+    next = {};
+    run(["transferring"], bytesOf(MANIFEST), MANIFEST.items.length, () =>
+      open(`mock-pkg-${Date.now()}`, { presync, base }),
+    );
   }
 
   /** Old machine: snapshot, pack and send (or export) the plan, then `package_sent`. */
@@ -295,6 +378,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
             program_data_drive: "C",
             profiles_drive: "C",
             journal_drive: "C",
+            ...(candidates.length && { base_candidates: candidates }),
           },
         };
       case "set_plan": {
@@ -309,17 +393,43 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
         plan = p;
         return { type: "ok" };
       }
-      case "export_to":
+      case "export_to": {
         if (role !== "source" || state !== "scanned" || !plan || !manifest)
           return fail("invalid_state", "Chọn những gì cần chuyển trước khi ghi ra ổ.");
+        const { dir, presync, base_dir, password } = c.params;
+        if (password != null && [...password.normalize("NFC")].length < 8)
+          return fail("bad_request", AGENT_TEXT.shortPassword);
+        if (presync && base_dir) return fail("bad_request", "Gói gửi trước không ghi trên gói nền được.");
+        const failed = failure("export_to");
+        if (failed) return failed;
+        exportsSeen.push({ dir, presync: presync === true, base_dir: base_dir ?? null, encrypted: password != null });
         send(plan, manifest);
         return { type: "ok" };
-      case "import_from":
+      }
+      case "import_from": {
         if (state === "applying") return busy();
+        const { password } = c.params;
+        const encrypted = next.password !== undefined;
+        // Same order as the agent: the count of wrong passwords first, then whether one is needed.
+        if (encrypted && password != null && unlockFailures >= MAX_UNLOCK_FAILURES)
+          return fail("invalid_state", AGENT_TEXT.tooManyWrong);
+        if (encrypted && password == null) return fail("password_required", AGENT_TEXT.passwordRequired);
+        if (encrypted && password !== next.password) {
+          unlockFailures = Math.min(unlockFailures + 1, MAX_UNLOCK_FAILURES);
+          return fail("wrong_password", AGENT_TEXT.wrongPassword);
+        }
+        const failed = failure("import_from");
+        if (failed) return failed;
+        unlockFailures = 0;
+        const kind = { presync: next.presync, base: next.base, encrypted };
+        next = {};
         // The reply comes first, the package after (ADR 0011 mục 2).
-        if (held) importing = true;
-        else later(() => open(`mock-drive-${Date.now()}`));
+        if (held) {
+          importing = true;
+          pendingImport = kind;
+        } else later(() => open(`mock-drive-${Date.now()}`, kind));
         return { type: "ok" };
+      }
       case "start": {
         if (job) return busy();
         if (role === "source") {
@@ -369,6 +479,10 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
       case "journal_record":
       case "user_task_done":
         return { type: "ok" };
+      // Contract of #126; the agent answers like this until P6-1b (b), and the GUI does not call them yet.
+      case "unlock":
+      case "list_received":
+        return fail("bad_request", "Bản này chưa mở được gói mã hóa nhận qua mạng.");
     }
   }
 
@@ -382,11 +496,18 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     setFree: (bytes) => (free = bytes),
     deliver: () => {
       role = "target";
-      if (importing) open(`mock-drive-${Date.now()}`);
+      if (importing) open(`mock-drive-${Date.now()}`, pendingImport);
       else receive();
       importing = false;
     },
     hold: () => (held = true),
     plan: () => plan,
+    nextPackage: (p) => {
+      next = { ...p };
+      unlockFailures = 0;
+    },
+    failNext: (method, code, message = code) => void failures.set(method, { code, message }),
+    exports: () => exportsSeen.map((e) => ({ ...e })),
+    setBaseCandidates: (list) => (candidates = [...list]),
   };
 }

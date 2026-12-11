@@ -185,3 +185,87 @@
   align-items: center;
   gap: var(--space-2);
 }
+
+/* New machine: is the package encrypted (ADR 0015 mục 7), is it a hand-over (ADR 0016 mục 5). */
+.sidebar__package {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+  color: var(--text); /* the soft tints are light: secondary text greys fail contrast on them (axe) */
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.sidebar__package[data-encrypted="false"] {
+  background: var(--red-soft);
+}
+.sidebar__package[data-encrypted="true"] {
+  background: var(--green-soft);
+}
+
+/* Old machine, drive: package kind and password before writing (ExportSheet). */
+.export {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.export__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.export__kinds {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.export__kind,
+.export__no-encrypt {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+.export__kind input,
+.export__no-encrypt input {
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+.export__base,
+.export__password {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.export__label {
+  font-weight: var(--weight-semibold);
+}
+.export__row {
+  display: flex;
+  gap: var(--space-2);
+}
+.export__row .input {
+  flex: 1;
+}
+.export__recovery {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-weight: var(--weight-semibold);
+}
+.export__limit,
+.export__same,
+.export__base .faint,
+.export__password .faint {
+  margin: 0;
+}
+.export__error {
+  margin: 0;
+  color: var(--red);
+}

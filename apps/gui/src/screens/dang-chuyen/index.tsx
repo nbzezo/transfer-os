@@ -32,7 +32,8 @@ function Transfer({ mode }: { mode: Mode }) {
 
   useEffect(() => {
     if (mode === "receive") {
-      // The package may have come before this screen (drive import, or a quick send).
+      // The package may have come before this screen (drive import, or a quick send). A pre-sync package waits on
+      // Chọn, from its manifest, so the waiting screen also survives a reload (ADR 0016 mục 5).
       if (packageReady()) go("chon");
       return onPackage(() => go("chon"));
     }

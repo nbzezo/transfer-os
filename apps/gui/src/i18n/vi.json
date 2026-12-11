@@ -322,5 +322,59 @@
       "waiting": "Đang kiểm tra gói…"
     },
     "noPackage": "Máy này chưa nhận được gói nào. Ghép đôi với máy cũ hoặc nhận từ ổ rời trước."
+  },
+  "package": {
+    "encrypted": "Gói đã mã hóa",
+    "plain": "Gói KHÔNG mã hóa",
+    "encryptedHint": "Mã hóa chỉ giữ kín nội dung gói, không chứng minh ai đã tạo gói.",
+    "plainHint": "Ai có gói này cũng đọc được nội dung bên trong.",
+    "handover": "Bản bàn giao, dựa trên bản gửi trước nhận ngày {date}.",
+    "handoverNoDate": "Bản bàn giao, dựa trên bản gửi trước máy này đã nhận.",
+    "error": {
+      "base_missing": "Không tìm thấy bản gửi trước mà gói bàn giao này cần. Kiểm tra ổ có đủ bản gửi trước, hoặc ghi lại gói đầy đủ.",
+      "base_mismatch": "Bản gửi trước không khớp với gói bàn giao này, có thể đã bị sửa hoặc thay. Ghi lại gói đầy đủ.",
+      "base_already_applied": "Bản gửi trước đã được áp vào máy mới nên không dùng để bàn giao được nữa. Hoàn tác lần áp đó rồi nhận lại gói."
+    }
+  },
+  "export": {
+    "title": "Ghi gói ra ổ rời",
+    "kind": "Loại gói",
+    "kindDesc": {
+      "full": "Gói đầy đủ",
+      "presync": "Gửi trước (chưa bàn giao)",
+      "handover": "Bàn giao"
+    },
+    "kindHint": {
+      "full": "Máy mới nhận rồi áp ngay.",
+      "presync": "Máy mới nhận gói rồi giữ lại, chưa áp. Hôm bàn giao chỉ cần ghi thêm phần thay đổi.",
+      "handover": "Chỉ ghi phần thay đổi so với bản gửi trước đã có trên ổ."
+    },
+    "baseDir": "Thư mục bản gửi trước",
+    "baseDirHint": "Thư mục chứa bản gửi trước, nằm trong thư mục ghi gói trên ổ rời.",
+    "handoverPassword": "Dùng đúng mật khẩu đã đặt cho bản gửi trước.",
+    "handoverLimit": "Tệp đã sửa mà vẫn giữ nguyên dung lượng và ngày sửa sẽ bị coi là chưa đổi, nên máy mới nhận bản cũ của tệp đó.",
+    "password": "Mật khẩu gói",
+    "passwordAgain": "Nhập lại mật khẩu",
+    "passwordHint": "Ít nhất 8 ký tự. Máy mới cần mật khẩu này để mở gói.",
+    "noRecovery": "Không có cách lấy lại mật khẩu. Quên mật khẩu = không mở được gói.",
+    "noEncrypt": "Không mã hóa gói (không khuyến nghị)",
+    "problem": {
+      "baseRequired": "Chọn thư mục bản gửi trước.",
+      "passwordShort": "Mật khẩu cần ít nhất 8 ký tự.",
+      "passwordMismatch": "Hai mật khẩu không giống nhau."
+    }
+  },
+  "import": {
+    "password": "Mật khẩu gói",
+    "passwordPrompt": "Gói này đã mã hóa. Nhập mật khẩu đã đặt khi ghi gói trên máy cũ.",
+    "open": "Mở gói"
+  },
+  "presync": {
+    "title": "Đã nhận bản gửi trước",
+    "body": "Đã nhận bản gửi trước từ {name}, chờ ngày bàn giao.",
+    "next": "Hôm bàn giao, trên máy cũ chọn “Bàn giao” để gửi phần thay đổi. Máy này giữ bản gửi trước tới lúc đó.",
+    "apply": "Áp bản này",
+    "applyTitle": "Áp bản gửi trước ngay?",
+    "applyBody": "Chỉ nên áp khi không còn ngày bàn giao, ví dụ máy cũ đã hỏng. Sau khi áp, bản này không dùng để bàn giao được nữa."
   }
 }

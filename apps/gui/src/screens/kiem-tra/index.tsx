@@ -43,7 +43,7 @@ export function Preflight() {
     setStarting(true);
     setError(undefined);
     try {
-      await call({ method: "start" });
+      await call({ method: "start", params: null });
       go("dang-chuyen");
     } catch (e) {
       setError(message(e));

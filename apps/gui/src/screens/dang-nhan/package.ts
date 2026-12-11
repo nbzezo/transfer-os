@@ -12,6 +12,11 @@ type Ready = Extract<Event, { event: "package_ready" }>["data"];
 
 let ready: Ready | null = null;
 let manifest: Promise<Manifest> | null = null;
+/**
+ * Pre-sync packages the user chose to apply anyway with "Áp bản này" (ADR 0016 mục 5). Page memory only: after a
+ * reload the user confirms again, which is the safe way round.
+ */
+const presyncApplied = new Set<string>();
 const listeners = new Set<() => void>();
 
 onEvent((e) => {
@@ -28,6 +33,14 @@ export const packageId = () => ready?.package_id ?? uiState().package ?? null;
 
 /** Summary from `package_ready`; `null` before it, and after a reload. */
 export const packageReady = () => ready;
+
+/** The user confirmed "Áp bản này" for pre-sync package `id` in this page. */
+export const presyncConfirmed = (id: string) => presyncApplied.has(id);
+
+/** Apply pre-sync package `id` after all (no hand-over day, e.g. the old machine broke). */
+export function applyPresync(id: string) {
+  presyncApplied.add(id);
+}
 
 /** Call `l` when a package is announced. */
 export function onPackage(l: () => void) {
