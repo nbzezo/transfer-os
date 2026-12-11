@@ -332,6 +332,28 @@ pub struct UserHive {
     source: HiveSource,
 }
 
+/// Dữ liệu một value đọc bằng [`UserHive::value`]. Chuỗi không mở rộng biến môi trường.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HiveValue {
+    /// `REG_SZ`, `REG_EXPAND_SZ`.
+    Str(String),
+    /// `REG_BINARY` (Outlook lưu chuỗi UTF-16LE dạng nhị phân).
+    Binary(Vec<u8>),
+    /// Kiểu khác.
+    Other,
+}
+
+/// Không in nội dung: value có thể là địa chỉ email, tên máy chủ hay đường dẫn của user.
+impl std::fmt::Debug for HiveValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Str(_) => "Str(..)",
+            Self::Binary(_) => "Binary(..)",
+            Self::Other => "Other",
+        })
+    }
+}
+
 /// Hive đã mở từ đâu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiveSource {
@@ -423,6 +445,37 @@ impl UserHive {
                     })
                 })
                 .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Đúng một value `name` dưới khóa con `subkey`, không liệt kê value nào khác của khóa (P4-9: đọc hồ sơ Outlook
+    /// mà không chạm value mật khẩu). Khóa hoặc value không có → `None`.
+    pub fn value(&self, subkey: &str, name: &str) -> io::Result<Option<HiveValue>> {
+        let key = match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match key.get_raw_value(name) {
+            Ok(v) => Ok(Some(match v.vtype {
+                winreg::enums::REG_SZ | winreg::enums::REG_EXPAND_SZ => {
+                    use winreg::types::FromRegValue;
+                    String::from_reg_value(&v).map_or(HiveValue::Other, HiveValue::Str)
+                }
+                winreg::enums::REG_BINARY => HiveValue::Binary(v.bytes.into_owned()),
+                _ => HiveValue::Other,
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Như [`UserHive::subkeys`] nhưng báo lỗi: khóa không có → rỗng; không mở được hay lỗi khi liệt kê → `Err`.
+    pub fn try_subkeys(&self, subkey: &str) -> io::Result<Vec<String>> {
+        match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(k) => k.enum_keys().collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }

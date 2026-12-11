@@ -8,82 +8,8 @@ use std::path::Path;
 use tos_apps::load_rules;
 use tos_apps::rules::glob_match;
 
-/// Thư mục không bao giờ chép, viết theo `%USERPROFILE%`. Trong mẫu, `*` khớp một thành phần (glob).
-const NEVER_DIRS: &[&str] = &[
-    r"%USERPROFILE%\AppData\Local\Microsoft\Credentials",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Credentials",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Protect",
-    r"%USERPROFILE%\AppData\Local\Microsoft\Vault",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Vault",
-    r"%USERPROFILE%\AppData\Local\Microsoft\TokenBroker",
-    r"%USERPROFILE%\AppData\Local\Microsoft\IdentityCache",
-    r"%USERPROFILE%\AppData\Local\Microsoft\OneAuth",
-    r"%USERPROFILE%\AppData\Local\Microsoft\Office\Licenses",
-    r"%USERPROFILE%\AppData\Local\Microsoft\Office\*.0\Licensing",
-    r"%USERPROFILE%\AppData\Local\.IdentityService",
-    // Token Azure CLI; `config`, `clouds.config` thì được.
-    r"%USERPROFILE%\.azure\msal_token_cache*",
-    r"%USERPROFILE%\.azure\msal_http_cache*",
-    r"%USERPROFILE%\.azure\service_principal_entries*",
-    r"%USERPROFILE%\.azure\accessTokens.json",
-    // Hồ sơ Electron/WebView2 (cookie, token đăng nhập Microsoft) của Teams cổ điển, Teams mới, Skype.
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Teams",
-    r"%USERPROFILE%\AppData\Local\Packages\MSTeams_*",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Skype for Desktop",
-    r"%USERPROFILE%\AppData\Local\Packages\Microsoft.AAD.BrokerPlugin_*",
-    // .ost/.nst, .pst, RoamCache: chỉ module Outlook (P4-9) chọn từng file, quy tắc không chép thư mục này.
-    r"%USERPROFILE%\AppData\Local\Microsoft\Outlook",
-    // Bộ đệm ảnh bitmap màn hình các phiên RDP: lộ nội dung máy từ xa, vô dụng trên máy mới.
-    r"%USERPROFILE%\AppData\Local\Microsoft\Terminal Server Client\Cache",
-];
-
-/// Đuôi file không bao giờ chép: bộ đệm hộp thư Exchange/M365/IMAP, đồng bộ lại từ máy chủ.
-const NEVER_EXT: &[&str] = &[".ost", ".nst"];
-
-/// Khóa HKCU không bao giờ chép. `*.0` khớp số phiên bản Office (12.0…16.0), không khớp `Office\Teams`.
-const NEVER_KEYS: &[&str] = &[
-    r"HKCU\SOFTWARE\Microsoft\Office\*.0\Outlook\Profiles",
-    r"HKCU\SOFTWARE\Microsoft\Office\*.0\Common\Identity",
-    r"HKCU\SOFTWARE\Microsoft\Office\*.0\Common\Licensing",
-    // Không theo phiên bản: chưa kiểm hết nội dung, muốn chép khóa con nào phải liệt kê và được duyệt.
-    r"HKCU\SOFTWARE\Microsoft\Office\Common",
-    r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles",
-    r"HKCU\SOFTWARE\Microsoft\IdentityCRL",
-    r"HKCU\SOFTWARE\Microsoft\Protected Storage System Provider",
-];
-
-/// Thành phần chữ thường, biến hồ sơ quy về `%USERPROFILE%`, hive quy về `hkcu`/`hklm`.
-fn parts(path: &str) -> Vec<String> {
-    let mut p = path.replace('/', r"\");
-    for (var, full) in [
-        ("%APPDATA%", r"%USERPROFILE%\AppData\Roaming"),
-        ("%LOCALAPPDATA%", r"%USERPROFILE%\AppData\Local"),
-        ("HKEY_CURRENT_USER", "HKCU"),
-        ("HKEY_LOCAL_MACHINE", "HKLM"),
-    ] {
-        if p.len() >= var.len() && p[..var.len()].eq_ignore_ascii_case(var) {
-            p = format!("{full}{}", &p[var.len()..]);
-        }
-    }
-    p.split('\\')
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// `path` nằm trên, bằng hoặc dưới mẫu `never` (so từng thành phần, `*` trong mẫu là glob).
-fn overlaps(never: &str, path: &str) -> bool {
-    let (n, p) = (parts(never), parts(path));
-    n.iter().zip(&p).all(|(n, p)| glob_match(n, p))
-}
-
-fn hits(path: &str, never: &[&str]) -> Vec<String> {
-    never
-        .iter()
-        .filter(|n| overlaps(n, path))
-        .map(|n| n.to_string())
-        .collect()
-}
+mod common;
+use common::never::{NEVER_DIRS, NEVER_EXT, NEVER_KEYS, hits, overlaps, parts};
 
 #[test]
 fn overlap_compares_whole_components() {
@@ -295,6 +221,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("onedrive-settings", Session),
     ("openvpn", Portable),
     ("opera", Session),
+    ("outlook-new", Session),
     ("paint-net", Plain),
     ("pdf-xchange-editor", Plain),
     ("pip-configuration", Portable),
