@@ -303,6 +303,17 @@ impl FileJournal {
         })
     }
 
+    /// Journal trong `dir` có ít nhất một byte trên đĩa (đã ghi bước, hay dòng ghi dở). Không mở file (tiến trình
+    /// khác có thể đang giữ nó độc quyền, ADR 0018), chỉ đọc cỡ. Thiếu file → `false`; lỗi đọc khác → `true` (coi như
+    /// còn lần chuyển dở). Dùng để biết marker gói của bên gọi có còn nghĩa: journal trống thì marker có thể là của
+    /// một lần `start` bị từ chối trước bước ghi đầu (P6-3 (a2)).
+    pub fn has_steps_on_disk(dir: &Path) -> bool {
+        match fs::metadata(dir.join(JOURNAL_FILE)) {
+            Ok(m) => m.len() > 0,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     pub fn entries(&self) -> &[JournalEntry] {
         &self.entries
     }

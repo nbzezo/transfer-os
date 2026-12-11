@@ -173,6 +173,19 @@ Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5
   rồi dọn cả hai qua `ReceivedStore::remove_received`. `tos-cli receive` nhận bản gửi trước (`presync` trong manifest
   đã xác thực): giữ gói trong `incoming\`, không áp, không xóa, mã 0 (ADR 0016 mục 5); `import --from` gói đó vẫn áp
   như gói thường (máy cũ hỏng).
+- Nhập gói tăng dần từ ổ rời (sửa 2026-12-12, P6-3 (a2) PR 3b, hợp đồng mục 3; ADR 0016 mục 5, 7): `import --from
+  <thư mục gói>` tìm gói nền cạnh gói tăng dần, `<cha>\<mã gói nền>` (không có cờ chọn chỗ khác; chép gói nền vào cùng
+  thư mục). Kiểm, trước khi hỏi hay đụng máy: thiếu gói nền → mã 9 ("không thấy gói nền <P> cùng thư mục với gói tăng
+  dần"); gói nền khác (băm không khớp), là liên kết, hay mã gói nền ghi trong gói không hợp lệ → mã 9; mật khẩu đúng
+  với gói tăng dần mà sai với gói nền → mã 9 ("mật khẩu khác hoặc gói nền hỏng"), không đếm (như `export --base`);
+  mọi khối của gói tăng dần và mọi khối nền được mượn được băm lại theo dấu của lần mở khóa → thiếu/hỏng mã 9. Gói
+  trên ổ rời không bao giờ bị ghi hay dọn (cả gói nền). Mỗi lần áp từ ổ rời ghi `state.json` `via = drive` của gói đó
+  (ADR 0016 mục 5), sau khi đã cầm journal. Từ chối mã 2, chưa đổi gì trên máy:
+  - gói cùng mã đã nhận qua mạng trên máy này → câu chỉ lệnh `import --from "<incoming>\<mã>"`; gói nằm trong
+    `incoming\` mà không có `state.json` nhận qua mạng đọc được → mã 9;
+  - gói tăng dần trên gói nền đang áp / đã áp trên máy này (theo `state.json`, hay theo marker journal khi journal còn
+    bước, với gói ổ rời áp trước (a2)), hoặc gói nền đã làm nền cho gói tăng dần khác;
+  - gói đầy đủ đã làm nền cho một gói tăng dần đã áp ("áp chồng sẽ trộn lẫn"), cả `import` lẫn `receive`.
 
 Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua):
 
@@ -221,7 +234,9 @@ Mã 7 gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu (P6-2c): `tos-p
 `send`: máy mới từ chối theo trạng thái gói trên máy đó (`OpenRefused`: đang áp, đã áp, đang làm nền; `PruneRefused`;
 ADR 0015 mục 7, ADR 0016 mục 5) → `Fail(4)` với lý do cố định của làn T, dừng ngay, không thử nối lại tới hết
 `--retry-minutes`. `send --base` mà gói nền không có trên máy mới (lần ghép bằng mã) → `Fail(9)`; máy mới báo gói nền
-đã áp → `Fail(2)` (ADR 0016 mục 7).
+đã áp → `Fail(2)` (ADR 0016 mục 7). `import --from` gói tăng dần (mục 5): thiếu, sai hay hỏng gói nền (kể cả mật khẩu
+không mở được gói nền) → `Fail(9)`; áp chồng lên gói nền đã áp, gói đầy đủ đã làm nền, hay trùng mã với gói nhận qua
+mạng → `Fail(2)`.
 
 ### 8. Mã gói
 

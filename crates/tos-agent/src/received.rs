@@ -105,7 +105,7 @@ pub fn corrupt_after_unlock(id: &str) -> String {
 }
 
 /// Lỗi sau khi đã có khóa: gói nền theo mã của ADR 0016, còn lại câu cố định (không kèm nội dung manifest).
-fn unlocked_error(id: &str, e: ModelError) -> IpcError {
+pub(crate) fn unlocked_error(id: &str, e: ModelError) -> IpcError {
     match e {
         e @ (ModelError::BaseMissing(_) | ModelError::BaseMismatch(_)) => base_error(id, e),
         _ => {
@@ -189,7 +189,7 @@ impl Agent {
             tracing::info!(package = %id, incremental = state.base.is_some(), "package locked");
             return Event::PackageLocked { package_id: id };
         }
-        match self.import_from(dir, None) {
+        match self.import_from(dir, None, None) {
             Ok(ready) => {
                 if let Some(m) = &self.manifest
                     && let Err(e) = store.set_opened(&id, opened_of(dir, m), self.machine.fs())
@@ -310,7 +310,7 @@ impl Agent {
         if !state.encrypted {
             // Gói rõ đã mở được lúc nhận; mở lại như `import_from`. Gói nền qua mạng luôn mã hóa, nên gói rõ có
             // `base` là gói hỏng (`verify_with_base` đã từ chối trộn).
-            let ready = self.import_from(&dir, None)?;
+            let ready = self.import_from(&dir, None, None)?;
             if let Some(m) = &self.manifest {
                 // `opened` chỉ để hiển thị (ADR 0016 mục 5): ghi lỗi thì gói vẫn mở, lần sau hiện như chưa mở.
                 if let Err(e) = store.set_opened(id, opened_of(&dir, m), self.machine.fs()) {
@@ -332,12 +332,12 @@ impl Agent {
         // Chỉ đo phép mở khóa (Argon2 + giải mã blob nhỏ), không gồm mở file gói; log cả khi sai mật khẩu.
         let started = std::time::Instant::now();
         let keys = match &mut base_src {
-            None => tos_package::unlock(&mut src, &password).map(|k| (k, None)),
+            None => tos_package::unlock_pinned(&mut src, &password).map(|(k, pin)| (k, None, pin)),
             Some(bs) => tos_package::unlock_with_base(&mut src, bs, &password)
-                .map(|u| (u.key, Some(u.base_key))),
+                .map(|u| (u.key, Some(u.base_key), u.pin)),
         };
         crate::source::argon2_timed(id, base.as_deref(), started, "package unlocked");
-        let (key, base_key) = match keys {
+        let (key, base_key, pin) = match keys {
             Ok(k) => k,
             Err(UnlockError::WrongPassword) => {
                 let n = self.unlock_failures.entry(tries).or_default();
@@ -376,12 +376,13 @@ impl Agent {
                 return Err(failed(corrupt_after_unlock(id)));
             }
         };
-        // 7. Manifest đã xác thực; `manifest.base` khớp `state.base` hai chiều.
+        // 7. Manifest đã xác thực, đọc theo dấu của đúng bản vừa mở khóa (`Pin`, hợp đồng P6-3 (a2)); `manifest.base`
+        // khớp `state.base` hai chiều.
         let read = match (&base, &base_key) {
             (Some(b), Some(bk)) => {
-                PackageReader::open_encrypted_with_base(open(id)?, &key, open(b)?, bk)
+                PackageReader::open_encrypted_with_base_pinned(open(id)?, &key, open(b)?, bk, &pin)
             }
-            _ => PackageReader::open_encrypted(open(id)?, &key),
+            _ => PackageReader::open_encrypted_pinned(open(id)?, &key, &pin),
         };
         let (manifest, _) = read.map_err(|e| unlocked_error(id, e))?;
         let same_base = match (&manifest.base, &base) {
@@ -427,6 +428,7 @@ impl Agent {
             id: b,
             key: base_key.map(Arc::new),
         });
+        self.package_pin = Some(pin);
         self.plan = None;
         self.accepted = true;
         self.stage = Stage::Opened;

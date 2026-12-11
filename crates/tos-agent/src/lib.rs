@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tos_core::received::{Apply, BaseLock, ReceivedStore, Removal};
+use tos_core::received::{Apply, BaseLock, DriveError, NoApply, NoDrive, ReceivedStore, Removal};
 use tos_core::{
     DestProbe, FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine,
 };
@@ -29,8 +29,9 @@ use tos_model::{
     Applier, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal, JournalAction,
     JournalEntry, Manifest, ModelError, Plan, Report, RunContext, Sid,
 };
-use tos_package::{Completeness, Encryption, PackageKey, PackageReader, Password, UnlockError};
-use tos_transport::FileSink;
+use tos_package::{
+    Completeness, Encryption, PackageKey, PackageReader, Password, Pin, UnlockError, Unlocked,
+};
 use tos_transport::file::{FileSource, check_package_id};
 
 /// Tốc độ ghi ước lượng khi áp từ ổ rời (như `tos-cli`).
@@ -605,6 +606,9 @@ pub struct Agent {
     /// Gói nền của gói đang mở khi gói là gói tăng dần (ADR 0016 mục 4), cùng khóa của nó. Thay cùng lúc với
     /// `package`.
     package_base: Option<BaseOpen>,
+    /// Dấu của đúng bản gói đang mở (hợp đồng P6-3 (a2)): `start` đọc lại gói bằng hàm `*_pinned` theo dấu này, trước
+    /// khi mở journal hay tạo hồ sơ. Thay cùng lúc với `package`.
+    package_pin: Option<Pin>,
     /// Số lần `import_from` sai mật khẩu theo mã gói (viết thường) trong tiến trình agent này (mỗi kết nối pipe
     /// một tiến trình). Đủ `MAX_UNLOCK_FAILURES` → từ chối trước khi đọc gói.
     unlock_failures: BTreeMap<String, u32>,
@@ -654,7 +658,7 @@ pub fn allowed_while_busy(call: &Call) -> bool {
     )
 }
 
-/// Tùy chọn của ADR 0016 mà agent chưa cài (ổ rời: P6-3).
+/// Tùy chọn `Start` của máy đích (ADR 0016) mà agent không có: gửi trước / tăng dần là việc của máy nguồn.
 const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước hay chuyển tăng dần.";
 /// `start` máy nguồn (ADR 0016 mục 6): câu cố định, không kèm gì khác.
 const PRESYNC_WITH_BASE: &str =
@@ -736,6 +740,7 @@ impl Agent {
             manifest: None,
             package_key: None,
             package_base: None,
+            package_pin: None,
             unlock_failures: BTreeMap::new(),
             plan: None,
             pair: PairState::Idle,
@@ -1185,12 +1190,17 @@ impl Agent {
                 None => Err(invalid("Chưa ghép đôi với máy mới.")),
             },
             Call::TargetInfo => self.target_info(),
-            // Gói tăng dần, gửi trước (ADR 0016): agent cài ở P6-1b; tới đó từ chối rõ, không lặng lẽ bỏ qua.
+            // Gói ổ rời, kể cả gói tăng dần (gói nền cạnh gói, hay `base_dir`; P6-3 (a2) mục 3).
             Call::ImportFrom {
-                base_dir: Some(_), ..
-            } => Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET)),
-            Call::ImportFrom { dir, password, .. } => {
-                let ready = self.import_from(Path::new(&dir), password.as_ref())?;
+                dir,
+                base_dir,
+                password,
+            } => {
+                let ready = self.import_from(
+                    Path::new(&dir),
+                    base_dir.as_deref().map(Path::new),
+                    password.as_ref(),
+                )?;
                 self.deferred.push(ready);
                 Ok(Reply::Ok)
             }
@@ -1426,7 +1436,18 @@ impl Agent {
     /// Gói mã hóa (ADR 0015 mục 7): không có `password` → `PasswordRequired`; sai → `WrongPassword` (câu chung
     /// của ADR, không nói phần nào sai); sai đủ `MAX_UNLOCK_FAILURES` lần cho cùng mã gói → `InvalidState` ngay,
     /// không đọc gói, không chạy Argon2. Gói rõ thì bỏ qua `password` (`encrypted = false` để GUI hiện rõ).
-    fn import_from(&mut self, dir: &Path, password: Option<&Secret>) -> Result<Event, IpcError> {
+    ///
+    /// Gói tăng dần trên ổ rời (P6-3 (a2) mục 3): gói nền là thư mục cạnh gói theo mã trong manifest đã xác thực, hay
+    /// `base_dir` (tên phải là mã đó). Gói mã hóa: một mật khẩu mở cả hai (`unlock_find_base`); bộ đếm sai của gói nền
+    /// P kiểm **trước** Argon2 lần hai, `BaseWrongPassword` → +1 cho P, báo `BaseMismatch`. Rồi băm lại mọi khối của gói
+    /// và mọi khối nền được mượn (`check_complete_with_base_pinned`) trước `PackageReady`. Gói trong `incoming` (nhận
+    /// qua mạng) không tìm gói nền cạnh gói: mở bằng `Unlock`.
+    fn import_from(
+        &mut self,
+        dir: &Path,
+        base_dir: Option<&Path>,
+        password: Option<&Secret>,
+    ) -> Result<Event, IpcError> {
         let id = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -1435,86 +1456,222 @@ impl Agent {
         check_package_id(&id).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         let root = dir
             .parent()
-            .ok_or_else(|| err(ErrorCode::BadRequest, "Thư mục gói không hợp lệ."))?;
+            .ok_or_else(|| err(ErrorCode::BadRequest, "Thư mục gói không hợp lệ."))?
+            .to_path_buf();
         let tries = id.to_ascii_lowercase();
-        if password.is_some()
-            && self
-                .unlock_failures
-                .get(&tries)
-                .is_some_and(|n| *n >= MAX_UNLOCK_FAILURES)
-        {
+        if password.is_some() && self.too_many_wrong(&tries) {
             return Err(invalid(TOO_MANY_WRONG));
         }
-        let mut source = FileSource::open(root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+        let mut source =
+            FileSource::open(&root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
         // Chỉ để hỏi mật khẩu sớm, trước khi băm lại cả gói; không phải căn cứ an ninh (gói có thể bị tráo sau
         // lần đọc này). Lỗi ở đây để bước kiểm đủ bên dưới báo.
-        if password.is_none()
-            && matches!(
-                tos_package::encryption(&mut source),
-                Ok(Encryption::Encrypted { .. })
-            )
-        {
+        let encrypted = matches!(
+            tos_package::encryption(&mut source),
+            Ok(Encryption::Encrypted { .. })
+        );
+        if password.is_none() && encrypted {
             return Err(err(ErrorCode::PasswordRequired, PASSWORD_REQUIRED));
         }
-        // Thư mục gói đã có (kiểm ở trên): `create` chỉ đọc `received.jsonl` để kiểm khối.
-        let complete = FileSink::create(root, &id)
-            .map_err(|e| failed(format!("Mở gói: {e}")))?
-            .verify()
-            .map_err(|e| failed(format!("Gói {id} chưa đủ hoặc hỏng: {e}")))?;
-        let (manifest, key) = match complete {
-            Completeness::Verified => {
-                let (m, _) =
-                    PackageReader::open(source).map_err(|e| failed(format!("Đọc gói: {e}")))?;
-                (m, None)
+        let beside = root != self.cfg.incoming_dir();
+        let base_root = base_dir
+            .and_then(Path::parent)
+            .unwrap_or(&root)
+            .to_path_buf();
+        let find = |p: &str| -> Result<FileSource, UnlockError> {
+            if !beside {
+                return Err(UnlockError::BaseMissing(
+                    "gói nhận qua mạng mở từ danh sách gói đã nhận".into(),
+                ));
             }
-            Completeness::ReceivedUnverified => {
-                let Some(secret) = password else {
-                    return Err(err(ErrorCode::PasswordRequired, PASSWORD_REQUIRED));
-                };
-                let key = match tos_package::unlock(
-                    &mut source,
-                    &Password::for_unlock(secret.expose().to_owned()),
-                ) {
-                    Ok(key) => key,
-                    Err(UnlockError::WrongPassword) => {
-                        let n = self.unlock_failures.entry(tries).or_default();
-                        *n = (*n + 1).min(MAX_UNLOCK_FAILURES);
-                        return Err(err(
-                            ErrorCode::WrongPassword,
-                            UnlockError::WrongPassword.to_string(),
-                        ));
+            tos_core::import_base::find_base(&root, base_dir, p)
+        };
+        let opened = if encrypted {
+            let Some(secret) = password else {
+                return Err(err(ErrorCode::PasswordRequired, PASSWORD_REQUIRED));
+            };
+            // Gói đủ khối của chính nó (băm lại), trước Argon2 như trước (P6-3 (a2)); khối mượn kiểm sau khi có dấu.
+            verify_own(&root, &id)?;
+            let password = Password::for_unlock(secret.expose().to_owned());
+            let mut too_many = false;
+            let got = tos_package::unlock_find_base(&mut source, &password, |r| {
+                // Bộ đếm sai của gói nền (`BaseWrongPassword`): kiểm trước Argon2 lần hai, như `Unlock`.
+                if self.too_many_wrong(&r.package_id.to_ascii_lowercase()) {
+                    too_many = true;
+                    return Err(UnlockError::BaseMismatch(String::new()));
+                }
+                find(&r.package_id)
+            });
+            if too_many {
+                return Err(invalid(TOO_MANY_WRONG));
+            }
+            let got = got.map_err(|e| self.unlock_failed(&id, e))?;
+            self.open_unlocked(&root, &id, got, &base_root, find)?
+        } else {
+            let pin = tos_package::plain_pin(&mut source)
+                .map_err(|e| failed(tos_core::import_base::read_error_line(&id, &e)))?;
+            match pin.base.clone() {
+                None => {
+                    let complete = verify_own(&root, &id)?;
+                    if complete != Completeness::Verified {
+                        return Err(failed(format!(
+                            "Gói {id}: gói trên ổ đã bị thay; nhập lại gói."
+                        )));
                     }
-                    Err(UnlockError::BaseMissing(why)) => {
-                        return Err(err(ErrorCode::BaseMissing, format!("Gói {id}: {why}")));
-                    }
-                    Err(UnlockError::BaseMismatch(why)) => {
-                        return Err(err(ErrorCode::BaseMismatch, format!("Gói {id}: {why}")));
-                    }
-                    Err(e) => return Err(failed(format!("Mở gói {id}: {e}"))),
-                };
-                let (m, _) = PackageReader::open_encrypted(source, &key)
-                    .map_err(|e| failed(format!("Đọc gói: {e}")))?;
-                self.unlock_failures.remove(&tries);
-                (m, Some(Arc::new(key)))
+                    let src =
+                        FileSource::open(&root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+                    let (m, _) = PackageReader::open_pinned(src, &pin)
+                        .map_err(|e| received::unlocked_error(&id, e))?;
+                    (m, None, None, pin)
+                }
+                Some(r) => {
+                    let p = r.package_id.to_ascii_lowercase();
+                    let open_base = || find(&p).map_err(|e| base_find_error(&id, e));
+                    let mut src =
+                        FileSource::open(&root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+                    tos_package::check_complete_with_base_pinned(
+                        &mut src,
+                        &mut open_base()?,
+                        &id,
+                        &pin,
+                    )
+                    .map_err(|e| received::unlocked_error(&id, e))?;
+                    let (m, _) = PackageReader::open_with_base_pinned(src, open_base()?, &pin)
+                        .map_err(|e| received::unlocked_error(&id, e))?;
+                    let base = BaseOpen {
+                        root: base_root.clone(),
+                        id: p,
+                        key: None,
+                    };
+                    (m, None, Some(base), pin)
+                }
             }
         };
-        if manifest.package_id != id {
+        let (manifest, key, base, pin) = opened;
+        if !manifest.package_id.eq_ignore_ascii_case(&id) {
             return Err(failed(format!(
                 "Gói {id} mang mã khác trong manifest; gói hỏng hoặc bị sửa."
             )));
         }
+        self.unlock_failures.remove(&tries);
+        if let Some(b) = &base {
+            self.unlock_failures.remove(&b.id);
+        }
         let encrypted = key.is_some();
         let ready = package_ready(&manifest, encrypted);
-        // ADR 0008: chỉ log mã gói, số mục, có mã hóa không.
-        tracing::info!(package = %id, items = manifest.items.len(), encrypted, "package opened");
-        self.package = Some((root.to_path_buf(), id));
+        // ADR 0008: chỉ log mã gói (gói nền), số mục, có mã hóa không; không đường dẫn.
+        tracing::info!(
+            package = %id,
+            base = ?base.as_ref().map(|b| b.id.as_str()),
+            items = manifest.items.len(),
+            encrypted,
+            "package opened"
+        );
+        self.package = Some((root, id));
         self.manifest = Some(manifest);
         self.package_key = key;
-        self.package_base = None;
+        self.package_base = base;
+        self.package_pin = Some(pin);
         self.plan = None;
         self.accepted = true;
         self.stage = Stage::Opened;
         Ok(ready)
+    }
+
+    /// Đã đủ `MAX_UNLOCK_FAILURES` lần sai cho mã gói `tries` (viết thường).
+    fn too_many_wrong(&self, tries: &str) -> bool {
+        self.unlock_failures
+            .get(tries)
+            .is_some_and(|n| *n >= MAX_UNLOCK_FAILURES)
+    }
+
+    /// Lỗi mở khóa gói ổ rời `id`: sai mật khẩu → +1 cho `id`; gói nền không mở được bằng mật khẩu này → +1 cho gói
+    /// nền, báo `BaseMismatch` (hợp đồng P6-3 (a2)); lỗi gói nền theo mã của ADR 0016; còn lại câu cố định (lỗi kiểm
+    /// manifest đã giải mã có thể mang tên luồng, không chép).
+    fn unlock_failed(&mut self, id: &str, e: UnlockError) -> IpcError {
+        let mut count = |k: String| {
+            let n = self.unlock_failures.entry(k).or_default();
+            *n = (*n + 1).min(MAX_UNLOCK_FAILURES);
+        };
+        match e {
+            UnlockError::WrongPassword => {
+                count(id.to_ascii_lowercase());
+                err(
+                    ErrorCode::WrongPassword,
+                    UnlockError::WrongPassword.to_string(),
+                )
+            }
+            UnlockError::BaseWrongPassword(b) => {
+                count(b.to_ascii_lowercase());
+                tracing::warn!(package = %id, base = %b, "mật khẩu không mở được gói nền");
+                err(
+                    ErrorCode::BaseMismatch,
+                    format!(
+                        "Gói {id}: {}; chưa thay đổi gì.",
+                        UnlockError::BaseWrongPassword(b)
+                    ),
+                )
+            }
+            e @ (UnlockError::BaseMissing(_) | UnlockError::BaseMismatch(_)) => {
+                base_find_error(id, e)
+            }
+            UnlockError::Io(e) => failed(format!("Mở gói {id}: lỗi đọc ({:?}).", e.kind())),
+            _ => {
+                tracing::warn!(package = %id, "gói mã hóa hỏng khi mở khóa");
+                failed(received::corrupt_after_unlock(id))
+            }
+        }
+    }
+
+    /// Gói mã hóa đã mở khóa (`unlock_find_base`): gói đầy đủ → đọc theo dấu; gói tăng dần → băm lại mọi khối, kể cả
+    /// khối nền được mượn, theo dấu, rồi đọc. Trả manifest, khóa, gói nền đang mở, dấu.
+    #[allow(clippy::type_complexity)]
+    fn open_unlocked(
+        &self,
+        root: &Path,
+        id: &str,
+        got: Unlocked<FileSource>,
+        base_root: &Path,
+        find: impl Fn(&str) -> Result<FileSource, UnlockError>,
+    ) -> Result<(Manifest, Option<Arc<PackageKey>>, Option<BaseOpen>, Pin), IpcError> {
+        let open = || FileSource::open(root, id).map_err(|e| failed(format!("Mở gói: {e}")));
+        match got {
+            Unlocked::Full { key, pin } => {
+                let (m, _) = PackageReader::open_encrypted_pinned(open()?, &key, &pin)
+                    .map_err(|e| received::unlocked_error(id, e))?;
+                Ok((m, Some(Arc::new(key)), None, pin))
+            }
+            Unlocked::Incremental { keys, base_source } => {
+                let p = keys
+                    .pin
+                    .base
+                    .as_ref()
+                    .map(|r| r.package_id.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mut again = find(&p).map_err(|e| base_find_error(id, e))?;
+                tos_package::check_complete_with_base_pinned(
+                    &mut open()?,
+                    &mut again,
+                    id,
+                    &keys.pin,
+                )
+                .map_err(|e| received::unlocked_error(id, e))?;
+                let (m, _) = PackageReader::open_encrypted_with_base_pinned(
+                    open()?,
+                    &keys.key,
+                    base_source,
+                    &keys.base_key,
+                    &keys.pin,
+                )
+                .map_err(|e| received::unlocked_error(id, e))?;
+                let base = BaseOpen {
+                    root: base_root.to_path_buf(),
+                    id: p,
+                    key: Some(Arc::new(keys.base_key)),
+                };
+                Ok((m, Some(Arc::new(keys.key)), Some(base), keys.pin))
+            }
+        }
     }
 
     /// Manifest gói đang mở nếu đúng mã (ADR 0011 mục 2). Không sửa máy.
@@ -1607,48 +1764,92 @@ impl Agent {
         if !job.can_start() {
             return Err(invalid(job.error_titles()));
         }
+        // Đọc lại gói theo dấu của đúng bản đã mở (`Pin`, hợp đồng P6-3 (a2)), **trước** khi mở journal hay tạo hồ sơ:
+        // gói bị tráo trên ổ sau khi mở (cùng mã, cùng mật khẩu) → từ chối, chưa đụng máy. Luồng áp dùng đúng bộ đọc
+        // này; từng khối vẫn kiểm băm (và thẻ GCM) khi đọc.
+        let reader = self.open_reader(&root, &id)?;
+        // Marker journal đọc **trước khi** mở journal cho lần áp này (journal trống thì `open_journal` ghi mã gói này
+        // vào marker): gói ổ rời áp trước (a2), chưa hoàn tác hay giữ kết quả (P6-3 (a2)). Chỉ tin marker khi journal có
+        // bước: journal trống thì marker có thể của một lần `Start` bị từ chối trước khi đụng máy.
+        let dir = self.cfg.journal_dir();
+        let marker = FileJournal::has_steps_on_disk(&dir)
+            .then(|| fs::read_to_string(dir.join(PACKAGE_MARKER)).ok())
+            .flatten();
         let mut journal = self.open_journal(&id)?;
-        // ADR 0016 mục 5: gói nhận qua mạng thành `applying` trước khi đụng máy (không làm gói nền được nữa).
-        let received = (root == self.cfg.incoming_dir()).then(|| self.store());
-        let mut base_lock = None;
-        if let Some(store) = &received {
+        // ADR 0016 mục 5: `state.json` của gói thành `applying` trước khi đụng máy. Gói nhận qua mạng: mục có sẵn (không
+        // làm gói nền được nữa). Gói ổ rời (P6-3 (a2), phương án A): mục `via = drive`, tạo khi chưa có; trùng mã một gói
+        // nhận qua mạng hay `state.json` hỏng → từ chối, không ghi gì. Ghi khi đã giữ journal (ADR 0018).
+        let store = self.store();
+        let received = root == self.cfg.incoming_dir();
+        let fs_ops = self.machine.fs();
+        let put_back = |journal: FileJournal| {
+            *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+        };
+        let before = if received {
             let before = store.read(&id).found().map(|s| s.apply);
-            if let Err(e) = store.set_apply(&id, Apply::Applying, self.machine.fs()) {
-                *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+            if let Err(e) = store.set_apply(&id, Apply::Applying, fs_ops) {
+                put_back(journal);
                 tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
                 return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
             }
-            // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held`, lấy khóa dùng rồi mới kiểm
-            // `state.json`): đã ghi `applying` rồi mới đọc `held` (trong agent) và thử khóa dọn của gói (chương trình
-            // khác), nên mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia.
-            let refused = if held(self.pairing.as_ref()) {
-                Some(invalid(HELD_AS_BASE))
-            } else {
-                received::not_held_elsewhere(store, &id).err()
-            };
-            if let Some(err) = refused {
-                if let Some(prev) = before
-                    && let Err(e) = store.set_apply(&id, prev, self.machine.fs())
-                {
-                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+            before
+        } else {
+            let encrypted = self.package_key.is_some();
+            match store.begin_drive_apply(&id, base_id.as_deref(), encrypted, fs_ops) {
+                Ok(b) => b,
+                Err(DriveError::Refused(why)) => {
+                    put_back(journal);
+                    return Err(drive_refused(&id, why));
                 }
-                *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
-                return Err(err);
+                Err(DriveError::Store(e)) => {
+                    put_back(journal);
+                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                    return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
+                }
             }
-            // Gói nền: khóa dùng (`held.lock`, chia sẻ đọc) giữ suốt lần áp, rồi mới kiểm còn nguyên (chưa bị dọn).
-            // Bên dọn của chương trình khác đang giữ, hay gói nền đã dọn → trả `apply` về cũ, không đụng máy.
-            if let Some(b) = &base_id {
-                match received::use_base(store, &root, &id, b) {
-                    Ok(l) => base_lock = Some(l),
-                    Err(e) => {
-                        if let Some(prev) = before
-                            && let Err(e) = store.set_apply(&id, prev, self.machine.fs())
-                        {
-                            tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
-                        }
-                        *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
-                        return Err(e);
-                    }
+        };
+        let restore = |store: &ReceivedStore| {
+            let undone = if received {
+                before.map_or(Ok(()), |prev| store.set_apply(&id, prev, fs_ops).map(drop))
+            } else {
+                store.undo_drive_apply(&id, before, fs_ops)
+            };
+            if let Err(e) = undone {
+                tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+            }
+        };
+        // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held`, lấy khóa dùng rồi mới kiểm `state.json`):
+        // đã ghi `applying` rồi mới đọc `held` (trong agent), thử khóa dọn của gói (chương trình khác), và kiểm đối xứng
+        // (gói tăng dần trên gói nền đã áp, gói đầy đủ đã làm nền; P6-3 (a2)), nên mọi thứ tự xen kẽ đều có ít nhất một
+        // bên thấy bên kia.
+        let refused = if !received {
+            None
+        } else if held(self.pairing.as_ref()) {
+            Some(invalid(HELD_AS_BASE))
+        } else {
+            received::not_held_elsewhere(&store, &id).err()
+        };
+        let refused = refused.or_else(|| {
+            store
+                .apply_refusal(&id, base_id.as_deref(), marker.as_deref())
+                .map(|why| apply_refused(&id, base_id.as_deref(), why))
+        });
+        if let Some(e) = refused {
+            restore(&store);
+            put_back(journal);
+            return Err(e);
+        }
+        // Gói nền nhận qua mạng: khóa dùng (`held.lock`, chia sẻ đọc) giữ suốt lần áp, rồi mới kiểm còn nguyên (chưa bị
+        // dọn). Bên dọn của chương trình khác đang giữ, hay gói nền đã dọn → trả `apply` về cũ, không đụng máy. Gói ổ rời
+        // đọc gói nền trên ổ rời, không có gì để giữ.
+        let mut base_lock = None;
+        if received && let Some(b) = &base_id {
+            match received::use_base(&store, &root, &id, b) {
+                Ok(l) => base_lock = Some(l),
+                Err(e) => {
+                    restore(&store);
+                    put_back(journal);
+                    return Err(e);
                 }
             }
         }
@@ -1687,9 +1888,9 @@ impl Agent {
             }
         }
         let manifest = self.manifest.clone().expect("đã kiểm ở replan");
-        let key = self.package_key.clone();
         let base = self.package_base.clone();
         let ctx = Ctx {
+            store,
             received,
             machine: self.machine.clone(),
             emit: self.emit.clone(),
@@ -1706,23 +1907,77 @@ impl Agent {
         self.accepted = true;
         self.stage = Stage::Applying;
         self.spawn(move |ctrl| {
-            apply_job(ctx, &root, &id, (key, base, base_lock), manifest, job, ctrl)
+            apply_job(
+                ctx,
+                &root,
+                &id,
+                (reader, base, base_lock),
+                manifest,
+                job,
+                ctrl,
+            )
         });
         Ok(Reply::Ok)
     }
 
+    /// Bộ đọc gói đang mở, theo dấu của đúng bản đã mở (`Pin`) và đúng chế độ lúc mở (`key` có → chỉ gói mã hóa bằng
+    /// khóa đó; không → chỉ gói rõ; gói tăng dần → cùng gói nền đã kiểm). Manifest đọc lại phải trùng manifest đang mở.
+    fn open_reader(&self, root: &Path, id: &str) -> Result<PackageReader<FileSource>, IpcError> {
+        let (Some(manifest), Some(pin)) = (&self.manifest, &self.package_pin) else {
+            return Err(invalid("Chưa có gói (nhập gói trước)."));
+        };
+        let changed = || {
+            failed(format!(
+                "Gói {id} trên ổ đã đổi sau khi nhập; nhập lại gói rồi chọn lại."
+            ))
+        };
+        let src = FileSource::open(root, id).map_err(|_| changed())?;
+        let base = self.package_base.as_ref();
+        let base_src = base
+            .map(|b| FileSource::open(&b.root, &b.id))
+            .transpose()
+            .map_err(|_| changed())?;
+        let opened = match (&self.package_key, base_src, base.map(|b| &b.key)) {
+            (Some(key), Some(bs), Some(Some(bk))) => {
+                PackageReader::open_encrypted_with_base_pinned(src, key, bs, bk, pin)
+            }
+            (None, Some(bs), Some(None)) => PackageReader::open_with_base_pinned(src, bs, pin),
+            (Some(key), None, _) => PackageReader::open_encrypted_pinned(src, key, pin),
+            (None, None, _) => PackageReader::open_pinned(src, pin),
+            _ => Err(ModelError::InvalidPackage(
+                "gói tăng dần và gói nền khác chế độ mã hóa".into(),
+            )),
+        };
+        let (m, reader) = opened.map_err(|e| {
+            tracing::warn!(package = %id, "đọc lại gói theo dấu không được");
+            match e {
+                ModelError::BaseMissing(_) | ModelError::BaseMismatch(_) => {
+                    received::unlocked_error(id, e)
+                }
+                _ => changed(),
+            }
+        })?;
+        if &m != manifest {
+            return Err(changed());
+        }
+        Ok(reader)
+    }
+
     /// Journal của lần chuyển này (như `tos-cli`): còn lần dở của gói khác thì từ chối.
+    /// Journal đã cất (lần `Start` trước bị từ chối hay lần áp xong còn giữ khóa) cũng qua đúng kiểm marker như journal
+    /// mới mở (Codex, PR 3b): journal trống thì marker thành gói này; có bước mà marker chỉ gói khác thì cất lại, từ
+    /// chối. Không thì lần áp sau mang marker của gói trước, `Rollback` nhầm gói.
     fn open_journal(&self, package_id: &str) -> Result<FileJournal, IpcError> {
-        if let Some(j) = self
+        let stashed = self
             .journal
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            return Ok(j);
-        }
+            .take();
         let dir = self.cfg.journal_dir();
-        let j = FileJournal::resume_with(&dir, self.machine.fs()).map_err(failed)?;
+        let j = match stashed {
+            Some(j) => j,
+            None => FileJournal::resume_with(&dir, self.machine.fs()).map_err(failed)?,
+        };
         let marker = dir.join(PACKAGE_MARKER);
         if j.entries().is_empty() {
             fs::write(&marker, package_id)
@@ -1733,6 +1988,7 @@ impl Agent {
         if open.trim() == package_id {
             return Ok(j);
         }
+        *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(j);
         Err(invalid(format!(
             "Máy này còn một lần chuyển chưa xong (gói {}); hoàn tác hoặc giữ kết quả lần đó trước.",
             open.trim()
@@ -2004,6 +2260,57 @@ fn package_ready(m: &Manifest, encrypted: bool) -> Event {
     }
 }
 
+/// Không tìm/mở được gói nền của gói tăng dần ổ rời `id` (`find_base`, `unlock_find_base`): mã của ADR 0016, câu cố
+/// định của tos-package / `find_base` (chỉ kèm mã gói nền đã kiểm). Không đường dẫn.
+/// Gói `root\<id>` đủ khối của chính nó (băm lại, `tos_package::check_complete`), **chỉ đọc**: không dựng `FileSink`
+/// (tạo `chunks`, mở ghi `received.jsonl`, cắt dòng cụt), vì gói trên ổ rời không bao giờ bị ghi (Codex, PR 3b) và ổ
+/// chống ghi vẫn nhập được.
+fn verify_own(root: &Path, id: &str) -> Result<Completeness, IpcError> {
+    let mut src = FileSource::open(root, id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+    tos_package::check_complete(&mut src, id)
+        .map_err(|e| failed(format!("Gói {id} chưa đủ hoặc hỏng: {e}")))
+}
+
+fn base_find_error(id: &str, e: UnlockError) -> IpcError {
+    match e {
+        UnlockError::BaseMissing(why) => err(ErrorCode::BaseMissing, format!("Gói {id}: {why}.")),
+        UnlockError::BaseMismatch(why) => err(ErrorCode::BaseMismatch, format!("Gói {id}: {why}.")),
+        _ => failed(format!("Gói {id}: không mở được gói nền.")),
+    }
+}
+
+/// `start` gói ổ rời trùng mã một gói nhận qua mạng, hay `state.json` của nó hỏng (P6-3 (a2)): chưa ghi gì.
+fn drive_refused(id: &str, why: NoDrive) -> IpcError {
+    match why {
+        NoDrive::Network => err(
+            ErrorCode::BadRequest,
+            format!(
+                "Gói {id} đã nhận qua mạng trên máy này; mở gói từ danh sách gói đã nhận. Chưa thay đổi gì."
+            ),
+        ),
+        NoDrive::Corrupt => err(
+            ErrorCode::BadRequest,
+            format!(
+                "Không đọc được trạng thái gói {id} trên máy này (coi như có thể đã áp); không áp lại. Chưa thay đổi gì."
+            ),
+        ),
+    }
+}
+
+/// Kiểm đối xứng không qua ([`ReceivedStore::apply_refusal`]): `BaseAlreadyApplied`, chưa thay đổi gì.
+fn apply_refused(id: &str, base: Option<&str>, why: NoApply) -> IpcError {
+    let line = match (why, base) {
+        (NoApply::BaseApplied, Some(b)) => format!(
+            "Gói {id}: gói nền {b} đã được áp, hoặc đã làm nền cho một gói tăng dần khác, trên máy này; áp chồng sẽ \
+             trộn lẫn. Hoàn tác lần áp đó, hoặc dùng bản đầy đủ từ máy cũ. Chưa thay đổi gì."
+        ),
+        _ => format!(
+            "Gói {id} đã làm nền cho gói tăng dần đã áp trên máy này; áp chồng sẽ trộn lẫn. Chưa thay đổi gì."
+        ),
+    };
+    err(ErrorCode::BaseAlreadyApplied, line)
+}
+
 /// `start` khi gói đang mở (hay gói nền của nó) là gói nền của lần nhận qua mạng đang chạy.
 const HELD_AS_BASE: &str = "Gói này (hoặc gói nền của nó) đang là gói nền của gói đang nhận qua mạng; chờ nhận xong rồi áp.";
 
@@ -2052,8 +2359,10 @@ fn bad_frame(id: u64, why: &str) -> Response {
 }
 
 struct Ctx {
-    /// Gói nhận qua mạng (`incoming`): `state.json` cần đổi `applied`, dọn gói sau khi áp xong.
-    received: Option<ReceivedStore>,
+    /// `state.json` của gói (nhận qua mạng hay mục ổ rời): đổi `applied` khi áp xong.
+    store: ReceivedStore,
+    /// Gói nhận qua mạng (`incoming`): dọn gói và gói nền sau khi áp xong không lỗi. Gói ổ rời không bao giờ bị dọn.
+    received: bool,
     machine: Arc<dyn Machine>,
     emit: Emit,
     journal: Arc<Mutex<Option<FileJournal>>>,
@@ -2078,7 +2387,11 @@ fn apply_job(
     ctx: Ctx,
     root: &Path,
     id: &str,
-    (key, base, base_lock): (Option<Arc<PackageKey>>, Option<BaseOpen>, Option<BaseLock>),
+    (mut reader, base, base_lock): (
+        PackageReader<FileSource>,
+        Option<BaseOpen>,
+        Option<BaseLock>,
+    ),
     manifest: Manifest,
     job: Job,
     ctrl: &Control,
@@ -2087,42 +2400,6 @@ fn apply_job(
         emit(Event::Finished {
             package_id: id.to_string(),
         })
-    };
-    let reader = FileSource::open(root, id)
-        .map_err(|e| e.to_string())
-        .and_then(|s| {
-            let base_src = base
-                .as_ref()
-                .map(|b| FileSource::open(&b.root, &b.id).map_err(|e| e.to_string()))
-                .transpose()?;
-            match (&key, base_src, base.as_ref().map(|b| &b.key)) {
-                (Some(key), Some(bs), Some(Some(bk))) => {
-                    PackageReader::open_encrypted_with_base(s, key, bs, bk)
-                }
-                (None, Some(bs), Some(None)) => PackageReader::open_with_base(s, bs),
-                (Some(key), None, _) => PackageReader::open_encrypted(s, key),
-                (None, None, _) => PackageReader::open(s),
-                _ => Err(ModelError::InvalidPackage(
-                    "gói tăng dần và gói nền khác chế độ mã hóa".into(),
-                )),
-            }
-            .map_err(|e| e.to_string())
-        })
-        .and_then(|(m, r)| {
-            if m == manifest {
-                Ok(r)
-            } else {
-                Err("gói trên ổ đã đổi sau khi nhập; nhập lại gói rồi chọn lại".into())
-            }
-        });
-    let mut reader = match reader {
-        Ok(r) => r,
-        Err(e) => {
-            (ctx.emit)(Event::Warning {
-                message: format!("Không đọc được gói: {e}"),
-            });
-            return finish(&ctx.emit);
-        }
     };
     let files = FileApplier::new(ctx.machine.fs());
     let mut settings = ctx.machine.settings();
@@ -2200,13 +2477,13 @@ fn apply_job(
             message: format!("Không ghi được báo cáo: {e}"),
         });
     }
-    if let Some(store) = &ctx.received
-        && !cancelled
-    {
+    // Gói nhận qua mạng và mục ổ rời (P6-3 (a2)): `applied`; chỉ gói nhận qua mạng được dọn.
+    if !cancelled {
+        let store = &ctx.store;
         if let Err(e) = store.set_apply(id, Apply::Applied, ctx.machine.fs()) {
             tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
         }
-        if all_ok {
+        if ctx.received && all_ok {
             drop(base_lock);
             let ids = std::iter::once(id).chain(base.as_ref().map(|b| b.id.as_str()));
             for i in ids {

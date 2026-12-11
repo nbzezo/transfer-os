@@ -147,6 +147,37 @@ pub enum NoOpen {
     InUseAsBase,
 }
 
+/// Lý do không ghi mục `via = drive` cho gói áp từ ổ rời ([`ReceivedStore::begin_drive_apply`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoDrive {
+    /// Máy này đã nhận gói cùng mã qua mạng (`state.json` `via = network`): nhập từ `incoming`.
+    Network,
+    /// `state.json` của gói hỏng: coi như có thể đã áp.
+    Corrupt,
+}
+
+/// Lỗi của [`ReceivedStore::begin_drive_apply`].
+#[derive(Debug)]
+pub enum DriveError {
+    Refused(NoDrive),
+    Store(ModelError),
+}
+
+impl From<ModelError> for DriveError {
+    fn from(e: ModelError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// Lý do từ chối một lần áp ở kiểm đối xứng ([`ReceivedStore::apply_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoApply {
+    /// Gói tăng dần: gói nền đang/đã áp (hay không chắc là chưa áp), hoặc đã làm nền cho gói tăng dần khác.
+    BaseApplied,
+    /// Gói đầy đủ: đã làm nền cho một gói tăng dần đang áp, đã áp hay đã hoàn tác.
+    ConsumedAsBase,
+}
+
 /// Kết quả đọc `state.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Load {
@@ -367,18 +398,22 @@ impl ReceivedStore {
     pub fn prune_refusal(&self, id: &str) -> Option<NoPrune> {
         match self.read(id) {
             Load::Corrupt => return Some(NoPrune::Applied),
-            Load::Found(s) if !s.apply.not_applied() => return Some(NoPrune::Applied),
+            Load::Found(s) if s.via == Via::Drive || !s.apply.not_applied() => {
+                return Some(NoPrune::Applied);
+            }
             _ => {}
         }
         self.base_of_unapplied(id).then_some(NoPrune::InUseAsBase)
     }
 
     /// Nhận (đè) gói `id` được không, kiểm ngay ở `open` trước khi ghi byte nào: không khi `state.json` ghi
-    /// `applying`/`applied` hay hỏng, không khi gói là gói nền của một gói tăng dần chưa áp. Chưa có `state.json`
-    /// (gói mới) hay `none`/`rolled_back` thì được.
+    /// `applying`/`applied` hay hỏng, không khi máy này đã áp gói cùng mã từ ổ rời (mục `via = drive`, P6-3 (a2)),
+    /// không khi gói là gói nền của một gói tăng dần chưa áp. Chưa có `state.json` (gói mới) hay `none`/`rolled_back`
+    /// thì được.
     pub fn open_refusal(&self, id: &str) -> Option<NoOpen> {
         match self.read(id) {
             Load::Corrupt => return Some(NoOpen::Applied),
+            Load::Found(s) if s.via == Via::Drive => return Some(NoOpen::Applied),
             Load::Found(s) if s.apply == Apply::Applying => return Some(NoOpen::Applying),
             Load::Found(s) if s.apply == Apply::Applied => return Some(NoOpen::Applied),
             _ => {}
@@ -386,15 +421,18 @@ impl ReceivedStore {
         self.base_of_unapplied(id).then_some(NoOpen::InUseAsBase)
     }
 
-    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này mà **còn áp
-    /// được**. Không tính: gói tăng dần đã dọn (`removed_unix`, thư mục gói không còn), và gói tăng dần mà gói nền đã bị
-    /// một gói tăng dần **khác** dùng **hẳn** (`applied` hay `rolled_back`: gói đó không bao giờ áp được nữa, nên không
-    /// giữ gói nền mãi trên ổ). Gói khác chỉ đang `applying` thì chưa chắc (đua nhau, bên thua trả về cũ): vẫn giữ.
+    /// Gói `id` là gói nền của một gói tăng dần **nhận qua mạng** chưa áp xong (`none`, `applying`, `rolled_back`) trên
+    /// máy này mà **còn áp được**. Không tính: gói tăng dần đã dọn (`removed_unix`, thư mục gói không còn), gói tăng dần
+    /// mà gói nền đã bị một gói tăng dần **khác** dùng **hẳn** (`applied` hay `rolled_back`: gói đó không bao giờ áp được
+    /// nữa, nên không giữ gói nền mãi trên ổ; gói khác chỉ đang `applying` thì chưa chắc, đua nhau, bên thua trả về cũ:
+    /// vẫn giữ), và mục `via = drive` (P6-3 (a2)): gói ổ rời đọc gói nền trên ổ rời, không cần gì trong `incoming`.
+    /// Lịch sử áp ([`Self::consumed_as_base_by_other`], [`Self::settled_base_of_other`]) thì đếm mọi `via`.
     pub fn base_of_unapplied(&self, id: &str) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
                 && matches!(load, Load::Found(s)
-                    if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
+                    if s.via == Via::Network
+                        && s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
                         && s.apply != Apply::Applied
                         && s.removed_unix.is_none())
                 && !self.settled_base_of_other(id, &other)
@@ -434,6 +472,96 @@ impl ReceivedStore {
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
                         && s.apply != Apply::None)
         })
+    }
+
+    /// Áp gói `id` **từ ổ rời** (P6-3 (a2), phương án A): ghi `apply = applying` vào mục `via = drive` của gói, qua
+    /// [`update`](Self::update). Bên gọi đã giữ journal (khóa áp độc quyền, ADR 0018) và đã đọc manifest đã xác thực
+    /// (`base`, `encrypted`). Chưa có `state.json` → tạo mục mới; mục `drive` có sẵn → giữ mọi trường, chỉ đổi `apply`.
+    /// Mục `via = network` → [`NoDrive::Network`] (nhập từ `incoming`), `state.json` hỏng → [`NoDrive::Corrupt`] (coi như
+    /// có thể đã áp); hai ca này không ghi gì. Trả `apply` cũ (`None` = vừa tạo mục) cho [`Self::undo_drive_apply`].
+    pub fn begin_drive_apply(
+        &self,
+        id: &str,
+        base: Option<&str>,
+        encrypted: bool,
+        ops: &dyn FsOps,
+    ) -> Result<Option<Apply>, DriveError> {
+        let mut before = None;
+        self.update(id, ops, |load| match load {
+            Load::Missing => Ok(Some(PackageState {
+                via: Via::Drive,
+                received_unix: unix_now(),
+                encrypted,
+                base: base.map(str::to_ascii_lowercase),
+                apply: Apply::Applying,
+                opened: None,
+                removed_unix: None,
+            })),
+            Load::Found(s) if s.via == Via::Drive => {
+                before = Some(s.apply);
+                Ok(Some(PackageState {
+                    apply: Apply::Applying,
+                    ..s
+                }))
+            }
+            Load::Found(_) => Err(DriveError::Refused(NoDrive::Network)),
+            Load::Corrupt => Err(DriveError::Refused(NoDrive::Corrupt)),
+        })?;
+        Ok(before)
+    }
+
+    /// Từ chối áp gói ổ rời `id` **trước khi đụng máy** (sau [`Self::begin_drive_apply`]): trả `apply` về đúng giá trị
+    /// cũ (`before`); mục vừa tạo (`before = None`) thì xóa `state.json`, như chưa từng áp. Chỉ đụng mục `drive` đang
+    /// `applying`; mục khác (bên khác vừa ghi) giữ nguyên.
+    pub fn undo_drive_apply(
+        &self,
+        id: &str,
+        before: Option<Apply>,
+        ops: &dyn FsOps,
+    ) -> Result<(), ModelError> {
+        if let Some(a) = before {
+            return self.set_apply(id, a, ops).map(drop);
+        }
+        let dir = self.prepare_dir(id, ops)?;
+        let _lock = state_lock(id, &dir.join(STATE_LOCK_FILE))?;
+        if !matches!(self.read(id), Load::Found(s) if s.via == Via::Drive && s.apply == Apply::Applying)
+        {
+            return Ok(());
+        }
+        match fs::remove_file(dir.join(STATE_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(state_error(id)(e)),
+        }
+        sync_dir(&dir)
+    }
+
+    /// Kiểm đối xứng của mọi lần áp (P6-3 (a2), ADR 0016 mục 5), gọi **sau khi** đã ghi `applying` của gói `id`:
+    /// - gói tăng dần (`base = Some(P)`): gói nền P đang/đã áp, `state.json` của P hỏng, P đã làm nền cho gói tăng dần
+    ///   khác (`consumed_as_base_by_other`), hay P chưa có `state.json` mà marker journal **đọc trước khi mở journal
+    ///   lần này** (`marker`) chỉ P (gói ổ rời áp trước (a2), chưa hoàn tác hay giữ kết quả) → [`NoApply::BaseApplied`];
+    /// - gói đầy đủ: gói đã làm nền cho một gói tăng dần đang áp, đã áp hay đã hoàn tác → [`NoApply::ConsumedAsBase`]
+    ///   (áp chồng sẽ trộn lẫn), cả đường mạng lẫn ổ rời.
+    ///
+    /// Lịch sử đếm mọi `via`: cùng mã là cùng nội dung, áp chồng trộn lẫn bất kể gói đến bằng đường nào. Không hồi tố
+    /// cho gói ổ rời áp trước (a2): chúng không có `state.json`, marker mất sau `accept` hay lần chuyển sau.
+    pub fn apply_refusal(
+        &self,
+        id: &str,
+        base: Option<&str>,
+        marker: Option<&str>,
+    ) -> Option<NoApply> {
+        let Some(p) = base else {
+            return self
+                .consumed_as_base_by_other(id, None)
+                .then_some(NoApply::ConsumedAsBase);
+        };
+        let applied = match self.read(p) {
+            Load::Found(s) => !s.apply.not_applied(),
+            Load::Corrupt => true,
+            Load::Missing => marker.is_some_and(|m| m.trim().eq_ignore_ascii_case(p)),
+        };
+        (applied || self.consumed_as_base_by_other(p, Some(id))).then_some(NoApply::BaseApplied)
     }
 
     /// Khóa giữ gói `id` (`packages\<mã>\held.lock`), khóa đọc–ghi bằng chế độ chia sẻ của Windows:
@@ -480,6 +608,7 @@ impl ReceivedStore {
     ) -> Result<(), ModelError> {
         enum Refused {
             Applied,
+            Drive,
             Store(ModelError),
         }
         impl From<ModelError> for Refused {
@@ -490,6 +619,9 @@ impl ReceivedStore {
         let mut checked = false;
         let written = self.update(id, ops, |load| {
             let apply = match load {
+                // Máy này đã áp (hay đang áp) gói cùng mã từ ổ rời (P6-3 (a2)): đã kiểm dưới khóa, bỏ gói vừa nhận như
+                // khi ghi lỗi (không ai áp gói này từ `incoming`).
+                Load::Found(s) if s.via == Via::Drive => return Err(Refused::Drive),
                 Load::Found(s) if s.apply.not_applied() => s.apply,
                 Load::Missing => Apply::None,
                 Load::Found(_) | Load::Corrupt => return Err(Refused::Applied),
@@ -503,6 +635,14 @@ impl ReceivedStore {
         let written = match written {
             Ok(_) => Ok(()),
             Err(Refused::Applied) => Err(ModelError::Other(already_applied(id))),
+            Err(Refused::Drive) => {
+                if state.base.is_some()
+                    && let Err(e) = fs::remove_dir_all(dir)
+                {
+                    tracing::warn!(package = %id, os_code = ?e.raw_os_error(), "không xóa được gói tăng dần vừa nhận");
+                }
+                Err(ModelError::Other(applied_from_drive(id)))
+            }
             Err(Refused::Store(e)) => {
                 if checked
                     && state.base.is_some()
@@ -788,6 +928,11 @@ fn unix_now() -> i64 {
 /// vừa nhận và không ghi đè `state.json` (giữ `apply` và `opened` cũ).
 pub fn already_applied(id: &str) -> String {
     format!("Gói {id} đang được áp hoặc đã áp trên máy này; không mở bản vừa nhận.")
+}
+
+/// Nhận qua mạng gói mà máy này đã áp (hay đang áp) gói cùng mã từ ổ rời (P6-3 (a2)): câu cố định, chỉ kèm mã gói.
+pub fn applied_from_drive(id: &str) -> String {
+    format!("Máy này đã áp gói {id} từ ổ rời; không nhận lại gói này qua mạng.")
 }
 
 /// Băm BLAKE3 (hex) byte của file `path`, đọc theo dòng.
@@ -1580,5 +1725,291 @@ mod lock_tests {
             Removal::Kept(Kept::Error(_))
         ));
         assert!(pkg.join(tos_package::MANIFEST).is_file());
+    }
+}
+
+/// P6-3 (a2), phương án A: mục `via = drive` cho gói áp từ ổ rời, trùng mã giữa hai đường, kiểm đối xứng.
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    struct NoAcl;
+    impl FsOps for NoAcl {
+        fn copy_full(&self, _: &Path, _: &Path) -> Result<(), ModelError> {
+            unreachable!()
+        }
+        fn read_meta(&self, _: &Path) -> Result<crate::Meta, ModelError> {
+            unreachable!()
+        }
+        fn write_meta(&self, _: &Path, _: Option<&str>, _: u32) -> Result<(), ModelError> {
+            unreachable!()
+        }
+        fn rename_no_replace(&self, _: &Path, _: &Path) -> Result<(), ModelError> {
+            unreachable!()
+        }
+        fn protect_dir(&self, _: &Path) -> Result<(), ModelError> {
+            Ok(())
+        }
+    }
+
+    fn net(base: Option<&str>, apply: Apply) -> PackageState {
+        PackageState {
+            via: Via::Network,
+            received_unix: 1,
+            encrypted: true,
+            base: base.map(str::to_owned),
+            apply,
+            opened: None,
+            removed_unix: None,
+        }
+    }
+
+    fn drive(base: Option<&str>, apply: Apply) -> PackageState {
+        PackageState {
+            via: Via::Drive,
+            ..net(base, apply)
+        }
+    }
+
+    fn corrupt(tmp: &tempfile::TempDir, id: &str) {
+        let dir = tmp.path().join(PACKAGES_DIR).join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(STATE_FILE), b"{").unwrap();
+    }
+
+    /// Tạo mục khi chưa có, giữ mọi trường của mục có sẵn (chỉ đổi `apply`), trả về đúng giá trị cũ khi từ chối.
+    #[test]
+    fn drive_entry_is_created_kept_and_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let before = store
+            .begin_drive_apply("tang-1", Some("NEN-1"), false, &NoAcl)
+            .unwrap();
+        assert_eq!(before, None, "vừa tạo");
+        let s = store.read("tang-1").found().unwrap();
+        assert_eq!(
+            (
+                s.via,
+                s.apply,
+                s.base.as_deref(),
+                s.encrypted,
+                s.opened,
+                s.removed_unix
+            ),
+            (
+                Via::Drive,
+                Apply::Applying,
+                Some("nen-1"),
+                false,
+                None,
+                None
+            )
+        );
+        // Từ chối trước khi đụng máy: mục vừa tạo biến mất, như chưa từng áp.
+        store.undo_drive_apply("tang-1", before, &NoAcl).unwrap();
+        assert_eq!(store.read("tang-1"), Load::Missing);
+
+        // Mục có sẵn (đã áp lần trước): giữ mọi trường, chỉ đổi `apply`; trả về đúng `applied`.
+        let old = PackageState {
+            received_unix: 7,
+            ..drive(Some("nen-1"), Apply::Applied)
+        };
+        store.write("tang-1", &old, &NoAcl).unwrap();
+        let before = store
+            .begin_drive_apply("tang-1", Some("khac"), true, &NoAcl)
+            .unwrap();
+        assert_eq!(before, Some(Apply::Applied));
+        assert_eq!(
+            store.read("tang-1").found().unwrap(),
+            PackageState {
+                apply: Apply::Applying,
+                ..old.clone()
+            }
+        );
+        store.undo_drive_apply("tang-1", before, &NoAcl).unwrap();
+        assert_eq!(store.read("tang-1").found().unwrap(), old);
+
+        // Mục vừa tạo mà bên khác đã đổi (không còn `applying`): giữ nguyên.
+        store
+            .write("goi-2", &drive(None, Apply::Applied), &NoAcl)
+            .unwrap();
+        store.undo_drive_apply("goi-2", None, &NoAcl).unwrap();
+        assert_eq!(store.read("goi-2").found().unwrap().apply, Apply::Applied);
+    }
+
+    /// Trùng mã giữa hai đường: ổ rời gặp mục mạng (hay hỏng) → từ chối, không ghi; mạng gặp mục ổ rời → từ chối ở
+    /// `open` và (dự phòng) ở `record_received`, bỏ gói tăng dần vừa nhận, giữ nguyên mục ổ rời.
+    #[test]
+    fn same_id_on_both_paths_is_refused_both_ways() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let n = net(None, Apply::None);
+        store.write("goi-mang", &n, &NoAcl).unwrap();
+        assert!(matches!(
+            store.begin_drive_apply("GOI-MANG", None, true, &NoAcl),
+            Err(DriveError::Refused(NoDrive::Network))
+        ));
+        assert_eq!(store.read("goi-mang").found().unwrap(), n);
+        corrupt(&tmp, "goi-hong");
+        assert!(matches!(
+            store.begin_drive_apply("goi-hong", None, true, &NoAcl),
+            Err(DriveError::Refused(NoDrive::Corrupt))
+        ));
+        assert_eq!(store.read("goi-hong"), Load::Corrupt);
+
+        for apply in [
+            Apply::None,
+            Apply::Applying,
+            Apply::Applied,
+            Apply::RolledBack,
+        ] {
+            let d = drive(Some("nen-1"), apply);
+            store.write("goi-o", &d, &NoAcl).unwrap();
+            assert_eq!(
+                store.open_refusal("goi-o"),
+                Some(NoOpen::Applied),
+                "{apply:?}"
+            );
+            assert_eq!(
+                store.prune_refusal("goi-o"),
+                Some(NoPrune::Applied),
+                "{apply:?}"
+            );
+            let dir = tmp.path().join("incoming").join("goi-o");
+            fs::create_dir_all(&dir).unwrap();
+            let err = store
+                .record_received("goi-o", &net(Some("nen-1"), Apply::None), &dir, &NoAcl, ())
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                ModelError::Other(applied_from_drive("goi-o")).to_string()
+            );
+            assert_eq!(store.read("goi-o").found().unwrap(), d, "giữ mục ổ rời");
+            assert!(!dir.exists(), "bỏ gói tăng dần vừa nhận");
+        }
+    }
+
+    /// Giữ dữ liệu `incoming`: chỉ gói giữ nhận qua mạng; lịch sử áp: mọi `via`.
+    #[test]
+    fn only_network_holders_keep_a_base_but_history_counts_every_via() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        store
+            .write("nen-1", &net(None, Apply::None), &NoAcl)
+            .unwrap();
+        store
+            .write("tang-o", &drive(Some("nen-1"), Apply::None), &NoAcl)
+            .unwrap();
+        assert!(
+            !store.base_of_unapplied("nen-1"),
+            "mục ổ rời không giữ gói nền"
+        );
+        assert_eq!(store.open_refusal("nen-1"), None);
+        assert_eq!(store.prune_refusal("nen-1"), None);
+        store
+            .write("tang-m", &net(Some("nen-1"), Apply::None), &NoAcl)
+            .unwrap();
+        assert!(store.base_of_unapplied("nen-1"), "gói giữ nhận qua mạng");
+        // T (ổ rời) đã áp trên P: R (mạng, chưa áp) hết đường, nên không giữ P nữa.
+        store
+            .write("tang-o", &drive(Some("nen-1"), Apply::Applied), &NoAcl)
+            .unwrap();
+        assert!(store.consumed_as_base_by_other("nen-1", Some("tang-m")));
+        assert!(!store.base_of_unapplied("nen-1"));
+        assert!(store.consumed_as_base("nen-1"));
+    }
+
+    /// Hai tiến trình đua thật (hai kho cùng thư mục, rào chắn, nhiều lượt): một bên áp gói tăng dần T (ổ rời) trên P,
+    /// bên kia áp gói đầy đủ P (ổ rời); mỗi bên ghi `applying` của mình rồi mới kiểm đối xứng. Không lượt nào cả hai
+    /// cùng đi tiếp.
+    #[test]
+    fn incremental_and_full_base_never_both_apply() {
+        use std::sync::{Arc, Barrier};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut seen = [0usize; 4];
+        for _ in 0..40 {
+            let _ = fs::remove_dir_all(tmp.path().join(PACKAGES_DIR));
+            let gate = Arc::new(Barrier::new(2));
+            let side = |id: &'static str, base: Option<&'static str>| {
+                let (gate, store) = (gate.clone(), ReceivedStore::new(tmp.path()));
+                std::thread::spawn(move || {
+                    gate.wait();
+                    store.begin_drive_apply(id, base, false, &NoAcl).unwrap();
+                    store.apply_refusal(id, base, None).is_none()
+                })
+            };
+            let (t, p) = (side("tang-1", Some("nen-1")), side("nen-1", None));
+            let (t, p) = (t.join().unwrap(), p.join().unwrap());
+            assert!(!(t && p), "cả hai cùng áp");
+            seen[usize::from(t) * 2 + usize::from(p)] += 1;
+        }
+        assert_eq!(seen[3], 0, "{seen:?}");
+    }
+
+    /// Kiểm đối xứng: gói tăng dần trên gói nền đã áp (theo `state.json` hay marker journal), gói đầy đủ đã làm nền.
+    #[test]
+    fn apply_refusal_is_symmetric() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let t = Some("nen-1");
+        // P chưa có `state.json`: marker journal (đọc trước khi mở journal) quyết định.
+        assert_eq!(store.apply_refusal("tang-1", t, None), None);
+        assert_eq!(store.apply_refusal("tang-1", t, Some("tang-1")), None);
+        assert_eq!(
+            store.apply_refusal("tang-1", t, Some("NEN-1\r\n")),
+            Some(NoApply::BaseApplied),
+            "gói ổ rời áp trước (a2)"
+        );
+        // P có `state.json` (mạng hay ổ rời, như nhau): theo `apply`.
+        for via in [Via::Network, Via::Drive] {
+            for (apply, want) in [
+                (Apply::None, None),
+                (Apply::RolledBack, None),
+                (Apply::Applying, Some(NoApply::BaseApplied)),
+                (Apply::Applied, Some(NoApply::BaseApplied)),
+            ] {
+                let s = PackageState {
+                    via,
+                    ..net(None, apply)
+                };
+                store.write("nen-1", &s, &NoAcl).unwrap();
+                assert_eq!(
+                    store.apply_refusal("tang-1", t, Some("nen-1")),
+                    want,
+                    "{via:?} {apply:?}"
+                );
+            }
+        }
+        corrupt(&tmp, "nen-1");
+        assert_eq!(
+            store.apply_refusal("tang-1", t, None),
+            Some(NoApply::BaseApplied),
+            "hỏng"
+        );
+        store
+            .write("nen-1", &net(None, Apply::None), &NoAcl)
+            .unwrap();
+
+        // Gói đầy đủ P: chưa ai dùng làm nền → được; T (chính nó, ổ rời) đang áp trên P → T không bị tự chặn, P bị.
+        assert_eq!(store.apply_refusal("nen-1", None, None), None);
+        store
+            .write("tang-1", &drive(t, Apply::None), &NoAcl)
+            .unwrap();
+        assert_eq!(store.apply_refusal("nen-1", None, None), None, "T chưa áp");
+        for apply in [Apply::Applying, Apply::Applied, Apply::RolledBack] {
+            store.write("tang-1", &drive(t, apply), &NoAcl).unwrap();
+            assert_eq!(store.apply_refusal("tang-1", t, None), None, "{apply:?}");
+            assert_eq!(
+                store.apply_refusal("NEN-1", None, None),
+                Some(NoApply::ConsumedAsBase),
+                "{apply:?}"
+            );
+            // R (gói tăng dần khác, mạng) trên cùng P.
+            assert_eq!(
+                store.apply_refusal("tang-2", t, None),
+                Some(NoApply::BaseApplied),
+                "{apply:?}"
+            );
+        }
     }
 }

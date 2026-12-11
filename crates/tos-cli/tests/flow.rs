@@ -667,7 +667,8 @@ fn interrupted_apply_resumes_same_package() {
 /// ADR 0016 mục 5, CLI: gói có `state.json` (nhận qua mạng) chỉ thành `applying` sau khi người dùng đồng ý, ngay trước
 /// khi đụng máy; từ chối thì vẫn `none`. Áp dở → `applying`; áp tiếp bằng `import` → `applied`; hoàn tác →
 /// `rolled_back`. P6-3 (a1): chỉ gói nằm trong `incoming` (như agent); áp xong thì dọn gói qua `remove_received`. Gói ở
-/// ổ rời không bao giờ đụng `state.json` hay bị dọn, kể cả khi trùng mã với một gói đã nhận.
+/// ổ rời không bao giờ bị dọn; trùng mã với một gói đã nhận qua mạng thì bị từ chối (mã 2, P6-3 (a2) phương án A),
+/// không đụng `state.json`.
 #[test]
 fn received_state_follows_cli_apply() {
     use tos_core::received::{Apply, PackageState, ReceivedStore, Via};
@@ -713,16 +714,31 @@ fn received_state_follows_cli_apply() {
     assert_eq!(exit_code(&err), EXIT_DECLINED, "{err:#}");
     assert_eq!(apply_of(), Apply::None, "từ chối: chưa áp gì");
 
-    // Ổ rời trùng mã: áp được, `state.json` vẫn `none`, gói trên ổ rời còn nguyên.
+    // Ổ rời trùng mã: từ chối trước khi hỏi (mã 2), `state.json` vẫn `none`, gói trên ổ rời còn nguyên, chưa áp gì.
+    let before = tree(&lab.dst);
     let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
-    target::import(&mut e, &copy, None, &ApplyOpts::default()).unwrap();
-    assert_eq!(apply_of(), Apply::None, "gói ở ổ rời không đụng state.json");
+    e.ask = Box::new(|q| {
+        assert_eq!(
+            q,
+            target::ASK_PLAIN_PACKAGE,
+            "không hỏi chép khi đã biết sẽ từ chối"
+        );
+        true
+    });
+    let err = target::import(&mut e, &copy, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_USAGE, "{err:#}");
+    assert!(format!("{err:#}").contains("đã nhận qua mạng"), "{err:#}");
+    assert_eq!(
+        apply_of(),
+        Apply::None,
+        "gói ở ổ rời không đụng state.json mạng"
+    );
+    assert_eq!(store.read(&id).found().unwrap().via, Via::Network);
     assert!(
         copy.join(&id).join("manifest.json").is_file(),
         "giữ gói trên ổ rời"
     );
-    target::rollback(&mut e, true).unwrap();
-    assert_eq!(apply_of(), Apply::None);
+    assert_eq!(tree(&lab.dst), before);
 
     lab.machine.stop_after = Some(4);
     let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));

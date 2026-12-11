@@ -8,6 +8,8 @@ mod applier;
 mod applier_tests;
 #[cfg(feature = "net")]
 pub mod export_base;
+#[cfg(feature = "net")]
+pub mod import_base;
 mod journal;
 pub mod outlook;
 mod planner;
