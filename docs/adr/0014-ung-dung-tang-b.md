@@ -695,6 +695,8 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
   `runtimes` đúng ràng buộc; app có mã chặn mà `strategy = CopyWhole` → lỗi; mục `Setting` của 4 loại mới và `File` dưới
   `install_dir` của app `CopyWhole` thuộc đúng một app. Payload 4 loại không kiểm ở đây (applier tự kiểm).
 - Tạo lại `docs/schema/`; `types.ts` GUI sinh lại.
+- Từ bản phát hành đầu tiên, mọi biến thể enum mới trong manifest phải tăng `SCHEMA_VERSION` (lead chính, khi duyệt
+  #151).
 
 ### 11. Applier `RegistryKey`
 
