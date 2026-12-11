@@ -209,6 +209,7 @@ fn password_keys_are_refused_everywhere() {
         "version = 1\n[source]\npassword = \"Bi-mat-123\"\n",
         "version = 1\n[target]\npassword = \"Bi-mat-123\"\n",
         "version = 1\n[report]\npassword = \"Bi-mat-123\"\n",
+        "version = 1\n[transfer]\npassword = \"Bi-mat-123\"\n",
         // [cloud] bị bỏ qua ở máy cũ nhưng khóa mật khẩu trong đó vẫn bị từ chối.
         "version = 1\n[cloud]\npassword = \"Bi-mat-123\"\n",
     ] {
@@ -487,4 +488,146 @@ fn allowed_values_do_not_come_from_input() {
     let e = err("version = 1\nrole = 'expected `BI_MAT`'\n");
     assert!(e.to_string().contains("source, target"), "{e}");
     assert_no_value(&e, "BI_MAT");
+}
+
+// ---- P6-3 (b): `[transfer] presync`/`base` (ADR 0016 mục 5, ADR 0017 mục 5) ----
+
+const SEND: &str =
+    "version = 1\nrole = \"source\"\n[source]\nmode = \"send\"\nto = \"10.0.0.5:47820\"\n";
+const GOI: &str = "0123456789abcdef0123456789abcdef";
+
+fn send_mode_of(c: RunConfig) -> SendMode {
+    match c.job {
+        Job::Send { mode, .. } => mode,
+        j => panic!("{}", j.mode()),
+    }
+}
+
+fn load_send(body: &str, cli: &SendMode) -> Result<RunConfig, ConfigError> {
+    let d = files(&[("c.toml", body)]);
+    load_with(&d.path().join("c.toml"), None, false, cli)
+}
+
+/// Hai khóa đọc đúng (cả qua file nền); mặc định là gửi thường.
+#[test]
+fn transfer_keys_are_read() {
+    let none = send_mode_of(load_one(SEND, None, false).unwrap());
+    assert_eq!((none.presync, none.base), (false, None));
+    let p = send_mode_of(
+        load_one(&format!("{SEND}[transfer]\npresync = true\n"), None, false).unwrap(),
+    );
+    assert_eq!((p.presync, p.base), (true, None));
+    let b = send_mode_of(
+        load_one(
+            &format!("{SEND}[transfer]\nbase = \"{GOI}\"\n"),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!((b.presync, b.base.as_deref()), (false, Some(GOI)));
+    // File nền ghi `presync`, file chính ghi `presync = false`: file chính thắng từng khóa.
+    let d = files(&[
+        ("chung.toml", "version = 1\n[transfer]\npresync = true\n"),
+        (
+            "c.toml",
+            &format!("base = \"chung.toml\"\n{SEND}[transfer]\npresync = false\n"),
+        ),
+    ]);
+    let m = send_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
+    assert!(!m.presync);
+    // Máy mới bỏ qua bảng dùng chung (như `[package].encrypt`).
+    let t = "version = 1\nrole = \"target\"\n[target]\nmode = \"import\"\nfrom = 'E:\\'\n[transfer]\npresync = true\n";
+    assert!(load_one(t, None, false).is_ok());
+}
+
+/// Mọi ca lỗi: mã 2 (lỗi cấu hình), khi đọc cấu hình — trước khi nối mạng —, không trích giá trị.
+#[test]
+fn transfer_errors_are_config_errors() {
+    for (body, want) in [
+        (
+            format!("{SEND}[transfer]\npresync = true\nbase = \"{GOI}\"\n"),
+            "không dùng cùng nhau",
+        ),
+        (
+            format!("{SEND}[transfer]\npresync = true\n[package]\nencrypt = false\n"),
+            "chỉ dùng được với gói mã hóa",
+        ),
+        (
+            format!("{SEND}[transfer]\nbase = \"{GOI}\"\n[package]\nencrypt = false\n"),
+            "chỉ dùng được với gói mã hóa",
+        ),
+        (
+            format!("{SEND}[transfer]\nbase = \"Bi mat/..\"\n"),
+            "không phải mã gói hợp lệ",
+        ),
+        (
+            format!("{SEND}resume = \"{GOI}\"\n[transfer]\nbase = \"{}\"\n", GOI.to_uppercase()),
+            "không được trùng `source.resume`",
+        ),
+        (
+            "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n[transfer]\npresync = true\n"
+                .to_string(),
+            "`transfer.presync` chỉ dùng với `mode = \"send\"`",
+        ),
+        (
+            format!(
+                "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n[transfer]\nbase = \"{GOI}\"\n"
+            ),
+            "`transfer.base` chỉ dùng với `mode = \"send\"`",
+        ),
+        (format!("{SEND}[transfer]\npresyn = true\n"), "transfer.presyn"),
+        // Chuỗi rỗng hay toàn khoảng trắng không được lặng lẽ thành gửi đầy đủ (Codex).
+        (format!("{SEND}[transfer]\nbase = \"\"\n"), "không phải mã gói hợp lệ"),
+        (format!("{SEND}[transfer]\nbase = \"   \"\n"), "không phải mã gói hợp lệ"),
+        (
+            format!("{SEND}[transfer]\npresync = true\nbase = \"\"\n"),
+            "không dùng cùng nhau",
+        ),
+    ] {
+        let e = load_one(&body, None, false).expect_err(&body);
+        let s = e.to_string();
+        assert!(s.contains(want), "{body}\n→ {s}");
+        assert_no_value(&e, "Bi mat");
+        assert_no_value(&e, &GOI.to_uppercase());
+    }
+}
+
+/// Cờ `run --presync`/`--base` thắng cả bảng `[transfer]` (cặp là một lựa chọn), và được kiểm như khóa trong file.
+#[test]
+fn run_flags_override_transfer_table() {
+    let file = format!("{SEND}[transfer]\npresync = true\n");
+    let flag = SendMode {
+        base: Some(GOI.into()),
+        presync: false,
+    };
+    let m = send_mode_of(load_send(&file, &flag).unwrap());
+    assert_eq!((m.presync, m.base.as_deref()), (false, Some(GOI)));
+    let file = format!("{SEND}[transfer]\nbase = \"{GOI}\"\n");
+    let flag = SendMode {
+        base: None,
+        presync: true,
+    };
+    let m = send_mode_of(load_send(&file, &flag).unwrap());
+    assert_eq!((m.presync, m.base), (true, None));
+    // Không có cờ: theo file.
+    let m = send_mode_of(load_send(&file, &SendMode::default()).unwrap());
+    assert_eq!(m.base.as_deref(), Some(GOI));
+
+    let e = load_send(&format!("{SEND}[package]\nencrypt = false\n"), &flag).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("`--presync` và `--base` chỉ dùng được với gói mã hóa"),
+        "{e}"
+    );
+    let export = "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n";
+    let e = load_send(export, &flag).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("`--presync` chỉ dùng với `mode = \"send\"`"),
+        "{e}"
+    );
+    let target = "version = 1\nrole = \"target\"\n[target]\nmode = \"import\"\nfrom = 'E:\\'\n";
+    let e = load_send(target, &flag).unwrap_err();
+    assert!(e.to_string().contains("chỉ dùng ở máy cũ"), "{e}");
 }

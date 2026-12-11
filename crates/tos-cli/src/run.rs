@@ -31,6 +31,8 @@ pub struct RunArgs {
     pub dry_run: bool,
     /// File JSON tóm tắt kết quả (ADR 0017).
     pub summary_json: Option<PathBuf>,
+    /// `--presync`/`--base`: ghi đè cả bảng `[transfer]` của file (ADR 0017 mục 5).
+    pub send: source::SendMode,
 }
 
 /// Tên file của gói (máy cũ không được ghi đè chúng bằng file tóm tắt).
@@ -59,7 +61,7 @@ struct Outcome {
 
 /// `ready(địa chỉ đang nghe)`: như [`target::receive`].
 pub fn run(env: &mut Env, args: &RunArgs, ready: &mut dyn FnMut(SocketAddr)) -> Result<()> {
-    let cfg = config::load(&args.config, args.role, args.non_interactive)
+    let cfg = config::load_with(&args.config, args.role, args.non_interactive, &args.send)
         .map_err(|e| fail(EXIT_USAGE, e.to_string()))?;
     let summary = summary_out(&cfg, args)?;
     if args.dry_run && matches!(cfg.job, Job::Receive { .. }) {
@@ -168,7 +170,8 @@ fn dispatch(
             users,
             retry,
             resume,
-        } => source::send(env, to, users, *retry, resume.as_deref()),
+            mode,
+        } => source::send_with(env, to, users, *retry, resume.as_deref(), mode),
         Job::Import {
             from,
             package,

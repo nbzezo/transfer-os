@@ -23,3 +23,10 @@ encrypt = true
 # password_file = 'C:\IT\mat-khau-goi.txt'
 # Máy mới: chỉ nhập gói đã mã hóa (gói không mã hóa → mã thoát 9).
 require_encrypted = true
+
+# Gửi trước rồi gửi tăng dần qua mạng (chỉ máy cũ `mode = "send"`, gói mã hóa; máy mới bỏ qua bảng này). Ngày đầu
+# `presync = true`: máy mới giữ gói, chưa chép. Ngày bàn giao `base = "<mã gói của bản gửi trước>"`: chỉ gửi phần đã
+# đổi. Mã gói khác nhau theo máy, nên thường dùng cờ `tos-cli run --presync` / `--base <mã>` (cờ thắng bảng này).
+# [transfer]
+# presync = true
+# base = "<mã gói>"

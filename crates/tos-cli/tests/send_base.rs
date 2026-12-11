@@ -636,6 +636,22 @@ fn cli_receive(
     dst: Option<&str>,
     mode: SendMode,
 ) -> (anyhow::Result<()>, String) {
+    cli_receive_from(lab, dst, |addr| {
+        send(
+            &mut env(lab, password, &Arc::new(Mutex::new(Vec::new()))),
+            addr,
+            mode,
+        )
+        .unwrap()
+    })
+}
+
+/// Như [`cli_receive`], máy cũ là `sender(địa chỉ máy mới)`.
+fn cli_receive_from(
+    lab: &Lab,
+    dst: Option<&str>,
+    sender: impl FnOnce(SocketAddr),
+) -> (anyhow::Result<()>, String) {
     let mut e = dst_env(lab, dst);
     let ids = || -> Vec<String> {
         dst_store(lab)
@@ -655,12 +671,7 @@ fn cli_receive(
         )
     });
     let addr = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    send(
-        &mut env(lab, password, &Arc::new(Mutex::new(Vec::new()))),
-        addr,
-        mode,
-    )
-    .unwrap();
+    sender(addr);
     let r = receiver.join().unwrap();
     // Gói mới có `state.json` (thư mục có thể đã bị dọn).
     let mut new: Vec<String> = ids()
@@ -870,4 +881,117 @@ fn cli_apply_refused_while_package_is_held_as_base_elsewhere() {
     import_received(&lab, &p, &password).unwrap();
     assert_eq!(dst_state(&lab, &p).apply, Apply::Applied);
     assert!(!dst_incoming(&lab).join(&p).exists(), "dọn P");
+}
+
+// ---- P6-3 (b): `tos-cli run` máy cũ đọc `[transfer]` (ADR 0017 mục 5) ----
+
+/// File cấu hình máy cũ `mode = "send"` tới `to`, `extra` nối vào cuối.
+fn send_config(lab: &Lab, name: &str, to: &str, extra: &str) -> PathBuf {
+    let p = lab.root.join(name);
+    fs::write(
+        &p,
+        format!(
+            "version = 1\nrole = \"source\"\n[source]\nmode = \"send\"\nto = \"{to}\"\n{extra}"
+        ),
+    )
+    .unwrap();
+    p
+}
+
+fn run_args(cfg: &Path, send: SendMode) -> tos_cli::run::RunArgs {
+    tos_cli::run::RunArgs {
+        config: cfg.to_path_buf(),
+        send,
+        ..tos_cli::run::RunArgs::default()
+    }
+}
+
+fn run_send(lab: &Lab, password: &str, args: &tos_cli::run::RunArgs) -> anyhow::Result<()> {
+    tos_cli::run::run(
+        &mut env(lab, password, &Arc::new(Mutex::new(Vec::new()))),
+        args,
+        &mut |_| panic!("máy cũ không nghe mạng"),
+    )
+}
+
+/// `run` nối `[transfer]` và cờ tới `send_with` (Codex): `[transfer] presync = true` → máy mới giữ bản gửi trước, chưa
+/// áp; rồi cờ `--base <P>` thắng bảng `[transfer] presync = true` → gói tăng dần trên P, áp và dọn cả hai.
+#[test]
+fn run_sends_presync_and_incremental_from_transfer_table_and_flags() {
+    let lab = lab();
+    let password = random_hex();
+    let (r, p) = cli_receive_from(&lab, Some(&password), |addr| {
+        let cfg = send_config(
+            &lab,
+            "gui-truoc.toml",
+            &addr.to_string(),
+            "[transfer]\npresync = true\n",
+        );
+        run_send(&lab, &password, &run_args(&cfg, SendMode::default())).unwrap();
+    });
+    r.unwrap();
+    let ps = dst_state(&lab, &p);
+    assert!(ps.apply.not_applied() && ps.base.is_none(), "{ps:?}");
+    assert!(
+        dst_incoming(&lab).join(&p).join("manifest.json").is_file(),
+        "giữ bản gửi trước"
+    );
+    assert!(!lab.root.join(r"dst\Documents\a.txt").exists(), "chưa áp");
+
+    fs::write(lab.src.join(r"Documents\a.txt"), "bản đã sửa".as_bytes()).unwrap();
+    let (r, t) = cli_receive_from(&lab, Some(&password), |addr| {
+        let cfg = send_config(
+            &lab,
+            "tang-dan.toml",
+            &addr.to_string(),
+            "[transfer]\npresync = true\n",
+        );
+        run_send(&lab, &password, &run_args(&cfg, base_mode(&p))).unwrap();
+    });
+    r.unwrap();
+    assert_eq!(
+        dst_state(&lab, &t).base.as_deref(),
+        Some(p.as_str()),
+        "cờ --base thắng bảng"
+    );
+    assert_eq!(
+        fs::read_to_string(lab.root.join(r"dst\Documents\a.txt")).unwrap(),
+        "bản đã sửa"
+    );
+    assert!(!dst_incoming(&lab).join(&p).exists(), "đã dọn gói nền");
+}
+
+/// Cấu hình `[transfer]` sai → mã 2 trước khi kết nối (cổng không ai nghe), cả `--dry-run`; chạy không người với
+/// `mode = "send"` vẫn bị từ chối mã 2 như trước.
+#[test]
+fn run_transfer_config_errors_are_exit_2_before_network() {
+    let lab = lab();
+    let password = random_hex();
+    for (extra, send) in [
+        ("[transfer]\nbase = \"\"\n", SendMode::default()),
+        (
+            "[transfer]\npresync = true\nbase = \"abc\"\n",
+            SendMode::default(),
+        ),
+        (
+            "[transfer]\npresync = true\n[package]\nencrypt = false\n",
+            SendMode::default(),
+        ),
+        ("", base_mode("Bi mat/..")),
+        (
+            "unattended = true\n[transfer]\npresync = true\n",
+            SendMode::default(),
+        ),
+    ] {
+        let cfg = send_config(&lab, "sai.toml", "127.0.0.1:9", extra);
+        for dry_run in [false, true] {
+            let args = tos_cli::run::RunArgs {
+                dry_run,
+                ..run_args(&cfg, send.clone())
+            };
+            let err = run_send(&lab, &password, &args).unwrap_err();
+            assert_eq!(exit_code(&err), EXIT_USAGE, "{extra} {dry_run}: {err:#}");
+            assert!(!format!("{err:#}").contains("Bi mat"), "{err:#}");
+        }
+    }
 }
