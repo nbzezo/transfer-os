@@ -1562,6 +1562,7 @@ dependencies = [
  "tos-apps",
  "tos-model",
  "tos-package",
+ "tos-transport",
  "tos-win",
  "tracing",
  "tracing-subscriber",

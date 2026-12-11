@@ -666,7 +666,8 @@ fn interrupted_apply_resumes_same_package() {
 
 /// ADR 0016 mục 5, CLI: gói có `state.json` (nhận qua mạng) chỉ thành `applying` sau khi người dùng đồng ý, ngay trước
 /// khi đụng máy; từ chối thì vẫn `none`. Áp dở → `applying`; áp tiếp bằng `import` → `applied`; hoàn tác →
-/// `rolled_back`. Gói từ ổ rời không có `state.json` thì không ghi gì.
+/// `rolled_back`. P6-3 (a1): chỉ gói nằm trong `incoming` (như agent); áp xong thì dọn gói qua `remove_received`. Gói ở
+/// ổ rời không bao giờ đụng `state.json` hay bị dọn, kể cả khi trùng mã với một gói đã nhận.
 #[test]
 fn received_state_follows_cli_apply() {
     use tos_core::received::{Apply, PackageState, ReceivedStore, Via};
@@ -684,6 +685,13 @@ fn received_state_follows_cli_apply() {
         .unwrap();
     let store = ReceivedStore::new(&e.data_dir);
     let apply_of = || store.read(&id).found().expect("state.json").apply;
+    // Bản giống hệt trên ổ rời, cùng mã.
+    let copy = lab.root.join("usb-copy");
+    copy_dir(&usb.join(&id), &copy.join(&id));
+    let incoming = e.incoming_dir();
+    fs::create_dir_all(&incoming).unwrap();
+    fs::rename(usb.join(&id), incoming.join(&id)).unwrap();
+    let from = incoming.join(&id);
     store
         .write(
             &id,
@@ -701,18 +709,31 @@ fn received_state_follows_cli_apply() {
         .unwrap();
 
     e.ask = Box::new(|_| false);
-    let err = target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap_err();
+    let err = target::import(&mut e, &from, None, &ApplyOpts::default()).unwrap_err();
     assert_eq!(exit_code(&err), EXIT_DECLINED, "{err:#}");
     assert_eq!(apply_of(), Apply::None, "từ chối: chưa áp gì");
 
+    // Ổ rời trùng mã: áp được, `state.json` vẫn `none`, gói trên ổ rời còn nguyên.
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    target::import(&mut e, &copy, None, &ApplyOpts::default()).unwrap();
+    assert_eq!(apply_of(), Apply::None, "gói ở ổ rời không đụng state.json");
+    assert!(
+        copy.join(&id).join("manifest.json").is_file(),
+        "giữ gói trên ổ rời"
+    );
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(apply_of(), Apply::None);
+
     lab.machine.stop_after = Some(4);
     let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
-    assert!(target::import(&mut e, &usb, None, &ApplyOpts::default()).is_err());
+    assert!(target::import(&mut e, &from, None, &ApplyOpts::default()).is_err());
     assert_eq!(apply_of(), Apply::Applying);
     lab.machine.stop_after = None;
     let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
-    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    target::import(&mut e, &from, None, &ApplyOpts::default()).unwrap();
     assert_eq!(apply_of(), Apply::Applied);
+    assert!(!from.exists(), "áp xong không lỗi: dọn gói đã nhận");
+    assert!(store.read(&id).found().unwrap().removed_unix.is_some());
     target::rollback(&mut e, true).unwrap();
     assert_eq!(apply_of(), Apply::RolledBack);
 }
@@ -1597,4 +1618,16 @@ fn setting_streams_are_packed_and_read_back() {
     let v = tos_model::SCHEMA_VERSION;
     assert_eq!(got[0], ("co-du-lieu".to_string(), v, Some(font.clone())));
     assert_eq!(got[1], ("mat-file".to_string(), v, None));
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &to.join(e.file_name()));
+        } else {
+            fs::copy(&p, to.join(e.file_name())).unwrap();
+        }
+    }
 }

@@ -3,12 +3,16 @@
 //!
 //! Log chỉ ghi mã gói (ADR 0008): không mật khẩu, khóa, manifest hay tên máy.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 
+use tos_core::received::net::NotUsable;
+pub use tos_core::received::net::{
+    base_candidate, base_candidates, fetch, fetch_refusal, hold_base, open_verdict, package_dir,
+    prune_verdict,
+};
 use tos_core::received::{
-    Apply, BaseLock, Load, LockMode, NoOpen, NoPrune, NotBase, Opened, PackageState, ReceivedStore,
-    Via, file_blake3, is_link, opened_on_disk,
+    Apply, BaseLock, Load, Opened, PackageState, ReceivedStore, Via, file_blake3, opened_on_disk,
 };
 use tos_ipc::{
     ApplyState, ErrorCode, Event, IpcError, MAX_RECEIVED_LISTED, OpenedInfo, ReceivedPackage,
@@ -16,13 +20,10 @@ use tos_ipc::{
 };
 use tos_model::{Manifest, ModelError};
 use tos_package::{
-    Completeness, Encryption, INDEX, MANIFEST, PackageReader, PackageSource, Password, UnlockError,
+    Completeness, Encryption, INDEX, MANIFEST, PackageReader, Password, UnlockError,
 };
 use tos_transport::FileSink;
 use tos_transport::file::{FileSource, check_package_id};
-use tos_transport::net::{
-    BaseCandidate, FetchRefusal, MAX_BASE_CANDIDATES, OpenRefusal, PruneRefusal,
-};
 
 use crate::{
     Agent, BaseOpen, HeldLock, MAX_UNLOCK_FAILURES, PASSWORD_REQUIRED, Stage, TOO_MANY_WRONG, err,
@@ -32,110 +33,6 @@ use crate::{
 /// Câu cố định khi `Unlock` có mật khẩu cho gói rõ (ADR 0015 mục 7; không tính vào bộ đếm sai).
 pub const NOT_ENCRYPTED: &str = "Gói này không mã hóa.";
 
-/// Thư mục gói `id` trong `incoming` nếu có, là thư mục và không phải liên kết. Không bao giờ nhận đường dẫn từ GUI.
-pub fn package_dir(incoming: &Path, id: &str) -> Option<PathBuf> {
-    let dir = tos_transport::file::package_dir(incoming, id).ok()?;
-    let ok = !is_link(&dir).unwrap_or(true) && dir.is_dir();
-    ok.then_some(dir)
-}
-
-/// Gói `id` làm gói nền qua mạng được không, kèm mục cho danh sách `Info` (ADR 0016 mục 6, phương án B). Một hàm
-/// cho danh sách, `Fetch` và `Open { base }`, kiểm lại ở từng lần: `state.json` đọc được, nhận qua mạng, mã hóa,
-/// không tăng dần, chưa áp (hoặc đã hoàn tác), thư mục gói còn `manifest.json` + `index.json`. "Đủ" theo
-/// `state.json`: file chỉ được ghi sau khi transport đã kiểm gói đủ; `Unlock` ngày bàn giao kiểm lại cả gói nền.
-pub fn base_candidate(
-    store: &ReceivedStore,
-    incoming: &Path,
-    id: &str,
-) -> Result<BaseCandidate, NotBase> {
-    let state = match store.read(id) {
-        Load::Found(s) => s,
-        Load::Missing => return Err(NotBase::NotListed),
-        // Hỏng: coi như có thể đã áp (ADR 0016 mục 5).
-        Load::Corrupt => return Err(NotBase::Applied),
-    };
-    if let Some(why) = state.base_refusal() {
-        return Err(why);
-    }
-    // Gói tăng dần dùng gói này đang/đã áp: áp xong sẽ dọn gói nền này.
-    if store.consumed_as_base(id) {
-        return Err(NotBase::Applied);
-    }
-    let dir = package_dir(incoming, id).ok_or(NotBase::Unreadable)?;
-    if !dir.join(MANIFEST).is_file() || !dir.join(INDEX).is_file() {
-        return Err(NotBase::Unreadable);
-    }
-    let (created_unix, source_hostname) = match opened_on_disk(&state, &dir) {
-        Some(o) => (o.created_unix, o.source_hostname.clone()),
-        // Chưa mở khóa trên máy này: máy nguồn tự giải mã manifest để biết tên máy, `presync`.
-        None => (state.received_unix, String::new()),
-    };
-    Ok(BaseCandidate {
-        package_id: id.to_ascii_lowercase(),
-        created_unix,
-        source_hostname,
-    })
-}
-
-/// `Open { base }` của lần nhận qua mạng: giữ gói nền `base` tới khi lần nhận kết thúc, bằng `held` (trong tiến trình)
-/// và khóa dùng `held.lock` (giữa các tiến trình, trả về cho bên gọi giữ).
-///
-/// Thứ tự "ghi trước, đọc sau": lấy khóa dùng, đặt `held`, **rồi** mới kiểm `state.json` và thư mục gói; bị từ chối
-/// thì trả `held` về như cũ và nhả khóa. Đối xứng với `Agent::start` (ghi `applying` rồi mới đọc `held` và lấy khóa):
-/// mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia. Đối xứng với bên dọn (khóa độc quyền, ghi dấu đã dọn rồi xóa
-/// `manifest.json`): bên dọn đang giữ thì không lấy được khóa; dọn xong thì kiểm thấy dấu hoặc thiếu manifest.
-/// Không lấy được khóa → [`NotBase::Unreadable`] (máy nguồn gửi bản đầy đủ, câu cố định, không lộ lý do bên trong).
-pub fn hold_base(
-    held: &Mutex<Option<String>>,
-    store: &ReceivedStore,
-    incoming: &Path,
-    base: &str,
-) -> Result<BaseLock, NotBase> {
-    let lock = match store.lock(base, LockMode::Use) {
-        Ok(Some(l)) => l,
-        // Bên dọn đang giữ, hay không khóa được (thư mục trạng thái chưa có...): lý do theo `state.json` nếu có.
-        _ => {
-            return Err(base_candidate(store, incoming, base)
-                .err()
-                .unwrap_or(NotBase::Unreadable));
-        }
-    };
-    let prev = held
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .replace(base.to_string());
-    match base_candidate(store, incoming, base) {
-        Ok(_) => Ok(lock),
-        Err(why) => {
-            *held.lock().unwrap_or_else(|p| p.into_inner()) = prev;
-            Err(why)
-        }
-    }
-}
-
-/// Ghi `state.json` của gói vừa nhận, **rồi** mới nhả khóa dùng gói nền của lần nhận (`hold`): khi khóa nhả,
-/// `state.base` đã bền, nên bên dọn (tính lại "còn gói chưa áp dùng gói nền này" khi cầm khóa độc quyền) thấy gói vừa
-/// nhận. Ghi lỗi mà gói là gói tăng dần: xóa thư mục gói vừa nhận trước khi nhả (không có `state.json` thì gói không
-/// mở được nữa, phải nhận lại), để không còn gói tăng dần nào trên ổ mà gói nền của nó có thể bị dọn.
-pub fn record_received(
-    store: &ReceivedStore,
-    id: &str,
-    state: &PackageState,
-    dir: &Path,
-    ops: &dyn tos_core::FsOps,
-    hold: HeldLock,
-) -> Result<(), ModelError> {
-    let written = store.write(id, state, ops);
-    if written.is_err()
-        && state.base.is_some()
-        && let Err(e) = std::fs::remove_dir_all(dir)
-    {
-        tracing::warn!(package = %id, error = %e, "không xóa được gói tăng dần vừa nhận");
-    }
-    drop(hold);
-    written
-}
-
 /// `start` gói tăng dần `id` nhận qua mạng, gói nền `base`: lấy khóa dùng gói nền (giữ suốt lần áp), **rồi** kiểm gói
 /// nền còn nguyên (chưa có dấu đã dọn, còn `manifest.json` + `index.json`). Bên gọi đã ghi `applying` cho `id` trước.
 pub fn use_base(
@@ -144,85 +41,21 @@ pub fn use_base(
     id: &str,
     base: &str,
 ) -> Result<BaseLock, IpcError> {
-    let lock = match store.lock(base, LockMode::Use) {
-        Ok(Some(l)) => l,
-        Ok(None) => {
-            return Err(failed(format!(
-                "Gói nền {base} đang được dọn hoặc đang bận ở chương trình khác trên máy này; thử lại sau ít phút."
-            )));
+    tos_core::received::net::use_base(store, incoming, base).map_err(|why| match why {
+        NotUsable::Busy => failed(format!(
+            "Gói nền {base} đang được dọn hoặc đang bận ở chương trình khác trên máy này; thử lại sau ít phút."
+        )),
+        NotUsable::Lock(e) => {
+            tracing::warn!(package = %id, base = %base, os_code = ?e.os_code, "không khóa được gói nền");
+            failed(format!("Gói {id}: {e}; chưa thay đổi gì."))
         }
-        Err(e) => {
-            tracing::warn!(package = %id, base = %base, error = %e, "không khóa được gói nền");
-            return Err(failed(format!(
-                "Gói {id}: không khóa được gói nền {base} trên máy này; chưa thay đổi gì."
-            )));
-        }
-    };
-    let removed = store
-        .read(base)
-        .found()
-        .is_none_or(|s| s.removed_unix.is_some());
-    let intact = package_dir(incoming, base)
-        .is_some_and(|d| d.join(MANIFEST).is_file() && d.join(INDEX).is_file());
-    if removed || !intact {
-        return Err(failed(format!(
+        NotUsable::Applied => failed(format!(
+            "Gói {id}: gói nền {base} đã được áp trên máy này; không áp được, chưa thay đổi gì."
+        )),
+        NotUsable::Removed => failed(format!(
             "Gói {id}: gói nền {base} đã được dọn khỏi máy này; không áp được, chưa thay đổi gì."
-        )));
-    }
-    Ok(lock)
-}
-
-/// Danh sách gói nền gửi máy nguồn khi ghép bằng mã: mới nhận trước, tối đa 16 (`MAX_BASE_CANDIDATES`, ADR 0016
-/// mục 6; transport từ chối danh sách dài hơn).
-pub fn base_candidates(store: &ReceivedStore, incoming: &Path) -> Vec<BaseCandidate> {
-    store
-        .list()
-        .into_iter()
-        .filter_map(|(id, _)| base_candidate(store, incoming, &id).ok())
-        .take(MAX_BASE_CANDIDATES)
-        .collect()
-}
-
-pub fn fetch_refusal(why: NotBase) -> FetchRefusal {
-    match why {
-        NotBase::NotListed => FetchRefusal::NotListed,
-        NotBase::NotEncrypted => FetchRefusal::NotEncrypted,
-        NotBase::Applied => FetchRefusal::Applied,
-        NotBase::Unreadable => FetchRefusal::Unreadable,
-    }
-}
-
-/// `Fetch` của máy nguồn: kiểm lại điều kiện rồi đọc blob bằng `FileSource` (chặn cỡ trước khi cấp phát).
-pub fn fetch(
-    store: &ReceivedStore,
-    incoming: &Path,
-    package_id: &str,
-    name: &str,
-) -> Result<Vec<u8>, FetchRefusal> {
-    base_candidate(store, incoming, package_id).map_err(fetch_refusal)?;
-    let mut src = FileSource::open(incoming, package_id).map_err(|_| FetchRefusal::Unreadable)?;
-    src.get(name).map_err(|_| FetchRefusal::Unreadable)
-}
-
-/// `prune` của máy gửi cho gói `id` đang nhận (ADR 0015 mục 7), theo [`ReceivedStore::prune_refusal`].
-pub fn prune_verdict(store: &ReceivedStore, id: &str) -> Result<(), PruneRefusal> {
-    match store.prune_refusal(id) {
-        None => Ok(()),
-        Some(NoPrune::Applied) => Err(PruneRefusal::Applied),
-        Some(NoPrune::InUseAsBase) => Err(PruneRefusal::InUseAsBase),
-    }
-}
-
-/// `open` của máy gửi (ADR 0016 mục 5): nhận (đè) gói `id` được không, theo `state.json`, trước khi transport ghi
-/// byte nào. Bị từ chối → máy gửi nhận `reject_open` với lý do cố định; chặn sau khi nhận xong (`on_received`) vẫn giữ
-/// làm lớp dự phòng.
-pub fn open_verdict(store: &ReceivedStore, id: &str) -> Result<(), OpenRefusal> {
-    match store.open_refusal(id) {
-        None => Ok(()),
-        Some(NoOpen::Applying) => Err(OpenRefusal::Applying),
-        Some(NoOpen::Applied) => Err(OpenRefusal::Applied),
-        Some(NoOpen::InUseAsBase) => Err(OpenRefusal::InUseAsBase),
-    }
+        )),
+    })
 }
 
 fn apply_state(a: Apply) -> ApplyState {
@@ -333,7 +166,7 @@ impl Agent {
             opened: None,
             removed_unix: None,
         };
-        if let Err(e) = record_received(&store, &id, &state, dir, self.machine.fs(), hold) {
+        if let Err(e) = store.record_received(&id, &state, dir, self.machine.fs(), hold) {
             tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
             return warn(format!("Không ghi được trạng thái gói {id}: {e}"));
         }

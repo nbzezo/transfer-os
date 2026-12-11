@@ -18,6 +18,9 @@ use tos_model::ModelError;
 
 use crate::FsOps;
 
+#[cfg(feature = "net")]
+pub mod net;
+
 /// Thư mục con của thư mục dữ liệu chứa trạng thái các gói đã nhận.
 pub const PACKAGES_DIR: &str = "packages";
 /// Tên file trạng thái trong `packages\<mã>\`.
@@ -353,24 +356,44 @@ impl ReceivedStore {
     /// chối, bên dọn thì không xóa. Mở như journal (ADR 0018): không đi theo reparse point, dưới `packages` chỉ admin
     /// ghi được. Tạo file nếu chưa có (`OPEN_ALWAYS`), không bao giờ xóa; drop [`BaseLock`] (hay tiến trình chết) là
     /// nhả.
-    pub fn lock(&self, id: &str, mode: LockMode) -> Result<Option<BaseLock>, ModelError> {
-        let dir = self
-            .package_dir(id)
-            .ok_or_else(|| ModelError::Other(format!("mã gói không hợp lệ: {id}")))?;
+    pub fn lock(&self, id: &str, mode: LockMode) -> Result<Option<BaseLock>, LockError> {
+        let dir = self.package_dir(id).ok_or(LockError { os_code: None })?;
         for d in [&self.dir, &dir] {
-            if is_link(d).map_err(io_at(d))? {
-                return Err(ModelError::Other(format!(
-                    "{} là liên kết; không khóa gói",
-                    d.display()
-                )));
+            match is_link(d) {
+                Ok(false) => {}
+                Ok(true) => return Err(LockError { os_code: None }),
+                Err(e) => return Err(LockError::of(&e)),
             }
         }
-        let path = dir.join(LOCK_FILE);
-        match open_lock(&path, mode) {
+        match open_lock(&dir.join(LOCK_FILE), mode) {
             Ok(file) => Ok(Some(BaseLock { _file: file })),
             Err(e) if is_sharing_violation(&e) => Ok(None),
-            Err(e) => Err(io_at(&path)(e)),
+            Err(e) => Err(LockError::of(&e)),
         }
+    }
+
+    /// Ghi `state.json` của gói vừa nhận, **rồi** mới nhả khóa dùng gói nền của lần nhận (`hold`, bỏ giá trị là nhả):
+    /// khi khóa nhả, `state.base` đã bền, nên bên dọn (tính lại "còn gói chưa áp dùng gói nền này" khi cầm khóa độc
+    /// quyền) thấy gói vừa nhận. Ghi lỗi mà gói là gói tăng dần: xóa thư mục gói vừa nhận `dir` trước khi nhả (không có
+    /// `state.json` thì gói không mở được nữa, phải nhận lại), để không còn gói tăng dần nào trên ổ mà gói nền của nó có
+    /// thể bị dọn.
+    pub fn record_received<H>(
+        &self,
+        id: &str,
+        state: &PackageState,
+        dir: &Path,
+        ops: &dyn FsOps,
+        hold: H,
+    ) -> Result<(), ModelError> {
+        let written = self.write(id, state, ops);
+        if written.is_err()
+            && state.base.is_some()
+            && let Err(e) = fs::remove_dir_all(dir)
+        {
+            tracing::warn!(package = %id, os_code = ?e.raw_os_error(), "không xóa được gói tăng dần vừa nhận");
+        }
+        drop(hold);
+        written
     }
 
     /// Dọn thư mục gói `id` (`pkg_dir` = `incoming\<mã>`) sau khi áp, chỉ khi an toàn. Thứ tự, **đang cầm khóa
@@ -382,7 +405,7 @@ impl ReceivedStore {
         let _lock = match self.lock(id, LockMode::Clean) {
             Ok(Some(l)) => l,
             Ok(None) => return Removal::Kept(Kept::InUse),
-            Err(e) => return Removal::Kept(Kept::Error(e.to_string())),
+            Err(e) => return Removal::Kept(Kept::Error(e)),
         };
         if self.base_of_unapplied(id) {
             return Removal::Kept(Kept::BaseOfUnapplied);
@@ -392,25 +415,25 @@ impl ReceivedStore {
         };
         if state.removed_unix.is_none() {
             state.removed_unix = Some(unix_now());
-            if let Err(e) = self.write(id, &state, ops) {
-                return Removal::Kept(Kept::Error(e.to_string()));
+            if self.write(id, &state, ops).is_err() {
+                return Removal::Kept(Kept::Error(LockError { os_code: None }));
             }
         }
         match is_link(pkg_dir) {
             Ok(false) => {}
-            Ok(true) => return Removal::Kept(Kept::Error("thư mục gói là liên kết".into())),
+            Ok(true) => return Removal::Kept(Kept::Error(LockError { os_code: None })),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Removal::Removed,
-            Err(e) => return Removal::Kept(Kept::Error(e.to_string())),
+            Err(e) => return Removal::Kept(Kept::Error(LockError::of(&e))),
         }
         match fs::remove_file(pkg_dir.join(tos_package::MANIFEST)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Removal::Kept(Kept::Error(e.to_string())),
+            Err(e) => return Removal::Kept(Kept::Error(LockError::of(&e))),
         }
         match fs::remove_dir_all(pkg_dir) {
             Ok(()) => Removal::Removed,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Removal::Removed,
-            Err(e) => Removal::Partial(e.to_string()),
+            Err(e) => Removal::Partial(LockError::of(&e)),
         }
     }
 
@@ -462,7 +485,7 @@ pub enum Removal {
     /// Đã xóa thư mục gói (hoặc thư mục không còn).
     Removed,
     /// Đã ghi dấu và xóa `manifest.json`, xóa phần còn lại lỗi; lần dọn sau xóa tiếp.
-    Partial(String),
+    Partial(LockError),
     /// Giữ nguyên thư mục gói.
     Kept(Kept),
 }
@@ -476,7 +499,31 @@ pub enum Kept {
     BaseOfUnapplied,
     /// Không có `state.json` đọc được.
     NoState,
-    Error(String),
+    Error(LockError),
+}
+
+/// Lỗi khóa hay dọn gói: câu cố định cộng mã lỗi OS, **không** kèm đường dẫn (lên log và giao diện được).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockError {
+    /// `io::Error::raw_os_error`; `None`: thư mục là liên kết, file là reparse point, mã gói sai, ghi `state.json` lỗi.
+    pub os_code: Option<i32>,
+}
+
+impl LockError {
+    fn of(e: &io::Error) -> Self {
+        Self {
+            os_code: e.raw_os_error(),
+        }
+    }
+}
+
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.os_code {
+            Some(n) => write!(f, "không khóa hoặc dọn được gói trên máy này (mã lỗi {n})"),
+            None => write!(f, "không khóa hoặc dọn được gói trên máy này"),
+        }
+    }
 }
 
 #[cfg(windows)]

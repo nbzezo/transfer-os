@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 serde_json = "1.0.157"
-tos-core = { path = "../tos-core" }
+tos-core = { path = "../tos-core", features = ["net"] }
 tos-ipc = { path = "../tos-ipc" }
 tos-model = { path = "../tos-model" }
 tos-package = { path = "../tos-package" }
