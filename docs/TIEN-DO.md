@@ -248,6 +248,8 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 
 ## Cần lead chú ý
 
+**bao-cao-phien 08:20 (Claude cloud, #136):** #136 (`claude/pensive-tesla-m61cqg`, làn M) sửa test `resolves_under_root` đỏ trên Linux; CI `rust`/`gui` đang xếp hàng (REST). Cần lead: gộp khi CI xanh.
+
 **bao-cao-phien 08:16 (Lead-P4, #128):** #128 (`lane/a-ra-soat-quy-tac`, 189 file) chờ lead chính duyệt; CI `rust`, `gui` chưa xong (gh 08:16), các check khác xanh. Việc: nhóm A (bí mật mang được) `sensitive: true` thu hẹp đúng file; nhóm B (đăng nhập lại qua máy chủ) và C (gắn máy/kho mật khẩu) không chép, có post hướng dẫn. Test `repo_rules_secrets.rs` (bảng GROUPS 168 quy tắc), 83 file `rule_<slug>.rs` do Codex viết theo mẫu, CI chạy test Python script nhập Win11Migrator; Codex phản biện 3 vòng chỉ đọc. Thay đổi so với #120: Zalo không chép. Cần lead: duyệt/gộp #128 khi CI xanh; #125 (vá cùng hướng) đã gộp, lưu ý trùng phạm vi khi rebase.
 
 **bao-cao-phien 18:06 (T, #111):** #111 (`lane/t-flaky-tai`, chỉ `crates/tos-transport/src/net/tests.rs`) mở, chờ review/gộp; CI `changes` xanh, `rust` và `gui` đang chạy (gh 18:06). Để riêng, chưa ai nhận: test `tos-cli` `flow::unreadable_source_file_is_skipped_not_retried` (10054 dưới tải); nếu nguyên nhân là bắt tay 5 s của `Timeouts::default` thì thuộc làn C, cần lead quyết giao. Worktree `lane-t-p1-9bbc5c` giờ giữ nhánh #111, không dọn (dòng dọn #91 ở dưới không còn đúng).
@@ -444,6 +446,13 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 | vòng 3 | W1-3 (R-P2-7, Claude); C-3 (R-P2-10; không còn bị chặn bởi R-P2-11 đã quyết (a); phần còn lại gộp vào C-1 PR 2 hoặc chờ các loại cài đặt user của W1-2/W1-3) | | | |
 
 ## Nhật ký phiên
+
+### 2026-12-11 08:20 · Claude cloud (session_019XS1N7t5VYyCUJgpH6aFkH) · làn M · sửa test Linux (không thuộc task Pn-m)
+- Nhánh/PR: `claude/pensive-tesla-m61cqg` · #136 (mở, chưa gộp; theo REST: `rust`/`gui` đang xếp hàng, `changes` xanh, còn lại bỏ qua)
+- Đã làm: `path::tests::resolves_under_root` (crates/tos-model/src/path.rs) so PathBuf với chuỗi kiểu Windows nên đỏ trên Linux; viết lại giá trị mong đợi bằng join từng thành phần. Không đổi mã sản phẩm.
+- Kiểm tra: theo CI: chưa xong (tự khai: fmt, clippy -p tos-model, test -p tos-model xanh trên Linux)
+- Còn lại / chặn: chờ CI (gồm Windows) trên #136; không chặn.
+- Cần lead: gộp #136 khi CI xanh.
 
 ### 2026-12-11 10:01 · PM · tong-hop P4-P6
 - Nhánh/PR: checkout chính `pm/tong-hop-2026-12-11`; #116 đã gộp (abc58df). Giữ nguyên bao-cao-phien Lead-P4/#128 lúc 08:16.
