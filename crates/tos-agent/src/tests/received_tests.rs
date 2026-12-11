@@ -6,11 +6,11 @@ use tos_core::received::{
 };
 use tos_ipc::{ApplyState, ReceivedPackage};
 use tos_package::BaseInput;
-use tos_transport::net::{FetchRefusal, PruneRefusal};
+use tos_transport::net::{FetchRefusal, OpenRefusal, PruneRefusal};
 
 use super::*;
 use crate::received::{
-    NOT_ENCRYPTED, base_candidate, base_candidates, fetch, hold_base, prune_verdict,
+    NOT_ENCRYPTED, base_candidate, base_candidates, fetch, hold_base, open_verdict, prune_verdict,
 };
 
 const BASE: &str = "goi-nen-1";
@@ -677,9 +677,10 @@ fn base_candidates_follow_one_condition() {
 }
 
 /// `prune` thật: gói đang/đã áp (hay `state.json` hỏng) → `Applied`; gói là nền của gói tăng dần chưa áp →
-/// `InUseAsBase`; gói mới (chưa có `state.json`) → cho dọn.
+/// `InUseAsBase`; gói mới (chưa có `state.json`) → cho dọn. `open` (P6-1b c) cùng các trường hợp, nhưng tách
+/// `Applying` khỏi `Applied`.
 #[test]
-fn prune_verdict_follows_state() {
+fn prune_and_open_verdicts_follow_state() {
     let pw = test_password();
     let mut l = lab();
     presync_then_incremental(&mut l, &pw);
@@ -688,11 +689,23 @@ fn prune_verdict_follows_state() {
     assert_eq!(prune_verdict(&st, "goi-moi"), Ok(()));
     assert_eq!(prune_verdict(&st, PKG), Ok(()));
     assert_eq!(prune_verdict(&st, BASE), Err(PruneRefusal::InUseAsBase));
+    assert_eq!(open_verdict(&st, "goi-moi"), Ok(()));
+    assert_eq!(open_verdict(&st, PKG), Ok(()));
+    assert_eq!(open_verdict(&st, BASE), Err(OpenRefusal::InUseAsBase));
+    st.set_apply(PKG, Apply::Applying, &ops).unwrap();
+    assert_eq!(open_verdict(&st, PKG), Err(OpenRefusal::Applying));
+    assert_eq!(open_verdict(&st, BASE), Err(OpenRefusal::InUseAsBase));
     st.set_apply(PKG, Apply::Applied, &ops).unwrap();
+    assert_eq!(open_verdict(&st, PKG), Err(OpenRefusal::Applied));
     assert_eq!(prune_verdict(&st, BASE), Ok(()));
-    for apply in [Apply::Applying, Apply::Applied] {
+    assert_eq!(open_verdict(&st, BASE), Ok(()));
+    for (apply, open) in [
+        (Apply::Applying, OpenRefusal::Applying),
+        (Apply::Applied, OpenRefusal::Applied),
+    ] {
         st.set_apply(BASE, apply, &ops).unwrap();
         assert_eq!(prune_verdict(&st, BASE), Err(PruneRefusal::Applied));
+        assert_eq!(open_verdict(&st, BASE), Err(open));
     }
     fs::write(
         l.root.join(r"data\packages").join(PKG).join("state.json"),
@@ -700,5 +713,6 @@ fn prune_verdict_follows_state() {
     )
     .unwrap();
     assert_eq!(prune_verdict(&st, PKG), Err(PruneRefusal::Applied));
+    assert_eq!(open_verdict(&st, PKG), Err(OpenRefusal::Applied));
     assert!(matches!(st.read(PKG), Load::Corrupt));
 }

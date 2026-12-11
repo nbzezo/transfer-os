@@ -161,8 +161,10 @@ khẩu sai báo một lỗi chung như ADR 0015.
     `opened`. `opened` **chỉ để hiển thị** (`ListReceived`, tên máy trong danh sách gói nền), không dùng để chọn gói
     nền (mục 6). Nhận lại cùng mã không đặt lại `apply`; gói đang áp/đã áp hoặc đang là nền của lần nhận dở thì không
     nhận đè.
-  - Chặn nhận đè gói đang áp/đã áp hiện xảy ra **sau khi nhận xong** (agent/CLI không mở, không áp bản vừa nhận, giữ
-    nguyên `state.json`, `Warning` câu cố định chỉ kèm mã gói); chặn ngay ở `Open` chờ làn T thêm `set_open_check(id)`.
+  - Chặn nhận đè **ngay ở `open`**, trước khi ghi byte nào (`set_open_check`, agent và CLI): `applying` → `Applying`;
+    `applied` hay `state.json` hỏng → `Applied`; gói là nền của gói tăng dần chưa áp → `InUseAsBase`. Chặn **sau khi
+    nhận xong** chỉ còn là lớp dự phòng (không mở, không áp bản vừa nhận, giữ nguyên `state.json`, `Warning` câu cố
+    định chỉ kèm mã gói).
   - Mở khóa sớm ở máy đích là **tùy chọn** (lead chính, 2026-12-11): nhận xong gói mã hóa, GUI hiện "Đã nhận gói (đã mã
     hóa)" (`Event::PackageLocked`), không bắt hỏi mật khẩu ngày gửi trước; người dùng mở bằng `Unlock` khi muốn xem
     hoặc áp. Ngày bàn giao, máy đích nhập mật khẩu **một lần** cho gói tăng dần (`unlock_with_base` mở cả gói nền).

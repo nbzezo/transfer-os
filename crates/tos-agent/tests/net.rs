@@ -19,7 +19,7 @@ use tos_model::{
     ModelError, PathRoot, RunContext, SCHEMA_VERSION, Sid, UserProfile,
 };
 use tos_transport::NetSender;
-use tos_transport::net::{EventKind, PruneRefusal};
+use tos_transport::net::{EventKind, OpenRefusal};
 
 const PKG: &str = "goi-mang-1";
 const OLD: &str = "S-1-5-21-1-2-3-1001";
@@ -280,22 +280,53 @@ fn state(apply: Apply, base: Option<&str>) -> PackageState {
     }
 }
 
-/// `prune` thật qua agent (ADR 0015 mục 7, P6-1b): gói đang/đã áp → `Applied`; gói là nền của gói tăng dần chưa áp
-/// → `InUseAsBase`. Bị từ chối thì máy gửi nhận lý do cố định, không dọn gì; gói mới thì được (test trên).
+/// Mọi file dưới `dir` cùng nội dung (thư mục gói trên ổ).
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Nhận đè bị chặn ngay ở `open` qua agent thật (ADR 0016 mục 5, P6-1b c): gói đang áp → `Applying`; đã áp hay
+/// `state.json` hỏng → `Applied`; gói là nền của gói tăng dần chưa áp → `InUseAsBase`. Máy gửi nhận lý do cố định,
+/// thư mục gói trên ổ không đổi một byte, `state.json` giữ nguyên, không `PackageReady`/`PackageLocked`.
+/// (`prune` theo `state.json` vẫn là lớp sau `open`; test hàm kiểm ở `received_tests`.)
 #[test]
-fn agent_refuses_prune_by_package_state() {
-    for (states, want) in [
-        (
-            vec![(PKG, state(Apply::Applied, None))],
-            PruneRefusal::Applied,
-        ),
+fn agent_refuses_open_by_package_state() {
+    for (states, corrupt, want) in [
         (
             vec![(PKG, state(Apply::Applying, None))],
-            PruneRefusal::Applied,
+            false,
+            OpenRefusal::Applying,
         ),
         (
-            vec![("goi-tang-1", state(Apply::None, Some(PKG)))],
-            PruneRefusal::InUseAsBase,
+            vec![(PKG, state(Apply::Applied, None))],
+            false,
+            OpenRefusal::Applied,
+        ),
+        (
+            vec![(PKG, state(Apply::None, None))],
+            true,
+            OpenRefusal::Applied,
+        ),
+        (
+            vec![
+                (PKG, state(Apply::None, None)),
+                ("goi-tang-1", state(Apply::None, Some(PKG))),
+            ],
+            false,
+            OpenRefusal::InUseAsBase,
         ),
     ] {
         let l = lab();
@@ -303,25 +334,39 @@ fn agent_refuses_prune_by_package_state() {
         for (id, s) in &states {
             store.write(id, s, &tos_core::win::WinFs).unwrap();
         }
+        let state_file = data_dir(&l).join("packages").join(PKG).join("state.json");
+        if corrupt {
+            std::fs::write(&state_file, b"{").unwrap();
+        }
+        let state_bytes = std::fs::read(&state_file).unwrap();
+        // Bản nhận dở trước đó trên ổ (chưa có `index.json`). Gói đủ, mã hóa, chưa áp thì agent liệt kê làm gói nền,
+        // và transport chặn `open` gói đã liệt kê sớm hơn nữa (lỗi giao thức "trùng một gói gửi trước"), không tới
+        // `open_check`; ca `InUseAsBase` ở đây là gói không trong danh sách.
+        let pkg_dir = data_dir(&l).join("incoming").join(PKG);
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(pkg_dir.join("manifest.json"), b"ban-cu-manifest").unwrap();
+        std::fs::write(pkg_dir.join("0001.blk"), b"ban-cu-khoi").unwrap();
+        let before = snapshot(&pkg_dir);
+
         let sender = send(pair(&l), 1, true);
         assert!(matches!(next(&l), Event::PairingCode { .. }));
         call(&l, Call::ConfirmCode { matches: true }).unwrap();
         assert!(matches!(next(&l), Event::Paired { .. }));
         let e = sender.join().unwrap().unwrap_err();
-        let got = e
-            .get_ref()
-            .and_then(|x| x.downcast_ref::<ModelError>())
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| e.to_string());
-        assert!(got.contains(&want.to_string()), "{want:?}: {got}");
+        assert_eq!(EventKind::of(&e), EventKind::OpenRefused(want), "{e}");
         assert!(
             !until_quiet(&l)
                 .iter()
-                .any(|e| matches!(e, Event::PackageReady { .. })),
+                .any(|e| matches!(e, Event::PackageReady { .. } | Event::PackageLocked { .. })),
             "{want:?}"
         );
-        // Không dọn, không đổi trạng thái.
-        for (id, s) in &states {
+        assert_eq!(
+            snapshot(&pkg_dir),
+            before,
+            "{want:?}: thư mục gói không đổi"
+        );
+        assert_eq!(std::fs::read(&state_file).unwrap(), state_bytes, "{want:?}");
+        for (id, s) in states.iter().skip(usize::from(corrupt)) {
             assert_eq!(store.read(id).found().as_ref(), Some(s));
         }
     }

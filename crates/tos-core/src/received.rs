@@ -120,6 +120,18 @@ pub enum NoPrune {
     InUseAsBase,
 }
 
+/// Lý do không nhận (đè) gói `id` ngay ở bước `open` của máy gửi (ADR 0016 mục 5); agent và CLI đổi sang
+/// `OpenRefusal` của làn T. Chặn sau khi nhận xong (`already_applied`) vẫn giữ làm lớp dự phòng.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoOpen {
+    /// `state.json` ghi `applying`.
+    Applying,
+    /// Đã áp, hay `state.json` hỏng (không chắc là chưa áp).
+    Applied,
+    /// Là gói nền của một gói tăng dần chưa áp trên máy này (nhận đè sẽ làm hỏng gói tăng dần đó).
+    InUseAsBase,
+}
+
 /// Kết quả đọc `state.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Load {
@@ -288,13 +300,30 @@ impl ReceivedStore {
             Load::Found(s) if !s.apply.not_applied() => return Some(NoPrune::Applied),
             _ => {}
         }
-        let in_use = self.list().into_iter().any(|(other, load)| {
+        self.base_of_unapplied(id).then_some(NoPrune::InUseAsBase)
+    }
+
+    /// Nhận (đè) gói `id` được không, kiểm ngay ở `open` trước khi ghi byte nào: không khi `state.json` ghi
+    /// `applying`/`applied` hay hỏng, không khi gói là gói nền của một gói tăng dần chưa áp. Chưa có `state.json`
+    /// (gói mới) hay `none`/`rolled_back` thì được.
+    pub fn open_refusal(&self, id: &str) -> Option<NoOpen> {
+        match self.read(id) {
+            Load::Corrupt => return Some(NoOpen::Applied),
+            Load::Found(s) if s.apply == Apply::Applying => return Some(NoOpen::Applying),
+            Load::Found(s) if s.apply == Apply::Applied => return Some(NoOpen::Applied),
+            _ => {}
+        }
+        self.base_of_unapplied(id).then_some(NoOpen::InUseAsBase)
+    }
+
+    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này.
+    fn base_of_unapplied(&self, id: &str) -> bool {
+        self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
                 && matches!(load, Load::Found(s)
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
                         && s.apply != Apply::Applied)
-        });
-        in_use.then_some(NoPrune::InUseAsBase)
+        })
     }
 
     /// Gói `id` là gói nền của một gói tăng dần đang áp/đã áp trên máy này (áp xong sẽ dọn cả gói nền): không cho làm
@@ -444,6 +473,45 @@ mod tests {
         );
         assert!(!store.set_apply("khac", Apply::Applied, &ops).unwrap());
         assert_eq!(store.read("khac"), Load::Missing);
+    }
+
+    /// ADR 0016 mục 5: nhận đè bị chặn ngay ở `open` theo `state.json`.
+    #[test]
+    fn open_refusal_follows_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let ops = Ops::default();
+        assert_eq!(store.open_refusal("goi-moi"), None, "chưa có state.json");
+        for (apply, want) in [
+            (Apply::None, None),
+            (Apply::RolledBack, None),
+            (Apply::Applying, Some(NoOpen::Applying)),
+            (Apply::Applied, Some(NoOpen::Applied)),
+        ] {
+            store
+                .write("goi-1", &PackageState { apply, ..state(1) }, &ops)
+                .unwrap();
+            assert_eq!(store.open_refusal("GOI-1"), want, "{apply:?}");
+        }
+        fs::write(tmp.path().join(r"packages\goi-1\state.json"), b"{").unwrap();
+        assert_eq!(store.open_refusal("goi-1"), Some(NoOpen::Applied), "hỏng");
+
+        // Gói nền của gói tăng dần chưa áp xong; áp xong thì gói nền nhận lại được.
+        store.write("nen-1", &state(1), &ops).unwrap();
+        for (apply, want) in [
+            (Apply::None, Some(NoOpen::InUseAsBase)),
+            (Apply::Applying, Some(NoOpen::InUseAsBase)),
+            (Apply::RolledBack, Some(NoOpen::InUseAsBase)),
+            (Apply::Applied, None),
+        ] {
+            let inc = PackageState {
+                base: Some("NEN-1".into()),
+                apply,
+                ..state(2)
+            };
+            store.write("tang-1", &inc, &ops).unwrap();
+            assert_eq!(store.open_refusal("nen-1"), want, "{apply:?}");
+        }
     }
 
     #[test]

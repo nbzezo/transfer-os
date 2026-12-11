@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tos_core::received::{
-    Apply, Load, NoPrune, NotBase, Opened, PackageState, ReceivedStore, Via, file_blake3, is_link,
-    opened_on_disk,
+    Apply, Load, NoOpen, NoPrune, NotBase, Opened, PackageState, ReceivedStore, Via, file_blake3,
+    is_link, opened_on_disk,
 };
 use tos_ipc::{
     ApplyState, ErrorCode, Event, IpcError, MAX_RECEIVED_LISTED, OpenedInfo, ReceivedPackage,
@@ -20,7 +20,9 @@ use tos_package::{
 };
 use tos_transport::FileSink;
 use tos_transport::file::{FileSource, check_package_id};
-use tos_transport::net::{BaseCandidate, FetchRefusal, MAX_BASE_CANDIDATES, PruneRefusal};
+use tos_transport::net::{
+    BaseCandidate, FetchRefusal, MAX_BASE_CANDIDATES, OpenRefusal, PruneRefusal,
+};
 
 use crate::{
     Agent, BaseOpen, MAX_UNLOCK_FAILURES, PASSWORD_REQUIRED, Stage, TOO_MANY_WRONG, err, failed,
@@ -135,6 +137,18 @@ pub fn prune_verdict(store: &ReceivedStore, id: &str) -> Result<(), PruneRefusal
         None => Ok(()),
         Some(NoPrune::Applied) => Err(PruneRefusal::Applied),
         Some(NoPrune::InUseAsBase) => Err(PruneRefusal::InUseAsBase),
+    }
+}
+
+/// `open` của máy gửi (ADR 0016 mục 5): nhận (đè) gói `id` được không, theo `state.json`, trước khi transport ghi
+/// byte nào. Bị từ chối → máy gửi nhận `reject_open` với lý do cố định; chặn sau khi nhận xong (`on_received`) vẫn giữ
+/// làm lớp dự phòng.
+pub fn open_verdict(store: &ReceivedStore, id: &str) -> Result<(), OpenRefusal> {
+    match store.open_refusal(id) {
+        None => Ok(()),
+        Some(NoOpen::Applying) => Err(OpenRefusal::Applying),
+        Some(NoOpen::Applied) => Err(OpenRefusal::Applied),
+        Some(NoOpen::InUseAsBase) => Err(OpenRefusal::InUseAsBase),
     }
 }
 

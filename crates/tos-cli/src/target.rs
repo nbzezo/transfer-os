@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tos_core::received::{Apply, Load, NoPrune, PackageState, ReceivedStore, Via, already_applied};
+use tos_core::received::{
+    Apply, Load, NoOpen, NoPrune, PackageState, ReceivedStore, Via, already_applied,
+};
 use tos_core::win::{WinFs, WinProbe, WinProfiles, WinSleep, detect_target};
 use tos_core::{
     AwakeGuard, FileApplier, FileJournal, Job, ProfileApplier, TargetMachine, fmt_bytes,
@@ -17,7 +19,7 @@ use tos_model::{
     ManualTask, Plan, Report, UserMapping,
 };
 use tos_package::{PackageReader, PackageSource};
-use tos_transport::net::PruneRefusal;
+use tos_transport::net::{OpenRefusal, PruneRefusal};
 use tos_transport::{FileSource, NetReceiver};
 
 use crate::{
@@ -152,6 +154,10 @@ pub fn receive(
         Some(NoPrune::Applied) => Err(PruneRefusal::Applied),
         Some(NoPrune::InUseAsBase) => Err(PruneRefusal::InUseAsBase),
     });
+    // ADR 0016 mục 5: nhận đè gói đang áp/đã áp/đang làm nền bị chặn ngay ở `open`, trước khi ghi byte nào (cùng hàm
+    // `open_refusal` với agent). Chặn sau khi nhận xong (dưới) giữ làm lớp dự phòng.
+    let open_store = store.clone();
+    receiver.set_open_check(move |id| open_check(&open_store, id, &mut |m| eprintln!("{m}")));
     // R-P1-17: một phiên đứt mà máy này vẫn chờ kết nối khác.
     receiver.on_event(|ev| {
         if ev.peer {
@@ -240,6 +246,41 @@ pub fn receive(
         ),
     }
     Ok(())
+}
+
+/// Câu cố định khi máy cũ gửi lại một gói bị chặn ở `open` (ADR 0016 mục 5), chỉ kèm mã gói.
+pub fn open_refused_line(id: &str, why: NoOpen) -> String {
+    match why {
+        NoOpen::Applying => {
+            format!("Máy cũ gửi lại gói {id} nhưng máy này đang áp gói đó; không nhận lại.")
+        }
+        NoOpen::Applied => format!(
+            "Máy cũ gửi lại gói {id} nhưng máy này đã áp gói đó (hoặc không chắc là chưa áp); không nhận lại. \
+             Muốn nhận lại thì hoàn tác lần áp đó (tos-cli rollback) rồi gửi lại."
+        ),
+        NoOpen::InUseAsBase => format!(
+            "Máy cũ gửi lại gói {id} nhưng gói đó đang là gói nền của một gói tăng dần chưa áp trên máy này; \
+             không nhận lại."
+        ),
+    }
+}
+
+/// `open` của máy cũ: cùng điều kiện với agent (`ReceivedStore::open_refusal`), đổi sang `OpenRefusal` của làn T;
+/// bị từ chối thì báo người chạy CLI một dòng (`note`), vì máy này vẫn chờ kết nối khác.
+pub fn open_check(
+    store: &ReceivedStore,
+    id: &str,
+    note: &mut dyn FnMut(String),
+) -> Result<(), OpenRefusal> {
+    let Some(why) = store.open_refusal(id) else {
+        return Ok(());
+    };
+    note(open_refused_line(id, why));
+    Err(match why {
+        NoOpen::Applying => OpenRefusal::Applying,
+        NoOpen::Applied => OpenRefusal::Applied,
+        NoOpen::InUseAsBase => OpenRefusal::InUseAsBase,
+    })
 }
 
 /// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
@@ -766,6 +807,55 @@ pub fn test_target(users: Vec<tos_core::TargetUser>, drive: char) -> TargetMachi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR 0016 mục 5, CLI `receive`: `open` bị từ chối theo `state.json` (cùng `open_refusal` với agent) và người chạy
+    /// CLI thấy một dòng câu cố định chỉ kèm mã gói; gói mới hay đã hoàn tác thì nhận, không in gì.
+    #[test]
+    fn open_check_refuses_and_tells_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        let state = |apply, base: Option<&str>| PackageState {
+            via: Via::Network,
+            received_unix: 1,
+            encrypted: true,
+            base: base.map(str::to_owned),
+            apply,
+            opened: None,
+        };
+        let mut lines = Vec::new();
+        assert_eq!(open_check(&store, "goi-1", &mut |m| lines.push(m)), Ok(()));
+        for (apply, want, why) in [
+            (Apply::Applying, OpenRefusal::Applying, NoOpen::Applying),
+            (Apply::Applied, OpenRefusal::Applied, NoOpen::Applied),
+        ] {
+            store.write("goi-1", &state(apply, None), &WinFs).unwrap();
+            lines.clear();
+            assert_eq!(
+                open_check(&store, "goi-1", &mut |m| lines.push(m)),
+                Err(want)
+            );
+            assert_eq!(lines, vec![open_refused_line("goi-1", why)]);
+            assert!(lines[0].contains("goi-1"));
+        }
+        store
+            .write("goi-1", &state(Apply::RolledBack, None), &WinFs)
+            .unwrap();
+        store
+            .write("tang-1", &state(Apply::None, Some("goi-1")), &WinFs)
+            .unwrap();
+        lines.clear();
+        assert_eq!(
+            open_check(&store, "goi-1", &mut |m| lines.push(m)),
+            Err(OpenRefusal::InUseAsBase)
+        );
+        assert_eq!(lines, vec![open_refused_line("goi-1", NoOpen::InUseAsBase)]);
+        store
+            .write("tang-1", &state(Apply::Applied, Some("goi-1")), &WinFs)
+            .unwrap();
+        lines.clear();
+        assert_eq!(open_check(&store, "goi-1", &mut |m| lines.push(m)), Ok(()));
+        assert!(lines.is_empty());
+    }
 
     #[test]
     fn rollback_notice_names_created_profiles() {
