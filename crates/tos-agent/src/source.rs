@@ -767,22 +767,36 @@ impl<S: PackageSink> PackageSink for Controlled<'_, S> {
 /// `export_to` (luồng riêng): ghi gói vào `root\<mã gói>`; mục đọc lỗi thì bỏ và ghi lại (khối đã
 /// ghi đúng băm không ghi lại). `password` có → gói mã hóa (ADR 0015; khóa suy trên luồng này, Argon2
 /// ~64 MiB). Xong → `PackageSent`. Mọi đường kết thúc (kể cả lỗi suy khóa): trạng thái `Done`, bỏ bản chụp.
-pub(crate) fn export(cx: &Ctx, mut prep: Scan, root: &Path, password: Option<Password>) {
+///
+/// `base` có → gói tăng dần trên gói nền đó (bên gọi đã đặt `manifest.base`): tiến độ tính theo byte **phải ghi**
+/// (bỏ phần mượn gói nền, ADR 0016 mục 7), file mượn không được mở nên không cộng vào phần đã ghi.
+pub(crate) fn export(
+    cx: &Ctx,
+    mut prep: Scan,
+    root: &Path,
+    password: Option<Password>,
+    base: Option<BaseInput>,
+) {
     let id = prep.manifest.package_id.clone();
-    let total = prep.total_bytes;
+    let (presync, incremental) = (prep.manifest.presync, base.is_some());
     let emit = cx.emit.clone();
     let mut last: Option<Instant> = None;
     let key = password.map(|p| PackageKey::derive(&p, &id)).transpose();
     let encrypted = matches!(key, Ok(Some(_)));
+    // Không bao giờ mở nơi ghi trên thư mục gói nền (mã bản quét ngẫu nhiên, trùng chỉ khi va chạm 128 bit).
+    let same = base
+        .as_ref()
+        .is_some_and(|b| b.package_id().eq_ignore_ascii_case(&id));
     let r = match key {
+        _ if same => Err("Mã gói mới trùng mã gói nền; quét lại rồi xuất lại.".into()),
         Err(e) => Err(format!("Không tạo được khóa mã hóa gói: {e}")),
-        Ok(key) => export_loop(cx, &mut prep, root, key.as_ref(), &mut last),
+        Ok(key) => export_loop(cx, &mut prep, root, key.as_ref(), base.as_ref(), &mut last),
     };
     prep.finish(&mut AgentNotes(emit.clone()));
     lock(&cx.state).stage = Stage::Done;
     match r {
-        Ok(()) => {
-            tracing::info!(package = %id, encrypted, "package exported");
+        Ok(total) => {
+            tracing::info!(package = %id, encrypted, presync, incremental, "package exported");
             emit(Event::Progress(Progress {
                 phase: Phase::Transferring,
                 done_bytes: total,
@@ -798,18 +812,22 @@ pub(crate) fn export(cx: &Ctx, mut prep: Scan, root: &Path, password: Option<Pas
     }
 }
 
-/// Ghi gói cho tới khi xong hoặc lỗi; mục đọc lỗi → mở lại nơi ghi và ghi lại.
+/// Ghi gói cho tới khi xong hoặc lỗi; mục đọc lỗi → mở lại nơi ghi và ghi lại. Trả tổng byte phải ghi của lần
+/// cuối (tính lại mỗi lần: mục đọc lỗi bị bỏ khỏi `prep`).
 fn export_loop(
     cx: &Ctx,
     prep: &mut Scan,
     root: &Path,
     key: Option<&PackageKey>,
+    base: Option<&BaseInput>,
     last: &mut Option<Instant>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let id = prep.manifest.package_id.clone();
-    let total = prep.total_bytes;
     let emit = cx.emit.clone();
     loop {
+        let total = prep
+            .total_bytes
+            .saturating_sub(base.map_or(0, |b| reused_bytes(&prep.manifest, b)));
         let sink = match FileSink::create(root, &id) {
             Ok(s) => s,
             Err(e) => return Err(format!("Mở thư mục gói: {e}")),
@@ -835,8 +853,8 @@ fn export_loop(
             }
             done = done.saturating_add(core_src::item_bytes(item));
         };
-        match pack_once(prep, &mut sink, key, None, &emit, &mut on_open) {
-            Ok(()) => return Ok(()),
+        match pack_once(prep, &mut sink, key, base, &emit, &mut on_open) {
+            Ok(()) => return Ok(total),
             Err(SendError::Retry) => continue,
             Err(_) if cx.ctrl.cancel.load(Ordering::Acquire) => {
                 return Err("Đã dừng xuất gói.".into());

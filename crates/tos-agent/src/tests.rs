@@ -1118,23 +1118,12 @@ fn pause_resume_cancel_control_running_job() {
     assert_eq!(seen.recv().unwrap(), (false, true));
 }
 
-/// ADR 0016: tùy chọn gửi trước / tăng dần chưa cài (P6-1b) bị từ chối rõ, không lặng lẽ thành gói đầy đủ.
+/// ADR 0016: phần máy mới của gói tăng dần trên ổ rời chưa cài (P6-3 (a2) PR 3b) bị từ chối rõ, không lặng lẽ thành
+/// gói đầy đủ. Máy nguồn `ExportTo { base_dir, presync }` đã cài: xem `source_export_presync_then_incremental`.
 #[test]
 fn incremental_options_are_refused_until_implemented() {
     let mut l = lab();
     for call in [
-        Call::ExportTo {
-            dir: "x".into(),
-            base_dir: Some("y".into()),
-            presync: false,
-            password: None,
-        },
-        Call::ExportTo {
-            dir: "x".into(),
-            base_dir: None,
-            presync: true,
-            password: None,
-        },
         Call::ImportFrom {
             dir: "x".into(),
             base_dir: Some("y".into()),
@@ -3762,6 +3751,151 @@ fn source_export_with_password_writes_encrypted_package() {
     let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
     let ids: Vec<ItemId> = got.items.iter().map(|i| i.id).collect();
     assert_eq!(ids, [a]);
+}
+
+/// Chọn mọi file của bản quét `m`.
+fn plan_all_files(l: &mut Lab, m: &Manifest) {
+    let selected = m
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind, ItemKind::File(_)))
+        .map(|i| i.id)
+        .collect();
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected,
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+}
+
+/// Xuất xong (`PackageSent`); trả tổng byte của sự kiện tiến độ cuối.
+fn export_done(l: &mut Lab, id: &str) -> u64 {
+    let evs = until_within(l, Duration::from_secs(300), |e| {
+        matches!(e, Event::PackageSent { .. } | Event::Warning { .. })
+    });
+    assert!(
+        matches!(evs.last(), Some(Event::PackageSent { package_id }) if package_id == id),
+        "{evs:?}"
+    );
+    idle(l);
+    evs.iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Progress(p) => Some(p.total_bytes),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Hợp đồng P6-3 (a2) mục 2, ADR 0016 mục 4–7: `ExportTo { presync }` ghi bản gửi trước (manifest `presync`); sau đó
+/// quét lại, đổi một file, `ExportTo { base_dir }` ghi gói tăng dần mượn khối của gói nền: tiến độ chỉ tính byte phải
+/// ghi, thư mục gói nền không đổi. Lỗi gói nền (cả hai tùy chọn, thiếu/sai mật khẩu, tên thư mục không phải mã gói,
+/// thiếu khối) trả mã riêng **trước** khi tiêu lần quét, không chứa mật khẩu.
+#[test]
+fn source_export_presync_then_incremental() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let pw = test_password();
+    let out = l.root.join("usb-nguon");
+    let export = |base: Option<&Path>, presync: bool, password: Option<&str>| Call::ExportTo {
+        dir: out.to_string_lossy().into_owned(),
+        base_dir: base.map(|b| b.to_string_lossy().into_owned()),
+        presync,
+        password: password.map(|p| Secret::new(p.to_owned())),
+    };
+
+    let m1 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m1);
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(None, true, Some(&pw)));
+    let full = export_done(&mut l, &m1.package_id);
+    let base_dir = out.join(&m1.package_id);
+    let unlock = |id: &str| {
+        let mut src = FileSource::open(&out, id).unwrap();
+        tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap()
+    };
+    let (got, _) = PackageReader::open_encrypted(
+        FileSource::open(&out, &m1.package_id).unwrap(),
+        &unlock(&m1.package_id),
+    )
+    .unwrap();
+    assert!(got.presync && got.base.is_none());
+    let base_manifest = fs::read(base_dir.join(tos_package::MANIFEST)).unwrap();
+
+    let home = l.root.join("nguon").join("Documents");
+    fs::write(home.join("b.txt"), b"khac, ban moi hon").unwrap();
+    let m2 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m2);
+
+    // Lỗi trước khi lấy bản quét: lần gọi đúng sau đó vẫn chạy.
+    let wrong = format!("{pw}-khac");
+    let renamed = out.join("goi nen cu");
+    fs::create_dir_all(&renamed).unwrap();
+    for (call, code) in [
+        (
+            export(Some(&base_dir), true, Some(&pw)),
+            ErrorCode::BadRequest,
+        ),
+        (
+            export(Some(&base_dir), false, Some(&wrong)),
+            ErrorCode::WrongPassword,
+        ),
+        (
+            export(Some(&base_dir), false, None),
+            ErrorCode::PasswordRequired,
+        ),
+        (
+            export(Some(&renamed), false, Some(&pw)),
+            ErrorCode::BadRequest,
+        ),
+        (
+            export(
+                Some(&out.join("0123456789abcdef0123456789abcdef")),
+                false,
+                Some(&pw),
+            ),
+            ErrorCode::BaseMissing,
+        ),
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, code, "{e:?}");
+        assert_hidden(&[format!("{e:?}")], &[&pw, &wrong]);
+    }
+    let first = tos_package::chunk_name(0);
+    let saved = fs::read(base_dir.join(&first)).unwrap();
+    fs::write(base_dir.join(&first), b"ngan").unwrap();
+    let e = fails(&mut l.agent, export(Some(&base_dir), false, Some(&pw)));
+    assert_eq!(e.code, ErrorCode::BaseMissing, "{e:?}");
+    fs::write(base_dir.join(&first), saved).unwrap();
+
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(Some(&base_dir), false, Some(&pw)));
+    let inc = export_done(&mut l, &m2.package_id);
+    assert_eq!(inc, b"khac, ban moi hon".len() as u64, "chỉ byte phải ghi");
+    assert!(inc < full, "{inc} so với {full}");
+    assert_eq!(
+        fs::read(base_dir.join(tos_package::MANIFEST)).unwrap(),
+        base_manifest
+    );
+    let ix: tos_package::PackageIndex = serde_json::from_slice(
+        &fs::read(out.join(&m2.package_id).join(tos_package::INDEX)).unwrap(),
+    )
+    .unwrap();
+    assert!(ix.segments.iter().any(|s| s.base), "có đoạn mượn");
+    let found = tos_package::unlock_find_base(
+        &mut FileSource::open(&out, &m2.package_id).unwrap(),
+        &Password::for_unlock(pw.clone()),
+        |r| FileSource::open(&out, &r.package_id).map_err(UnlockError::Io),
+    )
+    .unwrap();
+    assert!(matches!(found, tos_package::Unlocked::Incremental { .. }));
 }
 
 /// ADR 0015 mục 7: máy đích nhận `start` có mật khẩu → `BadRequest` (mở khóa ở `import_from`), lời báo không chứa

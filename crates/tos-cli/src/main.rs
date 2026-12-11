@@ -65,6 +65,13 @@ enum Cmd {
         users: Vec<String>,
         #[command(flatten)]
         secret: WriteSecret,
+        /// Xuất tăng dần: chỉ ghi phần thay đổi so với gói đã xuất trước, là thư mục gói nằm ngay trong --to (cùng
+        /// mật khẩu, cùng có hay cùng không mã hóa).
+        #[arg(long, value_name = "THƯ_MỤC_GÓI")]
+        base: Option<PathBuf>,
+        /// Gửi trước: máy mới giữ gói, chưa chép khi nhập bằng giao diện; ngày bàn giao xuất lại kèm --base.
+        #[arg(long, conflicts_with = "base")]
+        presync: bool,
     },
     /// Máy mới: chép gói từ ổ rời vào máy này, ví dụ `--from E:\`.
     Import {
@@ -311,9 +318,23 @@ fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
     env.secrets.from_env = from_env;
     match cli.cmd {
         Cmd::Scan { users } => source::scan(&mut env, &users),
-        Cmd::Export { to, users, secret } => {
+        Cmd::Export {
+            to,
+            users,
+            secret,
+            base,
+            presync,
+        } => {
             secret.apply(&mut env);
-            source::export(&mut env, &to, &users)
+            source::export_with(
+                &mut env,
+                &to,
+                &users,
+                &source::ExportMode {
+                    base_dir: base,
+                    presync,
+                },
+            )
         }
         Cmd::Send {
             to,

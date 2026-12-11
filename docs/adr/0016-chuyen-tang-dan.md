@@ -318,6 +318,12 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
 - `tos-cli` (ADR 0017): `export --base <thư mục>` / `--presync`, `send --base <mã>` / `--presync`, `receive` nhận
   gói tăng dần khi có gói nền; cấu hình TOML thêm `[transfer] presync`, `base` (ADR 0017 cập nhật mục cấu hình khi
   cài). Mã thoát: thiếu/không khớp gói nền → 9 (gói hỏng/thiếu), gói nền đã áp → 2.
+  Đã cài phía máy nguồn ổ rời (sửa 2026-12-12, P6-3 (a2) PR 3a): `export --presync` / `--base <thư mục>`,
+  `[transfer] presync` và khóa riêng `[transfer] base_dir` (chỉ export; ADR 0017 mục 5); agent `ExportTo { base_dir,
+  presync }`. Một hàm kiểm chung `tos_core::export_base::open_export_base`: tên thư mục là mã gói nền, không liên
+  kết, mã hóa theo gói nền thật, khối nền có mặt và đúng cỡ; lỗi trước khi lấy bản quét (agent: `BadRequest`,
+  `PasswordRequired`, `WrongPassword`, `BaseMissing`, `BaseMismatch`). Agent không đếm lần sai mật khẩu ở máy nguồn:
+  ai cầm ổ rời thì dò mật khẩu gói ngay trên ổ được. Tiến độ xuất tính theo byte phải ghi (bỏ phần mượn).
 - **Hai tổng byte tách nhau**: `Open.total_bytes` hôm nay vừa là tổng tiến độ vừa là đầu vào kiểm chỗ trống. Từ bản
   4: `Open { total_bytes, apply_bytes, .. }` với `total_bytes` = byte gốc **phải truyền** (tiến độ; đoạn mượn không
   tính), `apply_bytes` = byte gốc **sẽ ghi khi áp** (mọi luồng, gồm phần mượn; kiểm chỗ trống). Gói thường: hai số

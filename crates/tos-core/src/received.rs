@@ -194,8 +194,21 @@ pub fn is_link(path: &Path) -> io::Result<bool> {
     Ok(reparse || meta.file_type().is_symlink())
 }
 
-fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ModelError + '_ {
-    move |e| ModelError::Other(format!("lỗi nhập/xuất ở {}: {e}", path.display()))
+/// Lỗi ghi trạng thái gói `id`: câu cố định kèm mã gói và mã lỗi OS, **không** kèm đường dẫn (như [`state_busy`]).
+fn state_error(id: &str) -> impl Fn(io::Error) -> ModelError + '_ {
+    move |e| match e.raw_os_error() {
+        Some(n) => ModelError::Other(format!(
+            "Không ghi được trạng thái gói {id} trên máy này (mã lỗi {n})."
+        )),
+        None => ModelError::Other(format!("Không ghi được trạng thái gói {id} trên máy này.")),
+    }
+}
+
+/// Thư mục trạng thái của gói `id` (hay `packages`) là liên kết: câu cố định, không kèm đường dẫn.
+fn state_dir_linked(id: &str) -> ModelError {
+    ModelError::Other(format!(
+        "Thư mục trạng thái của gói {id} là liên kết; không ghi trạng thái gói."
+    ))
 }
 
 impl ReceivedStore {
@@ -273,7 +286,7 @@ impl ReceivedStore {
         let Some(state) = f(self.read(id))? else {
             return Ok(None);
         };
-        write_state(&dir, &state)?;
+        write_state(id, &dir, &state)?;
         Ok(Some(state))
     }
 
@@ -283,24 +296,19 @@ impl ReceivedStore {
         let dir = self
             .package_dir(id)
             .ok_or_else(|| ModelError::Other(format!("mã gói không hợp lệ: {id}")))?;
-        fs::create_dir_all(&self.dir).map_err(io_at(&self.dir))?;
-        if is_link(&self.dir).map_err(io_at(&self.dir))? {
-            return Err(ModelError::Other(format!(
-                "{} là liên kết; không ghi trạng thái gói",
-                self.dir.display()
-            )));
+        let fail = state_error(id);
+        fs::create_dir_all(&self.dir).map_err(&fail)?;
+        if is_link(&self.dir).map_err(&fail)? {
+            return Err(state_dir_linked(id));
         }
         ops.protect_dir(&self.dir)?;
         match fs::create_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io_at(&dir)(e)),
+            Err(e) => return Err(fail(e)),
         }
-        if is_link(&dir).map_err(io_at(&dir))? {
-            return Err(ModelError::Other(format!(
-                "{} là liên kết; không ghi trạng thái gói",
-                dir.display()
-            )));
+        if is_link(&dir).map_err(&fail)? {
+            return Err(state_dir_linked(id));
         }
         ops.protect_dir(&dir)?;
         Ok(dir)
@@ -704,7 +712,7 @@ fn state_lock(id: &str, path: &Path) -> Result<File, ModelError> {
                 std::thread::sleep(retry_pause());
             }
             Ok(None) => return Err(ModelError::Other(state_busy(id))),
-            Err(e) => return Err(io_at(path)(e)),
+            Err(e) => return Err(state_error(id)(e)),
         }
     }
 }
@@ -742,7 +750,8 @@ fn open_state_lock(path: &Path) -> io::Result<Option<File>> {
 
 /// Ghi bền `state.json` vào thư mục gói `dir` (đã qua `prepare_dir`, đang cầm `state.lock`): file tạm, flush, đổi
 /// tên đè, flush thư mục.
-fn write_state(dir: &Path, state: &PackageState) -> Result<(), ModelError> {
+fn write_state(id: &str, dir: &Path, state: &PackageState) -> Result<(), ModelError> {
+    let fail = state_error(id);
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|e| ModelError::Other(format!("state.json: {e}")))?;
     let tmp = dir.join(TEMP_FILE);
@@ -750,18 +759,17 @@ fn write_state(dir: &Path, state: &PackageState) -> Result<(), ModelError> {
     match fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_at(&tmp)(e)),
+        Err(e) => return Err(fail(e)),
     }
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)
-        .map_err(io_at(&tmp))?;
-    f.write_all(&bytes).map_err(io_at(&tmp))?;
-    f.sync_all().map_err(io_at(&tmp))?;
+        .map_err(&fail)?;
+    f.write_all(&bytes).map_err(&fail)?;
+    f.sync_all().map_err(&fail)?;
     drop(f);
-    let path = dir.join(STATE_FILE);
-    fs::rename(&tmp, &path).map_err(io_at(&path))?;
+    fs::rename(&tmp, dir.join(STATE_FILE)).map_err(&fail)?;
     sync_dir(dir)
 }
 
@@ -926,11 +934,21 @@ mod tests {
         let is_busy = |e: &ModelError, id: &str| {
             e.to_string() == ModelError::Other(state_busy(id)).to_string()
         };
-        // Thử lại `op` tới khi không bận; trả kết quả, đếm số lần bận.
+        // Thử lại `op` tới khi không bận; trả kết quả, đếm số lần bận. Có trần (cả test: ≤ `MAX_BUSY` lần bận và
+        // ≤ `MAX_TIME`): khóa không bao giờ được nhả → test đỏ với câu rõ, không treo CI.
+        const MAX_BUSY: usize = 50;
+        const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+        let started = std::time::Instant::now();
         let until_not_busy = |id: &str, op: &mut dyn FnMut() -> Result<bool, ModelError>| loop {
             match op() {
                 Err(e) if is_busy(&e, id) => {
-                    busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let n = busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    assert!(
+                        n <= MAX_BUSY && started.elapsed() <= MAX_TIME,
+                        "state.lock bận {n} lần trong {:?} (trần {MAX_BUSY} lần, {MAX_TIME:?}): khóa có thể không \
+                         bao giờ được nhả",
+                        started.elapsed()
+                    );
                 }
                 r => return r.unwrap(),
             }

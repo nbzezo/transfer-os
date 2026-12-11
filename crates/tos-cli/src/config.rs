@@ -15,7 +15,7 @@ use toml::Spanned;
 use tos_model::ConflictPolicy;
 use tos_transport::net::DEFAULT_PORT;
 
-use crate::source::SendMode;
+use crate::source::{ExportMode, SendMode};
 use crate::target::ApplyOpts;
 
 /// Phiên bản định dạng file cấu hình duy nhất hiện đọc được.
@@ -116,13 +116,15 @@ struct RawPackage {
     password: Option<Spanned<IgnoredAny>>,
 }
 
-/// Gửi trước / gửi tăng dần qua mạng (ADR 0016 mục 5, ADR 0017 mục 5), máy cũ `mode = "send"`. Bảng dùng chung như
-/// `[package]`: máy mới bỏ qua.
+/// Gửi trước / tăng dần (ADR 0016 mục 5, ADR 0017 mục 5), máy cũ. `presync` cho cả `send` và `export`; `base` (mã
+/// gói nền trên máy mới) chỉ `send`; `base_dir` (thư mục gói nền nằm ngay trong `source.to`) chỉ `export`. Bảng dùng
+/// chung như `[package]`: máy mới bỏ qua.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTransfer {
     presync: Option<bool>,
     base: Option<String>,
+    base_dir: Option<String>,
     password: Option<Spanned<IgnoredAny>>,
 }
 
@@ -148,6 +150,8 @@ pub enum Job {
     Export {
         to: PathBuf,
         users: Vec<String>,
+        /// `[transfer] presync`/`base_dir` hoặc cờ `run --presync` (cờ thắng).
+        mode: ExportMode,
     },
     Send {
         to: String,
@@ -485,10 +489,14 @@ fn merge(base: RawFile, top: RawFile) -> RawFile {
         },
         package: None,
         transfer: match (base.transfer, top.transfer) {
-            (Some(b), Some(t)) if t.presync.is_none() && t.base.is_none() => Some(RawTransfer {
-                password: None,
-                ..b
-            }),
+            (Some(b), Some(t))
+                if t.presync.is_none() && t.base.is_none() && t.base_dir.is_none() =>
+            {
+                Some(RawTransfer {
+                    password: None,
+                    ..b
+                })
+            }
             (b, t) => t.or(b).map(|t| RawTransfer {
                 password: None,
                 ..t
@@ -516,11 +524,12 @@ fn resolve(
 ) -> Result<RunConfig, ConfigError> {
     let unattended = cli_unattended || m.unattended.unwrap_or(false);
     let from_cli = cli_send.presync || cli_send.base.is_some();
-    // `(presync, base, tên hiển thị của hai khóa)`: cờ dòng lệnh thắng cả bảng `[transfer]`.
-    let (presync, base, keys) = if from_cli {
+    // `(presync, base, base_dir, tên hiển thị của hai khóa)`: cờ dòng lệnh thắng cả bảng `[transfer]`.
+    let (presync, base, base_dir, keys) = if from_cli {
         (
             cli_send.presync,
             cli_send.base.clone(),
+            None,
             ["--presync", "--base"],
         )
     } else {
@@ -528,6 +537,7 @@ fn resolve(
         (
             t.presync.unwrap_or(false),
             t.base,
+            t.base_dir.filter(|d| !d.trim().is_empty()),
             ["transfer.presync", "transfer.base"],
         )
     };
@@ -559,11 +569,18 @@ fn resolve(
             let to = required(path, s.to, "source.to")?;
             match mode {
                 SourceMode::Export => {
-                    if presync {
-                        return Err(unused(keys[0], "send"));
-                    }
                     if base.is_some() {
                         return Err(unused(keys[1], "send"));
+                    }
+                    if presync && base_dir.is_some() {
+                        return Err(plain(
+                            path,
+                            format!(
+                                "`{}` và `transfer.base_dir` không dùng cùng nhau: bản gửi trước luôn là bản đầy \
+                                 đủ. Bỏ một trong hai",
+                                keys[0]
+                            ),
+                        ));
                     }
                     if s.retry_minutes.is_some() {
                         return Err(unused("source.retry_minutes", "send"));
@@ -574,9 +591,16 @@ fn resolve(
                     Job::Export {
                         to: PathBuf::from(to),
                         users,
+                        mode: ExportMode {
+                            base_dir: base_dir.map(|d| PathBuf::from(d.trim())),
+                            presync,
+                        },
                     }
                 }
                 SourceMode::Send => {
+                    if base_dir.is_some() {
+                        return Err(unused("transfer.base_dir", "export"));
+                    }
                     if unattended {
                         return Err(network("send", "export"));
                     }
@@ -604,7 +628,7 @@ fn resolve(
             if from_cli {
                 return Err(plain(
                     path,
-                    "--presync và --base chỉ dùng ở máy cũ (`role = \"source\"`, `mode = \"send\"`)",
+                    "--presync và --base chỉ dùng ở máy cũ (`role = \"source\"`)",
                 ));
             }
             let t = m

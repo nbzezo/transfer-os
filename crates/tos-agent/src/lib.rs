@@ -659,10 +659,27 @@ const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước ha
 /// `start` máy nguồn (ADR 0016 mục 6): câu cố định, không kèm gì khác.
 const PRESYNC_WITH_BASE: &str =
     "Không gửi trước và bàn giao trên bản gửi trước trong cùng một lần gửi.";
+/// `ExportTo` có cả `presync` lẫn `base_dir`.
+const EXPORT_PRESYNC_WITH_BASE: &str =
+    "Bản gửi trước luôn là bản đầy đủ: không xuất gửi trước trên một gói nền.";
 const PRESYNC_NEEDS_PASSWORD: &str = "Bản gửi trước qua mạng phải mã hóa: đặt mật khẩu. Bản gửi trước chưa mã hóa không dùng làm nền qua mạng được.";
 const BASE_NEEDS_PASSWORD: &str =
     "Bàn giao trên bản gửi trước cần đúng mật khẩu đã đặt cho bản gửi trước.";
 const BASE_NOT_LISTED: &str = "Máy mới không cho dùng bản gửi trước này làm nền qua kết nối này; chọn lại, hoặc gửi bản đầy đủ.";
+
+/// Lỗi gói nền của `ExportTo` → mã lỗi IPC (hợp đồng P6-3 (a2) mục 2).
+#[cfg(windows)]
+fn export_base_error(e: tos_core::export_base::ExportBaseError) -> IpcError {
+    use tos_core::export_base::ExportBaseError as E;
+    let code = match &e {
+        E::BadDir(_) | E::Mixed(_) => ErrorCode::BadRequest,
+        E::PasswordRequired(_) => ErrorCode::PasswordRequired,
+        E::WrongPassword(_) => ErrorCode::WrongPassword,
+        E::Missing(_) => ErrorCode::BaseMissing,
+        E::Bad(_) => ErrorCode::BaseMismatch,
+    };
+    err(code, e.to_string())
+}
 
 /// Số lần sai mật khẩu cho một gói trước khi agent thôi thử (như `tos-cli`, ADR 0015 mục 7). Chỉ chặn đoán qua
 /// pipe trong một phiên; kẻ có ổ vẫn thử offline được (Argon2 làm chậm).
@@ -904,10 +921,19 @@ impl Agent {
     /// `export_to` (máy nguồn): kiểm mật khẩu và ổ, thu gói về lựa chọn, ghi trên luồng riêng. `password` có → gói
     /// mã hóa (ADR 0015 mục 7); mật khẩu ngắn → `BadRequest` trước khi tiêu lần quét.
     #[cfg(windows)]
-    fn export_to(&mut self, dir: &str, password: Option<Secret>) -> Result<Reply, IpcError> {
+    fn export_to(
+        &mut self,
+        dir: &str,
+        base_dir: Option<&str>,
+        presync: bool,
+        password: Option<Secret>,
+    ) -> Result<Reply, IpcError> {
         let Some(src) = &self.source else {
             return Err(failed("Bản agent này chưa xuất gói được."));
         };
+        if presync && base_dir.is_some() {
+            return Err(err(ErrorCode::BadRequest, EXPORT_PRESYNC_WITH_BASE));
+        }
         // `Password::new` xóa bản sao vừa tạo; `Secret` tự xóa khi drop.
         let password = password
             .map(|s| Password::new(s.expose().to_owned()))
@@ -915,7 +941,21 @@ impl Agent {
             .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         let root = PathBuf::from(dir);
         let warning = src.check_export_dir(&root)?;
-        let prep = src.take_for_send()?;
+        // Gói nền (hợp đồng P6-3 (a2) mục 2): mở và kiểm **trước** khi lấy bản quét, nên lỗi (sai mật khẩu, trộn mã
+        // hóa, thiếu khối) không tiêu lần quét. Argon2 của gói nền chạy ở đây như `ImportFrom` (agent không có tokio).
+        // Không có bộ đếm sai như máy đích: ai cầm ổ rời thì dò mật khẩu gói được ngay trên ổ, không cần agent.
+        let base = base_dir
+            .map(|d| {
+                tos_core::export_base::open_export_base(Path::new(d), password.as_ref())
+                    .map(|(_, b)| b)
+                    .map_err(export_base_error)
+            })
+            .transpose()?;
+        let mut prep = src.take_for_send()?;
+        prep.manifest.presync = presync;
+        if let Some(b) = &base {
+            prep.manifest.base = Some(b.base_ref());
+        }
         if let Some(message) = warning {
             (self.emit)(Event::Warning { message });
         }
@@ -924,7 +964,7 @@ impl Agent {
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
         let handle = std::thread::spawn(move || {
-            source::export(&cx, prep, &root, password);
+            source::export(&cx, prep, &root, password, base);
             finished.store(true, Ordering::Release);
         });
         self.job = Some(Running { ctrl, done, handle });
@@ -932,7 +972,13 @@ impl Agent {
     }
 
     #[cfg(not(windows))]
-    fn export_to(&mut self, _dir: &str, _password: Option<Secret>) -> Result<Reply, IpcError> {
+    fn export_to(
+        &mut self,
+        _dir: &str,
+        _base_dir: Option<&str>,
+        _presync: bool,
+        _password: Option<Secret>,
+    ) -> Result<Reply, IpcError> {
         Err(failed("Bản agent này chưa xuất gói được."))
     }
 
@@ -1178,11 +1224,10 @@ impl Agent {
             Call::Scan { .. } => Err(failed("Lệnh quét đi đường khác.")),
             Call::ExportTo {
                 dir,
-                base_dir: None,
-                presync: false,
+                base_dir,
+                presync,
                 password,
-            } => self.export_to(&dir, password),
-            Call::ExportTo { .. } => Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET)),
+            } => self.export_to(&dir, base_dir.as_deref(), presync, password),
             Call::GetManifest { package_id } => self.get_manifest(&package_id),
         }
     }

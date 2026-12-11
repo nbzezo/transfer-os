@@ -162,9 +162,9 @@ fn dispatch(
     ready: &mut dyn FnMut(SocketAddr),
 ) -> Result<()> {
     match &cfg.job {
-        Job::Export { to, users } if dry_run => source::export_check(env, to, users),
+        Job::Export { to, users, mode } if dry_run => source::export_check(env, to, users, mode),
         Job::Send { users, .. } if dry_run => source::scan(env, users),
-        Job::Export { to, users } => source::export(env, to, users),
+        Job::Export { to, users, mode } => source::export_with(env, to, users, mode),
         Job::Send {
             to,
             users,

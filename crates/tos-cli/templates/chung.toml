@@ -24,9 +24,13 @@ encrypt = true
 # Máy mới: chỉ nhập gói đã mã hóa (gói không mã hóa → mã thoát 9).
 require_encrypted = true
 
-# Gửi trước rồi gửi tăng dần qua mạng (chỉ máy cũ `mode = "send"`, gói mã hóa; máy mới bỏ qua bảng này). Ngày đầu
-# `presync = true`: máy mới giữ gói, chưa chép. Ngày bàn giao `base = "<mã gói của bản gửi trước>"`: chỉ gửi phần đã
-# đổi. Mã gói khác nhau theo máy, nên thường dùng cờ `tos-cli run --presync` / `--base <mã>` (cờ thắng bảng này).
+# Gửi trước rồi chuyển tăng dần (chỉ máy cũ; máy mới bỏ qua bảng này). Ngày đầu `presync = true`: máy mới giữ gói,
+# chưa chép. Ngày bàn giao chỉ chuyển phần đã đổi:
+# - `mode = "send"` (gói phải mã hóa): `base = "<mã gói của bản gửi trước>"`;
+# - `mode = "export"`: `base_dir = 'E:\TransferOS\<mã gói>'`, thư mục gói nền nằm ngay trong `source.to`.
+# Mã gói khác nhau theo máy, nên thường dùng cờ `tos-cli run --presync` / `--base <mã>` hay `tos-cli export --base
+# <thư mục>` (cờ thắng bảng này).
 # [transfer]
 # presync = true
 # base = "<mã gói>"
+# base_dir = 'E:\TransferOS\<mã gói>'
