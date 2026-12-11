@@ -2,17 +2,20 @@
   "name": "Foxit PDF Reader",
   "category": "Productivity",
   "display_match": [
-    "*Foxit*"
+    "*Foxit PDF Reader*",
+    "*Foxit Reader*"
   ],
   "always": false,
   "winget_id": "Foxit.FoxitReader",
-  "files": [
-    "%APPDATA%\\Foxit Software\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Foxit Software"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Chưa chép gì, chỉ cài lại. Không chép %APPDATA%\\Foxit Software: có dữ liệu tài khoản Foxit, bộ nhớ đệm và chữ ký tay của người dùng. Không chép HKCU\\SOFTWARE\\Foxit Software: khóa chung của mọi sản phẩm Foxit (cả Foxit PDF Editor/PhantomPDF), chưa xác minh trên máy thật là không có thông tin đăng nhập."
+  ],
+  "post": [
+    "Đăng nhập lại tài khoản Foxit nếu có dùng. Chữ ký tay và con dấu tự tạo cần tạo lại hoặc xuất từ máy cũ.",
+    "Đặt lại tùy chọn của Foxit PDF Reader (Tệp → Tùy chọn) theo máy cũ."
+  ],
+  "source": "tos"
 }
