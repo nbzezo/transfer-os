@@ -232,6 +232,39 @@ fn incremental_writes_only_changed_data_and_reads_the_new_scan() {
     );
 }
 
+/// `reused_bytes` khớp đúng gói tăng dần đã ghi: bằng tổng đoạn mượn, và tổng byte trừ nó bằng byte đã đóng gói.
+#[test]
+fn reused_bytes_matches_the_written_incremental_package() {
+    let (mut base_mem, _, m, _, index, _) = scenario();
+    let base = BaseInput::open(&mut base_mem).unwrap();
+    let reused = reused_bytes(&m, &base);
+    let borrowed: u64 = index
+        .segments
+        .iter()
+        .filter(|s| s.base)
+        .map(|s| s.len)
+        .sum();
+    assert_eq!(reused, borrowed);
+    assert_eq!(reused, 700 + 400);
+    let total: u64 = m
+        .items
+        .iter()
+        .map(|i| match &i.kind {
+            ItemKind::File(f) => f.size + f.alt_streams.iter().map(|s| s.size).sum::<u64>(),
+            _ => 0,
+        })
+        .sum();
+    let packed: u64 = index.chunks.iter().map(|c| c.raw_size).sum();
+    assert_eq!(total - reused, packed);
+    // Gói nền mã hóa: cùng quy tắc (cùng `Reuse`).
+    let (enc_base, inc, m, _) = encrypted_scenario();
+    let mut enc_src = enc_base;
+    let base = BaseInput::open_encrypted(&mut enc_src, &pw()).unwrap();
+    let idx: PackageIndex = serde_json::from_slice(&inc.blobs[INDEX]).unwrap();
+    let borrowed: u64 = idx.segments.iter().filter(|s| s.base).map(|s| s.len).sum();
+    assert_eq!(reused_bytes(&m, &base), borrowed);
+}
+
 #[test]
 fn incremental_without_changes_has_no_chunks_and_still_reads() {
     let files = vec![f(r"a\a.bin", bytes(700, 1), 10), f(r"a\z.bin", vec![], 10)];

@@ -15,9 +15,10 @@ use tos_model::ModelError;
 
 use tos_core::received::ReceivedStore;
 use tos_ipc::{LinkKind, Role, UnpairReason};
+use tos_package::{INDEX, MANIFEST};
 use tos_transport::net::{
-    CancelHandle, DEFAULT_PORT, EventKind, PruneRefusal, TargetReply, advertise, discover_with,
-    space_check,
+    BaseCandidate, CancelHandle, DEFAULT_PORT, EventKind, FetchRefusal, PairedLink, PruneRefusal,
+    TargetReply, Timeouts, advertise, discover_with, space_check,
 };
 use tos_transport::{NetReceiver, NetSender};
 use tos_win::WinError;
@@ -26,8 +27,8 @@ use tos_win::user_backup::{UserBackups, is_in_use};
 
 use crate::received;
 use crate::{
-    BackupError, Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea,
-    StagedFiles, UserBackupArea,
+    BackupError, BaseUnlock, Deliver, Machine, Pairing, PairingEvent, SendError, SendJob,
+    SendOrder, StageArea, StagedFiles, UserBackupArea,
 };
 
 pub struct WinMachine {
@@ -189,6 +190,9 @@ pub struct NetPairing {
     store: Option<ReceivedStore>,
     /// Gói nền của lần nhận đang chạy ([`Pairing::held_base`]).
     held: Arc<Mutex<Option<String>>>,
+    /// Thời hạn của máy nhận (`NetReceiver::timeouts`); `None` = mặc định của transport. Test đặt `idle` ngắn để
+    /// kiểm máy nguồn không chạy Argon2 khi đang giữ kết nối (ADR 0016 mục 6).
+    pub receiver_timeouts: Option<Timeouts>,
 }
 
 /// Dựng `info` (JSON `TargetInfo`) cho máy nguồn mỗi lần ghép đôi/nối lại.
@@ -280,6 +284,7 @@ impl NetPairing {
             info: None,
             store: None,
             held: Arc::default(),
+            receiver_timeouts: None,
         }
     }
 
@@ -403,11 +408,8 @@ impl NetPairing {
                     peer: addr.to_string(),
                 },
             );
-            deliver(
-                generation,
-                PairingEvent::TargetInfo(link.target_info().to_vec()),
-            );
-            let Ok(mut order) = ordered.recv() else {
+            deliver(generation, target_info(&link));
+            let Ok(order) = ordered.recv() else {
                 // Hủy ghép đôi trước khi gửi: báo máy nhận.
                 let _ = link.cancel();
                 return;
@@ -416,7 +418,7 @@ impl NetPairing {
                 &mut sender,
                 addr,
                 link,
-                &mut order,
+                order,
                 &deliver,
                 generation,
                 &stopped,
@@ -457,6 +459,9 @@ impl Pairing for NetPairing {
         }
         fs::create_dir_all(&self.incoming).map_err(|e| format!("Tạo thư mục nhận: {e}"))?;
         let mut rx = NetReceiver::bind(self.addr).map_err(|e| format!("Mở cổng nhận: {e}"))?;
+        if let Some(t) = self.receiver_timeouts {
+            rx.timeouts = t;
+        }
         let local = rx.local_addr().map_err(|e| e.to_string())?;
         *self.listening.lock().unwrap_or_else(|p| p.into_inner()) = Some(local);
         let (rule, advert) = if self.expose {
@@ -594,30 +599,153 @@ impl Pairing for NetPairing {
     }
 }
 
+/// `info` của máy đích kèm danh sách gói nền transport cho dùng trên kết nối này (đã lọc theo lần ghép bằng mã).
+fn target_info(link: &PairedLink) -> PairingEvent {
+    PairingEvent::TargetInfo {
+        info: link.target_info().to_vec(),
+        bases: link
+            .base_candidates()
+            .iter()
+            .map(|b| tos_ipc::BaseCandidate {
+                package_id: b.package_id.clone(),
+                created_unix: b.created_unix,
+                source_hostname: b.source_hostname.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Máy mới đang giữ một gói cùng mã làm bản gửi trước: transport máy nhận cắt `open` đó bằng lỗi giao thức, nên máy
+/// này dừng hẳn trước khi gửi (không thử lại tới hết hạn). Mã gói ngẫu nhiên 128 bit: ca này chỉ có khi có lỗi.
+pub const LISTED_AS_BASE: &str = "Máy mới đang giữ một gói cùng mã làm bản gửi trước nên không nhận đè; quét lại để tạo gói mới.";
+
+fn listed(bases: &[BaseCandidate], id: &str) -> bool {
+    bases.iter().any(|b| b.package_id.eq_ignore_ascii_case(id))
+}
+
+/// Kết quả một lần dùng kết nối đã ghép.
+enum Opened {
+    /// Gói đã mở, sẵn sàng đóng gói.
+    Sink(Box<tos_transport::net::NetSink>),
+    /// Đã lấy xong gói nền và bỏ kết nối (hoặc máy mới từ chối gói nền và cắt kết nối): nối lại ngay.
+    Again,
+}
+
+/// Một lần dùng kết nối `l` theo ADR 0016 mục 6: gói tăng dần chưa có gói nền thì `fetch` hai blob, **bỏ kết nối**
+/// rồi mới mở gói nền (Argon2 khi không giữ kết nối); có rồi thì `open` gói tăng dần, không thì `open` gói đầy đủ.
+/// Gói nền không còn trong danh sách của kết nối này (máy mới khởi động lại, ghép lại) hoặc bị từ chối → gói đầy đủ.
+///
+/// `unlock`: mật khẩu chỉ còn để mở gói nền (từ `SendJob::prepare`); bị drop khi gói nền được mở hoặc bị bỏ.
+fn use_link(
+    id: &str,
+    job: &mut dyn SendJob,
+    unlock: &mut Option<BaseUnlock>,
+    mut l: PairedLink,
+) -> Result<Opened, SendError> {
+    if listed(l.base_candidates(), id) {
+        return Err(SendError::Fatal(LISTED_AS_BASE.into()));
+    }
+    if let Some(chosen) = job.pending_base().map(str::to_owned) {
+        if !listed(l.base_candidates(), &chosen) {
+            *unlock = None;
+            job.drop_base(FetchRefusal::NotListed.to_string());
+        } else {
+            let fetched = l
+                .fetch(&chosen, INDEX)
+                .and_then(|index| Ok((index, l.fetch(&chosen, MANIFEST)?)));
+            match fetched {
+                Ok((index, manifest)) => {
+                    drop(l); // không giữ kết nối trong lúc chạy Argon2 của gói nền
+                    job.take_base(index, manifest, unlock.take());
+                    return Ok(Opened::Again);
+                }
+                // Máy mới từ chối (kết nối vẫn dùng được): gửi bản đầy đủ trên chính kết nối này.
+                Err(e) => match EventKind::of(&e) {
+                    EventKind::BaseRefused(r) => {
+                        *unlock = None;
+                        job.drop_base(r.to_string());
+                    }
+                    _ => return Err(SendError::Sink(e)),
+                },
+            }
+        }
+    }
+    let (total, apply) = job.bytes();
+    let opened = match job.incremental().map(str::to_owned) {
+        Some(base) if !listed(l.base_candidates(), &base) => {
+            job.drop_base(FetchRefusal::NotListed.to_string());
+            let (_, apply) = job.bytes();
+            l.open(id, apply)
+        }
+        Some(base) => match l.open_incremental(id, &base, total, apply) {
+            Err(e) => match EventKind::of(&e) {
+                EventKind::BaseRefused(r) => {
+                    job.drop_base(r.to_string());
+                    return Ok(Opened::Again);
+                }
+                _ => Err(e),
+            },
+            ok => ok,
+        },
+        None => l.open(id, apply),
+    };
+    opened
+        .map(|s| Opened::Sink(Box::new(s)))
+        .map_err(SendError::Sink)
+}
+
 /// Gửi gói trên kết nối đã ghép; đứt thì nối lại máy đã ghim tới [`SEND_RETRY`]. Kết cục:
 /// `Sent` (máy nhận đã kiểm, `done`) hoặc `SendFailed`; bị hủy từ máy này thì im lặng.
+///
+/// Gói mã hóa: bỏ kết nối đang giữ (không gửi hủy; máy nhận chờ nối lại, giữ ghim và danh sách gói nền) rồi mới dẫn
+/// xuất khóa gói mới, để máy nhận không bao giờ chờ `open` trong lúc máy này chạy Argon2 (ADR 0016 mục 6).
 fn send_loop(
     sender: &mut NetSender,
     addr: SocketAddr,
-    link: tos_transport::net::PairedLink,
-    order: &mut SendOrder,
+    link: PairedLink,
+    order: SendOrder,
     deliver: &Deliver,
     generation: u64,
     stopped: &CancelHandle,
 ) {
+    // Mật khẩu tách khỏi việc gửi ngay: chỉ còn trong `prepare` (và `unlock` nếu có gói nền chờ mở).
+    let SendOrder {
+        package_id: id,
+        mut job,
+        password,
+    } = order;
     let mut link = Some(link);
+    if password.is_some() {
+        drop(link.take());
+    }
+    let mut unlock = match job.prepare(password) {
+        Ok(u) => u,
+        Err(e) => {
+            let m = match e {
+                SendError::Fatal(m) => m,
+                SendError::Sink(e) => e.to_string(),
+                SendError::Retry => "Không chuẩn bị được gói.".into(),
+            };
+            return deliver(generation, PairingEvent::SendFailed(m));
+        }
+    };
     let mut deadline: Option<Instant> = None;
     loop {
+        if stopped.is_cancelled() {
+            return;
+        }
         let opened = match link.take() {
             Some(l) => Ok(l),
             // Máy đã ghim: không hỏi mã lại.
             None => sender.pair(addr, &mut |_| false),
         }
-        .and_then(|l| l.open(&order.package_id, order.total_bytes));
+        .map_err(SendError::Sink)
+        .and_then(|l| use_link(&id, job.as_mut(), &mut unlock, l));
         // Lần nối này có gửi thêm được không: có thì hạn nối lại tính lại từ lần đứt sau.
         let moved = Arc::new(AtomicBool::new(false));
         let r = match opened {
-            Ok(mut sink) => {
+            Ok(Opened::Again) => continue,
+            Ok(Opened::Sink(mut sink)) => {
                 let (d, mut last) = (deliver.clone(), None::<Instant>);
                 let (mv, mut first) = (moved.clone(), None::<u64>);
                 sink.on_progress(move |done, total| {
@@ -639,16 +767,16 @@ fn send_loop(
                 });
                 // P6-1b: máy nhận (agent, CLI) kiểm trạng thái gói trước khi dọn khối thừa (ADR 0015 mục 7).
                 sink.enable_prune();
-                (order.pack)(&mut sink)
+                job.pack(&mut *sink)
             }
-            Err(e) => Err(SendError::Sink(e)),
+            Err(e) => Err(e),
         };
         let e = match r {
             Ok(()) => {
                 return deliver(
                     generation,
                     PairingEvent::Sent {
-                        package_id: order.package_id.clone(),
+                        package_id: id.clone(),
                     },
                 );
             }
@@ -822,6 +950,119 @@ mod serve_failure_tests {
             PairingEvent::Failed(m) => assert_eq!(m, BAD_TARGET_INFO),
             ev => panic!("{ev:?}"),
         }
+    }
+}
+
+/// `use_link` qua loopback thật (ADR 0016 mục 6): không gửi đè mã có trong danh sách gói nền; gói nền vắng khỏi danh
+/// sách của kết nối (máy mới khởi động lại, mất grants) → gửi bản đầy đủ; bỏ kết nối (không hủy) rồi nối lại thì máy
+/// nhận vẫn giữ ghim và danh sách gói nền của lần ghép bằng mã.
+#[cfg(test)]
+mod use_link_tests {
+    use super::*;
+    use crate::SendSink;
+
+    #[derive(Default)]
+    struct Job {
+        pending: Option<String>,
+        inc: Option<String>,
+        dropped: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SendJob for Job {
+        fn prepare(
+            &mut self,
+            _: Option<tos_package::Password>,
+        ) -> Result<Option<BaseUnlock>, SendError> {
+            Ok(None)
+        }
+        fn pending_base(&self) -> Option<&str> {
+            self.pending.as_deref()
+        }
+        fn take_base(&mut self, _: Vec<u8>, _: Vec<u8>, _: Option<BaseUnlock>) -> bool {
+            panic!("không fetch gói nền vắng khỏi danh sách")
+        }
+        fn drop_base(&mut self, why: String) {
+            (self.pending, self.inc) = (None, None);
+            self.dropped.lock().unwrap().push(why);
+        }
+        fn incremental(&self) -> Option<&str> {
+            self.inc.as_deref()
+        }
+        fn bytes(&self) -> (u64, u64) {
+            (10, 10)
+        }
+        fn pack(&mut self, _: &mut dyn SendSink) -> Result<(), SendError> {
+            unreachable!()
+        }
+    }
+
+    fn candidate(id: &str) -> BaseCandidate {
+        BaseCandidate {
+            package_id: id.into(),
+            created_unix: 1_700_000_000,
+            source_hostname: String::new(),
+        }
+    }
+
+    #[test]
+    fn listed_id_stops_and_missing_base_sends_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rx = NetReceiver::bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        rx.set_target_info(|_| TargetReply {
+            target: b"{}".to_vec(),
+            bases: vec![candidate("goi-truoc")],
+        });
+        let addr = rx.local_addr().unwrap();
+        let stop = rx.cancel_handle();
+        let root = dir.path().to_path_buf();
+        let h = std::thread::spawn(move || rx.serve(&root, &mut |_| true));
+        let mut tx = NetSender::new().unwrap();
+
+        // Ghép bằng mã, bỏ kết nối như trước Argon2 (không gửi hủy), nối lại: máy đã ghim (không hỏi mã), cùng danh
+        // sách gói nền (grants).
+        let first = tx.pair(addr, &mut |_| true).unwrap();
+        assert!(first.paired_by_code());
+        assert_eq!(first.base_candidates(), [candidate("goi-truoc")]);
+        drop(first);
+        let again = tx
+            .pair(addr, &mut |_| panic!("máy đã ghim: không hỏi mã lại"))
+            .unwrap();
+        assert!(!again.paired_by_code());
+        assert_eq!(again.base_candidates(), [candidate("goi-truoc")]);
+        let mut links = Some(again);
+        let mut link = || {
+            links
+                .take()
+                .unwrap_or_else(|| tx.pair(addr, &mut |_| panic!("không hỏi mã lại")).unwrap())
+        };
+
+        // Mã gói đang gửi trùng một gói gửi trước (khác hoa thường): dừng hẳn trước khi gửi gì.
+        let mut job = Job::default();
+        match use_link("GOI-TRUOC", &mut job, &mut None, link()) {
+            Err(SendError::Fatal(m)) => assert_eq!(m, LISTED_AS_BASE),
+            _ => panic!("phải dừng hẳn"),
+        }
+
+        // Gói nền đã chọn (chưa fetch) hoặc đang dùng (đã kiểm) không còn trong danh sách → bản đầy đủ.
+        for (pending, inc) in [(Some("goi-khac"), None), (None, Some("goi-khac"))] {
+            let dropped = Arc::new(Mutex::new(Vec::new()));
+            let mut job = Job {
+                pending: pending.map(Into::into),
+                inc: inc.map(Into::into),
+                dropped: dropped.clone(),
+            };
+            match use_link("goi-moi", &mut job, &mut None, link()) {
+                Ok(Opened::Sink(_)) => {}
+                Ok(Opened::Again) => panic!("phải mở gói đầy đủ ngay trên kết nối này"),
+                Err(_) => panic!("phải mở được gói đầy đủ"),
+            }
+            assert_eq!(
+                *dropped.lock().unwrap(),
+                [FetchRefusal::NotListed.to_string()]
+            );
+        }
+        stop.cancel();
+        assert!(h.join().unwrap().is_err());
     }
 }
 

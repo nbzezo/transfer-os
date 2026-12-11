@@ -14,7 +14,10 @@ use tos_model::{
     Collected, Collector, Item, ItemData, ItemId, ItemKind, LogicalPath, Manifest, ModelError,
     PathRoot, RunContext, SCHEMA_VERSION, UserProfile,
 };
-use tos_package::{PackageIndex, PackageKey, PackageSink, write_package, write_package_encrypted};
+use tos_package::{
+    BaseInput, PackageIndex, PackageKey, PackageSink, write_package, write_package_encrypted,
+    write_package_incremental, write_package_incremental_encrypted,
+};
 use tos_win::backup::FileSource;
 use tos_win::onedrive::{PendingUploads, ScanLimits};
 use tos_win::profile::{self, KnownFolder};
@@ -697,10 +700,17 @@ pub enum PackError {
 /// Đóng gói `prep` vào `sink`. `on_open(item, n, total)`: trước khi mở dữ liệu của `item`, mục
 /// thứ `n` trong `total` mục có dữ liệu. `key` có → gói mã hóa (ADR 0015; `key` suy cho đúng mã gói của
 /// `prep`, `sink` phải cài `prune`).
+///
+/// `base` có → **gói tăng dần** trên gói nền đó (ADR 0016 mục 4): `prep.manifest.base` phải bằng
+/// `base.base_ref()` (bên gọi đặt trước) và không `presync`; file không đổi so với gói nền không được mở, index mượn
+/// đoạn của gói nền. `base` và `key` phải cùng mã hóa hoặc cùng không (gói nền mở bằng `BaseInput::open_encrypted`
+/// thì gói này cũng phải có `key`). `None` → gói đầy đủ, `prep.manifest.base` phải là `None`. Sai một điều kiện →
+/// `PackError::Other` trước khi đọc file nào.
 pub fn pack(
     prep: &Prepared,
     sink: &mut (impl PackageSink + Send),
     key: Option<&PackageKey>,
+    base: Option<&BaseInput>,
     on_open: &mut dyn FnMut(&Item, usize, usize),
 ) -> Result<PackageIndex, PackError> {
     let total = prep.paths.len() + prep.streams.len();
@@ -743,9 +753,12 @@ pub fn pack(
             bad: &bad,
         })
     };
-    let written = match key {
-        Some(key) => write_package_encrypted(&prep.manifest, open, sink, key),
-        None => write_package(&prep.manifest, open, sink),
+    let m = &prep.manifest;
+    let written = match (key, base) {
+        (Some(key), Some(base)) => write_package_incremental_encrypted(m, open, sink, base, key),
+        (None, Some(base)) => write_package_incremental(m, open, sink, base),
+        (Some(key), None) => write_package_encrypted(m, open, sink, key),
+        (None, None) => write_package(m, open, sink),
     };
     written.map_err(|e| match bad.get() {
         Some(id) => PackError::Unreadable(id, e),
@@ -987,7 +1000,7 @@ mod tests {
         assert_eq!(dropped[0].stream, "wallpaper");
         assert_eq!(prep.total_bytes, 10);
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), None, &mut |i, _, _| {
+        pack(&prep, &mut Mem::default(), None, None, &mut |i, _, _| {
             opened.push(i.id)
         })
         .unwrap();
@@ -1025,7 +1038,7 @@ mod tests {
                 .all(|i| !matches!(&i.kind, ItemKind::File(f) if f.path.rel.ends_with("b.txt")))
         );
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), None, &mut |i, _, _| {
+        pack(&prep, &mut Mem::default(), None, None, &mut |i, _, _| {
             opened.push(i.id)
         })
         .unwrap();
@@ -1083,7 +1096,7 @@ mod tests {
         assert_eq!(files, 2);
 
         let mut opened = Vec::new();
-        pack(&prep, &mut Mem::default(), None, &mut |_, n, t| {
+        pack(&prep, &mut Mem::default(), None, None, &mut |_, n, t| {
             opened.push((n, t))
         })
         .unwrap();
@@ -1091,7 +1104,7 @@ mod tests {
 
         fs::remove_file(docs.join("a.txt")).unwrap();
         let Err(PackError::Unreadable(id, _)) =
-            pack(&prep, &mut Mem::default(), None, &mut |_, _, _| {})
+            pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {})
         else {
             panic!("phải báo mục đọc lỗi")
         };
@@ -1102,7 +1115,7 @@ mod tests {
         );
         assert_eq!(prep.unreadable, [r"Documents\a.txt"]);
         assert!(prep.drop_unreadable(id, "x").is_none(), "đã bỏ");
-        pack(&prep, &mut Mem::default(), None, &mut |_, _, _| {}).unwrap();
+        pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {}).unwrap();
         prep.finish(&mut notes);
     }
 }

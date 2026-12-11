@@ -163,8 +163,13 @@ pub enum PairingEvent {
         done_bytes: u64,
         total_bytes: u64,
     },
-    /// Máy nguồn: `info` của máy đích (JSON `TargetInfo`, chưa kiểm) khi ghép đôi/nối lại.
-    TargetInfo(Vec<u8>),
+    /// Máy nguồn: `info` của máy đích (JSON `TargetInfo`, chưa kiểm) khi ghép đôi/nối lại, kèm danh sách gói nền
+    /// transport cho dùng trên kết nối đó (`PairedLink::base_candidates`, đã lọc theo lần ghép bằng mã). Danh sách
+    /// này thay trường cùng tên trong JSON (không tin JSON của máy kia).
+    TargetInfo {
+        info: Vec<u8>,
+        bases: Vec<tos_ipc::BaseCandidate>,
+    },
     /// Máy nguồn: máy đích đã nhận và kiểm xong gói (`done`).
     Sent {
         package_id: String,
@@ -241,13 +246,44 @@ pub enum SendError {
 /// và thứ tự đóng gói giữ nguyên qua các lần nối lại).
 pub struct SendOrder {
     pub package_id: String,
-    /// Tổng byte dữ liệu gốc (gửi trong `open`: tiến độ, kiểm chỗ trống ở máy nhận).
-    pub total_bytes: u64,
-    pub pack: PackFn,
+    pub job: Box<dyn SendJob>,
+    /// Mật khẩu của `start` (gói mã hóa). Phía mạng tách ra ngay khi nhận việc và chuyển (move) vào
+    /// [`SendJob::prepare`]; việc gửi không giữ mật khẩu.
+    pub password: Option<tos_package::Password>,
 }
 
-/// Đóng gói một lần vào nơi ghi (mạng); phía mạng gọi lại sau mỗi lần nối lại.
-pub type PackFn = Box<dyn FnMut(&mut dyn SendSink) -> Result<(), SendError> + Send>;
+/// Mật khẩu chỉ còn để mở gói nền đã chọn (ADR 0016 mục 6): [`SendJob::prepare`] trả ra khi có gói nền chờ mở, phía
+/// mạng giữ trong biến cục bộ qua lúc `fetch` rồi chuyển vào [`SendJob::take_base`], nơi nó bị drop. Không `Clone`,
+/// không `Debug`; `Password` tự xóa khi drop.
+pub struct BaseUnlock(pub(crate) tos_package::Password);
+
+/// Phần máy nguồn của một lần gửi qua mạng (bản thật: `source::send_order`). Phía mạng gọi theo trình tự của ADR 0016
+/// mục 6: [`Self::prepare`] khi **không giữ kết nối nào**; gói tăng dần thì nối, `fetch` hai blob của gói nền, **bỏ kết
+/// nối**, rồi [`Self::take_base`]; sau đó nối lại, `open` theo [`Self::incremental`]/[`Self::bytes`] và [`Self::pack`].
+/// Mật khẩu, khóa không bao giờ ra khỏi việc này (phía mạng chỉ thấy byte đã mã hóa).
+pub trait SendJob: Send {
+    /// Dẫn xuất khóa gói mới từ `password` (Argon2); gọi một lần, khi không giữ kết nối. Mật khẩu bị drop trong hàm
+    /// này, trừ khi còn gói nền chờ mở: khi đó trả lại dưới dạng [`BaseUnlock`].
+    fn prepare(
+        &mut self,
+        password: Option<tos_package::Password>,
+    ) -> Result<Option<BaseUnlock>, SendError>;
+    /// Gói nền người dùng chọn mà chưa `fetch`/kiểm: phía mạng phải `fetch` `index.json`, `manifest.json` của nó.
+    fn pending_base(&self) -> Option<&str>;
+    /// Byte `index.json`, `manifest.json` của gói nền vừa `fetch` (đã bỏ kết nối): giải mã bằng mật khẩu của
+    /// `start`, kiểm. `true`: gửi tăng dần trên gói nền này. `false`: đã cảnh báo một câu cố định, gửi bản đầy đủ.
+    /// `unlock` bị drop trong hàm này dù kết quả thế nào.
+    fn take_base(&mut self, index: Vec<u8>, manifest: Vec<u8>, unlock: Option<BaseUnlock>) -> bool;
+    /// Máy mới không cho dùng gói nền (không còn trong danh sách, từ chối): cảnh báo `why`, gửi bản đầy đủ.
+    fn drop_base(&mut self, why: String);
+    /// Gói nền đang dùng (đã qua [`Self::take_base`]).
+    fn incremental(&self) -> Option<&str>;
+    /// (byte gốc phải truyền, byte gốc sẽ áp) cho `open`: bằng nhau với gói đầy đủ (ADR 0016 mục 7).
+    fn bytes(&self) -> (u64, u64);
+    /// Đóng gói một lần vào nơi ghi (mạng); phía mạng gọi lại sau mỗi lần nối lại. Gói mã hóa mà chưa `prepare`
+    /// → `Fatal` (không bao giờ gửi gói rõ thay).
+    fn pack(&mut self, sink: &mut dyn SendSink) -> Result<(), SendError>;
+}
 
 /// Không có mạng (test, hoặc khi không mở được mạng): `pair` báo lỗi rõ. Bản thật: `real::NetPairing`.
 pub struct NoPairing;
@@ -585,8 +621,15 @@ pub fn allowed_while_busy(call: &Call) -> bool {
     )
 }
 
-/// Tùy chọn của ADR 0016 mà agent chưa cài (P6-1b).
+/// Tùy chọn của ADR 0016 mà agent chưa cài (ổ rời: P6-3).
 const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước hay chuyển tăng dần.";
+/// `start` máy nguồn (ADR 0016 mục 6): câu cố định, không kèm gì khác.
+const PRESYNC_WITH_BASE: &str =
+    "Không gửi trước và bàn giao trên bản gửi trước trong cùng một lần gửi.";
+const PRESYNC_NEEDS_PASSWORD: &str = "Bản gửi trước qua mạng phải mã hóa: đặt mật khẩu. Bản gửi trước chưa mã hóa không dùng làm nền qua mạng được.";
+const BASE_NEEDS_PASSWORD: &str =
+    "Bàn giao trên bản gửi trước cần đúng mật khẩu đã đặt cho bản gửi trước.";
+const BASE_NOT_LISTED: &str = "Máy mới không cho dùng bản gửi trước này làm nền qua kết nối này; chọn lại, hoặc gửi bản đầy đủ.";
 
 /// Số lần sai mật khẩu cho một gói trước khi agent thôi thử (như `tos-cli`, ADR 0015 mục 7). Chỉ chặn đoán qua
 /// pipe trong một phiên; kẻ có ổ vẫn thử offline được (Argon2 làm chậm).
@@ -858,9 +901,11 @@ impl Agent {
         Err(failed("Bản agent này chưa xuất gói được."))
     }
 
-    /// `start` của máy nguồn: thu gói về lựa chọn rồi giao cho kết nối đã ghép (ADR 0011 mục 1).
+    /// `start` của máy nguồn: thu gói về lựa chọn rồi giao cho kết nối đã ghép (ADR 0011 mục 1). `presync`: gói gửi
+    /// trước (phải mã hóa); `base`: gói tăng dần trên một gói nền trong danh sách máy mới cho dùng (ADR 0016 mục 6).
+    /// Mọi kiểm chạy trước khi lấy bản quét: sai thì `BadRequest`, bản quét còn nguyên.
     #[cfg(windows)]
-    fn source_start(&mut self, password: Option<Secret>) -> Result<Reply, IpcError> {
+    fn source_start(&mut self, o: StartOptions) -> Result<Reply, IpcError> {
         if self.role != Some(Role::Source) || self.pair != PairState::Paired {
             return Err(invalid(
                 "Chưa ghép đôi với máy mới; ghép đôi trước, hoặc xuất gói ra ổ rời.",
@@ -869,27 +914,54 @@ impl Agent {
         let Some(src) = &self.source else {
             return Err(failed("Bản agent này chưa gửi gói được."));
         };
+        let StartOptions {
+            base,
+            presync,
+            password,
+        } = o;
+        let bad = |m: &str| Err(err(ErrorCode::BadRequest, m));
+        if presync && base.is_some() {
+            return bad(PRESYNC_WITH_BASE);
+        }
+        if presync && password.is_none() {
+            return bad(PRESYNC_NEEDS_PASSWORD);
+        }
+        if let Some(b) = &base {
+            if password.is_none() {
+                return bad(BASE_NEEDS_PASSWORD);
+            }
+            let listed = self.peer_info.as_ref().is_some_and(|t| {
+                t.base_candidates
+                    .iter()
+                    .any(|c| c.package_id.eq_ignore_ascii_case(b))
+            });
+            if !listed {
+                return bad(BASE_NOT_LISTED);
+            }
+        }
         // Như `export_to`: mật khẩu ngắn → `BadRequest` trước khi tiêu lần quét.
         let password = password
             .map(|s| Password::new(s.expose().to_owned()))
             .transpose()
             .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         let encrypted = password.is_some();
-        let prep = src.take_for_send()?;
+        let mut prep = src.take_for_send()?;
+        prep.manifest.presync = presync;
         let id = prep.manifest.package_id.clone();
         let ctrl = Arc::new(Control::default());
-        let order = source::send_order(prep, self.emit.clone(), ctrl.clone(), password);
+        let incremental = base.is_some();
+        let order = source::send_order(prep, self.emit.clone(), ctrl.clone(), password, base);
         if let Err(e) = self.pairing.send(self.generation, order) {
             lock(&src.state).stage = source::Stage::Done;
             return Err(failed(e));
         }
         self.send_ctrl = Some(ctrl);
-        tracing::info!(package = %id, encrypted, "sending package");
+        tracing::info!(package = %id, encrypted, presync, incremental, "sending package");
         Ok(Reply::Ok)
     }
 
     #[cfg(not(windows))]
-    fn source_start(&mut self, _password: Option<Secret>) -> Result<Reply, IpcError> {
+    fn source_start(&mut self, _o: StartOptions) -> Result<Reply, IpcError> {
         Err(failed("Bản agent này chưa gửi gói được."))
     }
 
@@ -1009,16 +1081,12 @@ impl Agent {
                 ErrorCode::BadRequest,
                 "Máy mới không nhận mật khẩu khi bắt đầu áp; mật khẩu nhập lúc mở gói.",
             )),
-            // Máy nguồn, gói đầy đủ: mật khẩu (nếu có) chỉ dùng để mã hóa ở máy này (ADR 0015 mục 1, 7).
-            Call::Start(Some(StartOptions {
-                base: None,
-                presync: false,
-                password,
-            })) if self.source_active() => self.source_start(password),
+            // Máy nguồn: mật khẩu (nếu có) chỉ dùng ở máy này, để mã hóa và mở gói nền (ADR 0015 mục 1, 7; 0016 mục 6).
+            Call::Start(Some(o)) if self.source_active() => self.source_start(o),
             Call::Start(Some(o)) if o != StartOptions::default() => {
                 Err(err(ErrorCode::BadRequest, INCREMENTAL_NOT_YET))
             }
-            Call::Start(_) if self.source_active() => self.source_start(None),
+            Call::Start(_) if self.source_active() => self.source_start(StartOptions::default()),
             Call::Start(_) => self.start(),
             // Gửi qua mạng chạy ở phía mạng (không phải việc của agent): dừng = hủy kết nối.
             Call::Cancel if self.job.is_none() && self.source_sending() => {
@@ -1165,18 +1233,22 @@ impl Agent {
                     format!("Kết nối với máy cũ bị gián đoạn ({why}); đang chờ nối lại.")
                 },
             },
-            PairingEvent::TargetInfo(bytes) => match serde_json::from_slice::<TargetInfo>(&bytes) {
-                Ok(t) => {
-                    self.peer_info = Some(t);
-                    return true;
-                }
-                // ADR 0008 mục 2: không trích nội dung `info`.
-                Err(_) => Event::Warning {
-                    message: "Không đọc được chỗ trống của máy mới; vẫn chuyển được nhưng không \
+            PairingEvent::TargetInfo { info, bases } => {
+                match serde_json::from_slice::<TargetInfo>(&info) {
+                    Ok(mut t) => {
+                        t.base_candidates = bases;
+                        self.peer_info = Some(t);
+                        return true;
+                    }
+                    // ADR 0008 mục 2: không trích nội dung `info`.
+                    Err(_) => Event::Warning {
+                        message:
+                            "Không đọc được chỗ trống của máy mới; vẫn chuyển được nhưng không \
                               kiểm trước chỗ trống."
-                        .into(),
-                },
-            },
+                                .into(),
+                    },
+                }
+            }
             PairingEvent::Sent { package_id } => {
                 self.source_done();
                 tracing::info!(package = %package_id, "package sent");
