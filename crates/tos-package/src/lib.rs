@@ -25,7 +25,7 @@ pub use crypt::{
 };
 pub use read::{ItemReader, PackageReader};
 pub use write::{
-    write_package, write_package_encrypted, write_package_incremental,
+    reused_bytes, write_package, write_package_encrypted, write_package_incremental,
     write_package_incremental_encrypted,
 };
 

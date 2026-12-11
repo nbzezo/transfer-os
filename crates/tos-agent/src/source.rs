@@ -17,7 +17,10 @@ use tos_ipc::{ErrorCode, Event, IpcError, Phase, Progress, Reply, UserOp, UserTa
 use tos_model::{
     Collected, Collector, ItemKind, Manifest, ModelError, Plan, RunContext, Sid, UserProfile,
 };
-use tos_package::{PackageIndex, PackageKey, PackageSink, Password};
+use tos_package::{
+    BaseInput, INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, PackageKey, PackageSink,
+    PackageSource, Password, reused_bytes,
+};
 use tos_transport::FileSink;
 use tos_win::access::UserToken;
 use tos_win::onedrive::PendingUploads;
@@ -26,8 +29,8 @@ use tos_win::settings::cloud::CloudFolder;
 use tos_win::vss::VssProgress;
 
 use crate::{
-    Control, Emit, SendError, SendOrder, SendSink, TASK_POLL, Tasks, err, failed, invalid, lock,
-    open_task,
+    BaseUnlock, Control, Emit, SendError, SendJob, SendOrder, SendSink, TASK_POLL, Tasks, err,
+    failed, invalid, lock, open_task,
 };
 
 /// Collector chỉ đọc được dữ liệu của **phiên đang chạy** (API theo phiên): agent (dịch vụ) không
@@ -497,10 +500,11 @@ fn pack_once(
     prep: &mut Prepared,
     sink: &mut dyn SendSink,
     key: Option<&PackageKey>,
+    base: Option<&BaseInput>,
     emit: &Emit,
     on_open: &mut dyn FnMut(&tos_model::Item, usize, usize),
 ) -> Result<(), SendError> {
-    match core_src::pack(prep, &mut DynSink(sink), key, on_open) {
+    match core_src::pack(prep, &mut DynSink(sink), key, base, on_open) {
         Ok(_) => Ok(()),
         Err(PackError::Unreadable(id, e)) => {
             if let Some(message) = prep.drop_unreadable(id, &e.to_string()) {
@@ -513,48 +517,205 @@ fn pack_once(
     }
 }
 
+/// ADR 0016 mục 6: gói nền giải mã không được bằng mật khẩu của `start`, hoặc không phải bản gửi trước đúng mã đã
+/// chọn. Một câu cho mọi lý do: không cho biết sai mật khẩu hay sai loại gói.
+pub const BASE_UNUSABLE: &str = "Không dùng được bản gửi trước trên máy mới làm nền (khác mật khẩu, hoặc không phải bản gửi trước); gửi bản đầy đủ.";
+
 /// Việc gửi qua mạng giao cho phía mạng (`Pairing::send`). Tiến độ do nơi ghi mạng báo (byte gốc).
 /// `ctrl`: tạm dừng/dừng của người dùng, kiểm trước mỗi khối.
 ///
-/// `password` có → gói mã hóa (ADR 0015 mục 1, 7): khóa suy một lần trên luồng mạng ở lần đóng gói đầu, giữ cho các
-/// lần nối lại; mật khẩu bị xóa ngay sau đó. Chỉ khối đã mã hóa đi qua dây, không bao giờ mật khẩu hay khóa. Nơi ghi
-/// không dọn được khối cũ (`prune` → `Unsupported`: nơi ghi chưa bật `enable_prune`) → dừng hẳn với lời báo rõ, không
-/// thử lại. Nơi ghi mạng của agent bật `enable_prune` (P6-1b); máy mới từ chối `prune` → `real::send_stopped`.
+/// `password` có → gói mã hóa (ADR 0015 mục 1, 7). Mật khẩu đi riêng trong `SendOrder::password`, **không** là trường
+/// của việc gửi ([`Outgoing`]): phía mạng chuyển (move) nó vào [`SendJob::prepare`] khi không giữ kết nối nào (ADR 0016
+/// mục 6); `prepare` suy khóa gói mới rồi drop mật khẩu, trừ khi còn gói nền chờ mở thì trả lại dưới dạng
+/// [`BaseUnlock`] để [`SendJob::take_base`] dùng một lần rồi drop. Chỉ khối đã mã hóa đi qua dây, không bao giờ mật
+/// khẩu hay khóa. Nơi ghi không dọn được khối cũ (`prune` → `Unsupported`) → dừng hẳn với lời báo rõ, không thử lại.
+/// Máy mới từ chối `prune` → `real::send_stopped`.
 pub(crate) fn send_order(
-    mut prep: Scan,
+    prep: Scan,
     emit: Emit,
     ctrl: Arc<Control>,
     password: Option<Password>,
+    base: Option<String>,
 ) -> SendOrder {
-    let id = prep.manifest.package_id.clone();
-    let mut password = password;
-    let mut key: Option<PackageKey> = None;
     SendOrder {
-        package_id: id.clone(),
-        total_bytes: prep.total_bytes,
-        pack: Box::new(move |sink| {
-            if let Some(p) = password.take() {
-                key = Some(PackageKey::derive(&p, &id).map_err(|e| {
+        package_id: prep.manifest.package_id.clone(),
+        job: Box::new(Outgoing {
+            prep,
+            emit,
+            ctrl,
+            encrypted: password.is_some(),
+            key: None,
+            chosen: base,
+            base: None,
+        }),
+        password,
+    }
+}
+
+/// Phần máy nguồn của một lần gửi qua mạng (xem [`send_order`]). **Không có trường mật khẩu** (test
+/// `outgoing_holds_no_password` liệt kê đủ trường theo kiểu); khóa gói mới và khóa gói nền (trong `BaseInput`) là
+/// `PackageKey`, khóa con bọc `Zeroizing`, xóa khi việc gửi bị drop (xong, lỗi hay hủy).
+pub(crate) struct Outgoing {
+    pub(crate) prep: Scan,
+    pub(crate) emit: Emit,
+    pub(crate) ctrl: Arc<Control>,
+    /// Gói mã hóa: `pack` từ chối chạy khi chưa có khóa (không bao giờ lặng lẽ gửi gói rõ).
+    pub(crate) encrypted: bool,
+    pub(crate) key: Option<PackageKey>,
+    /// Gói nền người dùng chọn, chưa quyết dùng hay không (`take_base`/`drop_base` xóa).
+    pub(crate) chosen: Option<String>,
+    /// Gói nền đã mở và kiểm.
+    pub(crate) base: Option<(String, BaseInput)>,
+}
+
+impl Outgoing {
+    fn warn(&self, message: String) {
+        (self.emit)(Event::Warning { message });
+    }
+
+    /// Gửi bản đầy đủ từ đây (mã gói, khóa gói mới giữ nguyên; khối thừa máy mới dọn bằng `prune`).
+    fn full(&mut self) {
+        self.chosen = None;
+        self.base = None;
+        self.prep.manifest.base = None;
+    }
+}
+
+/// Gói nền dùng được: hai blob trong trần `MAX_METADATA_BLOB` (transport đã chặn trước khi đọc; kiểm lại ở đây),
+/// manifest giải mã và xác thực (AEAD, gắn băm `index.json`) bằng mật khẩu của `start` (Argon2 theo mã gói nền), là
+/// bản gửi trước (`presync`, không tăng dần) và đúng mã đã chọn. Không phân biệt lý do khi không dùng được. Từ gói nền
+/// chỉ lấy băm hai blob (`BaseRef`) và đoạn khối của file không đổi (`Segment`: tên khối, vị trí, độ dài); đường dẫn,
+/// cỡ, ngày sửa trong manifest gói nền chỉ dùng để so với lần quét mới, không chép sang gói mới.
+pub(crate) fn open_base(
+    chosen: &str,
+    index: Vec<u8>,
+    manifest: Vec<u8>,
+    unlock: BaseUnlock,
+) -> Option<BaseInput> {
+    let BaseUnlock(pw) = unlock;
+    if index.len() > MAX_METADATA_BLOB || manifest.len() > MAX_METADATA_BLOB {
+        return None;
+    }
+    let mut src = MemBase { index, manifest };
+    let base = BaseInput::open_encrypted(&mut src, &pw).ok()?;
+    drop(pw);
+    let m = base.manifest();
+    // `BaseInput` đã kiểm `base == None` và mã trong manifest trùng index.
+    (m.presync && m.base.is_none() && base.package_id().eq_ignore_ascii_case(chosen))
+        .then_some(base)
+}
+
+impl SendJob for Outgoing {
+    fn prepare(&mut self, password: Option<Password>) -> Result<Option<BaseUnlock>, SendError> {
+        let Some(pw) = password else {
+            return Ok(None);
+        };
+        if self.key.is_none() {
+            let id = &self.prep.manifest.package_id;
+            self.key =
+                Some(PackageKey::derive(&pw, id).map_err(|e| {
                     SendError::Fatal(format!("Không tạo được khóa mã hóa gói: {e}"))
                 })?);
+        }
+        // Không còn gói nền chờ mở: mật khẩu bị drop ở đây.
+        Ok(self.chosen.is_some().then_some(BaseUnlock(pw)))
+    }
+
+    fn pending_base(&self) -> Option<&str> {
+        self.chosen.as_deref()
+    }
+
+    fn take_base(&mut self, index: Vec<u8>, manifest: Vec<u8>, unlock: Option<BaseUnlock>) -> bool {
+        let chosen = self.chosen.take();
+        let opened = match (&chosen, unlock) {
+            (Some(c), Some(u)) => open_base(c, index, manifest, u),
+            _ => None,
+        };
+        match (chosen, opened) {
+            (Some(chosen), Some(base)) => {
+                tracing::info!(package = %self.prep.manifest.package_id, base = %chosen, "base usable");
+                self.prep.manifest.base = Some(base.base_ref());
+                self.base = Some((chosen, base));
+                true
             }
-            let mut sink = Controlled {
-                inner: DynSink(sink),
-                ctrl: &ctrl,
-            };
-            match pack_once(&mut prep, &mut sink, key.as_ref(), &emit, &mut |_, _, _| {}) {
-                Err(SendError::Sink(e))
-                    if key.is_some() && e.kind() == io::ErrorKind::Unsupported =>
-                {
-                    Err(SendError::Fatal(
-                        "Bản này chưa gửi được gói mã hóa qua mạng (máy mới chưa dọn được khối cũ); \
-                         xuất gói ra ổ rời, hoặc gửi không mã hóa."
-                            .into(),
-                    ))
-                }
-                r => r,
+            (chosen, _) => {
+                // Chỉ mã gói; không lý do, không nội dung (ADR 0016 mục 6).
+                let base = chosen.unwrap_or_default();
+                tracing::info!(package = %self.prep.manifest.package_id, base = %base, "base unusable");
+                self.full();
+                self.warn(BASE_UNUSABLE.into());
+                false
             }
-        }),
+        }
+    }
+
+    fn drop_base(&mut self, why: String) {
+        tracing::info!(package = %self.prep.manifest.package_id, "base dropped, sending full package");
+        self.full();
+        self.warn(why);
+    }
+
+    fn incremental(&self) -> Option<&str> {
+        self.base.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        let apply = core_src::data_bytes(&self.prep.manifest);
+        let reused = self
+            .base
+            .as_ref()
+            .map_or(0, |(_, b)| reused_bytes(&self.prep.manifest, b));
+        (apply.saturating_sub(reused), apply)
+    }
+
+    fn pack(&mut self, sink: &mut dyn SendSink) -> Result<(), SendError> {
+        if self.encrypted && self.key.is_none() {
+            return Err(SendError::Fatal(
+                "Chưa có khóa mã hóa gói; quét lại rồi gửi lại.".into(),
+            ));
+        }
+        let Self {
+            prep,
+            emit,
+            ctrl,
+            key,
+            base,
+            ..
+        } = self;
+        let mut sink = Controlled {
+            inner: DynSink(sink),
+            ctrl: ctrl.as_ref(),
+        };
+        let base = base.as_ref().map(|(_, b)| b);
+        match pack_once(prep, &mut sink, key.as_ref(), base, emit, &mut |_, _, _| {}) {
+            Err(SendError::Sink(e)) if key.is_some() && e.kind() == io::ErrorKind::Unsupported => {
+                Err(SendError::Fatal(
+                    "Bản này chưa gửi được gói mã hóa qua mạng (máy mới chưa dọn được khối cũ); \
+                     xuất gói ra ổ rời, hoặc gửi không mã hóa."
+                        .into(),
+                ))
+            }
+            r => r,
+        }
+    }
+}
+
+/// `index.json`, `manifest.json` của gói nền lấy bằng `fetch`, đúng byte như máy mới lưu.
+struct MemBase {
+    index: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+impl PackageSource for MemBase {
+    fn list(&mut self) -> io::Result<Vec<String>> {
+        Ok(vec![INDEX.into(), MANIFEST.into()])
+    }
+    fn get(&mut self, name: &str) -> io::Result<Vec<u8>> {
+        match name {
+            INDEX => Ok(self.index.clone()),
+            MANIFEST => Ok(self.manifest.clone()),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        }
     }
 }
 
@@ -657,7 +818,7 @@ fn export_loop(
             }
             done = done.saturating_add(core_src::item_bytes(item));
         };
-        match pack_once(prep, &mut sink, key, &emit, &mut on_open) {
+        match pack_once(prep, &mut sink, key, None, &emit, &mut on_open) {
             Ok(()) => return Ok(()),
             Err(SendError::Retry) => continue,
             Err(_) if cx.ctrl.cancel.load(Ordering::Acquire) => {

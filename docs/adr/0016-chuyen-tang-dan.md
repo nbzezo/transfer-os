@@ -194,7 +194,9 @@ từ nơi gói nền đang nằm:
   - **Chỉ gói gửi trước đã mã hóa làm gói nền qua mạng được** (quyết định của lead chính): manifest gói rõ chứa bí mật
     (ADR 0008) nằm trên máy đích nhiều ngày, mà `Fetch` mở cho bất kỳ máy nào được xác nhận mã; với gói mã hóa máy lạ
     chỉ thấy bản mã. Gói `presync` không mã hóa không vào danh sách `Info`, `Fetch` nó → `Nack`; máy nguồn báo "Bản gửi
-    trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ."
+    trước chưa mã hóa, không dùng làm nền qua mạng được; gửi lại bản đầy đủ." Vì vậy agent nguồn từ chối
+    `start { presync: true }` không mật khẩu bằng `BadRequest` (Lead-P6 chốt 2026-12-11, P6-1b): gửi trước qua mạng
+    luôn mã hóa; gửi trước không mã hóa chỉ qua ổ rời hoặc thư mục đám mây.
   - Chỉ khi đã ghép bằng mã, `Info` (JSON do agent đích dựng) mới thêm danh sách **gói có thể làm nền** (phương án B,
     lead chính duyệt 2026-12-11; máy đích không cần mở khóa trước): theo `state.json` (mục 5) gói `via = network`,
     **mã hóa**, `base = None` (không tăng dần), gói đủ, `apply` là `none`/`rolled_back`; tối đa 16 gói (`MAX_BASE_CANDIDATES`), mới nhận trước

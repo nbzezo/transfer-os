@@ -2411,7 +2411,10 @@ fn run_send(l: &Lab, puts: Arc<AtomicUsize>) -> mpsc::Receiver<Result<(), SendEr
         .expect("đã giao việc gửi");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let r = (order.pack)(&mut CountSink(puts));
+        let r = order
+            .job
+            .prepare(order.password.take())
+            .and_then(|_| order.job.pack(&mut CountSink(puts)));
         drop(order);
         let _ = tx.send(r);
     });
@@ -3616,7 +3619,16 @@ fn source_network_send_with_password_encrypts() {
         .take()
         .expect("đã giao việc gửi");
     let puts = Arc::new(AtomicUsize::new(0));
-    match (order.pack)(&mut CountSink(puts.clone())) {
+    // Gói mã hóa chưa `prepare` (chưa có khóa): không bao giờ lặng lẽ gửi gói rõ.
+    match order.job.pack(&mut CountSink(puts.clone())) {
+        Err(SendError::Fatal(m)) => assert!(m.contains("Chưa có khóa"), "{m}"),
+        r => panic!("{:?}", r.is_ok()),
+    }
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    // Không có gói nền: mật khẩu bị drop trong `prepare`, không trả lại.
+    let unlock = order.job.prepare(order.password.take()).unwrap();
+    assert!(unlock.is_none());
+    match order.job.pack(&mut CountSink(puts.clone())) {
         Err(SendError::Fatal(m)) => {
             assert!(m.contains("mã hóa qua mạng") && !m.contains(&pw), "{m}")
         }
@@ -3627,13 +3639,152 @@ fn source_network_send_with_password_encrypts() {
 
     let out = l.root.join("nhan");
     let mut sink = FileSink::create(&out, &m.package_id).unwrap();
-    assert!((order.pack)(&mut sink).is_ok());
+    assert!(order.job.pack(&mut sink).is_ok());
     let blob = fs::read(out.join(&m.package_id).join("manifest.json")).unwrap();
     assert!(is_encrypted_blob(&blob));
     let mut src = FileSource::open(&out, &m.package_id).unwrap();
     let key = tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap();
     let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
     assert_eq!(got.items.len(), m.items.len());
+}
+
+/// ADR 0016 mục 6 (P6-1b): `start` máy nguồn kiểm gửi trước/bàn giao trước khi lấy bản quét. Danh sách gói nền lấy từ
+/// transport (`PairingEvent::TargetInfo::bases`), không từ JSON `info` của máy kia. Sai → `BadRequest`, bản quét còn
+/// nguyên; đúng → giao việc gửi với gói nền chờ `fetch`.
+#[test]
+fn source_start_checks_presync_and_base() {
+    let pw = test_password();
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let m = scan_done(&mut l, &replies);
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some("may-moi".into()),
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(
+        g,
+        PairingEvent::Paired {
+            peer: "may-moi".into()
+        }
+    ));
+    let candidate = |id: &str| tos_ipc::BaseCandidate {
+        package_id: id.into(),
+        created_unix: 1_700_000_000,
+        source_hostname: String::new(),
+    };
+    // JSON của máy kia tự khai một gói nền: không tính.
+    let info = TargetInfo {
+        drives: vec![],
+        program_files_drive: 'C',
+        program_files_x86_drive: 'C',
+        program_data_drive: 'C',
+        profiles_drive: 'C',
+        journal_drive: 'C',
+        base_candidates: vec![candidate("goi-gia")],
+    };
+    l.agent.pairing_event(
+        g,
+        PairingEvent::TargetInfo {
+            info: serde_json::to_vec(&info).unwrap(),
+            bases: vec![candidate("goi-truoc")],
+        },
+    );
+    match ok(&mut l.agent, Call::TargetInfo) {
+        Reply::TargetInfo(t) => assert_eq!(t.base_candidates, [candidate("goi-truoc")]),
+        r => panic!("{r:?}"),
+    }
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: m.items.iter().map(|i| i.id).collect(),
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let start = |base: Option<&str>, presync: bool, password: Option<&str>| {
+        Call::Start(Some(StartOptions {
+            base: base.map(Into::into),
+            presync,
+            password: password.map(|p| Secret::new(p.to_owned())),
+        }))
+    };
+    for (call, want) in [
+        (
+            start(Some("goi-truoc"), true, Some(&pw)),
+            "Không gửi trước và bàn giao",
+        ),
+        (start(None, true, None), "phải mã hóa"),
+        (start(Some("goi-truoc"), false, None), "cần đúng mật khẩu"),
+        (start(Some("goi-gia"), false, Some(&pw)), "không cho dùng"),
+        (start(Some("goi-khac"), false, Some(&pw)), "không cho dùng"),
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains(want), "{want}: {}", e.message);
+        assert!(!e.message.contains(&pw));
+        assert!(!l.agent.source_sending(), "bản quét còn nguyên");
+    }
+    // Không phân biệt hoa thường; mật khẩu chưa dùng tới lúc này (Argon2 chạy ở phía mạng).
+    ok(&mut l.agent, start(Some("GOI-TRUOC"), false, Some(&pw)));
+    assert!(l.agent.source_sending());
+    let order = l
+        .pairing
+        .1
+        .lock()
+        .unwrap()
+        .take()
+        .expect("đã giao việc gửi");
+    assert_eq!(order.package_id, m.package_id);
+    assert_eq!(order.job.pending_base(), Some("GOI-TRUOC"));
+    assert_eq!(order.job.incremental(), None);
+    let mut order = order;
+    while l.events.try_recv().is_ok() {}
+    // Còn gói nền chờ mở: mật khẩu trả lại dưới dạng `BaseUnlock` (dùng một lần).
+    let unlock = order.job.prepare(order.password.take()).unwrap();
+    assert!(unlock.is_some());
+    // Blob vượt trần `MAX_METADATA_BLOB`: không dùng được, không giải mã (không chạy Argon2), một câu cố định.
+    let big = vec![b' '; tos_package::MAX_METADATA_BLOB + 1];
+    assert!(!order.job.take_base(big, b"{}".to_vec(), unlock));
+    assert_eq!(order.job.pending_base(), None);
+    assert_eq!(order.job.incremental(), None);
+    let warnings: Vec<_> = l.events.try_iter().collect();
+    assert_eq!(
+        warnings,
+        [Event::Warning {
+            message: source::BASE_UNUSABLE.into()
+        }]
+    );
+    let (send, apply) = order.job.bytes();
+    assert_eq!(send, apply, "gói đầy đủ: byte truyền = byte áp");
+}
+
+/// Điều kiện bảo mật P6-1b (lead chính): việc gửi không có trường mật khẩu. Liệt kê đủ trường theo kiểu: thêm một
+/// trường (ví dụ `Password`, `String` chứa mật khẩu) là lỗi biên dịch ở đây.
+#[test]
+fn outgoing_holds_no_password() {
+    fn fields(o: source::Outgoing) {
+        let source::Outgoing {
+            prep: _,
+            emit: _,
+            ctrl: _,
+            encrypted: _,
+            key,
+            chosen,
+            base,
+        } = o;
+        let _: Option<tos_package::PackageKey> = key;
+        let _: Option<String> = chosen; // mã gói nền người dùng chọn, không phải mật khẩu
+        let _: Option<(String, tos_package::BaseInput)> = base;
+    }
+    let _ = fields;
 }
 
 mod received_tests;

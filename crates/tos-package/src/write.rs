@@ -90,6 +90,22 @@ pub fn write_package_incremental_encrypted<D: ItemData>(
     )
 }
 
+/// Byte gốc mà gói tăng dần của `manifest` trên gói nền `base` **mượn** của gói nền thay vì đọc và gửi: cỡ luồng
+/// chính của mọi mục `File` không đổi, theo đúng quy tắc `write_package_incremental` dùng (cùng `Reuse`). Byte phải
+/// truyền (`total_bytes` của `open` gói tăng dần, ADR 0016 mục 7) = tổng byte dữ liệu của `manifest` trừ số này; ADS
+/// và luồng cài đặt luôn được gửi lại.
+pub fn reused_bytes(manifest: &Manifest, base: &BaseInput) -> u64 {
+    let reuse = Reuse::from_base(base);
+    manifest
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::File(f) if reuse.segments(f).is_some() => Some(f.size),
+            _ => None,
+        })
+        .fold(0, u64::saturating_add)
+}
+
 pub(crate) fn write_with<D: ItemData>(
     manifest: &Manifest,
     open: impl FnMut(&Item) -> Result<D, ModelError>,
