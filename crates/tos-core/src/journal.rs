@@ -903,11 +903,13 @@ mod tests {
     }
 
     /// Applier cài đặt giả: `undo` của tên trong `blocked` trả `UndoBlocked { keep }`.
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     struct Blocker {
         undone: RefCell<Vec<String>>,
         blocked: RefCell<Vec<(&'static str, &'static str)>>,
     }
 
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     impl Applier for Blocker {
         fn name(&self) -> &'static str {
             "svc"
@@ -939,6 +941,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     fn setting(name: &str) -> JournalEntry {
         JournalEntry {
             owner: "svc".into(),
@@ -951,6 +954,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     fn dir(path: &str) -> JournalEntry {
         JournalEntry {
             owner: "rec".into(),
@@ -962,6 +966,8 @@ mod tests {
     /// ADR 0007 mục 7 ý 3, ADR 0014 mục 2.4: `UndoBlocked { keep }` giữ bản ghi file **cũ hơn**
     /// dưới `keep` (so theo thành phần, không phân biệt hoa thường, kể cả `\\?\`); bản ghi file
     /// ngoài `keep`, bản ghi mới hơn và `Setting` khác vẫn hoàn tác. Journal giữ; hết kẹt thì xong.
+    /// Chỉ Windows: đường dẫn kiểu `C:\`, `\\?\` chỉ tách thành phần và là tuyệt đối trên Windows.
+    #[cfg(windows)]
     #[test]
     fn undo_blocked_keeps_older_files_under_keep() {
         let d = tempfile::tempdir().unwrap();
@@ -1025,6 +1031,8 @@ mod tests {
     }
 
     /// `UndoBlocked` không có bản ghi file nào dưới `keep`: chỉ lỗi của bước đó, không dòng giữ.
+    /// Chỉ Windows: đường dẫn kiểu `C:\`, `\\?\` chỉ tách thành phần và là tuyệt đối trên Windows.
+    #[cfg(windows)]
     #[test]
     fn undo_blocked_without_files_reports_only_reason() {
         let d = tempfile::tempdir().unwrap();
@@ -1044,6 +1052,8 @@ mod tests {
         assert_eq!(*rec.undone.borrow(), [r"C:\Other\x"]);
     }
 
+    /// Chỉ Windows: đường dẫn kiểu `C:\`, `\\?\` chỉ tách thành phần và là tuyệt đối trên Windows.
+    #[cfg(windows)]
     #[test]
     fn is_within_compares_components() {
         let w = |p: &str, k: &str| is_within(Path::new(p), Path::new(k));

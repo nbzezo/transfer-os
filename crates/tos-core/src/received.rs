@@ -452,14 +452,26 @@ mod tests {
         store.write("Goi-1", &s, &ops).unwrap();
         // Không phân biệt hoa thường, như thư mục gói của làn T.
         assert_eq!(store.read("goi-1"), Load::Found(s.clone()));
-        assert!(tmp.path().join(r"packages\goi-1\state.json").is_file());
-        assert!(!tmp.path().join(r"packages\goi-1\state.json.tmp").exists());
+        assert!(
+            tmp.path()
+                .join("packages")
+                .join("goi-1")
+                .join("state.json")
+                .is_file()
+        );
+        assert!(
+            !tmp.path()
+                .join("packages")
+                .join("goi-1")
+                .join("state.json.tmp")
+                .exists()
+        );
         // Khóa cả `packages` lẫn thư mục gói (thư mục con có sẵn với DACL riêng cũng bị khóa lại).
         assert_eq!(
             *ops.0.lock().unwrap(),
             vec![
                 tmp.path().join("packages"),
-                tmp.path().join(r"packages\goi-1")
+                tmp.path().join("packages").join("goi-1")
             ]
         );
         // Đổi trạng thái áp ghi đè, không đổi trường khác.
@@ -493,7 +505,11 @@ mod tests {
                 .unwrap();
             assert_eq!(store.open_refusal("GOI-1"), want, "{apply:?}");
         }
-        fs::write(tmp.path().join(r"packages\goi-1\state.json"), b"{").unwrap();
+        fs::write(
+            tmp.path().join("packages").join("goi-1").join("state.json"),
+            b"{",
+        )
+        .unwrap();
         assert_eq!(store.open_refusal("goi-1"), Some(NoOpen::Applied), "hỏng");
 
         // Gói nền của gói tăng dần chưa áp xong; áp xong thì gói nền nhận lại được.
@@ -541,7 +557,7 @@ mod tests {
     fn corrupt_or_strange_files_are_not_states() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ReceivedStore::new(tmp.path());
-        let dir = tmp.path().join(r"packages\g");
+        let dir = tmp.path().join("packages").join("g");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(STATE_FILE);
         for bad in [
@@ -573,9 +589,13 @@ mod tests {
         let ops = Ops::default();
         store.write("a", &state(1), &ops).unwrap();
         store.write("b", &state(9), &ops).unwrap();
-        fs::create_dir_all(tmp.path().join(r"packages\c")).unwrap();
-        fs::write(tmp.path().join(r"packages\c\state.json"), b"{").unwrap();
-        fs::create_dir_all(tmp.path().join(r"packages\khong hop le")).unwrap();
+        fs::create_dir_all(tmp.path().join("packages").join("c")).unwrap();
+        fs::write(
+            tmp.path().join("packages").join("c").join("state.json"),
+            b"{",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("packages").join("khong hop le")).unwrap();
         let ids: Vec<(String, bool)> = store
             .list()
             .into_iter()
