@@ -992,11 +992,18 @@ mod tests {
     use crate::Meta;
 
     /// Nhật ký lỗi ghi `state.json` chỉ mang mã OS: đọc được từ câu của `state_error` và từ `Io`; bận hay lỗi khác
-    /// thì không có mã (không đoán).
+    /// thì không có mã (không đoán). Khóa định dạng: `os_code` tách mã từ câu, nên đổi câu của `state_error` mà làm
+    /// mất mã thì test này hỏng (Lead-P6).
     #[test]
     fn os_code_reads_the_code_without_the_message() {
-        let e = state_error("goi-1")(io::Error::from_raw_os_error(5));
-        assert_eq!(os_code(&e), Some(5), "{e}");
+        for n in [5, 32, 112, 1450] {
+            let e = state_error("goi-1")(io::Error::from_raw_os_error(n));
+            assert_eq!(os_code(&e), Some(n), "{e}");
+            assert_eq!(
+                e.to_string(),
+                format!("Không ghi được trạng thái gói goi-1 trên máy này (mã lỗi {n}).")
+            );
+        }
         assert_eq!(
             os_code(&ModelError::Io(io::Error::from_raw_os_error(32))),
             Some(32)
