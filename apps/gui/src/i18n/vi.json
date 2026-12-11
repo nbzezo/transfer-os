@@ -162,7 +162,15 @@
     "sheet": {
       "method": "Cách chuyển",
       "components": "Thư mục, khóa registry và cài đặt",
-      "noComponents": "Ứng dụng này không có thư mục hay cài đặt riêng để chọn."
+      "noComponents": "Ứng dụng này không có thư mục hay cài đặt riêng để chọn.",
+      "wingetId": "Mã winget:",
+      "unverified": "chưa xác minh",
+      "unverifiedHint": "Mã này được tìm theo tên, có thể không đúng ứng dụng. Chỉ chọn cài lại nếu bạn chắc chắn.",
+      "reasons": "Lý do",
+      "notes": "Ghi chú",
+      "guessed": "đoán",
+      "guessedHint": "Mục này được đoán là thuộc ứng dụng, không có trong quy tắc. Chỉ tích nếu bạn biết nó cần chuyển.",
+      "sensitive": "Có thể chứa bí mật như khóa hay token. Chỉ tích nếu bạn tin máy mới."
     },
     "method": {
       "reinstall": "Cài lại bằng winget ({id}), rồi chép cài đặt bên dưới.",
@@ -253,7 +261,25 @@
       "verifying": "Đang kiểm tra dữ liệu đã chuyển",
       "rolling_back": "Đang hoàn tác"
     },
-    "from": "Từ {name}"
+    "from": "Từ {name}",
+    "apps": "Ứng dụng",
+    "appState": {
+      "installing": "Đang cài",
+      "retrying": "Đang cài lại (lần {n})",
+      "applying": "Đang chép cài đặt",
+      "checking": "Đang chạy thử",
+      "done": {
+        "installed": "Đã cài",
+        "installed_reboot_required": "Đã cài, cần khởi động lại",
+        "already_installed": "Đã có sẵn trên máy này",
+        "failed": "Cài không được",
+        "uncertain": "Chưa rõ đã cài hay chưa",
+        "manual": "Cần cài bằng tay",
+        "skipped": "Không chuyển",
+        "copied": "Đã chép",
+        "copied_partly": "Chép chưa trọn"
+      }
+    }
   },
   "done": {
     "title": "Đã chuyển xong",

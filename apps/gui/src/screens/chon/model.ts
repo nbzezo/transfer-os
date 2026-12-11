@@ -95,11 +95,34 @@ export function strategyChoices(a: AppRecord, role: Role): AppStrategy[] {
   }
 }
 
-/** Default choice: everything, except the parts of apps that will not be moved. */
+/**
+ * App parts the user must tick on purpose (ADR 0013 mục 1): guessed by a heuristic, or marked sensitive by a rule
+ * (keys, tokens). Never ticked by a default or by a bulk control; old packages without the fields have none.
+ */
+export function optIn(m: Manifest) {
+  return new Set(m.apps.flatMap((a) => [...(a.guessed ?? []), ...(a.sensitive ?? [])]));
+}
+
+/** What the sheet shows next to one part of `a`. */
+export const partFlags = (a: AppRecord, id: ItemId) => ({
+  guessed: (a.guessed ?? []).includes(id),
+  sensitive: (a.sensitive ?? []).includes(id),
+});
+
+/** Planner proposes a reinstall only from this confidence on (`WINGET_CONFIDENT` in tos-model, ADR 0013 mục 1). */
+export const WINGET_CONFIDENT = 80;
+
+/** A winget id found with no recorded match, or a weak one: shown with "chưa xác minh" (ADR 0013 mục 4.3). */
+export const wingetUnverified = (a: AppRecord) =>
+  !!a.winget_id && (!a.winget_match || a.winget_match.confidence < WINGET_CONFIDENT);
+
+/** Default choice: everything, except the parts of apps that will not be moved and the opt-in parts. */
 export function initial(m: Manifest) {
   const strategies = Object.fromEntries(m.apps.map((a) => [a.id, a.strategy])) as Record<AppId, AppStrategy>;
+  const behind = leftBehind(m, strategies);
+  const off = optIn(m);
   return {
-    selected: new Set(m.items.map((i) => i.id).filter((id) => !leftBehind(m, strategies).has(id))),
+    selected: new Set(m.items.map((i) => i.id).filter((id) => !behind.has(id) && !off.has(id))),
     strategies,
     targets: Object.fromEntries(m.users.map((u) => [u.sid, accountName(u.account)])) as Record<Sid, string>,
   };
@@ -127,6 +150,45 @@ export function withIds<T>(set: Set<T>, ids: T[], on: boolean) {
   }
   return s;
 }
+
+/**
+ * Move `a` by `to`. Data follows `selected`: an app that stops moving takes out the parts no moving app shares, and
+ * puts them back when it moves again, except the opt-in parts (ADR 0011 mục 1, ADR 0013 mục 1).
+ */
+export function withStrategy(
+  m: Manifest,
+  { selected, strategies }: Pick<Choice, "selected" | "strategies">,
+  a: AppRecord,
+  to: AppStrategy,
+) {
+  const next = { ...strategies, [a.id]: to };
+  let s = selected;
+  if (keeps(to) && !keeps(strategies[a.id] ?? a.strategy)) {
+    const off = optIn(m);
+    s = withIds(
+      s,
+      a.components.filter((id) => !off.has(id)),
+      true,
+    );
+  }
+  if (!keeps(to)) {
+    const behind = leftBehind(m, next);
+    s = withIds(
+      s,
+      a.components.filter((id) => behind.has(id)),
+      false,
+    );
+  }
+  return { selected: s, strategies: next };
+}
+
+/** A bulk checkbox (a user's items): ticking it leaves the opt-in parts alone, unticking takes everything out. */
+export const withBulk = <T>(set: Set<T>, ids: T[], on: boolean, off: Set<T>) =>
+  withIds(
+    set,
+    on ? ids.filter((id) => !off.has(id)) : ids,
+    on,
+  );
 
 /** Users the selected items belong to: owner, or the profile their path sits in. */
 export function usersOf(m: Manifest, selected: Set<ItemId>) {

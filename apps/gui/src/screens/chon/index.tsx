@@ -8,6 +8,7 @@ import {
   KeyRound,
   Search,
   SlidersHorizontal,
+  TriangleAlert,
   User,
   Users,
   type LucideIcon,
@@ -47,8 +48,13 @@ import {
   keeps,
   leftBehind,
   needByDrive,
+  optIn,
+  partFlags,
   strategyChoices,
+  wingetUnverified,
+  withBulk,
   withIds,
+  withStrategy,
   type Group,
 } from "./model";
 import { ExportSheet } from "./ExportSheet";
@@ -162,6 +168,8 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
   const strategyOf = (a: AppRecord) => strategies[a.id] ?? a.strategy;
   // Parts of apps that stay behind: a user's checkbox must not pull them back in.
   const offParts = useMemo(() => leftBehind(m, strategies), [m, strategies]);
+  // Guessed and sensitive parts: only their own checkbox in the app sheet ticks them.
+  const optInParts = useMemo(() => optIn(m), [m]);
   const userIds = (sid: Sid) => (data.owned.get(sid) ?? []).filter((id) => !offParts.has(id));
 
   const total = useMemo(() => m.items.reduce((s, i) => s + (selected.has(i.id) ? fileSize(i) : 0), 0), [m, selected]);
@@ -209,31 +217,40 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
   const set = (ids: ItemId[], on: boolean) => setSelected((s) => withIds(s, ids, on));
   /** Data follows `selected`: an app that stops moving takes its own parts out, and back in when it moves again. */
   const setStrategy = (a: AppRecord, to: AppStrategy) => {
-    const next = { ...strategies, [a.id]: to };
-    setStrategies(next);
-    if (keeps(to) && !keeps(strategyOf(a))) set(a.components, true);
-    if (!keeps(to))
-      set(
-        a.components.filter((id) => leftBehind(m, next).has(id)),
-        false,
-      );
+    const next = withStrategy(m, { selected, strategies }, a, to);
+    setStrategies(next.strategies);
+    setSelected(next.selected);
   };
   const setApp = (a: AppRecord, on: boolean) =>
     setStrategy(a, on ? (strategyChoices(a, role).find(keeps) ?? a.strategy) : "skip");
 
-  function box(ids: ItemId[], { id, label, disabled }: { id?: string; label?: string; disabled?: boolean }) {
+  function box(
+    ids: ItemId[],
+    {
+      id,
+      label,
+      disabled,
+      describedBy,
+      bulk,
+    }: { id?: string; label?: string; disabled?: boolean; describedBy?: string; bulk?: boolean },
+  ) {
     const n = ids.filter((i) => selected.has(i)).length;
     return (
       <input
         type="checkbox"
         id={id}
         aria-label={label}
+        aria-describedby={describedBy}
         checked={n > 0 && n === ids.length}
         ref={(el) => {
           if (el) el.indeterminate = n > 0 && n < ids.length;
         }}
         disabled={disabled || ids.length === 0}
-        onChange={(e) => set(ids, e.target.checked)}
+        onChange={(e) =>
+          bulk
+            ? setSelected((s) => withBulk(s, ids, e.target.checked, optInParts))
+            : set(ids, e.target.checked)
+        }
       />
     );
   }
@@ -242,13 +259,13 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
   const appBytes = (a: AppRecord) =>
     a.components.reduce((s, id) => s + (selected.has(id) ? fileSize(data.byId.get(id)!) : 0), 0);
 
-  function itemRow(i: Item, disabled = false) {
+  function itemRow(i: Item, describedBy?: string) {
     const k = i.kind;
     const Icon = KIND_ICON[k.type];
     const label = data.labels.get(i.id)!;
     return (
       <>
-        {box([i.id], { id: `chk-${i.id}`, disabled })}
+        {box([i.id], { id: `chk-${i.id}`, describedBy })}
         <Icon size={16} className="faint" aria-hidden="true" />
         <label className="row__main" htmlFor={`chk-${i.id}`}>
           <span className="row__title select__line">{k.type === "setting" ? k.name : label.split("\\").pop()}</span>
@@ -268,7 +285,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       const target = targets[u.sid] ?? "";
       return (
         <>
-          {box(userIds(u.sid), { id })}
+          {box(userIds(u.sid), { id, bulk: true })}
           <span className="tile">
             <User size={18} strokeWidth={1.75} />
           </span>
@@ -590,21 +607,65 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
               )}
               <p className="select__method">
                 {t(`select.method.${strategyOf(openApp)}`, { id: openApp.winget_id ?? openApp.name })}
-                {openApp.reasons.map((r) => (
-                  <span key={r} className="faint">
-                    <br />
-                    {r}
-                  </span>
-                ))}
               </p>
+              {openApp.winget_id && (
+                <p className="select__winget">
+                  <span className="faint">{t("select.sheet.wingetId")}</span>{" "}
+                  <span className="mono">{openApp.winget_id}</span>
+                  {wingetUnverified(openApp) && (
+                    <span className="badge badge--warn" title={t("select.sheet.unverifiedHint")}>
+                      {t("select.sheet.unverified")}
+                      <span className="sr-only">: {t("select.sheet.unverifiedHint")}</span>
+                    </span>
+                  )}
+                </p>
+              )}
+              {openApp.reasons.length > 0 && (
+                <>
+                  <h3 className="section-title">{t("select.sheet.reasons")}</h3>
+                  <ul className="select__lines">
+                    {openApp.reasons.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {(openApp.notes ?? []).length > 0 && (
+                <>
+                  <h3 className="section-title">{t("select.sheet.notes")}</h3>
+                  <ul className="select__lines">
+                    {openApp.notes!.map((n, i) => (
+                      <li key={i}>{n}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
               <h3 className="section-title">{t("select.sheet.components")}</h3>
               {openApp.components.length > 0 ? (
                 <ul className="list">
-                  {openApp.components.map((id) => (
-                    <li key={id} className="row">
-                      {itemRow(data.byId.get(id)!)}
-                    </li>
-                  ))}
+                  {openApp.components.map((id) => {
+                    const f = partFlags(openApp, id);
+                    const guess = `guess-${openApp.id}-${id}`;
+                    const warn = `warn-${openApp.id}-${id}`;
+                    const about = [f.guessed && guess, f.sensitive && warn].filter(Boolean).join(" ");
+                    return (
+                      <li key={id} className="row select__part">
+                        {itemRow(data.byId.get(id)!, about || undefined)}
+                        {f.guessed && (
+                          <span id={guess} className="badge" title={t("select.sheet.guessedHint")}>
+                            {t("select.sheet.guessed")}
+                            <span className="sr-only">: {t("select.sheet.guessedHint")}</span>
+                          </span>
+                        )}
+                        {f.sensitive && (
+                          <p id={warn} className="select__warn">
+                            <TriangleAlert size={14} aria-hidden="true" />
+                            {t("select.sheet.sensitive")}
+                          </p>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : (
                 <p className="muted">{t("select.sheet.noComponents")}</p>

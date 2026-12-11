@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { CircleCheck, Pause, Play, TriangleAlert } from "lucide-react";
+import { CircleCheck, CircleMinus, LoaderCircle, Pause, Play, TriangleAlert, type LucideIcon } from "lucide-react";
 import { formatBytes, formatNumber, formatSpeed, t, type Key } from "../../i18n";
-import { call, IpcFailure, useIpcEvent, type Call, type Progress } from "../../ipc";
+import { call, IpcFailure, useIpcEvent, type Call, type Manifest, type Progress } from "../../ipc";
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { machineLink } from "../chao-mung/role";
 import { onPackage, packageManifest, packageReady } from "../dang-nhan/package";
 import { forgetScan } from "../quet/scan";
 import { setUiState } from "../../uiState.ts";
+import { appRows, appStateText, withAppState, type AppStates, type Tone } from "./apps";
 import "./style.css";
 
 /**
@@ -16,6 +17,13 @@ import "./style.css";
  * machine puts the package in place until `finished`.
  */
 type Mode = "send" | "receive" | "apply";
+
+const TONE_ICON: Record<Tone, LucideIcon> = {
+  busy: LoaderCircle,
+  ok: CircleCheck,
+  warn: TriangleAlert,
+  none: CircleMinus,
+};
 
 export const Send = () => <Transfer mode="send" />;
 export const Receive = () => <Transfer mode="receive" />;
@@ -27,7 +35,8 @@ function Transfer({ mode }: { mode: Mode }) {
   const [sent, setSent] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string>();
-  const [from, setFrom] = useState<string>();
+  const [opened, setOpened] = useState<Manifest>();
+  const [apps, setApps] = useState<AppStates>(new Map());
   const [link] = useState(machineLink);
 
   useEffect(() => {
@@ -41,8 +50,8 @@ function Transfer({ mode }: { mode: Mode }) {
       // Also after a reload: the page asks the agent for the open package again (ADR 0011 mục 2).
       let live = true;
       packageManifest().then(
-        (m) => live && setFrom(m.source.hostname),
-        () => {}, // only a caption; the transfer itself does not need it
+        (m) => live && setOpened(m),
+        () => {}, // only the caption and app names; the transfer itself does not need them
       );
       return () => {
         live = false;
@@ -53,6 +62,7 @@ function Transfer({ mode }: { mode: Mode }) {
   useIpcEvent((e) => {
     if (e.event === "progress") setP(e.data);
     else if (e.event === "warning") setWarnings((w) => [...w, e.data.message]);
+    else if (e.event === "app" && mode === "apply") setApps((s) => withAppState(s, e.data.app, e.data.state));
     else if (e.event === "package_sent" && mode === "send") {
       forgetScan(); // choosing again means a new scan and a new package (ADR 0011 mục 1)
       setSent(true);
@@ -79,6 +89,7 @@ function Transfer({ mode }: { mode: Mode }) {
   const percent = sent ? 100 : total ? Math.min(100, Math.floor((done / total) * 100)) : null;
   const speed = !paused && p?.bytes_per_sec ? p.bytes_per_sec : 0;
   const minutesLeft = p && speed ? Math.ceil((p.total_bytes - p.done_bytes) / speed / 60) : 0;
+  const rows = appRows(opened, apps);
   const key = mode === "send" ? `send.${link}` : mode === "receive" ? `receive.${link}` : "transfer";
   const title = sent ? t(`${key}.done` as Key) : paused ? t("transfer.paused") : t(`${key}.title` as Key);
 
@@ -126,7 +137,7 @@ function Transfer({ mode }: { mode: Mode }) {
         </div>
       ) : (
         <div className="transfer" data-paused={paused}>
-          {from && <p className="faint transfer__from">{t("transfer.from", { name: from })}</p>}
+          {opened && <p className="faint transfer__from">{t("transfer.from", { name: opened.source.hostname })}</p>}
           <p className="transfer__phase muted">
             {p
               ? t(`transfer.phase.${p.phase}`)
@@ -176,6 +187,36 @@ function Transfer({ mode }: { mode: Mode }) {
                 {p.current}
               </span>
             </p>
+          )}
+
+          {rows.length > 0 && (
+            <section className="transfer__apps" aria-labelledby="apps-title">
+              <h2 id="apps-title" className="card__title">
+                {t("transfer.apps")}
+              </h2>
+              <ul className="list">
+                {rows.map(({ app, state }) => {
+                  const s = appStateText(state);
+                  const Icon = TONE_ICON[s.tone];
+                  return (
+                    <li key={app.id} className="row" data-app={app.id}>
+                      <span className="tile" aria-hidden="true">
+                        {app.name.charAt(0)}
+                      </span>
+                      <span className="row__main row__title">{app.name}</span>
+                      <span className={`transfer__app-state transfer__app-state--${s.tone}`}>
+                        <Icon
+                          size={16}
+                          className={s.tone === "busy" && !paused ? "spin" : undefined}
+                          aria-hidden="true"
+                        />
+                        {t(s.key as Key, s.vars)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           )}
 
           {warnings.length > 0 && (
