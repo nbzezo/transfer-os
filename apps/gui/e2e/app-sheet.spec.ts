@@ -82,6 +82,14 @@ test("Zalo sheet: empty notes hide their section; a confident winget id is not m
   await expect(sheet.locator(".select__winget")).not.toContainText(S.unverified);
 });
 
+test("Kaspersky sheet: a red tier reads as a word too", async ({ page }) => {
+  await oldMachineChoosing(page);
+  await appButton(page, "Kaspersky Standard").click();
+  const sheet = page.getByRole("dialog", { name: "Kaspersky Standard" });
+  await expect(sheet).toBeVisible();
+  await expect(sheet.locator(".sheet__header .tag")).toHaveText(vi.tags.red); // case 2
+});
+
 test("Đang chuyển: each app shows its latest state; unknown apps are left out", async ({ page }) => {
   await newMachineChoosing(page);
   await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
@@ -89,6 +97,8 @@ test("Đang chuyển: each app shows its latest state; unknown apps are left out
   await button(page, vi.preflight.start).click();
   await expect(page).toHaveURL(/#\/dang-chuyen$/);
   await button(page, vi.transfer.pause).click(); // keeps the mock from finishing mid-test
+
+  // The mock sends the first states before `start` answers, so before this screen listens (app-store.ts).
 
   const apps = page.getByRole("region", { name: vi.transfer.apps });
   const row = (name: string) => apps.locator("li").filter({ hasText: name });

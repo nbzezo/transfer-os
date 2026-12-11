@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { CircleCheck, CircleMinus, LoaderCircle, Pause, Play, TriangleAlert, type LucideIcon } from "lucide-react";
 import { formatBytes, formatNumber, formatSpeed, t, type Key } from "../../i18n";
 import { call, IpcFailure, useIpcEvent, type Call, type Manifest, type Progress } from "../../ipc";
@@ -8,7 +8,8 @@ import { machineLink } from "../chao-mung/role";
 import { onPackage, packageManifest, packageReady } from "../dang-nhan/package";
 import { forgetScan } from "../quet/scan";
 import { setUiState } from "../../uiState.ts";
-import { appRows, appStateText, withAppState, type AppStates, type Tone } from "./apps";
+import { appStates, onAppStates } from "./app-store";
+import { appRows, appStateText, type Tone } from "./apps";
 import "./style.css";
 
 /**
@@ -36,7 +37,7 @@ function Transfer({ mode }: { mode: Mode }) {
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string>();
   const [opened, setOpened] = useState<Manifest>();
-  const [apps, setApps] = useState<AppStates>(new Map());
+  const apps = useSyncExternalStore(onAppStates, appStates);
   const [link] = useState(machineLink);
 
   useEffect(() => {
@@ -62,7 +63,6 @@ function Transfer({ mode }: { mode: Mode }) {
   useIpcEvent((e) => {
     if (e.event === "progress") setP(e.data);
     else if (e.event === "warning") setWarnings((w) => [...w, e.data.message]);
-    else if (e.event === "app" && mode === "apply") setApps((s) => withAppState(s, e.data.app, e.data.state));
     else if (e.event === "package_sent" && mode === "send") {
       forgetScan(); // choosing again means a new scan and a new package (ADR 0011 mục 1)
       setSent(true);
@@ -89,7 +89,7 @@ function Transfer({ mode }: { mode: Mode }) {
   const percent = sent ? 100 : total ? Math.min(100, Math.floor((done / total) * 100)) : null;
   const speed = !paused && p?.bytes_per_sec ? p.bytes_per_sec : 0;
   const minutesLeft = p && speed ? Math.ceil((p.total_bytes - p.done_bytes) / speed / 60) : 0;
-  const rows = appRows(opened, apps);
+  const rows = mode === "apply" ? appRows(opened, apps) : [];
   const key = mode === "send" ? `send.${link}` : mode === "receive" ? `receive.${link}` : "transfer";
   const title = sent ? t(`${key}.done` as Key) : paused ? t("transfer.paused") : t(`${key}.title` as Key);
 

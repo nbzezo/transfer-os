@@ -444,15 +444,15 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           return fail("invalid_state", "Kiểm tra trước còn lỗi. Xử lý rồi bắt đầu lại.");
         const id = plan.package_id;
         state = "applying";
-        // One state per app that moves (ADR 0013 mục 3): installing or copying now, its outcome at the end.
+        // One state per app that moves (ADR 0013 mục 3): installing or copying now, its outcome at the end. The
+        // first ones go out before `start` answers, the earliest the agent can send them: Đang chuyển is not shown
+        // yet, so the GUI must keep them from app start (dang-chuyen/app-store.ts).
         const moving = plan.apps.filter((a) => a.strategy === "reinstall" || a.strategy === "copy_whole");
-        later(() =>
-          moving.forEach(({ app, strategy }) =>
-            emit({
-              event: "app",
-              data: { app, state: strategy === "reinstall" ? { state: "installing", attempt: 1 } : { state: "applying" } },
-            }),
-          ),
+        moving.forEach(({ app, strategy }) =>
+          emit({
+            event: "app",
+            data: { app, state: strategy === "reinstall" ? { state: "installing", attempt: 1 } : { state: "applying" } },
+          }),
         );
         run(["applying", "verifying"], bytesOf(manifest, plan.selected), plan.selected.length, () => {
           moving.forEach(({ app, strategy }) =>
