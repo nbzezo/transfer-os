@@ -256,7 +256,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Lỗi: {e:#}");
-            tracing::error!(error = %format!("{e:#}"), "command failed");
+            tracing::error!(error = %tos_cli::Fail::log_line(&e), "command failed");
             ExitCode::from(exit_code(&e) as u8)
         }
     }

@@ -36,6 +36,18 @@ pub enum ExportBaseError {
 }
 
 impl ExportBaseError {
+    /// Loại lỗi, không đường dẫn hay giá trị: để ghi nhật ký (câu đầy đủ chỉ cho lời đáp IPC và màn hình CLI).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::BadDir(_) => "bad_dir",
+            Self::Mixed(_) => "mixed_encryption",
+            Self::PasswordRequired(_) => "password_required",
+            Self::WrongPassword(_) => "wrong_password",
+            Self::Missing(_) => "missing",
+            Self::Bad(_) => "bad_package",
+        }
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::BadDir(m)
@@ -107,7 +119,7 @@ pub fn open_export_base(
     // Mã trong index trước Argon2: thư mục đổi tên không tốn một lần suy khóa.
     let index: PackageIndex = src
         .get(INDEX)
-        .map_err(|e| missing(e.to_string()))
+        .map_err(|e| missing(format!("không đọc được {INDEX} ({:?})", e.kind())))
         // Chỉ loại lỗi và vị trí: câu lỗi của serde có thể chép lại giá trị trong file (AGENTS.md).
         .and_then(|b| {
             serde_json::from_slice(&b).map_err(|e| {
@@ -120,10 +132,7 @@ pub fn open_export_base(
             })
         })?;
     if !index.package_id.eq_ignore_ascii_case(&id) {
-        return Err(bad(format!(
-            "thư mục mang tên {id} nhưng chứa gói {}; không đổi tên thư mục gói",
-            index.package_id
-        )));
+        return Err(bad(other_package(&index.package_id)));
     }
     let base = match password {
         Some(pw) => BaseInput::open_encrypted(&mut src, pw).map_err(|e| match e {
@@ -135,8 +144,7 @@ pub fn open_export_base(
                 "mật khẩu này không mở được gói nền {id} (mật khẩu khác, hoặc thông tin khóa của gói nền hỏng): \
                  gói tăng dần dùng đúng mật khẩu của gói nền"
             )),
-            UnlockError::BaseMissing(m) => missing(m),
-            e => bad(e.to_string()),
+            e => from_package(&id, e),
         })?,
         None => BaseInput::open(&mut src).map_err(|e| {
             let encrypted = matches!(
@@ -148,15 +156,12 @@ pub fn open_export_base(
                     "gói nền {id} đã mã hóa: lần xuất tăng dần cần đúng mật khẩu của gói nền"
                 ))
             } else {
-                bad(e.to_string())
+                from_package(&id, e.into())
             }
         })?,
     };
     if !base.package_id().eq_ignore_ascii_case(&id) {
-        return Err(bad(format!(
-            "thư mục mang tên {id} nhưng chứa gói {}",
-            base.package_id()
-        )));
+        return Err(bad(other_package(base.package_id())));
     }
     for c in &base.index().chunks {
         let ok = std::fs::symlink_metadata(dir.join(chunk_name(c.n)))
@@ -169,4 +174,40 @@ pub fn open_export_base(
         }
     }
     Ok((id, base))
+}
+
+/// Mã gói đọc từ file chỉ được in khi là một mã gói hợp lệ; khác thì câu cố định (không chép giá trị trong file).
+fn other_package(found: &str) -> String {
+    let which = if check_package_id(found).is_ok() {
+        format!("gói {found}")
+    } else {
+        "gói khác".to_owned()
+    };
+    format!("thư mục mang tên mã này nhưng chứa {which}; không đổi tên thư mục gói")
+}
+
+/// Lỗi của tos-package khi mở gói nền → câu **cố định** theo loại: câu gốc có thể chép giá trị trong `index.json` /
+/// `manifest.json` (tên luồng, đường dẫn mục, …), nên không chuyển tiếp. Lỗi nhập/xuất chỉ giữ loại lỗi.
+fn from_package(id: &str, e: UnlockError) -> ExportBaseError {
+    let why = match e {
+        UnlockError::Io(e) => {
+            return ExportBaseError::Missing(format!(
+                "gói nền {id}: không đọc được ({:?}); chép lại đủ thư mục gói nền",
+                e.kind()
+            ));
+        }
+        UnlockError::BaseMissing(_) => {
+            return ExportBaseError::Missing(format!(
+                "gói nền {id}: thiếu {INDEX} hoặc {MANIFEST}; chép lại đủ thư mục gói nền"
+            ));
+        }
+        UnlockError::BaseMismatch(_) => {
+            "là gói tăng dần (gói nền chỉ một tầng) hoặc không khớp; chọn bản gửi trước hay gói đầy đủ"
+        }
+        UnlockError::Corrupt(_) | UnlockError::BaseWrongPassword(_) => {
+            "gói hỏng (index.json, manifest.json hoặc thông tin khóa không hợp lệ)"
+        }
+        UnlockError::NotEncrypted | UnlockError::WrongPassword => "không mở được",
+    };
+    ExportBaseError::Bad(format!("gói nền {id}: {why}"))
 }

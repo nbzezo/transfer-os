@@ -26,7 +26,7 @@ use tos_win::profile;
 
 use crate::{
     EXIT_BAD_PACKAGE, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, EXIT_PASSWORD, EXIT_USAGE, Env,
-    Warn, fail, new_package_id, same_name,
+    Warn, fail, fail_logged, new_package_id, same_name,
 };
 
 /// Lời nhắn của phần quét/đóng gói: thông tin ra stdout, cảnh báo ra stderr.
@@ -310,7 +310,7 @@ pub const EXPORT_PRESYNC_WITH_BASE: &str = "--presync và --base không dùng c�
 /// mục 2): tên là một mã gói, và nằm ngay trong `to`, vì `import --from` tìm gói nền cạnh gói tăng dần theo mã, không
 /// có `--base`. Trả mã gói nền viết thường.
 pub fn check_export_base(to: &Path, base_dir: &Path) -> Result<String> {
-    let (id, parent) = export_base_id(base_dir).map_err(base_error)?;
+    let (id, parent) = export_base_id(base_dir).map_err(|e| base_error(e, None))?;
     let abs_to = std::path::absolute(to).with_context(|| format!("đường dẫn {}", to.display()))?;
     let key = |p: &Path| {
         p.to_string_lossy()
@@ -318,7 +318,7 @@ pub fn check_export_base(to: &Path, base_dir: &Path) -> Result<String> {
             .to_lowercase()
     };
     if key(&parent) != key(&abs_to) {
-        return Err(fail(
+        return Err(fail_logged(
             EXIT_USAGE,
             format!(
                 "gói nền {} phải nằm ngay trong thư mục --to {} (máy mới tìm gói nền cạnh gói tăng dần): chép gói nền \
@@ -326,13 +326,15 @@ pub fn check_export_base(to: &Path, base_dir: &Path) -> Result<String> {
                 base_dir.display(),
                 to.display()
             ),
+            format!("gói nền {id}: không nằm ngay trong --to"),
         ));
     }
     Ok(id)
 }
 
-/// Mã thoát của lỗi gói nền (hợp đồng P6-3 (a2) mục 2).
-fn base_error(e: ExportBaseError) -> anyhow::Error {
+/// Mã thoát của lỗi gói nền (hợp đồng P6-3 (a2) mục 2). Câu lỗi (có đường dẫn) ra màn hình; nhật ký chỉ mã gói nền
+/// `p` và loại lỗi (Lead-P6, #180).
+fn base_error(e: ExportBaseError, p: Option<&str>) -> anyhow::Error {
     let code = match &e {
         ExportBaseError::BadDir(_) | ExportBaseError::Mixed(_) => EXIT_USAGE,
         ExportBaseError::PasswordRequired(_) | ExportBaseError::WrongPassword(_) => EXIT_PASSWORD,
@@ -345,7 +347,11 @@ fn base_error(e: ExportBaseError) -> anyhow::Error {
         ExportBaseError::WrongPassword(_) => "; chưa ghi gì",
         _ => "",
     };
-    fail(code, format!("{e}{hint}"))
+    fail_logged(
+        code,
+        format!("{e}{hint}"),
+        format!("gói nền {}: {}", p.unwrap_or("-"), e.kind()),
+    )
 }
 
 /// `export --to`: đóng gói vào thư mục trên ổ rời (bản đầy đủ, xem [`export_with`]).
@@ -374,7 +380,7 @@ pub fn export_with(env: &mut Env, to: &Path, users: &[String], mode: &ExportMode
     let base = match &mode.base_dir {
         Some(d) => Some(
             open_export_base(d, password.as_ref())
-                .map_err(base_error)?
+                .map_err(|e| base_error(e, base_id.as_deref()))?
                 .1,
         ),
         None => None,

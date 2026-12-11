@@ -928,9 +928,9 @@ impl Agent {
         presync: bool,
         password: Option<Secret>,
     ) -> Result<Reply, IpcError> {
-        let Some(src) = &self.source else {
+        if self.source.is_none() {
             return Err(failed("Bản agent này chưa xuất gói được."));
-        };
+        }
         if presync && base_dir.is_some() {
             return Err(err(ErrorCode::BadRequest, EXPORT_PRESYNC_WITH_BASE));
         }
@@ -940,17 +940,16 @@ impl Agent {
             .transpose()
             .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         let root = PathBuf::from(dir);
-        let warning = src.check_export_dir(&root)?;
         // Gói nền (hợp đồng P6-3 (a2) mục 2): mở và kiểm **trước** khi lấy bản quét, nên lỗi (sai mật khẩu, trộn mã
-        // hóa, thiếu khối) không tiêu lần quét. Argon2 của gói nền chạy ở đây như `ImportFrom` (agent không có tokio).
-        // Không có bộ đếm sai như máy đích: ai cầm ổ rời thì dò mật khẩu gói được ngay trên ổ, không cần agent.
-        let base = base_dir
-            .map(|d| {
-                tos_core::export_base::open_export_base(Path::new(d), password.as_ref())
-                    .map(|(_, b)| b)
-                    .map_err(export_base_error)
-            })
-            .transpose()?;
+        // hóa, thiếu khối) không tiêu lần quét. Argon2 của gói nền chạy ở đây như `ImportFrom` (lead chính đồng ý).
+        let base = match base_dir {
+            Some(d) => Some(self.export_base(Path::new(d), password.as_ref())?),
+            None => None,
+        };
+        let Some(src) = &self.source else {
+            return Err(failed("Bản agent này chưa xuất gói được."));
+        };
+        let warning = src.check_export_dir(&root)?;
         let mut prep = src.take_for_send()?;
         prep.manifest.presync = presync;
         if let Some(b) = &base {
@@ -969,6 +968,52 @@ impl Agent {
         });
         self.job = Some(Running { ctrl, done, handle });
         Ok(Reply::Ok)
+    }
+
+    /// Gói nền của `ExportTo`, có bộ đếm sai mật khẩu (lead chính chốt ở #180): agent chạy quyền admin và `base_dir` do
+    /// bên gọi IPC đưa, nên không để agent thành chỗ thử mật khẩu của gói nằm ở nơi bên gọi không đọc được. Dùng lại
+    /// đúng `unlock_failures` theo mã gói nền P (viết thường, như `Unlock`/`ImportFrom`): đủ `MAX_UNLOCK_FAILURES` →
+    /// `TOO_MANY_WRONG` trước Argon2; sai → tăng; mở được → xóa bộ đếm của P. Thiếu mật khẩu không tính. Nhật ký chỉ mã
+    /// P và loại lỗi, không đường dẫn.
+    #[cfg(windows)]
+    fn export_base(
+        &mut self,
+        dir: &Path,
+        password: Option<&Password>,
+    ) -> Result<tos_package::BaseInput, IpcError> {
+        use tos_core::export_base::{ExportBaseError, export_base_id, open_export_base};
+        let logged = |p: Option<&str>, e: &ExportBaseError| {
+            tracing::warn!(
+                base = p.unwrap_or("-"),
+                kind = e.kind(),
+                "ExportTo: gói nền không dùng được"
+            );
+        };
+        let (p, _) = export_base_id(dir)
+            .inspect_err(|e| logged(None, e))
+            .map_err(export_base_error)?;
+        if self
+            .unlock_failures
+            .get(&p)
+            .is_some_and(|n| *n >= MAX_UNLOCK_FAILURES)
+        {
+            tracing::warn!(base = %p, "ExportTo: gói nền bị chặn vì sai mật khẩu quá số lần");
+            return Err(invalid(TOO_MANY_WRONG));
+        }
+        match open_export_base(dir, password) {
+            Ok((_, b)) => {
+                self.unlock_failures.remove(&p);
+                Ok(b)
+            }
+            Err(e) => {
+                if matches!(e, ExportBaseError::WrongPassword(_)) {
+                    let n = self.unlock_failures.entry(p.clone()).or_default();
+                    *n = (*n + 1).min(MAX_UNLOCK_FAILURES);
+                }
+                logged(Some(&p), &e);
+                Err(export_base_error(e))
+            }
+        }
     }
 
     #[cfg(not(windows))]

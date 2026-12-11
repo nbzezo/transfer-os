@@ -54,6 +54,18 @@ pub const EXIT_CANCELLED: i32 = 130;
 pub struct Fail {
     pub code: i32,
     pub msg: String,
+    /// Dòng ghi nhật ký thay cho `msg` khi `msg` có đường dẫn hay giá trị không được vào log (vd. lỗi gói nền: chỉ mã
+    /// gói và loại lỗi). `None` → nhật ký ghi `msg`.
+    pub log: Option<String>,
+}
+
+impl Fail {
+    /// Dòng nhật ký của lỗi `e`: `Fail::log` nếu có, không thì cả chuỗi lỗi.
+    pub fn log_line(e: &anyhow::Error) -> String {
+        e.downcast_ref::<Fail>()
+            .and_then(|f| f.log.clone())
+            .unwrap_or_else(|| format!("{e:#}"))
+    }
 }
 
 impl fmt::Display for Fail {
@@ -68,6 +80,17 @@ pub fn fail(code: i32, msg: impl Into<String>) -> anyhow::Error {
     Fail {
         code,
         msg: msg.into(),
+        log: None,
+    }
+    .into()
+}
+
+/// Như [`fail`], nhật ký chỉ ghi `log` (xem [`Fail::log`]).
+pub fn fail_logged(code: i32, msg: impl Into<String>, log: impl Into<String>) -> anyhow::Error {
+    Fail {
+        code,
+        msg: msg.into(),
+        log: Some(log.into()),
     }
     .into()
 }

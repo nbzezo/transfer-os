@@ -2924,7 +2924,7 @@
               "type": "object",
               "properties": {
                 "base_dir": {
-                  "description": "Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ. Tên thư mục phải\nlà mã gói nền; thư mục cha tùy ý (khác `dir` thì máy mới cần `ImportFrom.base_dir`). Gói nền mở bằng chính\n`password` trước khi lấy bản quét: trộn mã hóa hay tên sai → `BadRequest`; gói nền mã hóa mà `None` →\n`PasswordRequired`; sai → `WrongPassword`; thiếu gói hay khối nền (chỉ kiểm có mặt, đúng cỡ) →\n`BaseMissing`; gói nền hỏng hay khác mã → `BaseMismatch`.",
+                  "description": "Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ. Tên thư mục phải\nlà mã gói nền; thư mục cha tùy ý (khác `dir` thì máy mới cần `ImportFrom.base_dir`). Gói nền mở bằng chính\n`password` trước khi lấy bản quét: trộn mã hóa hay tên sai → `BadRequest`; gói nền mã hóa mà `None` →\n`PasswordRequired`; sai → `WrongPassword`, đếm theo mã gói nền chung với `Unlock`/`ImportFrom` (đủ số lần →\n`InvalidState`, chặn trước khi suy khóa); thiếu gói hay khối nền (chỉ kiểm có mặt, đúng cỡ) →\n`BaseMissing`; gói nền hỏng hay khác mã → `BaseMismatch`.",
                   "type": [
                     "string",
                     "null"

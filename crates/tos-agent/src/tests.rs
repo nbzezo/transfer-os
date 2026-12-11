@@ -3898,6 +3898,79 @@ fn source_export_presync_then_incremental() {
     assert!(matches!(found, tos_package::Unlocked::Incremental { .. }));
 }
 
+/// Lead chính chốt ở #180: `ExportTo { base_dir }` đếm lần sai mật khẩu gói nền theo mã P, chung `unlock_failures`
+/// với `Unlock`/`ImportFrom`. Thiếu mật khẩu không tính; mở được thì xóa bộ đếm; sai đủ `MAX_UNLOCK_FAILURES` →
+/// `TOO_MANY_WRONG` trước Argon2, kể cả với mật khẩu đúng; lần quét còn nguyên. Nhật ký chỉ mã P và loại lỗi, không
+/// đường dẫn (Lead-P6).
+#[test]
+fn source_export_base_counts_wrong_passwords() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let pw = test_password();
+    let wrong = format!("{pw}-khac");
+    let out = l.root.join("usb-nguon");
+    let export = |base: Option<&Path>, password: Option<&str>| Call::ExportTo {
+        dir: out.to_string_lossy().into_owned(),
+        base_dir: base.map(|b| b.to_string_lossy().into_owned()),
+        presync: base.is_none(),
+        password: password.map(|p| Secret::new(p.to_owned())),
+    };
+    let m1 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m1);
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(None, Some(&pw)));
+    export_done(&mut l, &m1.package_id);
+    let base_dir = out.join(&m1.package_id);
+    let code = |l: &mut Lab, password: Option<&str>| {
+        fails(&mut l.agent, export(Some(&base_dir), password))
+    };
+
+    // Hai lần sai rồi mở đúng: xóa bộ đếm.
+    let m2 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m2);
+    for _ in 0..2 {
+        assert_eq!(code(&mut l, Some(&wrong)).code, ErrorCode::WrongPassword);
+    }
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(Some(&base_dir), Some(&pw)));
+    export_done(&mut l, &m2.package_id);
+
+    let m3 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m3);
+    let (blocked, logs) = capture_logs(|| {
+        assert_eq!(
+            code(&mut l, None).code,
+            ErrorCode::PasswordRequired,
+            "không tính"
+        );
+        for i in 0..MAX_UNLOCK_FAILURES {
+            assert_eq!(
+                code(&mut l, Some(&wrong)).code,
+                ErrorCode::WrongPassword,
+                "lần {i}"
+            );
+        }
+        code(&mut l, Some(&pw))
+    });
+    assert_eq!(blocked.code, ErrorCode::InvalidState, "{blocked:?}");
+    assert_eq!(blocked.message, TOO_MANY_WRONG);
+    assert!(
+        logs.contains(&m1.package_id) && logs.contains("wrong_password"),
+        "{logs}"
+    );
+    let root = l.root.to_string_lossy().into_owned();
+    assert!(
+        !logs.contains(&root) && !logs.contains("usb-nguon"),
+        "lộ đường dẫn: {logs}"
+    );
+    assert_hidden(&[logs, format!("{blocked:?}")], &[&pw, &wrong]);
+
+    // Lần quét chưa bị tiêu: xuất đầy đủ vẫn được.
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(None, Some(&pw)));
+    export_done(&mut l, &m3.package_id);
+}
+
 /// ADR 0015 mục 7: máy đích nhận `start` có mật khẩu → `BadRequest` (mở khóa ở `import_from`), lời báo không chứa
 /// mật khẩu, không áp gì.
 #[test]

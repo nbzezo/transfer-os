@@ -245,6 +245,21 @@ fn plain_incremental_and_mixing() {
         base_dir: Some(base_dir.clone()),
         presync: false,
     };
+    // Gói nền rõ có index bị sửa (đoạn trỏ tới luồng lạ): `validate` của tos-package báo kèm tên luồng; câu lỗi ra
+    // ngoài là câu cố định, mã 9, không chép giá trị trong file (Lead-P6, #180).
+    let index_path = base_dir.join(tos_package::INDEX);
+    let saved = fs::read(&index_path).unwrap();
+    let mut ix: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let mut seg = ix["segments"][0].clone();
+    seg["stream"] = "BI-MAT-luong".into();
+    ix["segments"].as_array_mut().unwrap().push(seg);
+    fs::write(&index_path, serde_json::to_vec(&ix).unwrap()).unwrap();
+    let err = source::export_with(&mut env(&lab, None), &lab.usb, &[], &inc).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_BAD_PACKAGE, "{err:#}");
+    assert!(!format!("{err:#}").contains("BI-MAT"), "{err:#}");
+    assert_eq!(packages(&lab.usb).len(), 1, "chưa ghi gì");
+    fs::write(&index_path, saved).unwrap();
+
     // Gói nền rõ, lần này mã hóa: trộn.
     let err =
         source::export_with(&mut env(&lab, Some(&lab.password)), &lab.usb, &[], &inc).unwrap_err();
@@ -292,6 +307,12 @@ fn base_dir_errors_write_nothing() {
         let err = source::export_with(&mut env(&lab, password), &lab.usb, &[], &mode)
             .expect_err("phải lỗi");
         assert_eq!(packages(&lab.usb), before, "không tạo gói mới: {err:#}");
+        // Nhật ký chỉ mã gói nền và loại lỗi, không đường dẫn (Lead-P6, #180).
+        let log = tos_cli::Fail::log_line(&err);
+        assert!(
+            !log.contains(&*lab.root.to_string_lossy()) && !log.contains('\\'),
+            "nhật ký có đường dẫn: {log}"
+        );
         (exit_code(&err), format!("{err:#}"))
     };
     let with = |d: PathBuf| ExportMode {
@@ -369,6 +390,21 @@ fn base_dir_errors_write_nothing() {
     assert_eq!(code, EXIT_BAD_PACKAGE, "{msg}");
     assert!(!msg.contains("BI-MAT"), "{msg}");
     fs::remove_dir_all(&junk).unwrap();
+
+    // `package_id` trong index không phải mã gói (khoảng trắng, gạch chéo): câu cố định, không in lại (Lead-P6, #180).
+    let odd = lab.usb.join("ma-la-01");
+    fs::create_dir_all(&odd).unwrap();
+    fs::write(odd.join(tos_package::MANIFEST), b"{}").unwrap();
+    fs::write(
+        odd.join(tos_package::INDEX),
+        br#"{"package_id":"BI MAT/trong goi","chunks":[],"segments":[]}"#,
+    )
+    .unwrap();
+    let (code, msg) = run(pw, with(odd.clone()));
+    assert_eq!(code, EXIT_BAD_PACKAGE, "{msg}");
+    assert!(!msg.contains("BI MAT"), "{msg}");
+    assert!(msg.contains("gói khác"), "{msg}");
+    fs::remove_dir_all(&odd).unwrap();
 
     // Thiếu một khối nền: mã 9.
     let n = index_of(&base_dir).chunks[0].n;
