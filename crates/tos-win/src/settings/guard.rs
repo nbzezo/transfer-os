@@ -120,26 +120,35 @@ fn is_blank(c: char) -> bool {
 /// Kết quả bằng `CommandLineToArgvW("x " + s)[1..]` (test vi sai). Chứa NUL → `None` (API dừng ở
 /// NUL, phần sau sẽ bị bỏ qua lặng lẽ).
 pub fn split_args(s: &str) -> Option<Vec<String>> {
+    let tokens = split_args_marked(s, &|_| false)?;
+    Some(tokens.into_iter().map(|(t, _)| t).collect())
+}
+
+/// [`split_args`] kèm cờ cho mỗi đối số: `true` khi một ký tự nào đã đọc cho đối số đó (kể cả
+/// `\` và `"` đã tiêu) có vị trí byte `i` trong `s` mà `from_env(i)`.
+fn split_args_marked(s: &str, from_env: &dyn Fn(usize) -> bool) -> Option<Vec<(String, bool)>> {
     if s.contains('\0') {
         return None;
     }
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut out = Vec::new();
     let mut i = 0;
     loop {
-        while i < chars.len() && is_blank(chars[i]) {
+        while i < chars.len() && is_blank(chars[i].1) {
             i += 1;
         }
         if i >= chars.len() {
             return Some(out);
         }
         let mut cur = String::new();
+        let mut env = false;
         let (mut backslashes, mut quotes) = (0usize, 0u32);
         while i < chars.len() {
-            let c = chars[i];
+            let (at, c) = chars[i];
             if is_blank(c) && quotes == 0 {
                 break;
             }
+            env |= from_env(at);
             match c {
                 '\\' => {
                     cur.push('\\');
@@ -158,7 +167,8 @@ pub fn split_args(s: &str) -> Option<Vec<String>> {
                     }
                     backslashes = 0;
                     i += 1;
-                    while i < chars.len() && chars[i] == '"' {
+                    while i < chars.len() && chars[i].1 == '"' {
+                        env |= from_env(chars[i].0);
                         quotes += 1;
                         if quotes == 3 {
                             cur.push('"');
@@ -177,7 +187,7 @@ pub fn split_args(s: &str) -> Option<Vec<String>> {
                 }
             }
         }
-        out.push(cur);
+        out.push((cur, env));
     }
 }
 
@@ -189,10 +199,18 @@ pub fn split_args(s: &str) -> Option<Vec<String>> {
 /// rỗng (API trả đường dẫn của chính tiến trình), có NUL, bắt đầu bằng dấu cách/tab (API cho
 /// tên chương trình rỗng), ngoặc của tên chương trình không đóng hoặc dính liền ký tự sau.
 pub fn split_command_line(cmd: &str) -> Option<Vec<String>> {
+    let (exe, rest) = split_exe(cmd)?;
+    let mut out = vec![exe.to_string()];
+    out.extend(split_args(rest)?);
+    Some(out)
+}
+
+/// Tên chương trình và phần đối số còn lại (đuôi của `cmd`) theo [`split_command_line`].
+fn split_exe(cmd: &str) -> Option<(&str, &str)> {
     if cmd.is_empty() || cmd.contains('\0') || cmd.starts_with(is_blank) {
         return None;
     }
-    let (exe, rest) = match cmd.strip_prefix('"') {
+    Some(match cmd.strip_prefix('"') {
         Some(inner) => {
             let end = inner.find('"')?;
             let rest = &inner[end + 1..];
@@ -205,10 +223,7 @@ pub fn split_command_line(cmd: &str) -> Option<Vec<String>> {
             let end = cmd.find(is_blank).unwrap_or(cmd.len());
             (&cmd[..end], &cmd[end..])
         }
-    };
-    let mut out = vec![exe.to_string()];
-    out.extend(split_args(rest)?);
-    Some(out)
+    })
 }
 
 /// Một đối số theo quy tắc ngược của `CommandLineToArgvW` (ADR 0014 mục 2.1): rỗng → `""`; không
@@ -272,32 +287,50 @@ fn env_lookup(name: &str) -> Option<String> {
 /// Thay `%TÊN%` bằng `lookup(TÊN)`, **một lượt** (giá trị thay vào không được giải tiếp); biến
 /// không có giữ nguyên (cả hai dấu `%`).
 fn expand_env(s: &str, lookup: Lookup<'_>) -> String {
-    let mut out = String::with_capacity(s.len());
+    expand_env_marked(s, lookup).0
+}
+
+/// Như [`expand_env`], kèm cờ cho **từng byte** của kết quả: `true` khi byte đó đến từ giá trị
+/// một biến thay vào (để biết đối số nào do biến tạo ra, và biến có làm xuất hiện `"` không).
+fn expand_env_marked(s: &str, lookup: Lookup<'_>) -> (String, Vec<bool>) {
+    fn push(out: &mut (String, Vec<bool>), t: &str, from_env: bool) {
+        out.0.push_str(t);
+        out.1.resize(out.0.len(), from_env);
+    }
+    let mut out = (String::with_capacity(s.len()), Vec::with_capacity(s.len()));
     let mut rest = s;
     while let Some(i) = rest.find('%') {
-        out.push_str(&rest[..i]);
+        push(&mut out, &rest[..i], false);
         let after = &rest[i + 1..];
         match after.find('%') {
             Some(j) if j > 0 => {
-                let name = &after[..j];
-                match lookup(name) {
-                    Some(v) => out.push_str(&v),
-                    None => {
-                        out.push('%');
-                        out.push_str(name);
-                        out.push('%');
-                    }
+                match lookup(&after[..j]) {
+                    Some(v) => push(&mut out, &v, true),
+                    None => push(&mut out, &rest[i..i + j + 2], false),
                 }
                 rest = &after[j + 1..];
             }
             _ => {
-                out.push('%');
+                push(&mut out, "%", false);
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
+    push(&mut out, rest, false);
     out
+}
+
+/// Có ký tự điều khiển (trừ tab, là dấu phân cách đối số). Chuỗi thô có ký tự này thì coi như
+/// trỏ vào, kiểm **trước** mọi bước cắt khoảng trắng (Codex lượt 4: `trim()` xóa `\r` rồi mới
+/// kiểm).
+fn has_control(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() && c != '\t')
+}
+
+/// Lượt giải biến làm xuất hiện dấu `"` (không có ở vị trí đó trong chuỗi gốc): cách tách
+/// đối số đã đổi, coi như trỏ vào (như biến làm xuất hiện tiền tố thiết bị).
+fn env_added_quote(expanded: &str, marks: &[bool]) -> bool {
+    expanded.char_indices().any(|(i, c)| c == '"' && marks[i])
 }
 
 /// Bỏ **một** cặp ngoặc kép bao ngoài.
@@ -331,15 +364,16 @@ const DOS_DEVICES: &[&str] = &[
 ];
 
 /// Một thành phần ở **dạng thường**: không rỗng, không `.`/`..`, không tận cùng bằng dấu chấm
-/// hay dấu cách, không `:` (ADS), không `~` (tên 8.3), không ký tự điều khiển hay `<>"|?*`, không
-/// phải tên thiết bị DOS (kể cả có đuôi: `nul.txt`).
+/// hay dấu cách, không `:` (ADS), không `~` (tên 8.3), không ký tự điều khiển (mọi
+/// `char::is_control`: C0, DEL, C1) hay `<>"|?*`, không phải tên thiết bị DOS (kể cả có đuôi:
+/// `nul.txt`).
 fn normal_component(p: &str) -> bool {
     let stem = p.split('.').next().unwrap_or(p).trim_end_matches(' ');
     !p.is_empty()
         && !p.ends_with(['.', ' '])
-        && !p.chars().any(|c| {
-            u32::from(c) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '~')
-        })
+        && !p
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '~'))
         && !DOS_DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem))
 }
 
@@ -411,8 +445,18 @@ fn has_env_ref(t: &str) -> bool {
     parts.len() >= 3 && parts[1..parts.len() - 1].iter().any(|p| !p.is_empty())
 }
 
-/// Đối số cần xét khi hỏi "trỏ vào": trông như đường dẫn (mục 2.1) hoặc chứa `\` hay `/` sau
-/// `X:`. Riêng `%` chỉ tính khi là tham chiếu biến `%TÊN%`: `50%` là chữ, không thể là đường dẫn.
+/// Bắt đầu bằng `X:` (X là chữ cái), sau khi bỏ một cặp ngoặc kép: cả đường dẫn tương đối theo
+/// ổ (`C:App.exe`, thư mục hiện tại của ổ C).
+fn drive_prefixed(s: &str) -> bool {
+    let b = unquote(s).as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Đối số cần xét khi hỏi "trỏ vào" (một bộ nhận diện cho đối số dòng lệnh, chuỗi đối số của
+/// task, `Parameters` và token chữ của phần quyền cao): chứa `:\`, `:/` hay `\`, bắt đầu bằng
+/// `\\` hay `//`, có tham chiếu biến `%TÊN%`, hoặc bắt đầu bằng `X:` — chính token hay phần
+/// sau dấu `=` đầu tiên (`/out=C:App.log`). Riêng `%` chỉ tính khi là tham chiếu biến: `50%` là
+/// chữ, không thể là đường dẫn.
 fn path_like_arg(t: &str) -> bool {
     t.contains(":\\")
         || t.contains(":/")
@@ -420,12 +464,15 @@ fn path_like_arg(t: &str) -> bool {
         || t.starts_with("//")
         || t.contains('\\')
         || has_env_ref(t)
+        || drive_prefixed(t)
+        || t.split_once('=').is_some_and(|(_, v)| drive_prefixed(v))
 }
 
-/// Một đối số (đã giải biến) trỏ vào `dir`: đối số cần xét ([`path_like_arg`]) mà không ở dạng
-/// thường, hoặc ở dạng thường và nằm trong `dir`.
-fn arg_points_into(t: &str, dir: &[String]) -> bool {
-    path_like_arg(t) && normal_form(unquote(t)).is_none_or(|c| within(&c, dir))
+/// Một đối số (đã giải biến) trỏ vào `dir`: đối số cần xét ([`path_like_arg`], hay có phần do
+/// biến môi trường tạo ra: `from_env`) mà không ở dạng thường, hoặc ở dạng thường và nằm trong
+/// `dir`.
+fn arg_points_into(t: &str, from_env: bool, dir: &[String]) -> bool {
+    (from_env || path_like_arg(t)) && normal_form(unquote(t)).is_none_or(|c| within(&c, dir))
 }
 
 /// Một đường dẫn đơn (không tách: `C:\Other App\tool.exe` là một đường dẫn) trỏ vào (nằm dưới
@@ -439,12 +486,13 @@ pub fn points_into_path_with(path: &str, install_dir: &str, env: Lookup<'_>) -> 
     let Some(dir) = normalize_path_with(install_dir, env) else {
         return true;
     };
-    normalize_path_with(path, env).is_none_or(|c| within(&c, &dir))
+    has_control(path) || normalize_path_with(path, env).is_none_or(|c| within(&c, &dir))
 }
 
 /// Chuỗi đối số (task `Arguments`) có một đối số trỏ vào `install_dir`: giải biến **một lượt** cho
-/// cả chuỗi, tách theo [`split_args`], rồi xét từng đối số ([`arg_points_into`]). Không tách được
-/// hay `install_dir` không ở dạng thường → `true`.
+/// cả chuỗi, tách theo [`split_args`], rồi xét từng đối số ([`arg_points_into`]; đối số có phần
+/// do biến tạo ra luôn được xét). `true` khi không tách được, `install_dir` không ở dạng thường,
+/// chuỗi thô có ký tự điều khiển (trừ tab), hay biến làm xuất hiện dấu `"`.
 pub fn points_into_args(args: &str, install_dir: &str) -> bool {
     points_into_args_with(args, install_dir, &env_lookup)
 }
@@ -454,28 +502,38 @@ pub fn points_into_args_with(args: &str, install_dir: &str, env: Lookup<'_>) -> 
     let Some(dir) = normalize_path_with(install_dir, env) else {
         return true;
     };
-    let Some(tokens) = split_args(&expand_env(args, env)) else {
+    if has_control(args) {
+        return true;
+    }
+    let (s, marks) = expand_env_marked(args, env);
+    if env_added_quote(&s, &marks) {
+        return true;
+    }
+    let Some(tokens) = split_args_marked(&s, &|i| marks[i]) else {
         return true;
     };
-    tokens.iter().any(|t| arg_points_into(t, &dir))
+    tokens.iter().any(|(t, e)| arg_points_into(t, *e, &dir))
 }
 
-/// ImagePath như SCM dùng: bỏ khoảng trắng, `\SystemRoot\` → `%SystemRoot%\`, giải biến môi
-/// trường **một lượt** cho cả dòng (các token sau đó không giải lại; còn `%` → không ở dạng
-/// thường → coi như trỏ vào).
-fn prepare_command(raw: &str, env: Lookup<'_>) -> String {
-    let s = raw.trim();
+/// ImagePath như SCM dùng: bỏ dấu cách/tab hai đầu (chỉ hai ký tự này), `\SystemRoot\` →
+/// `%SystemRoot%\`, giải biến môi trường **một lượt** cho cả dòng (các token sau đó không giải
+/// lại; còn `%` → không ở dạng thường → coi như trỏ vào). Trả kèm cờ byte của
+/// [`expand_env_marked`].
+fn prepare_command(raw: &str, env: Lookup<'_>) -> (String, Vec<bool>) {
+    let s = raw.trim_matches(is_blank);
     let s = match s.get(..12) {
         Some(head) if head.eq_ignore_ascii_case(r"\SystemRoot\") => {
             format!(r"%SystemRoot%\{}", &s[12..])
         }
         _ => s.to_string(),
     };
-    expand_env(&s, env)
+    expand_env_marked(&s, env)
 }
 
 /// Dòng lệnh (ImagePath của service) trỏ vào `install_dir`. `true` khi:
 /// - `install_dir` không ở dạng thường, hay không tách được dòng lệnh ([`split_command_line`]);
+/// - dòng thô có ký tự điều khiển (trừ tab), kiểm trước khi cắt khoảng trắng; hay biến làm xuất
+///   hiện dấu `"`;
 /// - exe không ở dạng thường hoặc nằm trong `install_dir`;
 /// - dòng lệnh không ngoặc: một tiền tố tới dấu cách/tab mà `CreateProcess` sẽ thử không ở dạng
 ///   thường hoặc nằm trong `install_dir`;
@@ -492,12 +550,22 @@ pub fn points_into_command_with(cmdline: &str, install_dir: &str, env: Lookup<'_
     let Some(dir) = normalize_path_with(install_dir, env) else {
         return true;
     };
-    let cmd = prepare_command(cmdline, env);
-    let Some(tokens) = split_command_line(&cmd) else {
+    if has_control(cmdline) {
+        return true;
+    }
+    let (cmd, marks) = prepare_command(cmdline, env);
+    if env_added_quote(&cmd, &marks) {
+        return true;
+    }
+    let Some((exe, rest)) = split_exe(&cmd) else {
+        return true;
+    };
+    let off = cmd.len() - rest.len();
+    let Some(tokens) = split_args_marked(rest, &|i| marks[off + i]) else {
         return true;
     };
     let inside = |p: &str| normal_form(p).is_none_or(|c| within(&c, &dir));
-    if inside(&tokens[0]) {
+    if inside(exe) {
         return true;
     }
     if !cmd.starts_with('"') {
@@ -513,7 +581,7 @@ pub fn points_into_command_with(cmdline: &str, install_dir: &str, env: Lookup<'_
             return true;
         }
     }
-    tokens[1..].iter().any(|t| arg_points_into(t, &dir))
+    tokens.iter().any(|(t, e)| arg_points_into(t, *e, &dir))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -714,13 +782,14 @@ pub enum ResolvedArg<'a> {
 }
 
 /// Đối số của phần chạy quyền cao (ADR 0014 mục 2.2a): token `Path` nằm dưới (hoặc bằng)
-/// `install_dir` theo thành phần; token `Text` không [`looks_like_path`]. Không đạt → lý do tiếng
-/// Việt (không có giá trị đối số).
+/// `install_dir` theo thành phần; token `Text` không [`looks_like_path`], không là đối số cần xét
+/// (`path_like_arg`, gồm `C:App.exe`) và không có ký tự điều khiển (trừ tab). Không đạt → lý do
+/// tiếng Việt (không có giá trị đối số).
 pub fn elevated_args_ok(args: &[ResolvedArg<'_>], install_dir: &str) -> Result<(), &'static str> {
     let dir = normalize_path(install_dir).ok_or("thư mục cài không hợp lệ")?;
     for a in args {
         match a {
-            ResolvedArg::Text(t) if looks_like_path(t) => {
+            ResolvedArg::Text(t) if looks_like_path(t) || path_like_arg(t) || has_control(t) => {
                 return Err("một đối số dạng chữ trông như đường dẫn");
             }
             ResolvedArg::Text(_) => {}
@@ -739,13 +808,16 @@ pub fn elevated_args_ok(args: &[ResolvedArg<'_>], install_dir: &str) -> Result<(
 }
 
 /// Giá trị chuỗi `Parameters` của service (REG_SZ, REG_EXPAND_SZ, từng chuỗi của REG_MULTI_SZ;
-/// ADR 0014 mục 2.2a gạch 5): chuỗi [`looks_like_path`] phải chuẩn hóa được **và** nằm dưới (hoặc
-/// bằng) `install_dir`.
+/// ADR 0014 mục 2.2a gạch 5): chuỗi [`looks_like_path`] hay là đối số cần xét (`path_like_arg`,
+/// cùng bộ nhận diện với đối số; gồm `C:App.exe`) phải chuẩn hóa được **và** nằm dưới (hoặc bằng)
+/// `install_dir`; chuỗi có ký tự điều khiển (trừ tab) không đạt.
 pub fn elevated_params_ok(values: &[&str], install_dir: &str) -> Result<(), &'static str> {
     let dir = normalize_path(install_dir).ok_or("thư mục cài không hợp lệ")?;
-    let ok = values
-        .iter()
-        .all(|v| !looks_like_path(v) || normalize_path(v).is_some_and(|c| within(&c, &dir)));
+    let ok = values.iter().all(|v| {
+        !has_control(v)
+            && (!(looks_like_path(v) || path_like_arg(v))
+                || normalize_path(v).is_some_and(|c| within(&c, &dir)))
+    });
     ok.then_some(())
         .ok_or("một giá trị cấu hình trỏ ra ngoài thư mục cài")
 }
@@ -2673,18 +2745,19 @@ mod tests {
             r#""\\?\C:\App.\svc.exe""#,
             r#""C:\Tools\x.exe" \??\C:\App.\a.conf"#,
         ] {
+            // Thư mục cài hợp lệ (Codex lượt 4: thư mục cài verbatim thì mọi kết quả là `true`, không
+            // chứng minh gì về dòng lệnh). Bản cũ: `App.` (verbatim) và `App` là hai thư mục khác
+            // nhau → `!cmd`. Mặc định chặn: tiền tố thiết bị không ở dạng thường → trỏ vào, kể cả
+            // khi thư mục cài ở chỗ khác hẳn.
+            assert!(cmd(c, r"C:\App"), "{c:?}");
+            assert!(cmd(c, r"D:\Khac"), "{c:?}");
+            // Thư mục cài verbatim: không ở dạng thường → trỏ vào.
             assert!(cmd(c, r"\\?\C:\App."), "{c:?}");
             assert!(cmd(c, r"\??\C:\App."), "{c:?}");
         }
-        // Bản cũ: `App.` (verbatim) và `App` là hai thư mục khác nhau → `!cmd`. Mặc định chặn: tiền
-        // tố thiết bị không ở dạng thường → trỏ vào.
-        for c in [
-            r"\??\C:\App.\svc.exe -k",
-            r#""\??\C:\App.\svc.exe" -k"#,
-            r#""\\?\C:\App.\svc.exe""#,
-        ] {
-            assert!(cmd(c, r"C:\App"), "{c:?}");
-        }
+        // Đối chứng: cùng dòng lệnh ở dạng thường, thư mục cài khác → không trỏ vào.
+        assert!(!cmd(r#""C:\Tools\x.exe" C:\Other\a.conf"#, r"C:\App"));
+        assert!(!cmd(r"C:\Other\svc.exe -k", r"C:\App"));
         // Đường dẫn NT bình thường: cũng trỏ vào (bản cũ so được: `!cmd(…Other…)`).
         assert!(cmd(r"\??\C:\App\svc.exe", r"C:\App"));
         assert!(cmd(r"\??\C:\Other\svc.exe -k", r"C:\App"));
@@ -2770,10 +2843,76 @@ mod tests {
             "APP" => r"C:\App",
             "OTHER" => r"C:\Other",
             "PF" => r"C:\Program Files",
+            "Q" => r#""C:\Other\x.exe""#,
+            "WORD" => "hello",
+            "SP" => "a b",
             _ => return None,
         };
         Some(v.to_string())
     }
+
+    /// Bảng dạng không thường (xem [`non_normal_forms_table`]).
+    const NON_NORMAL: &[(&str, &str)] = &[
+        ("verbatim", r"\\?\C:\Other\x.exe"),
+        ("verbatim, App.", r"\\?\C:\App.\x.exe"),
+        ("NT", r"\??\C:\Other\x.exe"),
+        ("thiết bị", r"\\.\C:\Other\x.exe"),
+        ("//?/", "//?/C:/Other/x.exe"),
+        (r"\\?/", r"\\?/C:\Other\x.exe"),
+        (r"\??/", r"\??/C:\Other\x.exe"),
+        ("//./", "//./C:/Other/x.exe"),
+        (r"\\./", r"\\./C:\Other\x.exe"),
+        (r"/\?\", r"/\?\C:\Other\x.exe"),
+        ("/ trộn \\", r"C:\Other/x.exe"),
+        ("toàn /", "C:/Other/x.exe"),
+        ("ổ rồi /", r"C:/Other\x.exe"),
+        ("App.", r"C:\App.\x.exe"),
+        ("Other.", r"C:\Other.\x.exe"),
+        ("dấu cách cuối", r"C:\Other \x.exe"),
+        ("tên cuối có chấm", r"C:\Other\x.exe."),
+        ("ADS", r"C:\App\a.exe:s"),
+        ("ADS khác thư mục", r"C:\Other\a.exe:s"),
+        ("ADS ở thư mục", r"C:\Other:s\a.exe"),
+        ("8.3", r"C:\PROGRA~1\x.exe"),
+        ("8.3 giữa", r"C:\Other\LONGNA~1\x.exe"),
+        ("..", r"C:\App\..\Other\x.exe"),
+        (".", r"C:\Other\.\x.exe"),
+        ("thành phần rỗng", r"C:\Other\\x.exe"),
+        ("hai \\ sau ổ", r"C:\\Other\x.exe"),
+        ("UNC localhost", r"\\localhost\c$\Other\x.exe"),
+        ("UNC 127.0.0.1", r"\\127.0.0.1\C$\App\x.exe"),
+        ("UNC máy khác", r"\\may-khac\share\x.exe"),
+        ("UNC verbatim", r"\\?\UNC\may-khac\share\x.exe"),
+        ("UNC /", "//may-khac/share/x.exe"),
+        ("biến thành tiền tố", r"%DEVROOT%\x.exe"),
+        ("biến thành //?/", r"%SLASHROOT%\x.exe"),
+        ("biến lồng", r"%OUTER%\x.exe"),
+        ("biến tự lồng", r"%LOOP%\x.exe"),
+        ("biến chưa định nghĩa", r"%NOPE%\x.exe"),
+        ("ký tự cấm *", r"C:\Other\a*.exe"),
+        ("ký tự cấm ?", r"C:\Other\a?.exe"),
+        ("ký tự cấm <", r"C:\Other\a<b.exe"),
+        ("ký tự cấm |", r"C:\Other\a|b.exe"),
+        ("ký tự điều khiển", "C:\\Other\\a\u{1}b.exe"),
+        ("thiết bị DOS", r"C:\Other\nul.txt"),
+        ("thiết bị DOS COM1", r"C:\Other\COM1"),
+        ("ổ không phải chữ", r"1:\Other\x.exe"),
+        ("ổ thiếu \\", r"C:Other\x.exe"),
+        ("gốc ổ hiện tại", r"\Other\x.exe"),
+        ("tương đối", r"Other\x.exe"),
+        // Codex lượt 4.
+        ("DEL", "C:\\Other\\a\u{7f}.exe"),
+        ("C1 NEL", "C:\\App\\a\u{85}.ini"),
+        ("C1 NEL khác thư mục", "C:\\Other\\a\u{85}.ini"),
+        ("C1 CSI", "C:\\Other\\a\u{9b}.exe"),
+        ("CR cuối", "C:\\Other\\x.exe\r"),
+        ("LF giữa", "C:\\Other\\x\n.exe"),
+        ("tương đối theo ổ", "C:App.exe"),
+        ("tương đối theo ổ, khác thư mục", "C:Other.exe"),
+        ("biến có ngoặc kép", "%Q%"),
+        ("biến có ngoặc kép, ghép", r"%Q%\x.exe"),
+        ("biến ra chữ", "%WORD%"),
+    ];
 
     /// Bảng dạng không thường: mỗi dòng phải ra "trỏ vào" ở vị trí đường dẫn đơn, exe có ngoặc,
     /// exe không ngoặc, đối số (dòng lệnh và chuỗi đối số của task), và "không đạt" ở phần quyền
@@ -2781,55 +2920,7 @@ mod tests {
     /// dòng nhắm vào `C:\Other` (đoán theo Win32 sẽ ra "không trỏ vào"), vài dòng vào `C:\App`.
     #[test]
     fn non_normal_forms_table() {
-        let table: &[(&str, &str)] = &[
-            ("verbatim", r"\\?\C:\Other\x.exe"),
-            ("verbatim, App.", r"\\?\C:\App.\x.exe"),
-            ("NT", r"\??\C:\Other\x.exe"),
-            ("thiết bị", r"\\.\C:\Other\x.exe"),
-            ("//?/", "//?/C:/Other/x.exe"),
-            (r"\\?/", r"\\?/C:\Other\x.exe"),
-            (r"\??/", r"\??/C:\Other\x.exe"),
-            ("//./", "//./C:/Other/x.exe"),
-            (r"\\./", r"\\./C:\Other\x.exe"),
-            (r"/\?\", r"/\?\C:\Other\x.exe"),
-            ("/ trộn \\", r"C:\Other/x.exe"),
-            ("toàn /", "C:/Other/x.exe"),
-            ("ổ rồi /", r"C:/Other\x.exe"),
-            ("App.", r"C:\App.\x.exe"),
-            ("Other.", r"C:\Other.\x.exe"),
-            ("dấu cách cuối", r"C:\Other \x.exe"),
-            ("tên cuối có chấm", r"C:\Other\x.exe."),
-            ("ADS", r"C:\App\a.exe:s"),
-            ("ADS khác thư mục", r"C:\Other\a.exe:s"),
-            ("ADS ở thư mục", r"C:\Other:s\a.exe"),
-            ("8.3", r"C:\PROGRA~1\x.exe"),
-            ("8.3 giữa", r"C:\Other\LONGNA~1\x.exe"),
-            ("..", r"C:\App\..\Other\x.exe"),
-            (".", r"C:\Other\.\x.exe"),
-            ("thành phần rỗng", r"C:\Other\\x.exe"),
-            ("hai \\ sau ổ", r"C:\\Other\x.exe"),
-            ("UNC localhost", r"\\localhost\c$\Other\x.exe"),
-            ("UNC 127.0.0.1", r"\\127.0.0.1\C$\App\x.exe"),
-            ("UNC máy khác", r"\\may-khac\share\x.exe"),
-            ("UNC verbatim", r"\\?\UNC\may-khac\share\x.exe"),
-            ("UNC /", "//may-khac/share/x.exe"),
-            ("biến thành tiền tố", r"%DEVROOT%\x.exe"),
-            ("biến thành //?/", r"%SLASHROOT%\x.exe"),
-            ("biến lồng", r"%OUTER%\x.exe"),
-            ("biến tự lồng", r"%LOOP%\x.exe"),
-            ("biến chưa định nghĩa", r"%NOPE%\x.exe"),
-            ("ký tự cấm *", r"C:\Other\a*.exe"),
-            ("ký tự cấm ?", r"C:\Other\a?.exe"),
-            ("ký tự cấm <", r"C:\Other\a<b.exe"),
-            ("ký tự cấm |", r"C:\Other\a|b.exe"),
-            ("ký tự điều khiển", "C:\\Other\\a\u{1}b.exe"),
-            ("thiết bị DOS", r"C:\Other\nul.txt"),
-            ("thiết bị DOS COM1", r"C:\Other\COM1"),
-            ("ổ không phải chữ", r"1:\Other\x.exe"),
-            ("ổ thiếu \\", r"C:Other\x.exe"),
-            ("gốc ổ hiện tại", r"\Other\x.exe"),
-            ("tương đối", r"Other\x.exe"),
-        ];
+        let table = NON_NORMAL;
         let app = r"C:\App";
         for (name, p) in table {
             let why = format!("{name}: {p:?}");
@@ -2872,10 +2963,14 @@ mod tests {
             );
             assert!(elevated_args_ok(&[], p).is_err(), "{why}");
             assert!(elevated_params_ok(&[], p).is_err(), "{why}");
-            // `Parameters`: chỉ xét chuỗi trông như đường dẫn (ADR 0014 mục 2.1).
-            if looks_like_path(p) {
-                assert!(elevated_params_ok(&[p], app).is_err(), "{why}");
-            }
+            // `Parameters` và token chữ: cùng bộ nhận diện với đối số, nhận mọi dòng của bảng
+            // (Codex lượt 4: trước đây bỏ qua dòng mà `looks_like_path` không nhận).
+            assert!(path_like_arg(p), "{why}");
+            assert!(elevated_params_ok(&[p], app).is_err(), "{why}");
+            assert!(
+                elevated_args_ok(&[ResolvedArg::Text(p)], app).is_err(),
+                "{why}"
+            );
             let files = BTreeSet::from([p.to_string()]);
             assert_eq!(
                 check_role(Path::new(p), Role::Code, &files, app),
@@ -2913,6 +3008,105 @@ mod tests {
         assert!(elevated_args_ok(&[ResolvedArg::Path(a)], app).is_ok());
         assert!(elevated_params_ok(&[r"C:\App\a.ini", "8080"], app).is_ok());
         assert!(elevated_params_ok(&[r"C:\Other\a.ini"], app).is_err());
+    }
+
+    /// Bất biến (Codex lượt 4): chuỗi nào ra "trỏ vào" ở vị trí đường dẫn đơn thì cũng ra "trỏ
+    /// vào" khi đứng làm exe (có ngoặc, không ngoặc) và khi đứng làm một đối số (dòng lệnh
+    /// service, chuỗi đối số của task). Xét mọi dòng của bảng dạng không thường và vài dòng đối
+    /// chứng ở dạng thường.
+    #[test]
+    fn path_verdict_carries_to_command_and_args() {
+        let app = r"C:\App";
+        let controls = [
+            r"C:\App\x.exe",
+            r"%APP%\x.exe",
+            r"C:\App\sub dir\x.exe",
+            r"C:\Other\x.exe",
+            r"%OTHER%\x.exe",
+            r"C:\Other\%SP%.exe",
+            r"%INNER%\x.exe",
+        ];
+        let inputs = NON_NORMAL.iter().map(|(_, p)| *p).chain(controls);
+        let mut checked = 0;
+        for s in inputs {
+            if !points_into_path_with(s, app, &strict_env) {
+                continue;
+            }
+            checked += 1;
+            let cmd = |c: &str| points_into_command_with(c, app, &strict_env);
+            let args = |a: &str| points_into_args_with(a, app, &strict_env);
+            let tok = quote_arg(s);
+            assert!(cmd(&format!("\"{s}\"")), "exe có ngoặc {s:?}");
+            assert!(cmd(&format!("\"{s}\" -k")), "exe có ngoặc {s:?}");
+            if !s.contains(is_blank) {
+                assert!(cmd(s), "exe không ngoặc {s:?}");
+                assert!(cmd(&format!("{s} -k")), "exe không ngoặc {s:?}");
+            }
+            assert!(cmd(&format!(r#""C:\Tools\x.exe" {tok}"#)), "đối số {s:?}");
+            assert!(args(&tok), "đối số task {s:?}");
+            assert!(args(&format!("/q {tok} -v")), "đối số task {s:?}");
+        }
+        assert!(
+            checked > NON_NORMAL.len(),
+            "bảng và đối chứng trong thư mục cài"
+        );
+    }
+
+    /// Các ca Codex lượt 4 nêu (thư mục cài `C:\App`), ngoài bảng.
+    #[test]
+    fn codex_round4_cases() {
+        let app = r"C:\App";
+        let path = |p: &str| points_into_path_with(p, app, &strict_env);
+        let cmd = |c: &str| points_into_command_with(c, app, &strict_env);
+        let args = |a: &str| points_into_args_with(a, app, &strict_env);
+
+        // 1. DEL, C1.
+        let del = "C:\\Other\\a\u{7f}.exe";
+        assert!(path(del) && cmd(&format!("\"{del}\" -k")) && args(&format!("/q {del}")));
+        assert!(elevated_params_ok(&["C:\\App\\a\u{85}.ini"], app).is_err());
+        assert!(elevated_params_ok(&["abc\u{7f}"], app).is_err());
+        assert!(elevated_args_ok(&[ResolvedArg::Text("abc\u{85}")], app).is_err());
+
+        // 2. Đường dẫn tương đối theo ổ, cả sau dấu `=`.
+        assert!(args("C:App.exe"));
+        assert!(args(r#""C:App.exe""#));
+        assert!(args("/out=C:App.log"));
+        assert!(args("--log=\"C:App.log\""));
+        assert!(cmd(r#""C:\Tools\x.exe" C:App.exe"#));
+        assert!(cmd(r#""C:\Tools\x.exe" /out=C:App.log"#));
+        assert!(elevated_params_ok(&["C:App.exe"], app).is_err());
+        assert!(elevated_params_ok(&["log=C:App.log"], app).is_err());
+        assert!(elevated_args_ok(&[ResolvedArg::Text("C:App.exe")], app).is_err());
+        assert!(elevated_args_ok(&[ResolvedArg::Path(Path::new("C:App.exe"))], app).is_err());
+        // Chữ thường không đổi: không phải đường dẫn.
+        assert!(!args("/q -v 8080 50% a=b"));
+        assert!(elevated_params_ok(&["8080", "a=b"], app).is_ok());
+
+        // 3a. Ký tự điều khiển ở cuối: kiểm trước khi cắt khoảng trắng.
+        let cr = "C:\\Other\\x.exe\r";
+        assert!(path(cr));
+        assert!(cmd(cr) && cmd(&format!("\"{cr}\"")) && cmd(&format!("{cr} -k")));
+        assert!(cmd("\"C:\\Tools\\x.exe\" -k\r"));
+        assert!(args("/q\r") && args("\u{85}/q"));
+        // Chỉ dấu cách và tab được cắt; tab vẫn là dấu phân cách đối số.
+        assert!(!cmd(" \t\"C:\\Other\\x.exe\"\t-k\t "));
+        assert!(!cmd("\"C:\\Other\\x.exe\"\t-k"));
+        assert!(!args("/q\tC:\\Other\\a.conf\t"));
+        assert!(cmd("\t\"C:\\App\\x.exe\" -k"));
+
+        // 3b. Biến làm xuất hiện dấu `"`.
+        assert!(path("%Q%"));
+        assert!(cmd("%Q%") && cmd("%Q% -k") && cmd("\"C:\\Tools\\x.exe\" %Q%"));
+        assert!(args("%Q%") && args("/q %Q%"));
+        // Dấu `"` có sẵn trong chuỗi gốc thì không chặn: `"%OTHER%\x.exe"` như cũ.
+        assert!(!cmd(r#""%OTHER%\x.exe" -k"#) && !args(r#"/q "%OTHER%\x.exe""#));
+
+        // Đối số có phần do biến tạo ra luôn được xét (như ở vị trí đường dẫn đơn).
+        assert!(args("/u %WORD%") && args("/u=%WORD%"));
+        assert!(cmd(r#""C:\Tools\x.exe" %WORD%"#));
+        // Biến ra dấu cách: tách sau khi giải; cả hai mảnh đều do biến tạo ra.
+        assert!(args("%SP%"));
+        assert!(!path(r"C:\Other\%SP%.exe") && !args(r#""C:\Other\%SP%.exe""#));
     }
 
     /// So theo thành phần (không so tiền tố chuỗi), gấp chữ, bỏ `\` cuối của cả hai bên; ở vị trí
