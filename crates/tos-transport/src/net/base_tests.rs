@@ -902,13 +902,23 @@ fn link_open_incremental(
     snd_pair(snd, addr).open_incremental(id, base, 1, 2)
 }
 
+/// Máy gửi nối tới máy nhận giả. Các test dùng nó kiểm lỗi máy gửi báo khi máy nhận giả trả sai, không kiểm tốc độ
+/// bắt tay, nên dùng `patient()` (như #111). Với `quick()`, bắt tay 5 s đua với luồng máy nhận giả (luồng đó tạo
+/// chứng chỉ sau khi đã trả địa chỉ): khi máy nghẽn nặng, máy gửi trượt `Timeout("bắt tay TLS")` hoặc
+/// `Timeout("lời chào")` thay cho lỗi cần kiểm.
+fn sender_to_fake() -> NetSender {
+    let mut s = sender();
+    s.timeouts = patient();
+    s
+}
+
 /// Máy nhận giả: ghép bằng mã, gửi `info` có `bases`, rồi chạy `reply` (thường là trả một `fetch`).
 fn fake_with_bases(
     bases: Vec<BaseCandidate>,
     reply: impl FnOnce(&Runtime, &mut server::TlsStream<TcpStream>) + Send + 'static,
 ) -> SocketAddr {
     fake_receiver(move |rt, s| {
-        let d = quick().io;
+        let d = patient().io;
         let nr = [8u8; 32];
         rt.block_on(async {
             let hello = Msg::Hello {
@@ -934,7 +944,7 @@ fn answer_fetch(
     data: Vec<u8>,
 ) -> impl FnOnce(&Runtime, &mut server::TlsStream<TcpStream>) + Send + 'static {
     move |rt, s| {
-        let d = quick().io;
+        let d = patient().io;
         rt.block_on(async {
             let Msg::Fetch { name, .. } = recv(s, SMALL, d, "test").await.unwrap() else {
                 panic!("phải là fetch");
@@ -996,7 +1006,7 @@ fn bad_fetch_replies_from_a_fake_receiver_are_errors_not_panics() {
     ];
     for (what, reply, data) in cases {
         let addr = fake_with_bases(vec![candidate(BASE)], answer_fetch(reply, data));
-        let mut link = sender().pair(addr, &mut |_| true).unwrap();
+        let mut link = sender_to_fake().pair(addr, &mut |_| true).unwrap();
         let e = link.fetch(BASE, MANIFEST).unwrap_err();
         assert!(e.to_string().contains(what), "{what}: {e}");
         assert_eq!(
@@ -1021,7 +1031,7 @@ fn bad_base_lists_are_refused_on_both_sides() {
         (bad_id, "không hợp lệ"),
     ] {
         let addr = fake_with_bases(bases, |_, _| {});
-        let e = sender().pair(addr, &mut |_| true).err().unwrap();
+        let e = sender_to_fake().pair(addr, &mut |_| true).err().unwrap();
         assert!(e.to_string().contains(what), "{what}: {e}");
     }
 
@@ -1048,9 +1058,9 @@ fn version_3_peers_stop_at_hello_both_ways() {
             version: 3,
             commit: Some([1; 32]),
         };
-        rt.block_on(send(s, &hello, quick().io)).unwrap();
+        rt.block_on(send(s, &hello, patient().io)).unwrap();
     });
-    let e = sender().pair(addr, &mut no_prompt).err().unwrap();
+    let e = sender_to_fake().pair(addr, &mut no_prompt).err().unwrap();
     assert!(e.to_string().contains("phiên bản 3, máy này 4"), "{e}");
 
     // Máy nhận bản 4 gặp máy gửi bản 3 (đọc lời chào bản 4 rồi đóng): máy nhận báo sự kiện, không treo,
