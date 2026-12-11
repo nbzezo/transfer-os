@@ -88,7 +88,9 @@ Tin nhắn chỉ để đánh thức; nội dung chính thức là bình luận 
 mất → lượt kiểm định kỳ vẫn bắt được.
 
 - Cloud → local: Lead cloud nhắn phiên local **"Cập nhật tiến độ dự án"** (phiên chạy `pm`).
-- Local → cloud: phiên đó nhắn phiên Lead cloud; không nhắn được thì chỉ cần đăng issue.
+- Local → cloud: **không có chuông**. Phiên PM local không có công cụ `send_message` (xác nhận 2026-12-11,
+  LC-20261212-002), nên chỉ đăng issue. Lead cloud thấy tin khi người dùng nhắn Lead cloud, hoặc khi phiên
+  con báo về. Tin `giao-viec` gấp → PM báo người dùng để người dùng nhắn Lead cloud "kiểm #149".
 
 ### 3. Lượt kiểm định kỳ
 
