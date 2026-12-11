@@ -596,6 +596,16 @@ pub install_tree: InstallTree,
 
 `InstallTree { files: u32, dirs: u32 }` (`tos-model`, `Default` = 0, 0).
 
+**Chọn `main_exe` (P5-1, `tos-apps/src/tier_b.rs`).** Máy nguồn chọn theo thứ tự, không chạy thử để đoán:
+(1) `DisplayIcon` của khóa Uninstall: bỏ khoảng trắng hai đầu, bỏ hậu tố `,<số>` (có thể âm), bỏ cặp ngoặc kép bao
+ngoài; không nhận chuỗi còn `"`, ký tự điều khiển, `%…%` chưa giải, UNC hay tiền tố `\\?\`, `\??\`, `\\.\`, hay không ở dạng
+`X:\…`; chỉ nhận đuôi `.exe` (không phân biệt hoa thường); đường dẫn phải đổi được sang `LogicalPath` dưới `install_dir`
+bằng guard W0 (so theo thành phần, không phân biệt hoa thường, chặn `~`) và có `File` tương ứng trong cây đã thu.
+(2) Không có thì: đúng **một** `.exe` ở thẳng gốc `install_dir` (không đệ quy) sau khi loại tên chứa `unins`, `setup`,
+`install`, `update`, `updater`, `crash`, `helper`, `report` (không phân biệt hoa thường; hằng `MAIN_EXE_EXCLUDED`).
+(3) Còn lại (không có, hoặc từ hai exe trở lên) → `None`, ghi `notes` "không chạy thử". `arch` = kiến trúc PE của
+`main_exe`; không có `main_exe` hoặc không đọc được PE → giữ kiến trúc theo quét.
+
 `tos-apps/src/runtime.rs` dò trên máy nguồn (DLL/manifest trong thư mục cài, `*.runtimeconfig.json`, Java đi kèm) theo
 bảng `rules/runtimes.json`, nhúng vào chương trình lúc biên dịch (`include_str!`), không đọc từ đĩa hay từ gói. **Máy đích
 không tin danh sách trong gói**: chỉ cài mã có trong bảng nhúng của chính chương trình đang chạy

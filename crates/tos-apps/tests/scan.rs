@@ -866,3 +866,45 @@ fn build_carries_winget_set_and_warnings() {
     assert_eq!(r.winget_installed.len(), 1);
     assert_eq!(r.warnings, ["Không đọc được ứng dụng của B.", "winget lỗi"]);
 }
+
+#[test]
+fn display_icon_is_read_and_merged() {
+    let r = run(inv(
+        vec![
+            (
+                UninstallHive::Machine64,
+                app_key(
+                    "Acme",
+                    "Acme",
+                    &[("DisplayIcon", s(r#"  "C:\Program Files\Acme\acme.exe",0 "#))],
+                ),
+            ),
+            (
+                UninstallHive::Machine64,
+                app_key("Bare", "Bare", &[("DisplayIcon", s("   "))]),
+            ),
+        ],
+        vec![],
+    ));
+    let acme = r.apps.iter().find(|a| a.name == "Acme").unwrap();
+    assert_eq!(
+        acme.display_icon.as_deref(),
+        Some(r#""C:\Program Files\Acme\acme.exe",0"#)
+    );
+    let bare = r.apps.iter().find(|a| a.name == "Bare").unwrap();
+    assert_eq!(bare.display_icon, None);
+
+    // Bản ghi 64-bit không có DisplayIcon, bản WOW có: gộp lấy của bản WOW.
+    let r = run(inv(
+        vec![
+            (UninstallHive::Machine64, app_key("Foo", "Foo", &[])),
+            (
+                UninstallHive::Machine32,
+                app_key("Foo", "Foo", &[("DisplayIcon", s(r"C:\Foo\foo.exe"))]),
+            ),
+        ],
+        vec![],
+    ));
+    assert_eq!(r.apps.len(), 1, "{:#?}", r.apps);
+    assert_eq!(r.apps[0].display_icon.as_deref(), Some(r"C:\Foo\foo.exe"));
+}

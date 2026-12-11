@@ -16,6 +16,7 @@
 //! | [`outlook`] | P4-9 Outlook |
 //! | [`never`] | Đường dẫn/khóa không bao giờ chép (dùng chung) |
 //! | [`runtime`] | P5-4 runtime app tầng B cần |
+//! | [`tier_b`] | P5-1 phần tầng B của `AppRecord` (thành phần, exe chính, chặn), logic thuần |
 //!
 //! Quy tắc từng app (P4-7) là file `rules/apps/<slug>.json` và test `tests/rule_<slug>.rs`, không sửa mã ở đây.
 
@@ -28,6 +29,7 @@ pub mod outlook;
 pub mod rules;
 pub mod runtime;
 pub mod scan;
+pub mod tier_b;
 pub mod winget;
 
 pub use rules::{AppRule, PATH_VARS, load_rules, slug};
