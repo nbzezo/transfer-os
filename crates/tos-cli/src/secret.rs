@@ -194,6 +194,11 @@ fn unlock_error(e: UnlockError, id: &str) -> anyhow::Error {
             format!("gói {id}: {}", UnlockError::WrongPassword),
         ),
         UnlockError::Io(e) => anyhow::Error::from(e).context(format!("đọc gói {id}")),
+        // Gói tăng dần mở được, gói nền (đúng byte) thì không: như gói nền không khớp (hợp đồng P6-3 (a2)).
+        e @ UnlockError::BaseWrongPassword(_) => fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id}: {e}; chưa thay đổi gì trên máy này"),
+        ),
         other => fail(
             EXIT_BAD_PACKAGE,
             format!("gói {id} hỏng hoặc không hợp lệ: {other}"),
@@ -513,5 +518,22 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(code(&e), EXIT_BAD_PACKAGE);
+        // Gói tăng dần mở được, gói nền thì không (hợp đồng P6-3 (a2)): mã 9, không hỏi lại, câu cố định.
+        let mut s = Secrets {
+            prompt: Some(scripted(vec![fresh(), fresh()])),
+            ..Secrets::default()
+        };
+        let mut tries = 0;
+        let e = s
+            .unlock(&mut warn, "g", |_| -> Result<(), _> {
+                tries += 1;
+                Err(UnlockError::BaseWrongPassword("nen".into()))
+            })
+            .unwrap_err();
+        assert_eq!((code(&e), tries), (EXIT_BAD_PACKAGE, 1));
+        assert!(
+            format!("{e:#}").contains("mật khẩu khác hoặc gói nền hỏng"),
+            "{e:#}"
+        );
     }
 }

@@ -710,6 +710,331 @@ fn borrowed_segment_without_base_is_refused_in_step_two_for_encrypted_packages()
     );
 }
 
+// --- Hợp đồng P6-3 (a2): mở gói khi chưa biết gói nền, dấu `Pin`, `BaseWrongPassword` ---
+
+/// Gói tăng dần mã hóa (mã `INC`, mật khẩu `key`) trên gói nền `base_mem` (mở bằng mật khẩu chung `pw()`), lần quét
+/// `files`.
+fn encrypted_inc_on(base_mem: &mut Mem, files: &[F], key: &PackageKey) -> Mem {
+    let base = BaseInput::open_encrypted(base_mem, &pw()).unwrap();
+    let (mut m, data) = scan(INC, 11, files);
+    m.base = Some(base.base_ref());
+    let mut inc = Mem::default();
+    write_inc(&m, &data, &mut inc, &base, Some(key), &Counts::default()).unwrap();
+    inc
+}
+
+/// Lần quét khác của cùng máy: một file mới đổi nội dung (gói cùng mã, cùng mật khẩu, nội dung khác).
+fn other_new_files() -> Vec<F> {
+    let mut v = new_files();
+    v[0].data = bytes(50, 99);
+    v
+}
+
+/// `find` chỉ được gọi với gói tăng dần, đúng một lần, với `BaseRef` đã xác thực, sau Argon2 lần một; gói đầy đủ
+/// không gọi `find`. Argon2: một lần cho gói đầy đủ, hai lần cho gói tăng dần.
+#[test]
+fn unlock_find_base_calls_find_only_for_incremental() {
+    let (base, mut inc, m, data) = encrypted_scenario();
+    let calls = RefCell::new(Vec::new());
+    let before = argon2_runs();
+    let got = unlock_find_base(&mut inc, &unlock_pw(pw_str()), |r| {
+        calls.borrow_mut().push(r.clone());
+        assert_eq!(argon2_runs() - before, 1, "find sau Argon2 lần một");
+        Ok(base.clone())
+    })
+    .unwrap();
+    assert_eq!(argon2_runs() - before, 2);
+    assert_eq!(calls.into_inner(), vec![m.base.clone().unwrap()]);
+    let Unlocked::Incremental { keys, base_source } = got else {
+        panic!("phải là gói tăng dần")
+    };
+    assert_eq!(keys.pin.base, m.base);
+    assert_eq!(
+        (keys.key.package_id(), keys.base_key.package_id()),
+        (INC, BASE)
+    );
+    let (back, mut reader) = PackageReader::open_encrypted_with_base_pinned(
+        inc.clone(),
+        &keys.key,
+        base_source,
+        &keys.base_key,
+        &keys.pin,
+    )
+    .unwrap();
+    assert_eq!(back, m);
+    assert_eq!(read_all(&mut reader, &m).unwrap(), data);
+    assert_eq!(
+        check_complete_with_base_pinned(&mut inc, &mut base.clone(), INC, &keys.pin).unwrap(),
+        Completeness::ReceivedUnverified
+    );
+
+    // Gói đầy đủ mã hóa: `Full`, không gọi `find`, một lần Argon2.
+    let mut full = encrypted_base(&base_files());
+    let before = argon2_runs();
+    let got = unlock_find_base(&mut full, &unlock_pw(pw_str()), |_| -> Result<Mem, _> {
+        panic!("gói đầy đủ không được gọi find")
+    })
+    .unwrap();
+    assert_eq!(argon2_runs() - before, 1);
+    let Unlocked::Full { key, pin } = got else {
+        panic!("phải là gói đầy đủ")
+    };
+    assert_eq!(pin.base, None);
+    PackageReader::open_encrypted_pinned(full, &key, &pin).unwrap();
+}
+
+/// Sai mật khẩu gói tăng dần: `WrongPassword`, không gọi `find` (không đọc byte nào của gói nền), một lần Argon2.
+/// Manifest hỏng ở phần kiểm không cần index nền (mã gói nền trùng mã gói này): lỗi, không gọi `find`.
+#[test]
+fn unlock_find_base_touches_no_base_before_the_key_and_step_one() {
+    let (_, mut inc, mut m, _) = encrypted_scenario();
+    let never = |_: &BaseRef| -> Result<Mem, UnlockError> { panic!("không được gọi find") };
+    let before = argon2_runs();
+    let err = unlock_find_base(&mut inc.clone(), &unlock_pw(&wrong_pw_str()), never)
+        .err()
+        .unwrap();
+    assert!(matches!(err, UnlockError::WrongPassword), "{err}");
+    assert_eq!(argon2_runs() - before, 1);
+
+    // Niêm phong lại manifest với `base.package_id` trùng mã gói này (bước 1 của manifest từ chối).
+    m.base.as_mut().unwrap().package_id = INC.to_uppercase();
+    let index_json = inc.blobs[INDEX].clone();
+    let manifest_json = serde_json::to_vec_pretty(&m).unwrap();
+    inc.blobs.insert(
+        MANIFEST.into(),
+        seal_manifest(&key_for(INC), &index_json, &manifest_json).unwrap(),
+    );
+    let err = unlock_find_base(&mut inc, &unlock_pw(pw_str()), never)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, UnlockError::Corrupt(w) if w.contains("mã gói nền")),
+        "{err}"
+    );
+}
+
+/// Gói nền khác (cùng mã, cùng mật khẩu, nội dung khác) hay manifest nền bị sửa: `BaseMismatch` **trước** Argon2
+/// lần hai. Gói nền đúng byte mà gói tăng dần dùng mật khẩu khác (gói tăng dần tự tạo trỏ vào gói nền thật):
+/// `BaseWrongPassword(mã gói nền)`, không phải `WrongPassword`, ở cả `unlock_find_base` lẫn `unlock_with_base`.
+#[test]
+fn base_hashes_are_checked_before_the_second_argon2() {
+    let (base, mut inc, ..) = encrypted_scenario();
+    let mut other = base_files();
+    other[0].data = bytes(700, 99);
+    let swapped = encrypted_base(&other);
+    let before = argon2_runs();
+    let err = unlock_find_base(&mut inc.clone(), &unlock_pw(pw_str()), |_| {
+        Ok(swapped.clone())
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(err, UnlockError::BaseMismatch(_)), "{err}");
+    assert_eq!(
+        argon2_runs() - before,
+        1,
+        "không chạy Argon2 cho gói nền sai"
+    );
+    let mut forged = base.clone();
+    let blob = forged.blobs.get_mut(MANIFEST).unwrap();
+    blob[10] ^= 1; // tham số Argon2 trong header: bị bắt bởi băm trước khi đọc tham số
+    let before = argon2_runs();
+    let err = unlock_with_base(&mut inc, &mut forged, &unlock_pw(pw_str()))
+        .err()
+        .unwrap();
+    assert!(matches!(err, UnlockError::BaseMismatch(_)), "{err}");
+    assert_eq!(argon2_runs() - before, 1);
+
+    // Gói tăng dần do người khác tạo bằng mật khẩu khác, trỏ vào gói nền thật.
+    let other_pw = wrong_pw_str();
+    let other_key = PackageKey::derive_for_test(&Password::new(other_pw.clone()).unwrap(), INC);
+    let mut fake = encrypted_inc_on(&mut base.clone(), &new_files(), &other_key);
+    let before = argon2_runs();
+    let err = unlock_find_base(&mut fake.clone(), &unlock_pw(&other_pw), |_| {
+        Ok(base.clone())
+    })
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&err, UnlockError::BaseWrongPassword(id) if id == BASE),
+        "{err}"
+    );
+    assert_eq!(argon2_runs() - before, 2);
+    let err = unlock_with_base(&mut fake, &mut base.clone(), &unlock_pw(&other_pw))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, UnlockError::BaseWrongPassword(id) if id == BASE),
+        "{err}"
+    );
+}
+
+/// Gói bị tráo trên ổ rời sau khi mở khóa (cùng mã, cùng mật khẩu, nội dung khác): mọi lần đọc lại `*_pinned` từ
+/// chối `BaseMismatch("gói đã đổi sau khi mở khóa")`; đọc bản đúng thì được.
+#[test]
+fn pinned_reads_refuse_a_package_swapped_after_unlock() {
+    let changed = |e: &ModelError| matches!(e, ModelError::BaseMismatch(w) if w.contains("đã đổi sau khi mở khóa"));
+    // Gói tăng dần mã hóa.
+    let (mut base, mut inc, ..) = encrypted_scenario();
+    let keys = unlock_with_base(&mut inc, &mut base, &unlock_pw(pw_str())).unwrap();
+    let mut swapped = encrypted_inc_on(&mut base.clone(), &other_new_files(), &key_for(INC));
+    let err = check_complete_with_base_pinned(&mut swapped, &mut base.clone(), INC, &keys.pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+    let err = PackageReader::open_encrypted_with_base_pinned(
+        swapped,
+        &keys.key,
+        base.clone(),
+        &keys.base_key,
+        &keys.pin,
+    )
+    .err()
+    .unwrap();
+    assert!(changed(&err), "{err}");
+    // Metadata bị thay bằng JSON hỏng: vẫn là "đã đổi" (so dấu trước khi parse), không phải lỗi parse.
+    let mut junk = inc.clone();
+    junk.blobs.insert(INDEX.into(), b"{".to_vec());
+    let err = PackageReader::open_encrypted_with_base_pinned(
+        junk.clone(),
+        &keys.key,
+        base.clone(),
+        &keys.base_key,
+        &keys.pin,
+    )
+    .err()
+    .unwrap();
+    assert!(changed(&err), "{err}");
+    let err = check_complete_with_base_pinned(&mut junk, &mut base.clone(), INC, &keys.pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+    // Gói nền bị tráo (cùng mã, cùng mật khẩu): kiểm đủ có dấu bắt được dù không có mật khẩu; mở bằng khóa báo
+    // `BaseMismatch` (so băm trước khi giải mã), không phải lỗi giải mã.
+    let mut other_base = base_files();
+    other_base[2].data = bytes(200, 55);
+    let base_swapped = encrypted_base(&other_base);
+    let err = check_complete_with_base_pinned(
+        &mut inc.clone(),
+        &mut base_swapped.clone(),
+        INC,
+        &keys.pin,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&err, ModelError::BaseMismatch(w) if w.contains("gói nền đã đổi")),
+        "{err}"
+    );
+    let err = PackageReader::open_encrypted_with_base(
+        inc.clone(),
+        &keys.key,
+        base_swapped,
+        &keys.base_key,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&err, ModelError::BaseMismatch(w) if w.contains("gói nền đã đổi")),
+        "{err}"
+    );
+    let mut base_forged = base.clone();
+    base_forged.blobs.get_mut(MANIFEST).unwrap()[HEADER_POS] ^= 1;
+    let err = PackageReader::open_encrypted_with_base(
+        inc.clone(),
+        &keys.key,
+        base_forged,
+        &keys.base_key,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(&err, ModelError::BaseMismatch(_)), "{err}");
+    PackageReader::open_encrypted_with_base_pinned(inc, &keys.key, base, &keys.base_key, &keys.pin)
+        .unwrap();
+
+    // Gói đầy đủ mã hóa.
+    let mut full = encrypted_base(&base_files());
+    let (key, pin) = unlock_pinned(&mut full, &unlock_pw(pw_str())).unwrap();
+    let mut other = base_files();
+    other[1].data = bytes(300, 77);
+    let err = PackageReader::open_encrypted_pinned(encrypted_base(&other), &key, &pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+
+    // Gói rõ: `plain_pin`.
+    let (base_mem, mut plain_inc, m, ..) = scenario();
+    let pin = plain_pin(&mut plain_inc).unwrap();
+    assert_eq!(pin.base, m.base);
+    let mut plain_base_mem = base_mem.clone();
+    assert_eq!(plain_pin(&mut plain_base_mem).unwrap().base, None);
+    PackageReader::open_pinned(base_mem.clone(), &plain_pin(&mut plain_base_mem).unwrap()).unwrap();
+    let mut plain_swap = Mem::default();
+    let b = BaseInput::open(&mut base_mem.clone()).unwrap();
+    let (mut m2, data2) = scan(INC, 11, &other_new_files());
+    m2.base = Some(b.base_ref());
+    write_inc(&m2, &data2, &mut plain_swap, &b, None, &Counts::default()).unwrap();
+    let err =
+        check_complete_with_base_pinned(&mut plain_swap.clone(), &mut base_mem.clone(), INC, &pin)
+            .err()
+            .unwrap();
+    assert!(changed(&err), "{err}");
+    let err = PackageReader::open_with_base_pinned(plain_swap, base_mem.clone(), &pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+    // JSON hỏng thay cho manifest: "đã đổi" (so dấu trước khi parse) ở cả hai đường gói rõ.
+    let mut junk = plain_inc.clone();
+    junk.blobs.insert(MANIFEST.into(), b"{".to_vec());
+    let err = PackageReader::open_with_base_pinned(junk.clone(), base_mem.clone(), &pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+    let err = check_complete_with_base_pinned(&mut junk, &mut base_mem.clone(), INC, &pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+    let mut junk_full = base_mem.clone();
+    junk_full.blobs.insert(MANIFEST.into(), b"{".to_vec());
+    let full_pin = plain_pin(&mut base_mem.clone()).unwrap();
+    let err = PackageReader::open_pinned(junk_full, &full_pin)
+        .err()
+        .unwrap();
+    assert!(changed(&err), "{err}");
+    PackageReader::open_with_base_pinned(plain_inc, base_mem, &pin).unwrap();
+    // Gói mã hóa: `plain_pin` từ chối.
+    let err = plain_pin(&mut encrypted_base(&base_files())).err().unwrap();
+    assert!(err.to_string().contains("cần mật khẩu"), "{err}");
+}
+
+/// `Pin` chỉ khóa index và manifest: lúc **áp** (đọc dữ liệu), từng khối — của gói tăng dần và khối mượn của gói
+/// nền — vẫn được kiểm lại khi đọc (cỡ + băm theo index, rồi thẻ GCM), không chỉ ở `check_complete_with_base`. Bản
+/// gói rõ: `modified_base_chunk_is_caught`.
+#[test]
+fn every_chunk_is_rechecked_when_reading_encrypted_incremental() {
+    let (mut base, mut inc, m, _) = encrypted_scenario();
+    let keys = unlock_with_base(&mut inc, &mut base, &unlock_pw(pw_str())).unwrap();
+    let ix: PackageIndex = serde_json::from_slice(&inc.blobs[INDEX]).unwrap();
+    let borrowed = ix.segments.iter().find(|s| s.base).unwrap().chunk;
+    let own = ix.segments.iter().find(|s| !s.base).unwrap().chunk;
+    for (on_base, n) in [(true, borrowed), (false, own)] {
+        let (mut b, mut i) = (base.clone(), inc.clone());
+        let target = if on_base { &mut b } else { &mut i };
+        target.blobs.get_mut(&chunk_name(n)).unwrap()[HEADER_POS] ^= 1;
+        // Metadata đúng: mở (kể cả `*_pinned`) được; đọc tới khối hỏng thì lỗi, không ra byte sai.
+        let (back, mut reader) = PackageReader::open_encrypted_with_base_pinned(
+            i,
+            &keys.key,
+            b,
+            &keys.base_key,
+            &keys.pin,
+        )
+        .unwrap();
+        assert_eq!(back, m);
+        let err = read_all(&mut reader, &m).err().unwrap();
+        assert!(err.contains("sai băm"), "{on_base}: {err}");
+    }
+}
+
 // --- validate bản 4 ---
 
 fn v4() -> (Manifest, PackageIndex) {

@@ -136,6 +136,35 @@ theo index và để phần so `base` cho bước mở bằng mật khẩu (`Com
 từ cùng mật khẩu và **mã gói nền** (salt theo `package_id`), nên mở gói tăng dần mã hóa chạy Argon2id hai lần. Mật
 khẩu sai báo một lỗi chung như ADR 0015.
 
+**Mở khóa khi chưa biết gói nền, dấu `Pin`** (sửa 2026-12-12, P6-3 (a2), làn M) — ổ rời không có `state.json`: mã
+gói nền nằm trong manifest đã mã hóa, nên bên nhập chưa biết gói nền trước khi có khóa.
+
+- `unlock_find_base(source, &Password, find)` → `Unlocked::Full { key, pin }` hoặc `Unlocked::Incremental { keys,
+  base_source }`. Thứ tự: giới hạn cỡ và bước 1 của index → header manifest (tham số Argon2 trong giới hạn) → Argon2
+  lần một → giải mã → gói đầy đủ thì `validate` và **không gọi `find`**; gói tăng dần thì kiểm manifest và mã gói của
+  index **trước** `find(&base)` (không byte nào của gói nền được đọc trước khi có khóa gói này) → trộn mã hóa → mã gói
+  và băm hai blob nền so với `base` **trước** Argon2 lần hai (`BaseMismatch`) → Argon2 lần hai → `validate` với index
+  nền. Argon2 tuần tự, tối đa hai lần. `unlock_with_base` đi cùng đường (`find` trả nguồn đã cho).
+- Gói nền đúng byte `base` tham chiếu mà không mở được bằng mật khẩu đã mở gói tăng dần →
+  `UnlockError::BaseWrongPassword(mã gói nền)`: mật khẩu khác hoặc thông tin khóa gói nền hỏng (không phân biệt được,
+  ADR 0015 mục 6). Bên gọi đếm lần sai theo **mã gói nền**, cùng bộ đếm và cách đặt lại với `Unlock`/`ImportFrom`
+  (ADR 0015 mục 7), và báo ra ngoài như gói nền không khớp (`ErrorCode::BaseMismatch`, CLI mã 9). Một gói tăng dần tự
+  tạo trỏ vào gói nền thật vì thế không thành cách dò mật khẩu gói nền. Hệ quả chấp nhận: người cầm ổ rời có thể khóa
+  việc dùng gói nền P sau `MAX_UNLOCK_FAILURES` lần (không mất dữ liệu; khởi động lại agent thì đặt lại).
+- `Pin { index_blake3, manifest_blake3, base }`: blake3 của byte `index.json` và `manifest.json` đúng như lưu (gói mã
+  hóa: bản mã), cùng `base` đã xác thực. Có ở `unlock_pinned`, `UnlockedWithBase.pin`, `unlock_find_base` và
+  `plain_pin` (gói rõ). Các hàm đọc lại `PackageReader::open_pinned`, `open_encrypted_pinned`,
+  `open_with_base_pinned`, `open_encrypted_with_base_pinned`, `check_complete_with_base_pinned` so byte vừa đọc với
+  dấu **trước** khi parse hay giải mã: gói bị tráo trên ổ rời sau khi mở khóa (cùng mã, cùng mật khẩu, kể cả thay bằng
+  JSON hỏng) → `BaseMismatch("gói đã đổi sau khi mở khóa")`. Gói nền được khóa qua `base`: khi đọc bằng khóa, băm hai
+  blob nền so với `base` trước khi giải mã manifest nền; `check_complete_with_base_pinned` với gói mã hóa (không có
+  mật khẩu) so với `pin.base`.
+- Dấu chỉ khóa byte của index và manifest. Khối không nằm trong dấu: lúc áp, **mỗi khối** (của gói tăng dần và khối
+  mượn của gói nền) được kiểm lại khi đọc — cỡ + băm theo index đã khóa (`stored_matches`), rồi thẻ GCM với gói mã
+  hóa — không chỉ ở `check_complete_with_base`. Khối hỏng giữa hai bước → lỗi đọc, không ra byte sai (test
+  `modified_base_chunk_is_caught` cho gói rõ, `every_chunk_is_rechecked_when_reading_encrypted_incremental` cho gói mã
+  hóa).
+
 ### 5. Gói nền gửi trước (`presync`)
 
 - Máy nguồn chọn "Gửi trước (chưa bàn giao)": gói ghi `presync = true`. Máy đích nhận như gói thường, giữ thư mục gói,

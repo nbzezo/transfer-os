@@ -280,6 +280,14 @@ impl Agent {
                     return Err(missing());
                 }
                 package_dir(&incoming, &b).ok_or_else(missing)?;
+                // Bộ đếm sai theo mã gói nền (`BaseWrongPassword`, hợp đồng P6-3 (a2)): kiểm trước Argon2.
+                if self
+                    .unlock_failures
+                    .get(&b.to_ascii_lowercase())
+                    .is_some_and(|n| *n >= MAX_UNLOCK_FAILURES)
+                {
+                    return Err(invalid(TOO_MANY_WRONG));
+                }
                 Some(b)
             }
         };
@@ -347,6 +355,22 @@ impl Agent {
             Err(UnlockError::BaseMismatch(why)) => {
                 return Err(err(ErrorCode::BaseMismatch, format!("Gói {id}: {why}")));
             }
+            // Gói tăng dần mở được, gói nền (đúng byte) thì không: đếm theo mã gói nền, báo như gói nền không khớp
+            // (hợp đồng P6-3 (a2); ADR 0016 mục 7).
+            Err(UnlockError::BaseWrongPassword(b)) => {
+                let n = self
+                    .unlock_failures
+                    .entry(b.to_ascii_lowercase())
+                    .or_default();
+                *n = (*n + 1).min(MAX_UNLOCK_FAILURES);
+                return Err(err(
+                    ErrorCode::BaseMismatch,
+                    format!(
+                        "Gói {id}: {}; chưa thay đổi gì.",
+                        UnlockError::BaseWrongPassword(b)
+                    ),
+                ));
+            }
             Err(UnlockError::Io(e)) => return Err(failed(format!("Mở gói {id}: {e}"))),
             // `Corrupt`: có thể từ kiểm manifest đã giải mã.
             Err(_) => {
@@ -379,6 +403,9 @@ impl Agent {
             )));
         }
         self.unlock_failures.remove(&tries);
+        if let Some(b) = &base {
+            self.unlock_failures.remove(&b.to_ascii_lowercase());
+        }
         // 8. `opened` bền trước khi đổi gói đang mở.
         state.opened = opened_of(&dir, &manifest);
         store
