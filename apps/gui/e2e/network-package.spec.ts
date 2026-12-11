@@ -213,7 +213,7 @@ test.describe("new machine receives an encrypted package over the network", () =
     await leftNowhere(page, p, lines);
   });
 
-  test("wrong passwords are the agent's sentence; after its third-wrong refusal this package stays shut", async ({
+  test("wrong passwords are the agent's sentence; its third-wrong refusal is its sentence too, never our lock", async ({
     page,
   }) => {
     const lines = consoleLines(page);
@@ -231,11 +231,36 @@ test.describe("new machine receives an encrypted package over the network", () =
     await field.fill(p);
     await button(page, vi.locked.unlock).click();
     await expect(page.getByRole("alert")).toHaveText(AGENT.tooManyWrong);
-    await expect(field).toBeDisabled();
-    await expect(button(page, vi.locked.unlock)).toBeDisabled();
+    await expect(field).toHaveValue("");
+    // The counter is the agent's: the GUI keeps the next try open, and the agent refuses it again with its sentence.
+    await expect(field).toBeEnabled();
+    await field.fill(p);
+    await expect(button(page, vi.locked.unlock)).toBeEnabled();
+    await button(page, vi.locked.unlock).click();
+    await expect(page.getByRole("alert")).toHaveText(AGENT.tooManyWrong);
+    await expect(field).toHaveValue("");
+    await expect(field).toBeEnabled();
     await expect(page).toHaveURL(/#\/dang-nhan$/);
     await leftNowhere(page, p, lines);
     await leftNowhere(page, `${p}-0`, lines);
+  });
+
+  test("the agent busy (invalid_state) is its sentence; Mở gói stays on and the next try opens", async ({ page }) => {
+    const p = newPassword();
+    await lockedArrived(page, p);
+    const busy = "Đang có việc khác chạy.";
+    await mock(page, `failNext("unlock", "invalid_state", ${JSON.stringify(busy)})`);
+    await row(page).getByRole("button", { name: vi.locked.open }).click();
+    const field = page.getByLabel(vi.locked.password);
+    await field.fill(p);
+    await button(page, vi.locked.unlock).click();
+    await expect(page.getByRole("alert")).toHaveText(busy);
+    await expect(field).toHaveValue("");
+    await expect(field).toBeEnabled();
+    await field.fill(p);
+    await expect(button(page, vi.locked.unlock)).toBeEnabled();
+    await button(page, vi.locked.unlock).click();
+    await expect(page).toHaveURL(/#\/chon$/, { timeout: 15_000 });
   });
 
   test("a locked pre-sync opens to the pre-sync waiting screen", async ({ page }) => {
@@ -298,6 +323,8 @@ test.describe("new machine receives an encrypted package over the network", () =
 
 test.describe("the old machine drops the connection to run Argon2 (fake clock)", () => {
   const warnings = (page: Page) => page.locator(".transfer__warnings");
+  const PROGRESS =
+    '{ phase: "transferring", done_bytes: 1, total_bytes: 10, done_items: 0, total_items: 0, current: null, bytes_per_sec: 0 }';
 
   test.beforeEach(async ({ page }) => {
     await page.clock.install({ time: new Date("2026-12-11T08:00:00") });
@@ -318,6 +345,32 @@ test.describe("the old machine drops the connection to run Argon2 (fake clock)",
     await expect(warnings(page)).toHaveCount(0);
     await screen(page, vi.receive.network.title);
     await expect(page.getByText(vi.transfer.phase.transferring)).toBeVisible();
+  });
+
+  test("a second interruption starts the 15 seconds again; progress after it drops both", async ({ page }) => {
+    await mock(page, "interrupt()");
+    await page.clock.runFor(10_000);
+    await mock(page, "interrupt()"); // hand-over: Argon2 for the base package after fetch, no progress in between
+    await page.clock.runFor(10_000);
+    await expect(warnings(page)).toHaveCount(0);
+    await screen(page, vi.receive.network.title);
+    await mock(page, `emit({ event: "progress", data: ${PROGRESS} })`);
+    await page.clock.runFor(20_000);
+    await expect(warnings(page)).toHaveCount(0);
+    await expect(page.getByText(vi.transfer.phase.transferring)).toBeVisible();
+  });
+
+  test("not back 15 seconds after the latest interruption: the held sentences are shown together", async ({ page }) => {
+    await mock(page, "interrupt()");
+    await page.clock.runFor(10_000);
+    await mock(page, 'interrupt("máy cũ tính khóa gói nền")');
+    await page.clock.runFor(14_900);
+    await expect(warnings(page)).toHaveCount(0);
+    await page.clock.runFor(1_100);
+    await expect(warnings(page).getByRole("listitem")).toHaveText([
+      AGENT.interrupted,
+      "Kết nối với máy cũ bị gián đoạn (máy cũ tính khóa gói nền); đang chờ nối lại.",
+    ]);
   });
 
   test("not back after 15 seconds: the agent's sentence is shown", async ({ page }) => {

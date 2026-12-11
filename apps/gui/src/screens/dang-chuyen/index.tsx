@@ -53,7 +53,7 @@ function Transfer({ mode }: { mode: Mode }) {
   /**
    * New machine, network: "Kết nối với máy cũ bị gián đoạn…" held back while the old machine may come back (it drops
    * the connection on purpose to run Argon2, ADR 0016 mục 6); shown only if nothing comes within
-   * `RECONNECT_GRACE_MS`. Not cleared on unmount: the timer is.
+   * `RECONNECT_GRACE_MS` of the latest interruption. Not cleared on unmount: the timer is.
    */
   const held = useRef<Held | null>(null);
   const lastWarning = useRef<string>(undefined);
@@ -92,16 +92,17 @@ function Transfer({ mode }: { mode: Mode }) {
   useIpcEvent((e) => {
     if (mode === "receive" && link === "network") {
       if (e.event === "warning" && isInterruption(e.data.message)) {
-        if (held.current) held.current.messages.push(e.data.message);
-        else {
-          const h: Held = { messages: [e.data.message] };
-          h.timer = setTimeout(() => {
-            if (held.current !== h) return;
-            held.current = null;
-            setWarnings((w) => [...w, ...h.messages]);
-          }, RECONNECT_GRACE_MS);
-          held.current = h;
-        }
+        // Each new interruption starts the grace again: a hand-over drops the connection twice (Argon2 for the new
+        // key, then for the base package after fetch), maybe with no progress in between. Held sentences add up.
+        const h: Held = held.current ?? { messages: [] };
+        clearTimeout(h.timer);
+        h.messages.push(e.data.message);
+        h.timer = setTimeout(() => {
+          if (held.current !== h) return;
+          held.current = null;
+          setWarnings((w) => [...w, ...h.messages]);
+        }, RECONNECT_GRACE_MS);
+        held.current = h;
         return;
       }
       if (e.event === "progress" || e.event === "package_locked" || e.event === "package_ready") reconnected();

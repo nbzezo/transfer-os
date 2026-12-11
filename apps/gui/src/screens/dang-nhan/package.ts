@@ -26,8 +26,6 @@ let locked: string | null = null;
 const lockListeners = new Set<() => void>();
 /** Packages opened in this page; with the open package (`packageId`), what `list_received` no longer offers. */
 const openedHere = new Set<string>();
-/** Packages whose third wrong password the agent refused (`invalid_state`): their "Mở gói" stays off. */
-const lockedOut = new Set<string>();
 
 onEvent((e) => {
   if (e.event === "package_locked") {
@@ -59,10 +57,6 @@ export function onLocked(l: () => void) {
 
 /** Package `id` was opened on this machine in this session (also the open package after a reload). */
 export const openedInSession = (id: string) => openedHere.has(id) || packageId() === id;
-
-/** The agent refused package `id` after three wrong passwords: no more tries in this page. */
-export const isLockedOut = (id: string) => lockedOut.has(id);
-export const lockOut = (id: string) => void lockedOut.add(id);
 
 /** Id of the package this machine has open, if any (also after a reload). */
 export const packageId = () => ready?.package_id ?? uiState().package ?? null;

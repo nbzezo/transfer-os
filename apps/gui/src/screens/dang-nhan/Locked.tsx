@@ -1,10 +1,10 @@
 import { useEffect, useId, useState } from "react";
 import { Lock, PackageOpen } from "lucide-react";
 import { formatDate, t } from "../../i18n";
-import { call, expect, IpcFailure, useIpcEvent, type ReceivedPackage } from "../../ipc";
+import { call, expect, useIpcEvent, type ReceivedPackage } from "../../ipc";
 import { failureText } from "../../ui/failure";
 import { Panel } from "../../ui/Panel";
-import { isLockedOut, lockOut, openedInSession } from "./package";
+import { openedInSession } from "./package";
 import { openable, receivedName } from "./received";
 import "./style.css";
 
@@ -80,8 +80,9 @@ function name(p: ReceivedPackage | { package_id: string }) {
 
 /**
  * "Mở gói", then the password, then `unlock`. The password lives in this row's state until the call goes and is
- * cleared before it, also when the call fails (ADR 0015 mục 7). Wrong passwords and the agent's third-wrong refusal
- * show the agent's own sentence, nothing added; after that refusal this package's "Mở gói" stays off.
+ * cleared before it, also when the call fails (ADR 0015 mục 7). Wrong passwords and every `invalid_state` (third
+ * wrong password, agent busy, sending) show the agent's own sentence, nothing added. "Mở gói" is never turned off
+ * here: the agent counts the wrong passwords and refuses again, so the next try just shows its sentence again.
  */
 function UnlockRow({ pkg }: { pkg: ReceivedPackage | { package_id: string } }) {
   const id = pkg.package_id;
@@ -90,7 +91,6 @@ function UnlockRow({ pkg }: { pkg: ReceivedPackage | { package_id: string } }) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [out, setOut] = useState(() => isLockedOut(id));
   const full = "received_unix" in pkg ? pkg : null;
 
   async function unlock() {
@@ -102,10 +102,6 @@ function UnlockRow({ pkg }: { pkg: ReceivedPackage | { package_id: string } }) {
       expect(await call({ method: "unlock", params: { package_id: id, password: typed } }), "ok");
       // `package_ready` follows; Đang nhận moves on to Chọn (or the pre-sync waiting screen).
     } catch (e) {
-      if (e instanceof IpcFailure && e.code === "invalid_state") {
-        lockOut(id);
-        setOut(true);
-      }
       // The agent's own sentence for `wrong_password` and `invalid_state`; ours for the base errors.
       setError(failureText(e, t("welcome.agentError")));
       setBusy(false);
@@ -125,7 +121,7 @@ function UnlockRow({ pkg }: { pkg: ReceivedPackage | { package_id: string } }) {
             className="locked__form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (password && !busy && !out) void unlock();
+              if (password && !busy) void unlock();
             }}
           >
             <label htmlFor={field} className="export__label">
@@ -139,11 +135,11 @@ function UnlockRow({ pkg }: { pkg: ReceivedPackage | { package_id: string } }) {
                 autoComplete="current-password"
                 autoFocus
                 value={password}
-                disabled={busy || out}
+                disabled={busy}
                 onChange={(e) => setPassword(e.target.value)}
                 aria-describedby={`${field}-hint`}
               />
-              <button className="btn btn--primary" type="submit" disabled={busy || out || !password}>
+              <button className="btn btn--primary" type="submit" disabled={busy || !password}>
                 {busy ? t("locked.unlocking") : t("locked.unlock")}
               </button>
             </div>
@@ -161,7 +157,6 @@ function UnlockRow({ pkg }: { pkg: ReceivedPackage | { package_id: string } }) {
       {!asking && (
         <button
           className="btn"
-          disabled={out}
           onClick={() => {
             setAsking(true);
             setError(null);
