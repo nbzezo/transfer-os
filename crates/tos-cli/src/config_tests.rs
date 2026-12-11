@@ -536,6 +536,40 @@ fn transfer_keys_are_read() {
     ]);
     let m = send_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
     assert!(!m.presync);
+    // `[transfer]` là một lựa chọn (ghi chú của lead chính sau #172): file nền `presync = true`, file chính
+    // `base = "X"` → gửi tăng dần trên X, không thành "cả hai cùng bật" (mã 2).
+    let d = files(&[
+        ("chung.toml", "version = 1\n[transfer]\npresync = true\n"),
+        (
+            "c.toml",
+            &format!("base = \"chung.toml\"\n{SEND}[transfer]\nbase = \"{GOI}\"\n"),
+        ),
+    ]);
+    let m = send_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
+    assert_eq!((m.presync, m.base.as_deref()), (false, Some(GOI)));
+    // Ngược lại: nền `base`, chính `presync = true` → gửi trước.
+    let d = files(&[
+        (
+            "chung.toml",
+            &format!("version = 1\n[transfer]\nbase = \"{GOI}\"\n"),
+        ),
+        (
+            "c.toml",
+            &format!("base = \"chung.toml\"\n{SEND}[transfer]\npresync = true\n"),
+        ),
+    ]);
+    let m = send_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
+    assert_eq!((m.presync, m.base), (true, None));
+    // File chính có bảng `[transfer]` trống (không khóa): giữ bảng của file nền.
+    let d = files(&[
+        ("chung.toml", "version = 1\n[transfer]\npresync = true\n"),
+        (
+            "c.toml",
+            &format!("base = \"chung.toml\"\n{SEND}[transfer]\n"),
+        ),
+    ]);
+    let m = send_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
+    assert!(m.presync);
     // Máy mới bỏ qua bảng dùng chung (như `[package].encrypt`).
     let t = "version = 1\nrole = \"target\"\n[target]\nmode = \"import\"\nfrom = 'E:\\'\n[transfer]\npresync = true\n";
     assert!(load_one(t, None, false).is_ok());

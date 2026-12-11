@@ -444,7 +444,9 @@ fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Resul
     Ok(())
 }
 
-/// Trộn file chính lên file nền: giá trị của file chính thắng, bảng trộn từng khóa.
+/// Trộn file chính lên file nền: giá trị của file chính thắng, bảng trộn từng khóa. Riêng `[transfer]` là **một lựa
+/// chọn** (như cờ `--presync`/`--base`): file chính có bất kỳ khóa nào của bảng thì thay cả bảng của file nền.
+/// Trộn từng khóa sẽ cho `presync = true` (nền) + `base = "X"` (chính) thành cả hai cùng bật (ADR 0017 mục 5).
 fn merge(base: RawFile, top: RawFile) -> RawFile {
     RawFile {
         version: top.version.or(base.version),
@@ -483,12 +485,14 @@ fn merge(base: RawFile, top: RawFile) -> RawFile {
         },
         package: None,
         transfer: match (base.transfer, top.transfer) {
-            (Some(b), Some(t)) => Some(RawTransfer {
-                presync: t.presync.or(b.presync),
-                base: t.base.or(b.base),
+            (Some(b), Some(t)) if t.presync.is_none() && t.base.is_none() => Some(RawTransfer {
                 password: None,
+                ..b
             }),
-            (b, t) => t.or(b),
+            (b, t) => t.or(b).map(|t| RawTransfer {
+                password: None,
+                ..t
+            }),
         },
         cloud: top.cloud.or(base.cloud),
         report: match (base.report, top.report) {
