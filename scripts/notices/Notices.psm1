@@ -287,6 +287,16 @@ function Assert-ExeLinkerMatchesMsvc([string]$Exe, [string]$MsvcVersion) {
     if ($got -ne $Matches[1]) { throw "$(Split-Path -Leaf $Exe): linker $got, notices ghi MSVC $MsvcVersion." }
 }
 
+# tauri.conf.json: khi bundle bật (MSI...), bundle.resources phải mang hai file notices (P6-6).
+function Assert-BundleHasNotices([string]$ConfJson) {
+    $conf = $ConfJson | ConvertFrom-Json
+    $b = if ($conf.PSObject.Properties['bundle']) { $conf.bundle } else { $null }
+    if (-not $b -or -not $b.PSObject.Properties['active'] -or -not $b.active) { return }
+    $res = if ($b.PSObject.Properties['resources']) { ($b.resources | ConvertTo-Json -Depth 5 -Compress) } else { '' }
+    $miss = @('THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html' | Where-Object { -not $res.Contains($_) })
+    if ($miss) { throw "bundle.active = true nhưng bundle.resources thiếu: $($miss -join ', ')" }
+}
+
 # Điền phiên bản thật (`Version`) và văn bản (`Text`) cho từng mục native. `version_from`:
 #   "npm:<gói>"   phiên bản đã cài trong apps/gui/node_modules;
 #   "rustc"       `rustc --version`;

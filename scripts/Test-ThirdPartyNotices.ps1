@@ -91,6 +91,16 @@ if (-not $NoticesDir) {
         Check 'dấu # trong chuỗi TOML không bị coi là chú thích' {
             (Remove-TomlComments 'a = ["x#y"] # c') -eq 'a = ["x#y"]'
         }
+        # Bản MSI chưa bật (P6-6): khi bật bundle của Tauri, bộ cài phải mang hai file notices.
+        Check 'tauri.conf.json: bundle bật thì bundle.resources có THIRD-PARTY-NOTICES.txt và RUST-STD-COPYRIGHT.html' {
+            Assert-BundleHasNotices ([IO.File]::ReadAllText((Join-Path $Repo 'apps/gui/src-tauri/tauri.conf.json'))); $true
+        }
+        Check 'bundle bật mà thiếu notices trong resources thì lỗi; đủ thì đạt' {
+            (Throws { Assert-BundleHasNotices '{"bundle":{"active":true,"resources":["a.txt"]}}' } 'thiếu') -and
+                (Throws { Assert-BundleHasNotices '{"bundle":{"active":true}}' } 'thiếu') -and
+                ($null -eq (Assert-BundleHasNotices '{"bundle":{"active":true,"resources":{"../../THIRD-PARTY-NOTICES.txt":"x","../../RUST-STD-COPYRIGHT.html":"y"}}}')) -and
+                ($null -eq (Assert-BundleHasNotices '{"bundle":{"active":false}}'))
+        }
         Check 'ci.yml và release.yml cài đúng phiên bản cargo-about ghim' {
             $want = [regex]::Escape("cargo install cargo-about --version =$(Get-CargoAboutVersion) --locked")
             $bad = @('ci.yml', 'release.yml' | Where-Object {

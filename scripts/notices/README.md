@@ -102,4 +102,5 @@ Giới hạn:
   workflow.
 
 Bản MSI chưa có (`bundle.active = false` trong `tauri.conf.json`). Khi bật MSI, đưa hai file notices vào bộ cài
-theo cùng cách: nhận từ artifact, kiểm `-NoticesDir -Exe`, rồi mới đóng gói.
+theo cùng cách: nhận từ artifact, kiểm `-NoticesDir -Exe`, rồi mới đóng gói. `Test-ThirdPartyNotices.ps1` (không
+tham số) đỏ nếu `bundle.active = true` mà `bundle.resources` thiếu một trong hai file.

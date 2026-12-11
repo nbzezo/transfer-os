@@ -12,9 +12,9 @@ Bản USB là một thư mục, không có bộ cài: `tos.exe` (giao diện), `
   `workflows` của `ci.yml` chỉ parse YAML các workflow (`yq` có sẵn trên runner), kiểm mọi `uses:` của
   `release.yml` là `actions/*` ghim SHA commit, và parse `scripts/*.ps1` (có BOM UTF-8).
 - **Trên máy dev**: `pwsh -File .\scripts\New-Portable.ps1` → `target\portable\TransferOS-portable\` và
-  `target\portable\TransferOS-portable-<phiên bản>-x64-CHUA-KY.zip`. Cần Rust stable (MSVC) và Node 24. Lần đầu
-  script sinh THIRD-PARTY-NOTICES vào `target\portable\notices` nên cần thêm cargo-about và component `rust-docs`
-  (`scripts/notices/README.md`).
+  `target\portable\TransferOS-portable-<phiên bản>-x64-CHUA-KY.zip`. Cần Rust stable (MSVC) và Node 24.
+  Script luôn sinh lại THIRD-PARTY-NOTICES vào `target\portable\notices`, nên cần thêm cargo-about và component
+  `rust-docs` (`scripts/notices/README.md`).
 
 ## Giấy phép bên thứ ba (THIRD-PARTY-NOTICES)
 

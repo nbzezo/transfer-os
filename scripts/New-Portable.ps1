@@ -11,9 +11,9 @@
                    thành <OutDir>\<tên>.zip. Tên và README ghi "CHUA-KY"/"BẢN CHƯA KÝ" khi có exe chưa mang chữ ký
                    Authenticode hợp lệ. Thiếu notices hoặc notices không qua scripts/Test-ThirdPartyNotices.ps1
                    (-NoticesDir, -Exe với 3 exe của gói) thì dừng, không tạo gói.
-    -Step All      (mặc định) Build rồi Package, không ký: dùng khi thử trên máy dev. Chưa có notices trong
-                   -NoticesDir thì sinh bằng scripts/New-ThirdPartyNotices.ps1 (cần cargo-about, xem
-                   scripts/notices/README.md); có rồi thì dùng lại, vẫn phải qua bước kiểm như trên.
+    -Step All      (mặc định) Build rồi Package, không ký: dùng khi thử trên máy dev. Luôn sinh lại notices vào
+                   -NoticesDir bằng scripts/New-ThirdPartyNotices.ps1 (cần cargo-about, xem
+                   scripts/notices/README.md) để không dùng lại bản cũ lệch Cargo.lock/package-lock.json.
 
   THIRD-PARTY-NOTICES: workflow phát hành sinh ở job riêng không cầm secret (job `notices` của release.yml) rồi
   chuyển sang job ký bằng artifact; script này không bao giờ chạy cargo-about ở bước Package.
@@ -286,9 +286,9 @@ function Invoke-Package {
 }
 
 if ($Step -in 'All', 'Build') { Invoke-Build }
-# Máy dev: chưa có notices thì sinh (cargo-about chỉ chạy ở đây, không bao giờ ở -Step Package). Có rồi thì dùng
-# lại; Invoke-Package vẫn kiểm đầy đủ.
-if ($Step -eq 'All' -and -not (Test-Path -LiteralPath (Join-Path $NoticesDir 'SHA256SUMS.txt'))) {
+# Máy dev: luôn sinh lại notices (bản cũ có thể lệch Cargo.lock hay package-lock.json mà kiểm chỉ đọc không thấy).
+# cargo-about chỉ chạy ở đây, không bao giờ ở -Step Package.
+if ($Step -eq 'All') {
     Invoke-Checked 'Sinh THIRD-PARTY-NOTICES (New-ThirdPartyNotices.ps1)' {
         & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'New-ThirdPartyNotices.ps1') -OutDir $NoticesDir
     }

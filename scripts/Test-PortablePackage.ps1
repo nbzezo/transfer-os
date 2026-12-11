@@ -8,7 +8,7 @@
   -Step Package ở tiến trình pwsh riêng cho từng ca:
     - đủ và đúng: thành công; gói có THIRD-PARTY-NOTICES.txt, RUST-STD-COPYRIGHT.html; SHA256SUMS.txt của gói có
       đúng 5 dòng (3 exe + 2 notices) và hash khớp; có file zip;
-    - không có thư mục notices, thiếu từng file, sửa một byte notices, exe thứ hai/thứ ba lệch linker: phải dừng
+    - không có thư mục notices, thiếu từng file, sửa một byte notices, từng exe lệch linker: phải dừng
       với mã thoát khác 0 và không tạo zip.
   Không build, không ký, không đụng repo (mọi thứ trong thư mục tạm). Cần Windows (Get-AuthenticodeSignature).
 
@@ -119,7 +119,7 @@ try {
         }
         Assert-Refused $r
     }
-    foreach ($e in 'tos-agent.exe', 'tos-cli.exe') {
+    foreach ($e in 'tos.exe', 'tos-agent.exe', 'tos-cli.exe') {
         Check "$e lệch linker ($wrong so với MSVC $msvc): dừng" {
             Assert-Refused (Invoke-Case "lech-$e" { param($s, $n) Write-FakePe (Join-Path $s $e) $wrong })
         }
