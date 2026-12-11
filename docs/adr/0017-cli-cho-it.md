@@ -138,7 +138,10 @@ Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5
   mã 0 (như agent). Máy mới báo gói nền **đã áp** (`BaseRefused(Applied)`, lúc `fetch` hay `open`) → dừng mã 2 với lý
   do cố định của làn T (ADR 0016 mục 7), không gửi bản đầy đủ thay; agent thì gửi bản đầy đủ vì GUI có người xem.
 - Cấu hình (sửa 2026-12-12, P6-3 (b); ADR 0016 mục 5): bảng `[transfer]` với `presync` (bool) và `base` (mã gói).
-  Bảng dùng chung như `[package]`: mỗi khóa lấy giá trị cuối (file chính thắng file nền); máy mới bỏ qua.
+  Bảng dùng chung, máy mới bỏ qua. Bảng là **một lựa chọn** (sửa 2026-12-12, lead chính sau #172), không trộn từng
+  khóa như `[package]`: file chính có bất kỳ khóa nào của `[transfer]` thì thay cả bảng của file nền (file nền
+  `presync = true`, file chính `base = "X"` → gửi tăng dần trên X, không thành "cả hai cùng bật"); file chính không
+  có khóa nào thì dùng bảng của file nền.
   Máy cũ: chỉ với `mode = "send"` (`mode = "export"` → mã 2, tới khi `export --presync`/`--base` có). Cùng các kiểm
   như cờ `send`, khi **đọc cấu hình**, trước khi nối mạng, mã 2, không trích giá trị: cả hai cùng bật; đi cùng
   `encrypt = false`; `base` không phải mã gói (kể cả chuỗi rỗng hay toàn khoảng trắng: không lặng lẽ gửi bản đầy
