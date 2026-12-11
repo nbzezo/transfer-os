@@ -1,0 +1,25 @@
+{
+  "name": "Zalo",
+  "category": "Communication",
+  "display_match": [
+    "Zalo",
+    "Zalo *"
+  ],
+  "always": false,
+  "winget_id": "VNGCorp.Zalo",
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "stop_processes": [
+    "Zalo.exe"
+  ],
+  "notes": [
+    "Không chép thư mục ZaloPC: chưa xác định được phần tin nhắn tách khỏi phiên đăng nhập của máy cũ."
+  ],
+  "license": "Miễn phí.",
+  "post": [
+    "Đăng nhập lại Zalo bằng mã QR trên điện thoại.",
+    "Nếu thiếu tin nhắn cũ: trên máy cũ vào Cài đặt → Lưu trữ → Xuất dữ liệu rồi Nhập dữ liệu trên máy mới, hoặc đồng bộ tin nhắn từ điện thoại."
+  ],
+  "source": "tos"
+}

@@ -589,3 +589,16 @@ input[type="checkbox"] {
     border: 3px solid Highlight;
   }
 }
+
+/* Release build that carries the mock backend (src/ipc/select.ts): only this message, no screens. */
+.mock-refused {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: var(--space-8) var(--space-6);
+}
+.mock-refused h1 {
+  font-size: var(--text-xl);
+}
+.mock-refused p {
+  font-size: var(--text-md);
+}

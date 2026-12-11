@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "Tableau.Desktop",
-  "files": [
-    "%APPDATA%\\Tableau\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Tableau: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Sổ làm việc và nguồn dữ liệu trong Tài liệu\\My Tableau Repository do phần chép dữ liệu người dùng mang sang; mở Tableau và đăng nhập lại."
+  ],
+  "source": "tos"
 }

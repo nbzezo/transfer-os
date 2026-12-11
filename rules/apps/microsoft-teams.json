@@ -7,14 +7,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.Teams",
-  "files": [
-    "%APPDATA%\\Microsoft\\Teams\\",
-    "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\Office\\Teams"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Teams: hồ sơ ứng dụng chứa cookie và token đăng nhập gắn với máy cũ; tin nhắn, tệp và cài đặt nằm trên máy chủ Microsoft."
+  ],
+  "post": [
+    "Mở Microsoft Teams trên máy mới và đăng nhập lại tài khoản; tin nhắn và nhóm tự đồng bộ."
+  ],
+  "source": "tos"
 }

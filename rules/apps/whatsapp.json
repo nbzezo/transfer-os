@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "WhatsApp.WhatsApp",
-  "files": [
-    "%APPDATA%\\WhatsApp\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu WhatsApp: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Cài WhatsApp trên máy mới và liên kết lại với điện thoại bằng mã QR."
+  ],
+  "source": "tos"
 }

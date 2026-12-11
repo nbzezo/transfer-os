@@ -8,6 +8,9 @@ const SID: &str = "S-1-5-21-1-2-3-1001";
 
 fn app(id: u64, components: &[u64]) -> AppRecord {
     AppRecord {
+        runtimes: Default::default(),
+        main_exe: Default::default(),
+        install_tree: Default::default(),
         id: AppId(id),
         name: format!("App {id}"),
         version: None,
@@ -50,6 +53,8 @@ fn dir(id: u64, rel: &str) -> Item {
 fn manifest(apps: Vec<AppRecord>) -> Manifest {
     Manifest {
         schema_version: SCHEMA_VERSION,
+        base: None,
+        presync: false,
         package_id: "7c1e0a52d9f04b1c".into(),
         created_unix: 1_765_000_000,
         source: MachineInfo {
@@ -230,6 +235,7 @@ fn narrowed_keeps_guessed_and_sensitive_inside_components() {
         selected: vec![ItemId(1), ItemId(2)],
         user_map: vec![],
         apps: vec![AppChoice {
+            launch_check: true,
             app: AppId(1),
             strategy: AppStrategy::Reinstall,
         }],
@@ -250,6 +256,7 @@ fn report_apps_default_and_round_trip() {
     assert!(r.apps.is_empty());
 
     let res = AppResult {
+        launch: None,
         app: AppId(3),
         name: "Zoom".into(),
         outcome: AppOutcome::InstalledRebootRequired,

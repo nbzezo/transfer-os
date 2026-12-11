@@ -24,6 +24,7 @@ jobs:
       spikes: ${{ steps.any.outputs.spikes }}
       gui: ${{ steps.any.outputs.gui }}
       testlab: ${{ steps.any.outputs.testlab }}
+      workflows: ${{ steps.any.outputs.workflows }}
     steps:
       - uses: actions/checkout@v5
       - id: any
@@ -50,6 +51,9 @@ jobs:
             testlab:
               - *ci
               - testlab/**
+            workflows:
+              - .github/workflows/**
+              - scripts/**
       # Mã Rust của workspace gốc: mọi file trừ tài liệu và các thư mục có job riêng.
       - id: code
         uses: dorny/paths-filter@v3
@@ -63,6 +67,7 @@ jobs:
               - '!apps/gui/**'
               - '!spikes/**'
               - '!testlab/**'
+              - '!scripts/**'
               - '!.github/**'
               - '!.claude/**'
 
@@ -79,16 +84,22 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Bộ lọc DPAPI của script nhập Win11Migrator (không sinh lại quy tắc chép Credential Manager, khóa DPAPI).
+      - name: Test script nhập quy tắc (Python)
+        run: python -m unittest rules/tools/test_import_win11migrator.py
       # Runner windows-latest chạy quyền Administrator: chạy các test #[ignore] cần admin của tos-win
       # (VSS, đọc file bị ACL chặn nhờ SeBackupPrivilege, luật tường lửa tạm).
       # Không chạy reads_other_users_hive_as_admin: runner không chắc có user khác chưa đăng nhập.
       # --test-threads=1: VSS chỉ tạo được một snapshot set mỗi lúc.
       - name: tos-win admin tests
-        run: cargo test -p tos-win -- --ignored --test-threads=1 --nocapture snapshot_ denied_file firewall_ regkey_admin_
+        run: cargo test -p tos-win -- --ignored --test-threads=1 --nocapture snapshot_ denied_file firewall_ regkey_admin_ backup_admin_ hive_admin_
       - name: tos-core admin tests
         run: cargo test -p tos-core -- --ignored --nocapture win_fs_
       - name: tos-cli admin tests
         run: cargo test -p tos-cli -- --ignored --nocapture vss_ firewall_
+      # Giữ chỗ/niêm phong file sao lưu việc phiên user trong `<journal>/backup` (chỉ admin).
+      - name: tos-agent admin tests
+        run: cargo test -p tos-agent -- --ignored --test-threads=1 agent_admin_
 
   # Spike Phase 0 có Cargo workspace riêng (gốc exclude "spikes"), nên `cargo test` ở gốc không chạy tới.
   spikes:
@@ -175,10 +186,39 @@ jobs:
         shell: powershell
         run: .\testlab\Test-Scripts.ps1
 
+  # Kiểm workflow (cả release.yml, vốn chỉ chạy tay hoặc theo tag) và script đóng gói scripts/*.ps1, không build.
+  # Build thật của bản USB nằm ở release.yml. Chỉ dùng công cụ có sẵn trên runner (yq, pwsh), không tải thêm.
+  workflows:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.workflows == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Parse .github/workflows/*.yml
+        run: |
+          for f in .github/workflows/*.yml; do yq eval '.' "$f" > /dev/null || exit 1; done
+      # release.yml cầm secret ký số: mọi `uses:` phải là action actions/* ghim theo SHA commit 40 ký tự.
+      - name: release.yml chỉ dùng actions/* ghim SHA
+        run: |
+          bad=$(grep -nE '^\s*(-\s*)?uses:' .github/workflows/release.yml \
+            | grep -vE 'uses:\s*actions/[A-Za-z0-9_.-]+@[0-9a-f]{40}(\s|$)' || true)
+          if [ -n "$bad" ]; then echo "Action chưa ghim SHA hoặc không phải actions/*:"; echo "$bad"; exit 1; fi
+      - name: Parse scripts/*.ps1 (có BOM UTF-8)
+        shell: pwsh
+        run: |
+          $fail = 0
+          foreach ($f in Get-ChildItem scripts -Filter *.ps1) {
+            $err = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$err)
+            $bom = ([IO.File]::ReadAllBytes($f.FullName)[0..2] -join ',') -eq '239,187,191'
+            if ($err.Count -or -not $bom) { Write-Host "$($f.Name): $($err.Count) lỗi cú pháp, BOM: $bom"; $fail++ }
+          }
+          exit $fail
+
   # Một check duy nhất để đặt làm "required": xanh khi mọi job cần chạy đều xanh, job bị skip vì không
   # liên quan không tính là hỏng. Hỏng hoặc bị hủy ở bất kỳ job nào (kể cả `changes`) thì đỏ.
   ci-ok:
-    needs: [changes, rust, spikes, gui, testlab]
+    needs: [changes, rust, spikes, gui, testlab, workflows]
     if: always()
     runs-on: ubuntu-latest
     steps:

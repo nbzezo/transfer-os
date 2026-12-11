@@ -1,0 +1,25 @@
+{
+  "name": "UltraViewer",
+  "category": "Remote Access",
+  "display_match": [
+    "UltraViewer*"
+  ],
+  "always": false,
+  "winget_id": "DucFabulous.UltraViewer",
+  "files": [
+    "%APPDATA%\\UltraViewer\\ChatSuggestion.ini"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "stop_processes": [
+    "UltraViewer_Desktop.exe"
+  ],
+  "notes": [
+    "Không chép ID và mật khẩu: máy mới nhận ID riêng để không trùng với máy cũ.",
+    "Không chép ConnectionOutHistory.ini (lịch sử kết nối đi): chưa kiểm được file có lưu mật khẩu đối tác để nối nhanh hay không."
+  ],
+  "post": [
+    "Gửi ID UltraViewer mới cho người hay hỗ trợ bạn từ xa."
+  ],
+  "source": "tos"
+}

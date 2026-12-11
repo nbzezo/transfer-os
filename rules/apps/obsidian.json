@@ -7,10 +7,15 @@
   "always": false,
   "winget_id": "Obsidian.Obsidian",
   "files": [
-    "%APPDATA%\\obsidian\\"
+    "%APPDATA%\\obsidian\\obsidian.json"
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Obsidian: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Chép thư mục kho ghi chú (vault) nếu nó không nằm trong Tài liệu, rồi mở lại bằng Obsidian."
+  ],
+  "source": "tos"
 }

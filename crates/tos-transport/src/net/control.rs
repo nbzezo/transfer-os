@@ -90,6 +90,15 @@ pub enum EventKind {
     Refused(&'static str),
     #[error("bên kia gửi sai giao thức: {0}")]
     Protocol(String),
+    /// Máy này không cho dùng gói nền máy gửi chọn (`open.base`, ADR 0016 mục 6).
+    #[error("{0}")]
+    BaseRefused(super::FetchRefusal),
+    /// Máy này không dọn khối thừa cho máy gửi (`prune`, ADR 0015 mục 7); kết nối đã cắt.
+    #[error("không dọn khối cũ: {0}")]
+    PruneRefused(super::PruneRefusal),
+    /// Máy này không nhận gói mã máy gửi mở (`open`, ADR 0016 mục 5); kết nối đã cắt.
+    #[error("không nhận gói: {0}")]
+    OpenRefused(super::OpenRefusal),
     #[error("lỗi kết nối: {0}")]
     Other(String),
 }
@@ -103,6 +112,9 @@ impl EventKind {
                 Error::Protocol(m) => Self::Protocol(m.clone()),
                 Error::Rejected(m) => Self::Declined(m.clone()),
                 Error::PeerCancelled(r) => Self::PeerCancelled(r.clone()),
+                Error::BaseRefused(r) => Self::BaseRefused(*r),
+                Error::PruneRefused(r) => Self::PruneRefused(*r),
+                Error::OpenRefused(r) => Self::OpenRefused(*r),
                 other => Self::Other(other.to_string()),
             };
         }
@@ -146,7 +158,13 @@ pub(crate) fn report(events: &mut Events, ev: SessionEvent) {
 /// Quy tắc chỗ trống trước khi nhận (R-P1-9): cần khoảng 2 × cỡ gói (gói nằm trong thư mục nhận và
 /// bản chép ra). Dùng làm hàm kiểm của [`super::NetReceiver::set_space_check`].
 pub fn space_check(total_bytes: u64, free_bytes: u64) -> Result<(), String> {
-    let need = total_bytes.saturating_mul(2);
+    // Số do máy gửi khai: tràn khi nhân đôi thì không thể đủ chỗ.
+    let Some(need) = total_bytes.checked_mul(2) else {
+        return Err(format!(
+            "Máy mới không đủ chỗ trống: gói khai cỡ không hợp lệ, còn {}",
+            size(free_bytes)
+        ));
+    };
     if free_bytes >= need {
         return Ok(());
     }

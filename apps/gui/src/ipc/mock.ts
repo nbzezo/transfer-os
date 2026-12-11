@@ -1,5 +1,5 @@
 // Mock agent: answers calls and pushes events like tos-agent would, from sample data. No Tauri, no pipe.
-import { IpcFailure, PROTOCOL, type Backend, type Call } from "./core.ts";
+import { IpcFailure, PROTOCOL, type Backend, type Call, type UiState, type UiStateStore } from "./core.ts";
 import type { Check, CheckSeverity, ErrorCode, Event, Manifest, Phase, Plan, Preflight, Reply } from "./types";
 import { MANIFEST, report } from "./mock-data.ts";
 
@@ -96,6 +96,45 @@ type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | 
 // mock rebuilds the manifest from sample data, nothing secret is stored.
 const STORE = "tos.mock";
 const storage = () => (typeof sessionStorage === "undefined" ? null : sessionStorage);
+
+/** sessionStorage keys of the mock's stand-in for the src-tauri screen state; e2e tests seed them directly. */
+const UI_KEYS = {
+  role: "tos.role",
+  link: "tos.link",
+  drive_dir: "tos.drive_dir",
+  package: "tos.package",
+  finished_package: "tos.package_id",
+} as const satisfies Record<keyof UiState, string>;
+
+/**
+ * Stand-in for `ui_state_get`/`ui_state_set` of src-tauri. The mock is not in Tauri builds (src/ipc/index.ts), so
+ * this is the only browser storage left: dev server and Playwright, where a reload must keep the state too.
+ */
+export function mockUiState(): UiStateStore {
+  return {
+    async get() {
+      const s = storage();
+      const out: UiState = {};
+      if (!s) return out;
+      for (const [k, key] of Object.entries(UI_KEYS) as [keyof UiState, string][]) {
+        const v = s.getItem(key);
+        if (v !== null) (out as Record<string, string>)[k] = v;
+      }
+      if (out.role !== "source" && out.role !== "target") delete out.role;
+      if (out.link !== "network" && out.link !== "drive") delete out.link;
+      return out;
+    },
+    async set(state) {
+      const s = storage();
+      if (!s) return;
+      for (const [k, key] of Object.entries(UI_KEYS) as [keyof UiState, string][]) {
+        const v = state[k];
+        if (v === undefined) s.removeItem(key);
+        else s.setItem(key, v);
+      }
+    },
+  };
+}
 
 /** `tick`: ms between progress events (0 in tests). `steps`: progress events per phase. */
 export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {

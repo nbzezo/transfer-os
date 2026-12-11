@@ -9,12 +9,13 @@
   "always": false,
   "winget_id": "Amazon.AWSCLI",
   "files": [
-    "%USERPROFILE%\\.aws\\"
+    "%USERPROFILE%\\.aws\\config",
+    "%USERPROFILE%\\.aws\\credentials"
   ],
   "registry": [],
   "sensitive": true,
   "notes": [
-    "Contains credentials and access keys - handle with care during migration"
+    "Chứa khóa truy cập AWS: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
   ],
-  "source": "win11migrator@0b749eef0a7c"
+  "source": "tos"
 }

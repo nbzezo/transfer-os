@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.VisualStudio.2022.Community",
-  "files": [
-    "%LOCALAPPDATA%\\Microsoft\\VisualStudio\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\VisualStudio"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Visual Studio: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Đăng nhập Visual Studio để đồng bộ cài đặt, hoặc dùng Tools → Import and Export Settings."
+  ],
+  "source": "tos"
 }

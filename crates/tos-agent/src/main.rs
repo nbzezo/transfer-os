@@ -125,19 +125,22 @@ mod win {
                 b"{}".to_vec()
             }
         });
-        // Staging (ADR 0010 mục 6): mở một lần, dọn run cũ của lần chạy trước. Cần admin; không mở
-        // được thì mục user có dữ liệu đi kèm thành việc làm tay.
-        let staging: Option<Arc<dyn tos_agent::StageArea>> =
-            match tos_core::win::Staging::open(&cfg.data_dir) {
-                Ok(s) => Some(Arc::new(s)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "không mở được staging");
-                    None
-                }
-            };
+        // Staging (ADR 0010 mục 6, ADR 0018): không mở lúc khởi động; mở ở mục user có luồng đầu
+        // tiên của một lần áp, khi đã giữ journal (quyền áp độc quyền của máy) nên dọn run cũ
+        // không đụng run của agent khác. Cần admin; không mở được thì như khi không có staging.
+        let staging = {
+            let data_dir = cfg.data_dir.clone();
+            Arc::new(tos_agent::LazyStaging::new(move |journal| {
+                let s = tos_core::win::Staging::open(&data_dir, journal)?;
+                Ok(Arc::new(s) as Arc<dyn tos_agent::StageArea>)
+            }))
+        };
         let gui_user = peer.user_sid().ok().map(tos_model::Sid);
+        // File sao lưu cho việc phiên user (ADR 0007 mục 5, 6, 8) trong `<journal>/backup`.
+        let backups = tos_agent::real::JournalBackups::new(&cfg.journal_dir());
         let mut agent = Agent::new(cfg, machine, Box::new(pairing), emit);
-        agent.set_session(gui_user, staging);
+        agent.set_session(gui_user, Some(staging));
+        agent.set_user_backups(Arc::new(backups));
         // Máy nguồn (ADR 0011 phần C): `scan` trả lời trễ; token GUI cho AccessCheck luồng của mục
         // phiên user (ADR 0010 mục 4) lấy từ client của pipe này.
         let respond = {

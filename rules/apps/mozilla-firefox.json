@@ -2,17 +2,24 @@
   "name": "Mozilla Firefox",
   "category": "Browser",
   "display_match": [
-    "*Firefox*"
+    "Mozilla Firefox",
+    "Mozilla Firefox *"
   ],
   "always": false,
   "winget_id": "Mozilla.Firefox",
-  "files": [
-    "%APPDATA%\\Mozilla\\Firefox\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Mozilla"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "stop_processes": [
+    "firefox.exe"
+  ],
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền (key4.db, logins.json, cookies.sqlite, formhistory.sqlite).",
+    "Dấu trang, lịch sử, cài đặt của các hồ sơ Firefox được chép riêng theo profiles.ini; tiện ích có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật Firefox Sync trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Firefox, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
 }

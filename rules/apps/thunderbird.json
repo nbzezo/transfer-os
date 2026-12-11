@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "Mozilla.Thunderbird",
-  "files": [
-    "%APPDATA%\\Thunderbird\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Mozilla\\Mozilla Thunderbird"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép hồ sơ Thunderbird: chứa mật khẩu (logins.json, key4.db) và cookie."
+  ],
+  "post": [
+    "Tài khoản IMAP/Exchange: chỉ cần thêm lại tài khoản, thư đồng bộ từ máy chủ. Thư lưu cục bộ (POP, Local Folders): trên máy cũ dùng tiện ích ImportExportTools NG xuất thư mục thư ra tệp mbox rồi nhập trên máy mới. Không dùng Công cụ → Xuất vì tệp đó chứa cả mật khẩu đã lưu."
+  ],
+  "source": "tos"
 }

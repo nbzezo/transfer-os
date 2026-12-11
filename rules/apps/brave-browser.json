@@ -2,16 +2,36 @@
   "name": "Brave Browser",
   "category": "Browser",
   "display_match": [
-    "*Brave*"
+    "Brave",
+    "Brave Browser"
   ],
   "always": false,
   "winget_id": "Brave.Brave",
   "files": [
     "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Bookmarks",
-    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Preferences"
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Preferences",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\History",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\History-journal",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\History-wal",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Favicons",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Favicons-journal",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Favicons-wal",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Top Sites",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Top Sites-journal",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Top Sites-wal"
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "stop_processes": [
+    "brave.exe"
+  ],
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền: chúng được mã hóa gắn với máy cũ.",
+    "Chỉ chép hồ sơ chính (dấu trang, lịch sử, cài đặt); tiện ích và hồ sơ phụ có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật Brave Sync trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Brave, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
 }

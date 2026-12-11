@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.Skype",
-  "files": [
-    "%APPDATA%\\Microsoft\\Skype for Desktop\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\Skype"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Skype: hồ sơ ứng dụng chứa cookie và token đăng nhập gắn với máy cũ."
+  ],
+  "post": [
+    "Skype đã ngừng hoạt động từ tháng 5/2025: dùng Microsoft Teams (miễn phí) và đăng nhập bằng tài khoản Skype cũ để xem lại cuộc trò chuyện và danh bạ."
+  ],
+  "source": "tos"
 }

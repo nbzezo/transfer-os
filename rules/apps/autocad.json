@@ -7,14 +7,14 @@
   ],
   "always": false,
   "winget_id": "Autodesk.AutoCAD",
-  "files": [
-    "%APPDATA%\\Autodesk\\",
-    "%LOCALAPPDATA%\\Autodesk\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Autodesk"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu AutoCAD: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Dùng công cụ Migrate Custom Settings của AutoCAD để xuất và nhập tùy chỉnh, rồi đăng nhập lại tài khoản Autodesk."
+  ],
+  "source": "tos"
 }

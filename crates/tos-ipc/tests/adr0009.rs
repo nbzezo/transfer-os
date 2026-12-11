@@ -23,8 +23,8 @@ fn ok(id: u64, result: Reply) -> Frame {
 #[test]
 fn versions_unchanged() {
     assert_eq!(PROTOCOL_VERSION, 1);
-    // ADR 0009 không đổi phiên bản; ADR 0010 tăng manifest lên 2, ADR 0013 lên 3.
-    assert_eq!(SCHEMA_VERSION, 3);
+    // ADR 0009 không đổi phiên bản; ADR 0010 tăng manifest lên 2, ADR 0013 lên 3, ADR 0016 lên 4.
+    assert_eq!(SCHEMA_VERSION, 4);
 }
 
 // --- Mục 1: preflight ---
@@ -191,6 +191,7 @@ fn adr_target_info_samples() {
         program_data_drive: 'C',
         profiles_drive: 'C',
         journal_drive: 'C',
+        base_candidates: vec![],
     };
     assert_eq!(
         decode(reply).unwrap(),

@@ -1,0 +1,34 @@
+{
+  "name": "Coc Coc",
+  "category": "Browser",
+  "display_match": [
+    "Cốc Cốc",
+    "Coc Coc"
+  ],
+  "always": false,
+  "winget_id": "CocCoc.CocCoc",
+  "files": [
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Bookmarks",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Preferences",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\History",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\History-journal",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\History-wal",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Favicons",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Favicons-journal",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Favicons-wal",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Top Sites",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Top Sites-journal",
+    "%LOCALAPPDATA%\\CocCoc\\Browser\\User Data\\Default\\Top Sites-wal"
+  ],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "Không chép mật khẩu, cookie, phiên đăng nhập và dữ liệu tự điền: chúng được mã hóa gắn với máy cũ.",
+    "Chỉ chép hồ sơ chính (dấu trang, lịch sử, cài đặt); tiện ích và hồ sơ phụ có hướng dẫn riêng."
+  ],
+  "post": [
+    "Để mang mật khẩu sang: bật đồng bộ tài khoản Cốc Cốc trên máy cũ rồi đăng nhập trên máy mới, hoặc xuất mật khẩu ra file trong phần quản lý mật khẩu của Cốc Cốc, nhập trên máy mới rồi xóa file đó.",
+    "Đăng nhập lại các trang web cần tài khoản."
+  ],
+  "source": "tos"
+}

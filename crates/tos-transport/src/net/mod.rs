@@ -14,6 +14,20 @@
 //!   qua [`CancelHandle`], hoặc không đồng ý mã); bên nhận dừng với `PeerCancelled`. Đứt mà không có
 //!   `cancel` là mất kết nối. Máy gửi báo cỡ gói trong `open` để máy nhận kiểm chỗ trống (R-P1-9).
 //!
+//! - **Gói nền** (giao thức 4, ADR 0016 mục 6, 7): `info` mang danh sách gói gửi trước dùng làm nền được trên
+//!   kết nối đó (chỉ khi máy gửi đã được ghép bằng mã 6 số). Sau `info`, máy gửi `fetch{package_id, name}`
+//!   (sau `agreed`: kết nối vừa so mã, hoặc nối lại máy đã ghim trong lần chạy này) lấy `manifest.json`/
+//!   `index.json` của gói nền: `put` + dữ liệu + `seal`, hoặc `fetch_nack{reason}` (lý do cố định). Rồi
+//!   `open{.., base}`; máy nhận không cho gói nền đó thì `reject_base{reason}`.
+//! - **Từ chối `open` theo mã gói** (giao thức 4, ADR 0016 mục 5): gói cùng mã trên máy nhận đang áp, đã áp
+//!   hoặc đang làm nền của một lần nhận dở ([`NetReceiver::set_open_check`]) → `reject_open{reason}` (lý do
+//!   cố định) rồi cắt kết nối, trước khi ghi byte nào vào thư mục gói.
+//! - **Dọn khối thừa** (giao thức 4, ADR 0015 mục 7): khi bên gọi đã bật ([`NetSink::enable_prune`]; máy nhận
+//!   chưa đặt [`NetReceiver::set_prune_check`] thì từ chối), `NetSink::prune` gửi `prune` (không mang dữ liệu) sau
+//!   `put(index.json)`, trước `put(manifest.json)`; máy nhận dọn theo `index.json` đã kiểm băm trong kết nối
+//!   này, chỉ trong thư mục của gói đó, trả `pruned`, hoặc `prune_nack{reason}` rồi cắt kết nối. Không thông
+//!   điệp nào mang mật khẩu hay khóa.
+//!
 //! Tường lửa (việc của agent): mở TCP vào cổng [`NetReceiver::local_addr`] và UDP 5353 (mDNS)
 //! cho `tos-agent.exe` khi bắt đầu nhận, gỡ khi xong.
 
@@ -35,6 +49,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
+use tos_package::{INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex};
+
 use crate::file::{FileSink, check_package_id};
 use crate::{Error, MAX_BLOB, PackageSink, check_blob_name, raw_len_of};
 pub use control::{CancelHandle, EventKind, SessionEvent, space_check};
@@ -43,12 +59,17 @@ use proto::{
     BIG, Fingerprint, Have, Identity, Msg, PIECE, SMALL, cancel_msg, last_word, recv, send, timed,
     unexpected,
 };
+pub use proto::{BaseCandidate, FetchRefusal, OpenRefusal, PruneRefusal};
 
 /// Sau chừng này lần ghép đôi hỏng (kể cả bên kia ngắt sau khi nhận nonce), dừng hẳn.
 /// Kẻ giả máy nhận có thể ngắt mọi lần mã không trùng ý nó (ADR 0004 §2): không tự thử lại ngầm.
 pub const MAX_PAIR_FAILURES: u32 = 3;
 pub const DEFAULT_PORT: u16 = 47820;
 pub const MDNS_SERVICE: &str = "_transfer-os._tcp.local.";
+/// Số gói nền tối đa trong một `info` (ADR 0016 mục 6).
+pub const MAX_BASE_CANDIDATES: usize = 16;
+/// Số `fetch` tối đa trên một kết nối; quá thì máy nhận cắt kết nối.
+pub const MAX_FETCHES: u32 = 32;
 
 /// Lý do trong thông điệp hủy (máy kia hiện lại cho người dùng).
 const USER_CANCELLED: &str = "người dùng đã hủy";
@@ -214,13 +235,22 @@ impl NetSender {
             .await
         })?;
         match self.handshake(&rt, &mut s, confirm) {
-            Ok(info) => Ok(PairedLink {
-                rt,
-                s,
-                info,
-                t,
-                cancel: self.cancel.clone(),
-            }),
+            Ok((info, bases, by_code)) => {
+                if !bases.is_empty() {
+                    let ids: Vec<&str> = bases.iter().map(|b| b.package_id.as_str()).collect();
+                    tracing::info!(packages = ?ids, "base candidates");
+                }
+                Ok(PairedLink {
+                    rt,
+                    s,
+                    info,
+                    bases,
+                    t,
+                    cancel: self.cancel.clone(),
+                    broken: false,
+                    by_code,
+                })
+            }
             Err(e) => {
                 if is_cancelled(&e) {
                     let bye = cancel_msg(USER_CANCELLED);
@@ -250,7 +280,7 @@ impl NetSender {
         rt: &Runtime,
         s: &mut client::TlsStream<TcpStream>,
         confirm: &mut dyn FnMut(&str) -> bool,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<(Vec<u8>, Vec<BaseCandidate>, bool)> {
         let t = self.timeouts;
         let cancel = self.cancel.clone();
         let conn = s.get_ref().1;
@@ -263,7 +293,8 @@ impl NetSender {
         if commit.is_none() {
             if self.pin.is_some() {
                 rt.block_on(send(s, &Msg::Agreed, t.handshake))?;
-                return recv_info(rt, &cancel, s, t.handshake);
+                let (info, bases) = recv_info(rt, &cancel, s, t.handshake)?;
+                return Ok((info, bases, false));
             }
             // Máy nhận đã ghim máy này mà máy này chưa (mất `info`): xin ghép lại, so mã lần nữa.
             rt.block_on(send(s, &Msg::Repair, t.handshake))?;
@@ -315,10 +346,10 @@ impl NetSender {
         }
         rt.block_on(send(s, &Msg::Agreed, t.handshake))?;
         // Người dùng máy nhận có thể còn đang so mã.
-        let info = recv_info(rt, &cancel, s, t.confirm)?;
+        let (info, bases) = recv_info(rt, &cancel, s, t.confirm)?;
         self.failures = 0; // giới hạn là số lần hỏng liên tiếp
         self.pin = Some(peer);
-        Ok(info)
+        Ok((info, bases, true))
     }
 }
 
@@ -347,12 +378,49 @@ fn recv_info(
     cancel: &CancelHandle,
     s: &mut client::TlsStream<TcpStream>,
     wait: Duration,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, Vec<BaseCandidate>)> {
     match block(rt, cancel, recv(s, SMALL, wait, "thông tin máy nhận"))? {
-        Msg::Info { target } => Ok(target.0.into_bytes()),
+        Msg::Info { target, bases } => {
+            let bases = check_bases(bases).map_err(|why| Error::Protocol(why.into()))?;
+            Ok((target.0.into_bytes(), bases))
+        }
         Msg::Reject { msg } => Err(proto::remote_reject(&msg)),
         m => Err(unexpected(&m)),
     }
+}
+
+/// Danh sách gói nền của `info` (hai phía cùng luật): tối đa [`MAX_BASE_CANDIDATES`], mã gói hợp lệ, không
+/// trùng (không phân biệt hoa thường). Tên máy nguồn được làm sạch để hiện.
+fn check_bases(bases: Vec<BaseCandidate>) -> Result<Vec<BaseCandidate>, &'static str> {
+    if bases.len() > MAX_BASE_CANDIDATES {
+        return Err("quá nhiều gói nền");
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(bases.len());
+    for b in bases {
+        if check_package_id(&b.package_id).is_err() {
+            return Err("mã gói nền không hợp lệ");
+        }
+        if !seen.insert(b.package_id.to_ascii_lowercase()) {
+            return Err("trùng gói nền");
+        }
+        out.push(BaseCandidate {
+            source_hostname: proto::clip(&b.source_hostname),
+            ..b
+        });
+    }
+    Ok(out)
+}
+
+/// `name` là blob `fetch` lấy được: chỉ `manifest.json`, `index.json` (không lấy khối, ADR 0016 mục 6).
+fn fetchable(name: &str) -> bool {
+    name == MANIFEST || name == INDEX
+}
+
+fn listed(bases: &[BaseCandidate], package_id: &str) -> bool {
+    bases
+        .iter()
+        .any(|b| b.package_id.eq_ignore_ascii_case(package_id))
 }
 
 /// Kết nối đã ghép đôi, chưa mở gói. Máy nhận chờ `open` tới `Timeouts::idle` (người dùng máy này
@@ -361,8 +429,13 @@ pub struct PairedLink {
     rt: Runtime,
     s: client::TlsStream<TcpStream>,
     info: Vec<u8>,
+    bases: Vec<BaseCandidate>,
     t: Timeouts,
     cancel: CancelHandle,
+    /// Một `fetch` dừng giữa chừng (lỗi mạng, hủy, sai giao thức): không biết đã đọc tới đâu trong luồng,
+    /// kết nối không dùng tiếp được (gọi lại `pair`).
+    broken: bool,
+    by_code: bool,
 }
 
 impl PairedLink {
@@ -371,10 +444,152 @@ impl PairedLink {
         &self.info
     }
 
-    /// Gửi `open`; sink dùng cho `write_package`. `total_bytes`: tổng byte dữ liệu gốc (tiến độ).
-    /// Máy nhận từ chối (vd. không đủ chỗ) → `Error::Rejected` với lời của máy nhận.
-    pub fn open(mut self, package_id: &str, total_bytes: u64) -> io::Result<NetSink> {
+    /// Gói gửi trước máy nhận cho dùng làm nền trên kết nối này (ADR 0016 mục 6). Rỗng khi máy nhận không
+    /// có gói nào, hoặc máy gửi chưa được ghép bằng mã 6 số với máy nhận này.
+    pub fn base_candidates(&self) -> &[BaseCandidate] {
+        &self.bases
+    }
+
+    /// Kết nối này vừa so mã 6 số (`false`: nối lại máy đã ghim trong lần chạy này, tức đã so mã ở một kết
+    /// nối trước). Cả hai đều `fetch`, `open`, `prune` được (ADR 0016 mục 6).
+    pub fn paired_by_code(&self) -> bool {
+        self.by_code
+    }
+
+    /// Lấy `manifest.json` hoặc `index.json` của gói nền `package_id` (byte đúng như máy nhận lưu: gói mã
+    /// hóa vẫn là bản mã), gọi được nhiều lần trước `open`; đứt giữa chừng thì `pair` lại (nối lại máy đã ghim)
+    /// rồi `fetch` lại. Máy nhận từ chối → `Error::BaseRefused(lý do)` (gói
+    /// không có trong [`Self::base_candidates`], gói gửi trước chưa mã hóa, đã áp...), kết nối vẫn dùng
+    /// tiếp được. Lỗi khác (mạng, hủy, máy nhận gửi sai): kết nối hỏng, gọi lại `pair`.
+    pub fn fetch(&mut self, package_id: &str, name: &str) -> io::Result<Vec<u8>> {
+        if !fetchable(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("chỉ lấy được {MANIFEST} hoặc {INDEX} của gói nền"),
+            ));
+        }
         check_package_id(package_id)?;
+        self.usable()?;
+        self.broken = true; // tới khi có một trả lời trọn vẹn
+        let t = self.t;
+        let req = Msg::Fetch {
+            package_id: package_id.into(),
+            name: name.into(),
+        };
+        let (rt, s, cancel) = (&self.rt, &mut self.s, &self.cancel);
+        let r = rt.block_on(send(s, &req, t.io)).and_then(|()| {
+            block(rt, cancel, async {
+                match recv(s, SMALL, t.io, "máy nhận trả gói nền").await? {
+                    Msg::Put {
+                        name: n,
+                        len,
+                        raw_len,
+                    } => {
+                        if n != name || raw_len != 0 {
+                            return Err(Error::Protocol("trả sai blob của gói nền".into()).into());
+                        }
+                        if len > MAX_METADATA_BLOB as u64 {
+                            let why = format!("blob {name} của gói nền quá lớn: {len} byte");
+                            return Err(Error::Protocol(why).into());
+                        }
+                        // Cỡ do máy kia khai: lớn dần theo dữ liệu thật tới, không cấp phát trước.
+                        let mut data = Vec::new();
+                        let mut buf = vec![0; PIECE.min(len as usize)];
+                        let mut h = blake3::Hasher::new();
+                        let mut left = len;
+                        while left > 0 {
+                            let n = left.min(PIECE as u64) as usize;
+                            timed(t.io, "nhận dữ liệu", s.read_exact(&mut buf[..n])).await?;
+                            h.update(&buf[..n]);
+                            data.extend_from_slice(&buf[..n]);
+                            left -= n as u64;
+                        }
+                        match recv(s, SMALL, t.io, "băm blob").await? {
+                            Msg::Seal { blake3 }
+                                if blake3.eq_ignore_ascii_case(h.finalize().to_hex().as_str()) =>
+                            {
+                                Ok(Ok(data))
+                            }
+                            Msg::Seal { .. } => Err(Error::HashMismatch(name.into()).into()),
+                            m => Err(unexpected(&m)),
+                        }
+                    }
+                    Msg::FetchNack { name: n, reason } if n == name => Ok(Err(reason)),
+                    m => Err(unexpected(&m)),
+                }
+            })
+        });
+        match r {
+            Ok(Ok(data)) => {
+                self.broken = false;
+                tracing::info!(package = %package_id, bytes = data.len(), "base blob fetched");
+                Ok(data)
+            }
+            Ok(Err(reason)) => {
+                self.broken = false;
+                tracing::info!(package = %package_id, ?reason, "base blob refused");
+                Err(Error::BaseRefused(reason).into())
+            }
+            Err(e) => {
+                if is_cancelled(&e) {
+                    let bye = cancel_msg(USER_CANCELLED);
+                    let _ = self.rt.block_on(last_word(&mut self.s, &bye, t.handshake));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn usable(&self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kết nối đã dừng giữa chừng khi lấy gói nền; hãy kết nối lại",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Gửi `open`; sink dùng cho `write_package`. `total_bytes`: tổng byte dữ liệu gốc (tiến độ và kiểm
+    /// chỗ trống). Máy nhận từ chối (vd. không đủ chỗ) → `Error::Rejected` với lời của máy nhận; gói cùng mã
+    /// trên máy nhận đang áp, đã áp hay đang làm nền → `Error::OpenRefused(lý do)` (ADR 0016 mục 5).
+    pub fn open(self, package_id: &str, total_bytes: u64) -> io::Result<NetSink> {
+        self.open_core(package_id, total_bytes, total_bytes, None)
+    }
+
+    /// `open` cho gói tăng dần trên gói nền `base` (ADR 0016 mục 7): `total_bytes` = byte gốc phải truyền
+    /// (tiến độ; đoạn mượn không tính), `apply_bytes` = byte gốc sẽ ghi khi áp (kiểm chỗ trống),
+    /// `total_bytes ≤ apply_bytes`. `base` phải có trong [`Self::base_candidates`] (không thì
+    /// `Error::BaseRefused(NotListed)` mà không gửi gì); máy nhận từ chối gói nền → `Error::BaseRefused`.
+    pub fn open_incremental(
+        self,
+        package_id: &str,
+        base: &str,
+        total_bytes: u64,
+        apply_bytes: u64,
+    ) -> io::Result<NetSink> {
+        check_package_id(package_id)?;
+        if !listed(&self.bases, base) {
+            return Err(Error::BaseRefused(FetchRefusal::NotListed).into());
+        }
+        if base.eq_ignore_ascii_case(package_id) || total_bytes > apply_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gói tăng dần không hợp lệ (trùng mã gói nền, hoặc byte phải truyền lớn hơn byte sẽ áp)",
+            ));
+        }
+        self.open_core(package_id, total_bytes, apply_bytes, Some(base))
+    }
+
+    fn open_core(
+        mut self,
+        package_id: &str,
+        total_bytes: u64,
+        apply_bytes: u64,
+        base: Option<&str>,
+    ) -> io::Result<NetSink> {
+        check_package_id(package_id)?;
+        self.usable()?;
         let t = self.t;
         let r = if self.cancel.is_cancelled() {
             Err(Error::Cancelled.into())
@@ -382,6 +597,8 @@ impl PairedLink {
             let open = Msg::Open {
                 package_id: package_id.into(),
                 total_bytes,
+                apply_bytes,
+                base: base.map(Into::into),
             };
             self.rt
                 .block_on(send(&mut self.s, &open, t.handshake))
@@ -393,6 +610,10 @@ impl PairedLink {
         let have = match r {
             Ok(Msg::Accept { have }) => have,
             Ok(Msg::Reject { msg }) => return Err(proto::remote_reject(&msg)),
+            Ok(Msg::RejectBase { reason }) if base.is_some() => {
+                return Err(Error::BaseRefused(reason).into());
+            }
+            Ok(Msg::RejectOpen { reason }) => return Err(Error::OpenRefused(reason).into()),
             Ok(m) => return Err(unexpected(&m)),
             Err(e) => {
                 if is_cancelled(&e) {
@@ -415,6 +636,7 @@ impl PairedLink {
             done: 0,
             counted: HashSet::new(),
             progress: None,
+            prune: false,
         })
     }
 
@@ -441,6 +663,8 @@ pub struct NetSink {
     /// Blob đã cộng vào `done` (gửi lại không cộng hai lần).
     counted: HashSet<String>,
     progress: Option<Progress>,
+    /// [`NetSink::enable_prune`]: gửi `prune` lên dây; chưa bật thì `prune` trả `Unsupported` tại máy.
+    prune: bool,
 }
 
 impl NetSink {
@@ -448,6 +672,14 @@ impl NetSink {
     /// blob vừa gửi xong. Gọi sau mỗi lần thay đổi; người gọi tự giãn nhịp phát.
     pub fn on_progress(&mut self, f: impl FnMut(u64, u64) + Send + 'static) {
         self.progress = Some(Box::new(f));
+    }
+
+    /// Cho `prune` đi qua mạng (ADR 0015 mục 7). Chưa bật: `prune` trả `Unsupported` ngay tại máy, không gửi gì
+    /// lên dây, như trước giao thức 4 (writer bỏ qua với gói rõ, báo lỗi với gói mã hóa). Chỉ bật khi máy nhận
+    /// chắc chắn đã đặt [`NetReceiver::set_prune_check`] (cùng bản phát hành): máy nhận chưa đặt thì từ chối
+    /// `prune` và cắt kết nối. P6-1b bật cùng lúc với đặt `prune_check` thật ở agent và CLI.
+    pub fn enable_prune(&mut self) {
+        self.prune = true;
     }
 
     fn count(&mut self, name: &str, raw: u64) {
@@ -539,6 +771,37 @@ impl PackageSink for NetSink {
         Ok(true)
     }
 
+    /// Nhờ máy nhận dọn khối thừa của lần ghi trước (ADR 0015 mục 7): gửi `prune` (không mang dữ liệu; máy nhận
+    /// dọn theo `index.json` nó đã nhận và kiểm băm trong kết nối này) rồi chờ trả lời. Máy nhận từ chối →
+    /// `Error::PruneRefused`, kết nối đã đóng.
+    fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        if !self.prune {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kết nối mạng này chưa dọn được khối cũ còn sót từ lần ghi trước",
+            ));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        self.rt
+            .block_on(send(&mut self.s, &Msg::Prune, self.t.io))?;
+        match self.reply("máy nhận dọn khối cũ")? {
+            Msg::Pruned => {}
+            Msg::PruneNack { reason } => return Err(Error::PruneRefused(reason).into()),
+            Msg::Reject { msg } => return Err(Error::Remote(proto::clip(&msg)).into()),
+            m => return Err(unexpected(&m)),
+        }
+        let kept: HashSet<String> = keep
+            .chunks
+            .iter()
+            .map(|c| tos_package::chunk_name(c.n))
+            .collect();
+        self.have
+            .retain(|n, _| !n.starts_with("chunks/") || kept.contains(n));
+        Ok(())
+    }
+
     /// Chờ máy nhận kiểm đủ gói: `done` = gói đủ và hợp lệ; gói hỏng → `Error::Remote`.
     fn finish(&mut self) -> io::Result<()> {
         if self.cancel.is_cancelled() {
@@ -555,12 +818,45 @@ impl PackageSink for NetSink {
 }
 
 type SpaceCheck = Box<dyn FnMut(u64) -> Result<(), String> + Send>;
-type InfoFn = Box<dyn FnMut() -> Vec<u8> + Send>;
+type InfoFn = Box<dyn FnMut(&InfoContext) -> TargetReply + Send>;
+type FetchFn = Box<dyn FnMut(&FetchRequest<'_>) -> Result<Vec<u8>, FetchRefusal> + Send>;
+type BaseCheck = Box<dyn FnMut(&str) -> Result<(), FetchRefusal> + Send>;
+type PruneCheck = Box<dyn FnMut(&str) -> Result<(), PruneRefusal> + Send>;
+type OpenCheck = Box<dyn FnMut(&str) -> Result<(), OpenRefusal> + Send>;
+
+/// Ngữ cảnh của kết nối khi máy nhận dựng `info` (ADR 0016 mục 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InfoContext {
+    /// Kết nối này vừa ghép bằng mã 6 số (người dùng hai máy vừa so mã). `false`: máy gửi đã ghim nối lại.
+    pub paired_by_code: bool,
+}
+
+/// `info` gửi cho máy gửi: JSON do agent dựng (chuyển nguyên) và danh sách gói có thể làm nền.
+#[derive(Clone, Debug, Default)]
+pub struct TargetReply {
+    pub target: Vec<u8>,
+    /// Chỉ gói nhận qua mạng, mã hóa, không tăng dần, đủ, chưa áp (agent lọc; ADR 0016 mục 6, phương án B). Máy
+    /// nhận chưa mở khóa thì không biết gói có `presync` không: máy gửi kiểm sau khi tự giải mã manifest. Kết nối nối
+    /// lại chỉ nhận phần đã cho ở lần ghép bằng mã gần nhất (transport tự lọc).
+    pub bases: Vec<BaseCandidate>,
+}
+
+/// Một `fetch` của máy gửi (sau khi kết nối đã ghép bằng mã).
+#[derive(Clone, Copy, Debug)]
+pub struct FetchRequest<'a> {
+    pub package_id: &'a str,
+    /// `manifest.json` hoặc `index.json`.
+    pub name: &'a str,
+    /// Gói có trong danh sách `info` vừa gửi. `false`: transport không bao giờ gửi byte; hàm chỉ cho lý do
+    /// (ví dụ gói rõ → `NotEncrypted`), trả `Ok` thì thành `NotListed`.
+    pub listed: bool,
+}
 
 /// Gói máy nhận đang nhận (hoặc vừa nhận xong).
 struct Current {
     id: String,
     done: bool,
+    base: Option<String>,
 }
 
 /// Phía nhận: nghe một cổng, phục vụ lần lượt từng kết nối tới khi máy gửi `finish`.
@@ -577,6 +873,13 @@ pub struct NetReceiver {
     events: Events,
     space: Option<SpaceCheck>,
     info: Option<InfoFn>,
+    fetch: Option<FetchFn>,
+    base_check: Option<BaseCheck>,
+    prune_check: Option<PruneCheck>,
+    open_check: Option<OpenCheck>,
+    /// Gói nền đã cho ở lần ghép bằng mã gần nhất (với máy đã ghim): kết nối nối lại chỉ được dùng các gói
+    /// này (ADR 0016 mục 6: nối lại máy đã ghim vẫn dùng được cho kết nối đã ghép bằng mã).
+    grants: Vec<String>,
     progress: Option<Progress>,
     /// Phiên hiện tại đã tới bước ghép đôi (nonce) hoặc là máy đã ghim: xem [`SessionEvent::peer`].
     engaged: bool,
@@ -595,6 +898,20 @@ pub struct NetReceiver {
 enum Stop {
     Retry(EventKind),
     Fatal(io::Error),
+}
+
+/// `index.json` của gói `id` trên đĩa, đúng bản đã kiểm băm `hash` trong kết nối này và thuộc gói này.
+fn read_checked_index(root: &Path, id: &str, hash: &str) -> Result<PackageIndex, PruneRefusal> {
+    let bytes = crate::FileSource::open(root, id)
+        .and_then(|mut src| crate::PackageSource::get(&mut src, INDEX))
+        .map_err(|_| PruneRefusal::BadIndex)?;
+    if !blake3::hash(&bytes).to_hex().eq_ignore_ascii_case(hash) {
+        return Err(PruneRefusal::BadIndex);
+    }
+    match serde_json::from_slice::<PackageIndex>(&bytes) {
+        Ok(index) if index.package_id.eq_ignore_ascii_case(id) => Ok(index),
+        _ => Err(PruneRefusal::BadIndex),
+    }
 }
 
 /// Hủy (ở máy này hay máy kia) thì dừng hẳn; lỗi khác của phiên thì chờ kết nối khác.
@@ -622,6 +939,11 @@ impl NetReceiver {
             events: None,
             space: None,
             info: None,
+            fetch: None,
+            base_check: None,
+            prune_check: None,
+            open_check: None,
+            grants: Vec::new(),
             progress: None,
             engaged: false,
             timeouts: Timeouts::default(),
@@ -650,16 +972,80 @@ impl NetReceiver {
         self.events = Some(Box::new(f));
     }
 
-    /// Kiểm chỗ trống khi máy gửi mở một gói mới (`open.total_bytes`): `Err(lời)` thì từ chối gói
-    /// đó bằng `lời` và `serve` dừng với `StorageFull`. Gói đang nhận dở thì không kiểm lại. Quy tắc gợi ý: [`space_check`].
+    /// Kiểm chỗ trống khi máy gửi mở một gói mới (`open.apply_bytes`, byte sẽ ghi khi áp): `Err(lời)` thì
+    /// từ chối gói đó bằng `lời` và `serve` dừng với `StorageFull`. Gói đang nhận dở thì không kiểm lại.
+    /// Quy tắc gợi ý: [`space_check`].
     pub fn set_space_check(&mut self, f: impl FnMut(u64) -> Result<(), String> + Send + 'static) {
         self.space = Some(Box::new(f));
     }
 
     /// `info` gửi cho máy gửi mỗi lần ghép đôi hoặc nối lại (JSON, ví dụ chỗ trống máy đích; ADR 0011
-    /// mục 3), tối đa một khung nhỏ (64 KB). Không đặt thì gửi `{}`.
-    pub fn set_info(&mut self, f: impl FnMut() -> Vec<u8> + Send + 'static) {
+    /// mục 3), tối đa một khung nhỏ (64 KB). Không đặt thì gửi `{}`. Không có gói nền; cần gói nền thì dùng
+    /// [`Self::set_target_info`].
+    pub fn set_info(&mut self, mut f: impl FnMut() -> Vec<u8> + Send + 'static) {
+        self.set_target_info(move |_| TargetReply {
+            target: f(),
+            bases: Vec::new(),
+        });
+    }
+
+    /// Như [`Self::set_info`], hàm nhận ngữ cảnh kết nối và trả cả danh sách gói nền (ADR 0016 mục 6).
+    /// Transport tự ép: kết nối nối lại (`paired_by_code == false`) chỉ nhận các gói đã cho ở lần ghép bằng
+    /// mã gần nhất. Danh sách sai (quá [`MAX_BASE_CANDIDATES`], mã gói xấu, trùng) là lỗi của bên gọi:
+    /// `serve` dừng với `InvalidInput`.
+    pub fn set_target_info(&mut self, f: impl FnMut(&InfoContext) -> TargetReply + Send + 'static) {
         self.info = Some(Box::new(f));
+    }
+
+    /// Đọc `manifest.json`/`index.json` của gói nền cho `fetch` (ADR 0016 mục 6). Chỉ được gọi trên kết nối
+    /// vừa ghép bằng mã. Hàm chạy trên luồng của `serve` (hủy không ngắt được một lần đọc đang chạy): nên
+    /// đọc bằng [`crate::FileSource`] (chặn ở `MAX_METADATA_BLOB` theo cỡ file trước khi cấp phát).
+    /// Không đặt: mọi `fetch` bị từ chối. Log của máy nhận chỉ ghi mã gói và số byte.
+    pub fn set_fetch(
+        &mut self,
+        f: impl FnMut(&FetchRequest<'_>) -> Result<Vec<u8>, FetchRefusal> + Send + 'static,
+    ) {
+        self.fetch = Some(Box::new(f));
+    }
+
+    /// Kiểm lại gói nền lúc máy gửi `open` gói tăng dần (sau khi đã có trong danh sách của kết nối): ví dụ
+    /// gói nền vừa chuyển sang đang áp. `Err(lý do)` → `reject_base`.
+    pub fn set_base_check(
+        &mut self,
+        f: impl FnMut(&str) -> Result<(), FetchRefusal> + Send + 'static,
+    ) {
+        self.base_check = Some(Box::new(f));
+    }
+
+    /// Kiểm gói đang nhận trước khi dọn khối thừa theo `prune` của máy gửi (ADR 0015 mục 7): `Err(Applied)` khi
+    /// gói đang hoặc đã áp, `Err(InUseAsBase)` khi gói đang là gói nền của một lần nhận khác (theo `state.json`
+    /// của agent). Từ chối → `prune_nack`, cắt kết nối. Không đặt: mọi `prune` bị từ chối (`NotReady`).
+    pub fn set_prune_check(
+        &mut self,
+        f: impl FnMut(&str) -> Result<(), PruneRefusal> + Send + 'static,
+    ) {
+        self.prune_check = Some(Box::new(f));
+    }
+
+    /// Kiểm mã gói máy gửi `open`, trước khi đụng thư mục gói hay nhận khối (ADR 0016 mục 5): `Err(Applying)`
+    /// khi gói cùng mã đang áp, `Err(Applied)` khi đã áp (hoặc không chắc là chưa áp), `Err(InUseAsBase)` khi
+    /// gói đang là gói nền của một lần nhận dở (theo `state.json` của agent). Từ chối → `reject_open` (lý do
+    /// cố định), cắt kết nối; thư mục gói không đổi. Không đặt: nhận mọi `open` qua các kiểm khác (như trước).
+    pub fn set_open_check(
+        &mut self,
+        f: impl FnMut(&str) -> Result<(), OpenRefusal> + Send + 'static,
+    ) {
+        self.open_check = Some(Box::new(f));
+    }
+
+    /// Gói nền của gói `serve` vừa trả (`open.base`), `None` nếu gói thường. Gói mã hóa: `done` mới chỉ là
+    /// "đủ blob" (`ReceivedUnverified`); bên gọi mở khóa với gói nền này và kiểm `manifest.base` khớp trước
+    /// khi áp.
+    pub fn received_base(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .filter(|c| c.done)
+            .and_then(|c| c.base.as_deref())
     }
 
     /// Tiến độ nhận `(done_bytes, total_bytes)` theo byte gốc (`open.total_bytes`): blob đã có lúc
@@ -760,6 +1146,8 @@ impl NetReceiver {
         let peer = proto::peer_fp(conn.peer_certificates()).map_err(stop)?;
         let ekm = proto::exporter(conn).map_err(stop)?;
 
+        // Kết nối này đi qua so mã 6 số (ghép mới, hoặc máy đã ghim xin ghép lại).
+        let mut paired_by_code = true;
         match self.pin {
             Some(pin) if pin != peer => {
                 let msg = "máy nhận đang chờ một máy gửi khác";
@@ -780,7 +1168,7 @@ impl NetReceiver {
                     .wait(recv(s, SMALL, t.handshake, "máy gửi nối lại"))
                     .map_err(stop)?
                 {
-                    Msg::Agreed => {}
+                    Msg::Agreed => paired_by_code = false,
                     // Máy gửi mất `info` lần trước nên chưa ghim máy này: ghép lại (hỏi mã lại),
                     // chỉ với đúng vân tay đã ghim.
                     Msg::Repair => self.pair(s, &peer, &ekm, confirm)?,
@@ -791,13 +1179,28 @@ impl NetReceiver {
         }
 
         // Hai bên đã đồng ý (hoặc là máy đã ghim): gửi `info`, ghim máy gửi.
-        let target = match &mut self.info {
-            Some(f) => f(),
-            None => b"{}".to_vec(),
+        let ctx = InfoContext { paired_by_code };
+        let reply = match &mut self.info {
+            Some(f) => f(&ctx),
+            None => TargetReply {
+                target: b"{}".to_vec(),
+                bases: Vec::new(),
+            },
         };
-        let info = String::from_utf8(target)
+        let mut bases = check_bases(reply.bases).map_err(|why| bad_info(format!("có {why}")))?;
+        if paired_by_code {
+            self.grants = bases.iter().map(|b| b.package_id.clone()).collect();
+        } else {
+            bases.retain(|b| {
+                self.grants
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&b.package_id))
+            });
+        }
+        let info = String::from_utf8(reply.target)
             .map(|t| Msg::Info {
                 target: proto::Opaque(t),
+                bases: bases.clone(),
             })
             .map_err(|_| bad_info("không phải UTF-8".into()))?;
         let len = serde_json::to_vec(&info).map_or(usize::MAX, |b| b.len());
@@ -809,39 +1212,177 @@ impl NetReceiver {
             .map_err(stop)?;
         self.pin = Some(peer);
         self.failures = 0; // giới hạn là số lần hỏng liên tiếp
+        if !bases.is_empty() {
+            let ids: Vec<&str> = bases.iter().map(|b| b.package_id.as_str()).collect();
+            tracing::info!(packages = ?ids, "base candidates sent");
+        }
 
-        // Đã xác thực: chờ lâu (người dùng máy gửi đang quét, chọn).
-        let (id, total) = match self
-            .wait(recv(s, SMALL, t.idle, "máy gửi mở gói"))
-            .map_err(stop)?
-        {
-            Msg::Open {
-                package_id,
-                total_bytes,
-            } => (package_id, total_bytes),
-            m => return Err(stop(unexpected(&m))),
+        // Đã xác thực: chờ lâu (người dùng máy gửi đang quét, chọn, lấy gói nền).
+        let mut fetches = 0u32;
+        let open = loop {
+            match self
+                .wait(recv(s, SMALL, t.idle, "máy gửi mở gói"))
+                .map_err(stop)?
+            {
+                Msg::Fetch { package_id, name } => {
+                    // Đã qua `agreed` (vừa so mã, hoặc nối lại máy đã ghim trong lần chạy này: ghim chỉ ở RAM nên
+                    // đã so mã; ADR 0016 mục 6). `fetch` trước `agreed` bị cắt ở bước bắt tay. Trần số lần, tên
+                    // blob: sai là máy gửi sai giao thức → cắt kết nối. Gói không cho → `fetch_nack` lý do cố định.
+                    fetches += 1;
+                    if fetches > MAX_FETCHES {
+                        return Err(stop(
+                            Error::Protocol(format!("quá {MAX_FETCHES} lần lấy gói nền")).into(),
+                        ));
+                    }
+                    if !fetchable(&name) {
+                        return Err(stop(
+                            Error::Protocol(
+                                "lấy blob không phải manifest/index của gói nền".into(),
+                            )
+                            .into(),
+                        ));
+                    }
+                    self.serve_fetch(s, &bases, &package_id, &name)?;
+                }
+                Msg::Open {
+                    package_id,
+                    total_bytes,
+                    apply_bytes,
+                    base,
+                } => break (package_id, total_bytes, apply_bytes, base),
+                m => return Err(stop(unexpected(&m))),
+            }
         };
+        let (id, total, apply, base) = open;
+        // Mọi kiểm của `open` chạy trước khi đụng gói dở hay đĩa.
         check_package_id(&id).map_err(stop)?;
-        self.receive(s, root, &id, total)
+        let numbers_ok = total <= apply && (base.is_some() || total == apply);
+        if !numbers_ok {
+            return Err(stop(
+                Error::Protocol("số byte trong open không hợp lệ".into()).into(),
+            ));
+        }
+        if listed(&bases, &id) {
+            // Ghi vào thư mục của một gói gửi trước: không bao giờ.
+            return Err(stop(
+                Error::Protocol("mã gói trùng một gói gửi trước".into()).into(),
+            ));
+        }
+        if let Some(b) = &base
+            && (check_package_id(b).is_err() || b.eq_ignore_ascii_case(&id))
+        {
+            return Err(stop(Error::Protocol("gói nền không hợp lệ".into()).into()));
+        }
+        // Gói cùng mã trên máy này không được ghi đè (đang áp, đã áp, đang làm nền): từ chối trước mọi ghi.
+        if let Some(Err(reason)) = self.open_check.as_mut().map(|f| f(&id)) {
+            tracing::info!(package = %id, ?reason, "package open refused");
+            let _ = self
+                .rt
+                .block_on(last_word(s, &Msg::RejectOpen { reason }, t.handshake));
+            return Err(Stop::Retry(EventKind::OpenRefused(reason)));
+        }
+        if let Some(b) = &base {
+            let verdict = if listed(&bases, b) {
+                match &mut self.base_check {
+                    Some(f) => f(b),
+                    None => Ok(()),
+                }
+            } else {
+                Err(FetchRefusal::NotListed)
+            };
+            if let Err(reason) = verdict {
+                tracing::info!(package = %id, base = %b, ?reason, "incremental package refused");
+                let _ = self
+                    .rt
+                    .block_on(last_word(s, &Msg::RejectBase { reason }, t.handshake));
+                return Err(Stop::Retry(EventKind::BaseRefused(reason)));
+            }
+        }
+        self.receive(s, root, &id, total, apply, base)
     }
 
-    /// Nhận gói `id` sau `open`.
+    /// Trả một `fetch` đã qua kiểm kết nối, trần và tên blob.
+    fn serve_fetch(
+        &mut self,
+        s: &mut server::TlsStream<TcpStream>,
+        bases: &[BaseCandidate],
+        package_id: &str,
+        name: &str,
+    ) -> Result<(), Stop> {
+        let t = self.timeouts;
+        let on_list = listed(bases, package_id);
+        let req = FetchRequest {
+            package_id,
+            name,
+            listed: on_list,
+        };
+        let got = match &mut self.fetch {
+            Some(f) => f(&req),
+            None if on_list => Err(FetchRefusal::Unreadable),
+            None => Err(FetchRefusal::NotListed),
+        };
+        let got = match got {
+            Ok(_) if !on_list => Err(FetchRefusal::NotListed),
+            Ok(b) if b.len() > MAX_METADATA_BLOB => Err(FetchRefusal::Unreadable),
+            r => r,
+        };
+        match got {
+            Ok(data) => {
+                let put = Msg::Put {
+                    name: name.into(),
+                    len: data.len() as u64,
+                    raw_len: 0,
+                };
+                self.rt
+                    .block_on(async {
+                        send(s, &put, t.io).await?;
+                        let blake3 = proto::write_data(s, &data, t.io).await?;
+                        send(s, &Msg::Seal { blake3 }, t.io).await
+                    })
+                    .map_err(stop)?;
+                tracing::info!(package = %package_id, bytes = data.len(), "base blob served");
+            }
+            Err(reason) => {
+                let nack = Msg::FetchNack {
+                    name: name.into(),
+                    reason,
+                };
+                self.rt.block_on(send(s, &nack, t.io)).map_err(stop)?;
+                // Mã gói từ máy kia chỉ ghi log khi có trong danh sách (đã kiểm dạng).
+                if on_list {
+                    tracing::info!(package = %package_id, ?reason, "base blob refused");
+                } else {
+                    tracing::info!(?reason, "base blob refused");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Nhận gói `id` sau `open` (đã kiểm). `total`: byte phải truyền (tiến độ); `apply`: byte sẽ áp
+    /// (kiểm chỗ trống); `base`: gói nền đã được cho trên kết nối này.
     fn receive(
         &mut self,
         s: &mut server::TlsStream<TcpStream>,
         root: &Path,
         id: &str,
         total: u64,
+        apply: u64,
+        base: Option<String>,
     ) -> Result<PathBuf, Stop> {
         let t = self.timeouts;
-        let same = self
-            .current
-            .as_ref()
-            .is_some_and(|c| c.id.eq_ignore_ascii_case(id));
+        let same = self.current.as_ref().is_some_and(|c| {
+            c.id.eq_ignore_ascii_case(id)
+                && match (&c.base, &base) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                }
+        });
         if !same {
             // Gói mới: kiểm chỗ trống; gói đang nhận dở bị thay thì xóa.
             if let Some(check) = self.space.as_mut()
-                && let Err(msg) = check(total)
+                && let Err(msg) = check(apply)
             {
                 // Như bản 2: dừng hẳn (agent, CLI hiện coi đây là kết cục). Chờ tiếp để máy gửi
                 // chọn bớt là việc của làn C khi nối `PairedLink`.
@@ -850,8 +1391,12 @@ impl NetReceiver {
                 let _ = self.rt.block_on(last_word(s, &reject, t.handshake));
                 return Err(Stop::Fatal(io::Error::new(io::ErrorKind::StorageFull, msg)));
             }
+            // Gói dở bị thay (kể cả cùng mã mà khác gói nền: blob dở không dùng lại được) thì xóa; không bao
+            // giờ xóa gói nền của gói đang nhận.
+            let is_base = |old: &str| base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(old));
             if let Some(old) = self.current.take()
                 && !old.done
+                && !is_base(&old.id)
                 && let Ok(dir) = crate::file::package_dir(root, &old.id)
             {
                 let _ = fs::remove_dir_all(dir);
@@ -862,6 +1407,7 @@ impl NetReceiver {
         self.current = Some(Current {
             id: id.into(),
             done: false,
+            base: base.clone(),
         });
         // Blob đã có (đếm theo tên: gửi lại không cộng hai lần).
         let mut counted: HashMap<String, u64> = HashMap::new();
@@ -882,6 +1428,11 @@ impl NetReceiver {
         let mut done = counted.values().fold(0u64, |a, b| a.saturating_add(*b));
         self.tell_progress(done, total);
 
+        // `prune` (ADR 0015 mục 7): theo `index.json` đã kiểm băm trong kết nối này, trước `manifest.json`, một
+        // lần cho mỗi index.
+        let mut index_hash: Option<String> = None;
+        let mut pruned: Option<String> = None;
+        let mut manifest_seen = false;
         let mut buf = vec![0; PIECE];
         loop {
             match self
@@ -938,6 +1489,11 @@ impl NetReceiver {
                     };
                     let reply = match sink.commit(w, &blake3, raw) {
                         Ok(()) => {
+                            if name.eq_ignore_ascii_case(INDEX) {
+                                index_hash = Some(blake3);
+                            } else if name.eq_ignore_ascii_case(MANIFEST) {
+                                manifest_seen = true;
+                            }
                             if counted.insert(name.clone(), raw).is_none() {
                                 done = done.saturating_add(raw);
                                 self.tell_progress(done, total);
@@ -959,10 +1515,55 @@ impl NetReceiver {
                     };
                     self.rt.block_on(send(s, &reply, t.io)).map_err(stop)?;
                 }
+                Msg::Prune => {
+                    let verdict = match (&index_hash, &pruned) {
+                        (None, _) => Err(PruneRefusal::NoIndex),
+                        (Some(h), Some(p)) if h == p => Err(PruneRefusal::Repeated),
+                        _ if manifest_seen => Err(PruneRefusal::ManifestFirst),
+                        (Some(_), _) => match &mut self.prune_check {
+                            Some(f) => f(id),
+                            None => Err(PruneRefusal::NotReady),
+                        },
+                    };
+                    let index = verdict.and_then(|()| {
+                        read_checked_index(root, id, index_hash.as_deref().unwrap_or_default())
+                    });
+                    let index = match index {
+                        Ok(index) => index,
+                        Err(reason) => {
+                            tracing::info!(package = %id, ?reason, "prune refused");
+                            let nack = Msg::PruneNack { reason };
+                            let _ = self.rt.block_on(last_word(s, &nack, t.handshake));
+                            return Err(Stop::Retry(EventKind::PruneRefused(reason)));
+                        }
+                    };
+                    // Chỉ trong thư mục của gói này (`sink`); khối mượn nằm ở gói nền, không bao giờ bị đụng.
+                    let (files, bytes) = match sink.prune_counted(&index) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let reject = Msg::Reject {
+                                msg: proto::clip(&e.to_string()),
+                            };
+                            let _ = self.rt.block_on(last_word(s, &reject, t.handshake));
+                            return Err(Stop::Fatal(e));
+                        }
+                    };
+                    tracing::info!(package = %id, files, bytes, "stale blobs pruned");
+                    pruned = index_hash.clone();
+                    self.rt
+                        .block_on(send(s, &Msg::Pruned, t.io))
+                        .map_err(stop)?;
+                }
                 Msg::Finish => {
                     sink.finish().map_err(Stop::Fatal)?;
-                    // `done` nghĩa là gói đủ và hợp lệ (ADR 0011 mục 2).
-                    if let Err(msg) = sink.verify() {
+                    // `done` nghĩa là gói đủ và hợp lệ (ADR 0011 mục 2); gói tăng dần kiểm cả khối mượn.
+                    let checked = match &base {
+                        None => sink.verify(),
+                        Some(b) => crate::file::package_dir(root, b)
+                            .map_err(|e| e.to_string())
+                            .and_then(|dir| sink.verify_with_base(&dir).map_err(|e| e.to_string())),
+                    };
+                    if let Err(msg) = checked {
                         let msg = proto::clip(&msg);
                         let reject = Msg::Reject { msg: msg.clone() };
                         let _ = self.rt.block_on(last_word(s, &reject, t.handshake));

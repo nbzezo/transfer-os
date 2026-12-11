@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "Kong.Insomnia",
-  "files": [
-    "%APPDATA%\\Insomnia\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Insomnia: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Collection chưa đồng bộ: trên máy cũ dùng Export Data, trên máy mới Import; rồi đăng nhập lại."
+  ],
+  "source": "tos"
 }

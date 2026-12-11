@@ -7,11 +7,14 @@
   ],
   "always": false,
   "winget_id": "Microsoft.PowerBI",
-  "files": [
-    "%LOCALAPPDATA%\\Microsoft\\Power BI Desktop\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu PowerBI Desktop: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Tệp báo cáo .pbix do phần chép dữ liệu người dùng mang sang; mở Power BI Desktop và đăng nhập lại để làm mới dữ liệu."
+  ],
+  "source": "tos"
 }

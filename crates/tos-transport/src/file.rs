@@ -10,7 +10,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, MAX_BLOB, PackageSink, PackageSource, check_blob_name, raw_len_of};
+use tos_package::{INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, chunk_name};
+
+use crate::{
+    Completeness, Error, MAX_BLOB, PackageSink, PackageSource, check_blob_name, raw_len_of,
+};
 
 pub const RECEIVED_LOG: &str = "received.jsonl";
 /// Chừa lại trên ổ đích ngoài cỡ blob (file tạm, log, hệ thống tệp).
@@ -152,10 +156,13 @@ impl FileSink {
             .map(|(n, (h, _, raw))| (n.as_str(), h.as_str(), *raw))
     }
 
-    /// Gói đã đủ và hợp lệ (ADR 0011 mục 2): `manifest.json`, `index.json` qua
-    /// `PackageReader::open`, manifest đúng mã gói (tên thư mục), mọi khối index nhắc tới đã ghi
-    /// xong với đúng băm và còn trên đĩa đúng cỡ. Nội dung khối được kiểm lại khi đọc lúc áp.
-    pub fn verify(&mut self) -> Result<(), String> {
+    /// Gói đã đủ (ADR 0011 mục 2, ADR 0015 mục 6): `tos_package::check_complete` trên thư mục
+    /// gói, mã gói = tên thư mục. Băm lại byte thật của mọi khối (đọc hết gói một lượt), không
+    /// tin `received.jsonl`.
+    /// - Gói rõ → `Verified`: manifest và index hợp lệ, đúng mã gói, mọi khối có mặt đúng cỡ và băm.
+    /// - Gói mã hóa → `ReceivedUnverified`: đủ blob, header nhất quán, **chưa xác thực**; bên gọi
+    ///   chỉ coi gói là mở được sau `tos_package::unlock`.
+    pub fn verify(&mut self) -> Result<Completeness, String> {
         let id = self
             .dir
             .file_name()
@@ -165,24 +172,57 @@ impl FileSink {
         let mut src = FileSource {
             dir: self.dir.clone(),
         };
-        let index = src
-            .get(tos_package::INDEX)
-            .map_err(|e| format!("không đọc được index của gói: {e}"))?;
-        let (manifest, _) =
-            tos_package::PackageReader::open(src).map_err(|e| format!("gói không hợp lệ: {e}"))?;
-        if !manifest.package_id.eq_ignore_ascii_case(&id) {
-            return Err("manifest thuộc gói khác".into());
+        // Thông báo của `ModelError` không chứa nội dung manifest (ADR 0008, ADR 0015 kiểm tra 13).
+        tos_package::check_complete(&mut src, &id).map_err(|e| e.to_string())
+    }
+
+    /// Như [`Self::verify`] cho gói tăng dần (ADR 0016 mục 4): `tos_package::check_complete_with_base` với gói
+    /// nền ở thư mục `base_dir` (mã gói nền = tên thư mục). Kiểm cả các khối nền được mượn. Lỗi giữ kiểu để
+    /// bên gọi phân biệt: thiếu gói nền hay khối nền → `ModelError::BaseMissing`; gói nền khác hoặc khối nền
+    /// bị sửa → `ModelError::BaseMismatch`; gói hỏng → `InvalidPackage`. Gói mã hóa: `ReceivedUnverified`
+    /// (chưa so được `manifest.base`; bên gọi mở khóa bằng `tos_package::unlock_with_base`).
+    pub fn verify_with_base(
+        &mut self,
+        base_dir: &Path,
+    ) -> Result<Completeness, tos_model::ModelError> {
+        let id = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut src = FileSource {
+            dir: self.dir.clone(),
+        };
+        let mut base = FileSource {
+            dir: base_dir.to_path_buf(),
+        };
+        tos_package::check_complete_with_base(&mut src, &mut base, &id)
+    }
+
+    /// Ghi lại `received.jsonl` theo `have` (dùng sau `prune`). Ghi đè tại chỗ rồi fsync: tắt ngang
+    /// giữa chừng chỉ mất bớt dòng (lần sau gửi lại khối đó), dòng cụt được `create` cắt bỏ.
+    fn rewrite_log(&mut self) -> io::Result<()> {
+        let mut names: Vec<&String> = self.have.keys().collect();
+        names.sort();
+        let mut text = Vec::new();
+        for name in names {
+            let (blake3, size, raw_len) = &self.have[name];
+            serde_json::to_writer(
+                &mut text,
+                &LogLine {
+                    name: name.clone(),
+                    blake3: blake3.clone(),
+                    size: *size,
+                    raw_len: *raw_len,
+                },
+            )?;
+            text.push(b'\n');
         }
-        // Đã kiểm hợp lệ ở trên; chỉ lấy danh sách khối.
-        let index: tos_package::PackageIndex =
-            serde_json::from_slice(&index).map_err(|_| "index không đọc được".to_string())?;
-        for c in &index.chunks {
-            let name = tos_package::chunk_name(c.n);
-            if !self.has(&name, &c.blake3).unwrap_or(false) {
-                return Err(format!("thiếu khối {name} hoặc khối sai băm"));
-            }
-        }
-        Ok(())
+        self.log.set_len(0)?;
+        self.log.seek(SeekFrom::Start(0))?;
+        self.log.write_all(&text)?;
+        self.log.sync_all()
     }
 
     /// Log có dòng mà file mất/cụt (đổi tên chưa xuống đĩa khi mất điện) = chưa có.
@@ -260,6 +300,74 @@ impl PackageSink for FileSink {
     fn finish(&mut self) -> io::Result<()> {
         self.log.sync_all()
     }
+
+    /// Dọn blob thừa của lần ghi trước (ADR 0015 mục 7): xóa `chunks/*.zst` mà `keep` không tham
+    /// chiếu và mọi `*.tmp` (ở thư mục gói và `chunks/`), rồi bỏ dòng của các khối đó khỏi
+    /// `received.jsonl`. Không bao giờ xóa `manifest.json`, `index.json`, `received.jsonl`,
+    /// `tos-export.log`, file tên lạ, hay thứ gì ngoài thư mục gói: chỉ xóa file thường (không
+    /// xóa liên kết), và thư mục gói hay `chunks` là liên kết (junction/symlink) thì từ chối.
+    ///
+    /// Thứ tự: ghi lại log trước, rồi xóa file. Tắt ngang giữa chừng chỉ làm lần sau gửi lại vài
+    /// khối (`has` = chưa có) hoặc để sót khối thừa cho lần `prune` sau dọn; không bao giờ để log
+    /// nhận một khối không còn đúng.
+    fn prune(&mut self, keep: &PackageIndex) -> io::Result<()> {
+        self.prune_counted(keep).map(drop)
+    }
+}
+
+impl FileSink {
+    /// [`PackageSink::prune`], trả số file và số byte đã xóa (cho log của máy nhận mạng).
+    pub(crate) fn prune_counted(&mut self, keep: &PackageIndex) -> io::Result<(u32, u64)> {
+        let keep: std::collections::HashSet<String> =
+            keep.chunks.iter().map(|c| chunk_name(c.n)).collect();
+        for d in [self.dir.clone(), self.dir.join("chunks")] {
+            if fs::symlink_metadata(&d)?.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "thư mục gói là liên kết (junction/symlink); không dọn theo liên kết",
+                ));
+            }
+        }
+        // Tên viết thường (NTFS không phân biệt hoa thường): `000001.ZST` là cùng file với khối
+        // `000001.zst` được giữ.
+        let mut doomed = Vec::new();
+        for (sub, prefix) in [("", ""), ("chunks", "chunks/")] {
+            for e in fs::read_dir(self.dir.join(sub))? {
+                let e = e?;
+                if !e.file_type()?.is_file() {
+                    continue;
+                }
+                let Some(name) = e.file_name().to_str().map(str::to_ascii_lowercase) else {
+                    continue;
+                };
+                let blob = format!("{prefix}{name}");
+                let stale_chunk = !prefix.is_empty()
+                    && tos_package::is_valid_blob_name(&blob)
+                    && !keep.contains(&blob);
+                if stale_chunk || name.ends_with(".tmp") {
+                    doomed.push((e.path(), e.metadata()?.len()));
+                }
+            }
+        }
+        let before = self.have.len();
+        self.have
+            .retain(|n, _| !n.starts_with("chunks/") || keep.contains(n));
+        if self.have.len() != before {
+            self.rewrite_log()?;
+        }
+        let (mut files, mut bytes) = (0u32, 0u64);
+        for (path, len) in doomed {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    files = files.saturating_add(1);
+                    bytes = bytes.saturating_add(len);
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok((files, bytes))
+    }
 }
 
 /// Đọc blob từ thư mục gói (ổ rời, hoặc thư mục NetTransport đã nhận vào).
@@ -302,15 +410,22 @@ impl PackageSource for FileSource {
         Ok(out)
     }
 
+    /// `index.json`/`manifest.json` chặn ở `MAX_METADATA_BLOB` (ADR 0015 mục 2) ngay từ cỡ file,
+    /// trước khi cấp phát; khối ở `MAX_BLOB`.
     fn get(&mut self, name: &str) -> io::Result<Vec<u8>> {
         check_blob_name(name)?;
+        let limit = if name == INDEX || name == MANIFEST {
+            MAX_METADATA_BLOB as u64
+        } else {
+            MAX_BLOB
+        };
         let f = File::open(self.dir.join(name))?;
         let len = f.metadata()?.len();
-        if len > MAX_BLOB {
+        if len > limit {
             return Err(Error::Protocol(format!("blob {name} quá lớn: {len} byte")).into());
         }
         let mut b = Vec::with_capacity(len as usize);
-        f.take(MAX_BLOB).read_to_end(&mut b)?;
+        f.take(limit).read_to_end(&mut b)?;
         Ok(b)
     }
 }
@@ -499,5 +614,319 @@ mod tests {
         drop(f);
         let mut s = FileSink::create(&root, "p").unwrap();
         assert!(s.has("index.json", &hash(b"x")).unwrap());
+    }
+
+    // ---- P6-2t: `prune`, `verify` qua `check_complete`, cỡ gốc khối mã hóa (ADR 0015) ----
+
+    /// Dữ liệu mục: nội dung chính theo `ItemId`.
+    struct Data<'a>(&'a HashMap<u64, Vec<u8>>, u64);
+
+    impl tos_model::ItemData for Data<'_> {
+        fn stream(
+            &mut self,
+            name: Option<&str>,
+        ) -> Result<Box<dyn Read + '_>, tos_model::ModelError> {
+            assert!(name.is_none());
+            Ok(Box::new(&self.0[&self.1][..]))
+        }
+    }
+
+    /// Manifest một file (mục 1) và dữ liệu của nó.
+    fn one_file(id: &str, body: Vec<u8>) -> (tos_model::Manifest, HashMap<u64, Vec<u8>>) {
+        use tos_model::*;
+        let item = Item {
+            id: ItemId(1),
+            group: "Tài liệu".into(),
+            context: RunContext::Admin,
+            owner: None,
+            kind: ItemKind::File(FileItem {
+                path: LogicalPath::new(PathRoot::ProgramData, r"a\1.bin").unwrap(),
+                size: body.len() as u64,
+                attributes: 0,
+                created_ft: 0,
+                modified_ft: 0,
+                sddl: None,
+                alt_streams: vec![],
+                blake3: None,
+            }),
+        };
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            base: None,
+            presync: false,
+            package_id: id.into(),
+            created_unix: 0,
+            source: MachineInfo {
+                hostname: "may-cu".into(),
+                os_product: "Windows 11 Pro".into(),
+                os_build: 26100,
+                os_display_version: "24H2".into(),
+                arch: Arch::X64,
+                locale: "vi-VN".into(),
+            },
+            users: vec![],
+            items: vec![item],
+            apps: vec![],
+        };
+        (manifest, HashMap::from([(1, body)]))
+    }
+
+    /// Mật khẩu thử sinh lúc chạy (không có mật khẩu cố định trong mã).
+    fn test_password() -> tos_package::Password {
+        let nanos = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos();
+        tos_package::Password::new(format!("thu-{nanos:x}-{}", std::process::id())).unwrap()
+    }
+
+    /// Khối thừa của "lần ghi trước" (dữ liệu nhỏ đi): có trong log và trên đĩa.
+    fn plant_stale_chunk(s: &mut FileSink) {
+        s.put("chunks/000007.zst", b"khoi cu cua lan truoc")
+            .unwrap();
+        assert!(
+            s.has("chunks/000007.zst", &hash(b"khoi cu cua lan truoc"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn plain_package_verifies_and_prunes_stale_chunks() {
+        let root = tmpdir("file-plain");
+        let (m, data) = one_file("goi-ro", vec![5; 5000]);
+        let mut s = FileSink::create(&root, "goi-ro").unwrap();
+        plant_stale_chunk(&mut s);
+        let index = tos_package::write_package(&m, |it| Ok(Data(&data, it.id.0)), &mut s).unwrap();
+        assert_eq!(index.chunks.len(), 1);
+        // Writer gọi `prune` trước manifest: khối thừa mất khỏi đĩa và khỏi `has`.
+        assert!(!root.join("goi-ro/chunks/000007.zst").exists());
+        assert!(
+            !s.has("chunks/000007.zst", &hash(b"khoi cu cua lan truoc"))
+                .unwrap()
+        );
+        assert_eq!(s.verify(), Ok(Completeness::Verified));
+        // Cỡ gốc trong log = `raw_size` của index (khung zstd).
+        let raw: Vec<u64> = s
+            .have()
+            .filter(|(n, _, _)| n.starts_with("chunks/"))
+            .map(|(_, _, r)| r)
+            .collect();
+        assert_eq!(raw, [index.chunks[0].raw_size]);
+    }
+
+    /// Gói mã hóa ghi ra `FileSink` (cần `prune`, nếu không writer trả `Unsupported`), `verify`
+    /// trả `ReceivedUnverified`; sửa một byte khối giữ nguyên cỡ và log thì bị bắt.
+    #[test]
+    fn encrypted_package_is_received_unverified_and_byte_flips_are_caught() {
+        let root = tmpdir("file-enc");
+        let id = "goi-ma-hoa";
+        let (m, data) = one_file(id, (0..20_000u32).map(|i| (i * 7) as u8).collect());
+        let key = tos_package::PackageKey::derive(&test_password(), id).unwrap();
+        let mut s = FileSink::create(&root, id).unwrap();
+        plant_stale_chunk(&mut s);
+        let index =
+            tos_package::write_package_encrypted(&m, |it| Ok(Data(&data, it.id.0)), &mut s, &key)
+                .unwrap();
+        assert!(!root.join(id).join("chunks/000007.zst").exists());
+        assert_eq!(s.verify(), Ok(Completeness::ReceivedUnverified));
+        // Cỡ gốc của khối mã hóa đọc từ header `TOSENC01`, không phải 0.
+        let raw: Vec<u64> = s
+            .have()
+            .filter(|(n, _, _)| n.starts_with("chunks/"))
+            .map(|(_, _, r)| r)
+            .collect();
+        assert_eq!(raw, [index.chunks[0].raw_size]);
+        assert!(index.chunks[0].raw_size > 0);
+
+        let chunk = root.join(id).join(chunk_name(0));
+        let log_before = fs::read(root.join(id).join(RECEIVED_LOG)).unwrap();
+        let mut b = fs::read(&chunk).unwrap();
+        let last = b.len() - 1;
+        b[last] ^= 1;
+        fs::write(&chunk, &b).unwrap();
+        assert_eq!(
+            fs::read(root.join(id).join(RECEIVED_LOG)).unwrap(),
+            log_before
+        );
+        let e = FileSink::create(&root, id).unwrap().verify().unwrap_err();
+        assert!(e.contains("khối 0 sai băm"), "{e}");
+        assert!(!e.contains(&m.source.hostname), "{e}");
+    }
+
+    #[test]
+    fn verify_reports_missing_manifest_and_wrong_package() {
+        let root = tmpdir("file-verify");
+        let (m, data) = one_file("goi-a", vec![1; 100]);
+        let mut s = FileSink::create(&root, "goi-a").unwrap();
+        tos_package::write_package(&m, |it| Ok(Data(&data, it.id.0)), &mut s).unwrap();
+        fs::remove_file(root.join("goi-a").join(MANIFEST)).unwrap();
+        let e = s.verify().unwrap_err();
+        assert!(e.contains("chưa có manifest.json"), "{e}");
+
+        // Gói của mã khác chép vào thư mục này.
+        let (m, data) = one_file("goi-b", vec![1; 100]);
+        let mut other = FileSink::create(&root, "goi-b").unwrap();
+        tos_package::write_package(&m, |it| Ok(Data(&data, it.id.0)), &mut other).unwrap();
+        for n in [MANIFEST, INDEX] {
+            fs::copy(root.join("goi-b").join(n), root.join("goi-a").join(n)).unwrap();
+        }
+        let e = s.verify().unwrap_err();
+        assert!(e.contains("gói khác"), "{e}");
+    }
+
+    #[test]
+    fn prune_removes_only_unreferenced_chunks_and_temp_files() {
+        let root = tmpdir("file-prune");
+        let mut s = FileSink::create(&root, "p").unwrap();
+        for n in [0, 1, 2] {
+            s.put(&chunk_name(n), format!("khoi {n}").as_bytes())
+                .unwrap();
+        }
+        s.put(INDEX, b"{}").unwrap();
+        s.put(MANIFEST, b"{}").unwrap();
+        let dir = root.join("p");
+        // Rác và file không được đụng: khối không có trong log, file tạm, chữ hoa, tên lạ, thư mục.
+        fs::write(dir.join("chunks/000003.zst"), b"x").unwrap();
+        fs::write(dir.join("chunks/000004.ZST"), b"x").unwrap();
+        fs::write(dir.join("chunks/000006.ZST"), b"giu").unwrap();
+        fs::write(dir.join("chunks/000001.zst.tmp"), b"x").unwrap();
+        fs::write(dir.join("index.json.tmp"), b"x").unwrap();
+        fs::write(dir.join("tos-export.log"), b"nhat ky").unwrap();
+        fs::write(dir.join("chunks/doc-toi.txt"), b"x").unwrap();
+        fs::create_dir_all(dir.join("chunks/000005.zst")).unwrap();
+        fs::write(root.join("ngoai-goi.tmp"), b"x").unwrap();
+        let keep_chunk = |n: u32| tos_package::ChunkInfo {
+            n,
+            blake3: "0".repeat(64),
+            raw_size: 1,
+            stored_size: 1,
+        };
+        let keep = PackageIndex {
+            package_id: "p".into(),
+            chunks: vec![keep_chunk(0), keep_chunk(2), keep_chunk(6)],
+            segments: vec![],
+        };
+        s.prune(&keep).unwrap();
+
+        let mut left: Vec<String> = fs::read_dir(dir.join("chunks"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "000000.zst",
+                "000002.zst",
+                "000005.zst",
+                "000006.ZST",
+                "doc-toi.txt"
+            ]
+        );
+        let mut top: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        top.sort();
+        assert_eq!(
+            top,
+            [
+                "chunks",
+                "index.json",
+                "manifest.json",
+                "received.jsonl",
+                "tos-export.log"
+            ]
+        );
+        assert!(root.join("ngoai-goi.tmp").exists());
+
+        assert!(!s.has(&chunk_name(1), &hash(b"khoi 1")).unwrap());
+        assert!(s.has(&chunk_name(0), &hash(b"khoi 0")).unwrap());
+        // Log ghi lại: mở lại vẫn đúng, không còn dòng khối 1.
+        let mut s = FileSink::create(&root, "p").unwrap();
+        assert!(s.has(&chunk_name(2), &hash(b"khoi 2")).unwrap());
+        assert!(s.has(INDEX, &hash(b"{}")).unwrap());
+        assert!(s.has(MANIFEST, &hash(b"{}")).unwrap());
+        assert!(!s.has(&chunk_name(1), &hash(b"khoi 1")).unwrap());
+        let log = fs::read_to_string(dir.join(RECEIVED_LOG)).unwrap();
+        assert_eq!(log.lines().count(), 4, "{log}");
+        // Ghi tiếp sau khi dọn: dòng mới không dính dòng cũ.
+        s.put(&chunk_name(1), b"khoi 1 moi").unwrap();
+        let s = FileSink::create(&root, "p").unwrap();
+        assert_eq!(s.have().count(), 5);
+    }
+
+    /// Junction `link` → `target` (không cần quyền admin như symlink).
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "mklink /J");
+    }
+
+    /// `chunks` hay thư mục gói là junction: không dọn theo liên kết, file ngoài gói còn nguyên.
+    #[cfg(windows)]
+    #[test]
+    fn prune_does_not_follow_junctions() {
+        let root = tmpdir("file-prune-link");
+        let outside = tmpdir("file-prune-outside");
+        fs::write(outside.join("000009.zst"), b"cua nguoi khac").unwrap();
+        fs::write(outside.join("x.tmp"), b"cua nguoi khac").unwrap();
+        let mut s = FileSink::create(&root, "p").unwrap();
+        let chunks = root.join("p").join("chunks");
+        fs::remove_dir(&chunks).unwrap();
+        junction(&chunks, &outside);
+        let keep = PackageIndex {
+            package_id: "p".into(),
+            chunks: vec![],
+            segments: vec![],
+        };
+        let e = s.prune(&keep).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(outside.join("000009.zst").exists());
+        assert!(outside.join("x.tmp").exists());
+
+        // Thư mục gói là junction.
+        let real = tmpdir("file-prune-real");
+        fs::create_dir_all(real.join("chunks")).unwrap();
+        fs::write(real.join("chunks/000009.zst"), b"x").unwrap();
+        let root2 = tmpdir("file-prune-link2");
+        junction(&root2.join("q"), &real);
+        let mut s = FileSink::create(&root2, "q").unwrap();
+        assert!(s.prune(&keep).is_err());
+        assert!(real.join("chunks/000009.zst").exists());
+    }
+
+    #[test]
+    fn metadata_blob_over_limit_is_refused_before_reading() {
+        let root = tmpdir("file-meta-cap");
+        let mut s = FileSink::create(&root, "p").unwrap();
+        s.put(INDEX, b"{}").unwrap();
+        let f = OpenOptions::new()
+            .write(true)
+            .open(root.join("p").join(INDEX))
+            .unwrap();
+        f.set_len(MAX_METADATA_BLOB as u64 + 1).unwrap();
+        drop(f);
+        let e = FileSource::open(&root, "p")
+            .unwrap()
+            .get(INDEX)
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(root.join("p").join(INDEX)).unwrap();
+    }
+
+    #[test]
+    fn raw_len_of_plain_and_encrypted_chunks() {
+        let plain = zstd::bulk::compress(&[3u8; 1000], 3).unwrap();
+        assert_eq!(raw_len_of("chunks/000000.zst", &plain), 1000);
+        assert_eq!(raw_len_of(MANIFEST, &plain), 0);
+        assert_eq!(raw_len_of("chunks/000000.zst", b"khong phai zstd"), 0);
     }
 }

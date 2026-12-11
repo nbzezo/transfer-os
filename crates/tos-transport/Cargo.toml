@@ -20,9 +20,9 @@ socket2 = "0.6.5"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "time", "macros", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tos-model = { version = "0.1.0", path = "../tos-model" }
 tos-package = { version = "0.1.0", path = "../tos-package" }
 tracing = "0.1.44"
-zstd = "0.13"
 
 [dev-dependencies]
-tos-model = { version = "0.1.0", path = "../tos-model" }
+zstd = "0.13"

@@ -10,7 +10,9 @@
     "%APPDATA%\\mRemoteNG\\"
   ],
   "registry": [],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa kết nối và mật khẩu đã lưu: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }

@@ -6,7 +6,11 @@
     "restore": "Khôi phục kích thước",
     "close": "Đóng",
     "settings": "Cài đặt và nhật ký",
-    "stepOf": "Bước {n}/{total}"
+    "stepOf": "Bước {n}/{total}",
+    "mockRefused": {
+      "title": "Không mở được Transfer OS",
+      "body": "Bản cài này bị lỗi nên Transfer OS không chạy được. Hãy tải lại bản mới từ trang chính thức."
+    }
   },
   "steps": {
     "chao-mung": "Chào mừng",
@@ -199,7 +203,11 @@
     "proxy": "Proxy",
     "vpn": "Kết nối VPN",
     "certificate": "Chứng chỉ",
-    "credential": "Thông tin đăng nhập đã lưu"
+    "credential": "Thông tin đăng nhập đã lưu",
+    "service": "Dịch vụ của ứng dụng",
+    "scheduled_task": "Tác vụ theo lịch",
+    "shortcut": "Lối tắt",
+    "class_registration": "Đăng ký COM và liên kết tệp"
   },
   "preflight": {
     "title": "Kiểm tra trước khi chuyển",

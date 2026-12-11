@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "Zotero.Zotero",
-  "files": [
-    "%APPDATA%\\Zotero\\Zotero\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Zotero: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Đăng nhập đồng bộ Zotero; thư mục dữ liệu Zotero (thường %USERPROFILE%\\Zotero) do tầng dữ liệu người dùng chép."
+  ],
+  "source": "tos"
 }

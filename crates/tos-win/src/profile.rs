@@ -2,17 +2,16 @@
 //! Known Folders kể cả khi bị chuyển hướng sang OneDrive/ổ khác (Phụ lục A.4, A.5).
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
-    ERROR_SHARING_VIOLATION, HANDLE,
+    ERROR_ALREADY_EXISTS, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE,
 };
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
@@ -25,17 +24,16 @@ use windows::Win32::Security::{
     LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{HSTRING, PWSTR};
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
 use winreg::{RegKey, RegValue};
 
+use crate::hive_copy::HiveCopy;
 use crate::vss::Snapshot;
 use crate::walk::{OPEN_FLAGS, REPARSE, SHARE_ALL};
-use crate::{Ctx, LocalMem, Result, TempDir, WinError};
+use crate::{Ctx, LocalMem, Result, WinError};
 
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const SHELL_FOLDERS: &str =
@@ -217,7 +215,7 @@ fn expand(s: &str, vars: &[(&str, String)]) -> String {
 }
 
 /// "MÁY\tên" hoặc "DOMAIN\tên".
-fn lookup_account(sid: &str) -> Result<String> {
+pub(crate) fn lookup_account(sid: &str) -> Result<String> {
     let mut psid = PSID::default();
     // SAFETY: HSTRING is NUL-terminated and alive for the call; `psid` is an out-pointer.
     unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &mut psid) }
@@ -330,7 +328,7 @@ pub(crate) unsafe fn sid_string(sid: PSID) -> Result<String> {
 pub struct UserHive {
     // Thứ tự trường = thứ tự drop: đóng khóa (gỡ hive) trước, rồi mới xóa thư mục tạm.
     key: RegKey,
-    _temp: Option<TempDir>,
+    _temp: Option<HiveCopy>,
     source: HiveSource,
 }
 
@@ -378,7 +376,8 @@ impl UserHive {
         self.source
     }
 
-    /// Chép hive (kèm `.LOG1`/`.LOG2`) ra thư mục tạm rồi nạp bản chép bằng `RegLoadAppKeyW`:
+    /// Chép hive (kèm `.LOG1`/`.LOG2`) ra thư mục tạm (`hive_copy`: tên ngẫu nhiên, chỉ
+    /// Administrators + SYSTEM, ADR 0018 mục 4) rồi nạp bản chép bằng `RegLoadAppKeyW`:
     /// - không ghi gì vào hive thật của máy nguồn (nạp hive có ghi header/log vào file);
     /// - không cần tên khóa tạm trong `HKEY_USERS`: hive riêng của tiến trình, nhân tự gỡ khi
     ///   khóa đóng, kể cả khi tiến trình chết giữa chừng;
@@ -386,22 +385,8 @@ impl UserHive {
     ///
     /// Đọc `NTUSER.DAT` của user khác cần quyền admin (bật `SeBackupPrivilege` để qua ACL).
     pub fn load_copy(ntuser: &Path) -> Result<Self> {
-        static CLEANUP: Once = Once::new();
-        CLEANUP.call_once(remove_stale_copies);
-        let temp = TempDir::new("tos-hive")?;
-        let copy = temp.0.join("NTUSER.DAT");
-        copy_raw(ntuser, &copy)?;
-        for ext in [".LOG1", ".LOG2"] {
-            let mut log = ntuser.as_os_str().to_owned();
-            log.push(ext);
-            let mut dest = copy.as_os_str().to_owned();
-            dest.push(ext);
-            match copy_raw(Path::new(&log), Path::new(&dest)) {
-                Err(WinError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-                other => other?,
-            }
-        }
-        let key = RegKey::load_app_key_with_flags(&copy, KEY_READ, 0)
+        let temp = HiveCopy::of(ntuser)?;
+        let key = RegKey::load_app_key_with_flags(temp.hive_path(), KEY_READ, 0)
             .ctx(format!("nạp hive {}", ntuser.display()))?;
         Ok(Self {
             key,
@@ -473,53 +458,6 @@ fn copy_or_snapshot<T>(
         return Err(err);
     };
     load(&shadow).map(|t| (t, HiveSource::Snapshot))
-}
-
-/// Xóa thư mục `tos-hive-<pid>-*` của tiến trình đã chết (bị kill giữa lúc đọc hive). Hive
-/// trong đó đã được nhân gỡ khi tiến trình chết nên xóa được.
-fn remove_stale_copies() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let pid = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("tos-hive-"))
-            .and_then(|n| n.split('-').next())
-            .and_then(|pid| pid.parse::<u32>().ok());
-        if let Some(pid) = pid
-            && pid != std::process::id()
-            && !process_alive(pid)
-        {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-fn process_alive(pid: u32) -> bool {
-    // SAFETY: only queries a process handle, closed right away.
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => {
-            // SAFETY: handle was just opened by us.
-            let _ = unsafe { CloseHandle(handle) };
-            true
-        }
-        // Còn sống nhưng không có quyền mở cũng là sống; chỉ "không tồn tại" mới là chết.
-        Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
-    }
-}
-
-fn copy_raw(src: &Path, dest: &Path) -> Result<()> {
-    let mut from = OpenOptions::new()
-        .read(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(src)
-        .ctx(format!("mở {}", src.display()))?;
-    let mut to = File::create_new(dest).ctx(format!("tạo {}", dest.display()))?;
-    io::copy(&mut from, &mut to).ctx(format!("chép {}", src.display()))?;
-    Ok(())
 }
 
 /// SID của user chạy tiến trình này.
@@ -923,6 +861,7 @@ fn redirected_into_onedrive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TempDir;
     use std::fs;
 
     fn user() -> UserProfile {
@@ -988,7 +927,7 @@ mod tests {
 
         let u = user();
         let hive = UserHive::load_copy(&hive_path).unwrap();
-        let temp = hive._temp.as_ref().unwrap().0.clone();
+        let temp = hive._temp.as_ref().unwrap().dir_path().to_path_buf();
         let folders = known_folders(Some(&hive), &u);
         drop(hive);
         assert!(!temp.exists(), "chưa xóa thư mục tạm {}", temp.display());
@@ -1005,26 +944,6 @@ mod tests {
         assert_eq!(get("Music").logical, None);
         assert_eq!(get("Pictures").path, r"C:\Users\olduser\Pictures");
         assert_eq!(get("LocalAppData").path, r"C:\Users\olduser\AppData\Local");
-    }
-
-    #[test]
-    fn removes_hive_copies_of_dead_processes_only() {
-        // PID của tiến trình con vừa thoát có thể bị cấp lại ngay (test chập chờn trên CI);
-        // dùng PID rất lớn chắc chắn không tồn tại.
-        let dead = (1..)
-            .map(|i| u32::MAX - 3 - 4 * i)
-            .find(|&p| !process_alive(p))
-            .unwrap();
-        let stale = std::env::temp_dir().join(format!("tos-hive-{dead}-0"));
-        let mine = std::env::temp_dir().join(format!("tos-hive-{}-999", std::process::id()));
-        for d in [&stale, &mine] {
-            fs::create_dir_all(d).unwrap();
-            fs::write(d.join("NTUSER.DAT"), "x").unwrap();
-        }
-        remove_stale_copies();
-        assert!(!stale.exists(), "chưa dọn {}", stale.display());
-        assert!(mine.exists(), "xóa nhầm thư mục của tiến trình đang chạy");
-        fs::remove_dir_all(&mine).unwrap();
     }
 
     #[test]

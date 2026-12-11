@@ -7,14 +7,20 @@
   "always": false,
   "winget_id": "Microsoft.Office",
   "files": [
-    "%APPDATA%\\Microsoft\\Outlook\\",
-    "%APPDATA%\\Microsoft\\Signatures\\",
-    "%LOCALAPPDATA%\\Microsoft\\Outlook\\RoamCache\\"
+    "%APPDATA%\\Microsoft\\Signatures\\"
   ],
-  "registry": [
-    "HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Outlook"
-  ],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "stop_processes": [
+    "outlook.exe"
+  ],
+  "notes": [
+    "Không chép tài khoản email, mật khẩu và hồ sơ Outlook: chúng được mã hóa gắn với máy cũ.",
+    "Không chép tệp .ost: đó là bộ đệm hộp thư Exchange, Microsoft 365 hoặc IMAP, Outlook tự đồng bộ lại từ máy chủ."
+  ],
+  "post": [
+    "Mở Outlook trên máy mới và thêm lại tài khoản email (Tệp → Thêm tài khoản).",
+    "Nếu dùng tệp dữ liệu .pst: chép tệp đó sang máy mới rồi mở bằng Tệp → Mở và Xuất → Mở tệp dữ liệu Outlook."
+  ],
+  "source": "tos"
 }

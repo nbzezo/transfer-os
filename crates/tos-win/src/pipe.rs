@@ -273,7 +273,7 @@ fn same_dir(dir: Option<&Path>, trusted: &Path) -> bool {
     }
 }
 
-fn creation_time(process: HANDLE) -> Result<u64> {
+pub(crate) fn creation_time(process: HANDLE) -> Result<u64> {
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: process handle with QUERY_LIMITED_INFORMATION; four valid out-pointers.
     unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }

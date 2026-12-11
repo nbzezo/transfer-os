@@ -25,6 +25,13 @@ pub struct UserMapping {
 pub struct AppChoice {
     pub app: AppId,
     pub strategy: AppStrategy,
+    /// Chạy thử exe chính sau khi chép nguyên khối (ADR 0014 mục 9). Thiếu trong JSON = bật.
+    #[serde(default = "yes")]
+    pub launch_check: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,7 +72,26 @@ pub struct AppResult {
     /// Hoàn tác sẽ tự gỡ bản cài này (journal có `AppInstalled` với danh tính bản cài).
     #[serde(default)]
     pub reversible: bool,
+    /// Kết quả chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9). `None` = không chạy thử.
+    /// Không đổi `outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchOutcome>,
 }
+
+/// Kết quả chạy thử exe chính trong phiên user đích (ADR 0014 mục 9). Đạt = `Running` hoặc `Exited { code: 0 }`.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LaunchOutcome {
+    /// Còn chạy khi hết giờ: coi là mở được.
+    Running,
+    /// Tự thoát trước hạn. Mã 0 coi là đạt (app một bản chuyển cho bản đang chạy).
+    Exited { code: u32 },
+    /// Không tạo được tiến trình: mã lỗi Win32 (2 không thấy file, 193 sai định dạng, 740 cần nâng quyền...).
+    StartFailed { win32: u32 },
+}
+
+/// Thời gian chờ mặc định của chạy thử, giây (trần 120, ADR 0014 mục 9).
+pub const LAUNCH_TIMEOUT_SECS: u32 = 15;
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +110,11 @@ pub enum AppOutcome {
     Manual,
     /// Người dùng đặt `Skip`.
     Skipped,
+    /// Chép nguyên khối: mọi thành phần thực thi `Done` (service/task đã bật nếu nguồn bật) hoặc `Skipped` vì đã giống
+    /// (ADR 0014 mục 8).
+    Copied,
+    /// Chép nguyên khối chưa trọn: cổng đủ tệp đóng, hoặc có thành phần thực thi `Failed`/`Manual` (ADR 0014 mục 8).
+    CopiedPartly,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -177,4 +208,6 @@ pub enum CheckCode {
     ProfileCreate,
     /// Có app cài lại mà máy đích không chạy được winget trong ngữ cảnh cần (ADR 0013 mục 5).
     Winget,
+    /// Có app chép nguyên khối bị chặn trên máy đích (không chạy được, đã có, runtime không cài được; ADR 0014 mục 7).
+    CopyBlocked,
 }

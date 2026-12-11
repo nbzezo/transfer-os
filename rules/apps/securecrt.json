@@ -8,13 +8,14 @@
   "always": false,
   "winget_id": "VanDyke.SecureCRT",
   "files": [
-    "%APPDATA%\\VanDyke\\Config\\",
-    "%APPDATA%\\VanDyke\\"
+    "%APPDATA%\\VanDyke\\Config\\"
   ],
   "registry": [
     "HKCU\\SOFTWARE\\VanDyke"
   ],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa phiên và mật khẩu đã lưu: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }

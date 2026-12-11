@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "AnyDeskSoftware.AnyDesk",
-  "files": [
-    "%APPDATA%\\AnyDesk\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\AnyDesk"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép AnyDesk: thư mục chứa định danh và khóa riêng của máy cũ; chép sang sẽ trùng ID."
+  ],
+  "post": [
+    "Cài AnyDesk trên máy mới; máy mới có ID mới, gửi ID mới cho người cần kết nối."
+  ],
+  "source": "tos"
 }

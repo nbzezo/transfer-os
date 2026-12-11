@@ -1,0 +1,252 @@
+﻿<#
+.SYNOPSIS
+  Đóng gói bản chạy thẳng từ USB (P6-6): tos.exe (GUI Tauri), tos-agent.exe, tos-cli.exe, x64, không cần cài.
+
+.DESCRIPTION
+  Hai bước, để workflow phát hành ký số các exe ở giữa (.github/workflows/release.yml):
+
+    -Step Build    build bản release rồi gom exe vào <OutDir>\TransferOS-portable\ và kiểm từng exe chỉ nạp DLL
+                   của Windows (không cần VC++ Redistributable, không cần WebView2Loader.dll).
+    -Step Package  ghi README-USB.txt, SHA256SUMS.txt và nén thành <OutDir>\<tên>.zip. Tên và README ghi
+                   "CHUA-KY"/"BẢN CHƯA KÝ" khi có exe chưa mang chữ ký Authenticode hợp lệ.
+    -Step All      (mặc định) Build rồi Package, không ký: dùng khi thử trên máy dev.
+
+  Không đọc chữ in ra của công cụ Windows (AGENTS.md): chỉ mã thoát của cargo/npm, bảng import đọc thẳng từ file
+  PE, trạng thái chữ ký lấy qua Get-AuthenticodeSignature.
+
+  VC runtime:
+    - tos-cli/tos-agent: build với `-C target-feature=+crt-static` (CRT tĩnh hoàn toàn). Cờ chỉ đặt cho lần build
+      này qua CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS + --target, nên không đổi .cargo/config.toml, không làm
+      build dev/test build lại, và không áp lên build script/proc-macro.
+    - tos.exe: tauri-build tự link vcruntime tĩnh, UCRT động (`build.windows.staticVCRuntime`, mặc định bật;
+      UCRT là thành phần của Windows 10/11).
+
+  Cần: Rust stable (MSVC), Node 24 + npm.
+
+.EXAMPLE
+  pwsh -File .\scripts\New-Portable.ps1
+.EXAMPLE
+  pwsh -File .\scripts\New-Portable.ps1 -Step Package -OutDir $env:RUNNER_TEMP\portable
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('All', 'Build', 'Package')]
+    [string]$Step = 'All',
+    # Mặc định <repo>\target\portable (target\ đã nằm trong .gitignore).
+    [string]$OutDir
+)
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+
+$Repo = Split-Path -Parent $PSScriptRoot
+if (-not $OutDir) { $OutDir = Join-Path $Repo 'target\portable' }
+$OutDir = [IO.Path]::GetFullPath($OutDir)
+$Stage = Join-Path $OutDir 'TransferOS-portable'
+$Triple = 'x86_64-pc-windows-msvc'
+$Exes = 'tos.exe', 'tos-agent.exe', 'tos-cli.exe'
+
+function Invoke-Checked([string]$what, [scriptblock]$cmd) {
+    Write-Host "== $what"
+    & $cmd
+    if ($LASTEXITCODE -ne 0) { throw "$what thất bại (mã thoát $LASTEXITCODE)" }
+}
+
+# Phiên bản: [workspace.package] của Cargo.toml gốc; tauri.conf.json phải trùng để tên gói không lệch exe.
+function Get-Version {
+    $toml = [IO.File]::ReadAllText((Join-Path $Repo 'Cargo.toml'))
+    $m = [regex]::Match($toml, '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
+    if (-not $m.Success) { throw 'Không đọc được version trong [workspace.package] của Cargo.toml' }
+    $conf = [IO.File]::ReadAllText((Join-Path $Repo 'apps\gui\src-tauri\tauri.conf.json')) | ConvertFrom-Json
+    if ($conf.version -ne $m.Groups[1].Value) {
+        throw "Lệch phiên bản: Cargo.toml $($m.Groups[1].Value), tauri.conf.json $($conf.version)"
+    }
+    $m.Groups[1].Value
+}
+
+# Tên DLL trong bảng import và delay-import của một file PE32+ (đọc thẳng file, không gọi dumpbin).
+function Get-PeImports([string]$path) {
+    $b = [IO.File]::ReadAllBytes($path)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$path không phải file PE" }
+    $coff = $pe + 4
+    $sections = [BitConverter]::ToUInt16($b, $coff + 2)
+    $optSize = [BitConverter]::ToUInt16($b, $coff + 16)
+    $opt = $coff + 20
+    if ([BitConverter]::ToUInt16($b, $opt) -ne 0x20B) { throw "$path không phải PE32+ (x64)" }
+    $dirs = $opt + 112
+    $secTable = $opt + $optSize
+    $toOffset = {
+        param([uint32]$rva)
+        for ($i = 0; $i -lt $sections; $i++) {
+            $s = $secTable + 40 * $i
+            $va = [BitConverter]::ToUInt32($b, $s + 12)
+            $size = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16))
+            if ($rva -ge $va -and $rva -lt $va + $size) {
+                return [int]($rva - $va + [BitConverter]::ToUInt32($b, $s + 20))
+            }
+        }
+        throw ("RVA 0x{0:X} nằm ngoài mọi section của {1}" -f $rva, $path)
+    }
+    $readName = {
+        param([uint32]$rva)
+        $o = & $toOffset $rva
+        $end = [Array]::IndexOf($b, [byte]0, $o)
+        [Text.Encoding]::ASCII.GetString($b, $o, $end - $o)
+    }
+    $names = [Collections.Generic.List[string]]::new()
+    # Thư mục 1: import (descriptor 20 byte, tên ở +12). Thư mục 13: delay-import (descriptor 32 byte, tên ở +4).
+    foreach ($d in @(@{ Index = 1; Size = 20; NameAt = 12 }, @{ Index = 13; Size = 32; NameAt = 4 })) {
+        $rva = [BitConverter]::ToUInt32($b, $dirs + 8 * $d.Index)
+        if ($rva -eq 0) { continue }
+        $o = & $toOffset $rva
+        while ($true) {
+            $nameRva = [BitConverter]::ToUInt32($b, $o + $d.NameAt)
+            if ($nameRva -eq 0) { break }
+            $names.Add((& $readName $nameRva))
+            $o += $d.Size
+        }
+    }
+    $names | Sort-Object -Unique
+}
+
+# Exe chạy từ USB trên Windows 11 sạch: chỉ được nạp DLL có sẵn trong System32 (hoặc API set api-ms-/ext-ms-).
+# VC++ runtime có thể nằm trong System32 nhờ bản Redistributable của app khác, nên cấm theo tên.
+function Test-SystemOnlyImports([string]$exe) {
+    $sys = Join-Path $env:SystemRoot 'System32'
+    $bad = @(Get-PeImports $exe | Where-Object {
+            $n = $_.ToLowerInvariant()
+            $n -match '^(vcruntime|msvcp|concrt|vccorlib|ucrtbased|webview2loader)' -or
+            (-not ($n -match '^(api|ext)-ms-') -and -not (Test-Path -LiteralPath (Join-Path $sys $_)))
+        })
+    if ($bad.Count) { throw "$(Split-Path -Leaf $exe) cần DLL ngoài Windows: $($bad -join ', ')" }
+}
+
+# Giao diện nhúng trong tos.exe là apps\gui\dist (nén nên không quét được trong exe). Backend giả chỉ được bỏ ra
+# khi build qua tauri CLI (src/ipc/index.ts); còn dấu của nó (kho tos.mock, máy và Wi-Fi mẫu) thì dừng.
+function Test-NoMock([string]$dist) {
+    $files = @(Get-ChildItem -LiteralPath $dist -Recurse -File -Include '*.js', '*.html')
+    if (-not $files.Count) { throw "Không thấy giao diện đã build trong $dist" }
+    $marks = 'tos.mock', '__tosMock', 'LAPTOP-KETOAN', 'VanPhong-5G'
+    $hits = @($files | Select-String -SimpleMatch -Pattern $marks | ForEach-Object { "$($_.Filename): $($_.Pattern)" } |
+            Sort-Object -Unique)
+    if ($hits.Count) { throw "Giao diện có backend giả, không đóng gói: $($hits -join '; ')" }
+}
+
+function Invoke-Build {
+    $version = Get-Version
+    $old = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+    try {
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+        Push-Location $Repo
+        try {
+            Invoke-Checked 'cargo build tos-cli, tos-agent (release, +crt-static)' {
+                cargo build --release --locked --target $Triple -p tos-cli -p tos-agent
+            }
+        } finally { Pop-Location }
+    } finally { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $old }
+
+    # `tauri build` bật feature custom-protocol (giao diện nhúng trong exe) và chạy beforeBuildCommand
+    # (`npm run build`). `cargo build --release` trong src-tauri thiếu feature đó (apps/gui/README.md).
+    Push-Location (Join-Path $Repo 'apps\gui')
+    try {
+        if (-not (Test-Path -LiteralPath 'node_modules')) { Invoke-Checked 'npm ci' { npm ci } }
+        Invoke-Checked 'tauri build (release, không installer)' { npx tauri build --no-bundle --ci }
+        Test-NoMock (Join-Path $Repo 'apps\gui\dist')
+    } finally { Pop-Location }
+
+    if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+    $from = @{
+        'tos.exe'       = Join-Path $Repo 'apps\gui\src-tauri\target\release\tos.exe'
+        'tos-agent.exe' = Join-Path $Repo "target\$Triple\release\tos-agent.exe"
+        'tos-cli.exe'   = Join-Path $Repo "target\$Triple\release\tos-cli.exe"
+    }
+    foreach ($e in $Exes) { Copy-Item -LiteralPath $from[$e] -Destination $Stage }
+    # Giấy phép của dự án và ghi công dữ liệu Win11Migrator có trong repo. Giấy phép của crate/npm bên thứ ba
+    # chưa sinh tự động (xem docs/PHAT-HANH.md).
+    Copy-Item -LiteralPath (Join-Path $Repo 'LICENSE') -Destination (Join-Path $Stage 'LICENSE.txt')
+    Copy-Item -LiteralPath (Join-Path $Repo 'rules\NOTICE.md') -Destination (Join-Path $Stage 'NOTICE.md')
+
+    foreach ($e in $Exes) {
+        $p = Join-Path $Stage $e
+        Test-SystemOnlyImports $p
+        Write-Host ("{0,-14} {1,8:N0} KB  DLL: {2}" -f $e, ((Get-Item -LiteralPath $p).Length / 1KB),
+            ((Get-PeImports $p) -join ', '))
+    }
+    Write-Host "Đã gom bản $version vào $Stage"
+}
+
+function Test-Signed([string]$path) {
+    (Get-AuthenticodeSignature -LiteralPath $path).Status -eq [Management.Automation.SignatureStatus]::Valid
+}
+
+function Invoke-Package {
+    $version = Get-Version
+    foreach ($e in $Exes) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Stage $e))) { throw "Thiếu $e trong $Stage; chạy -Step Build trước" }
+    }
+    $signed = -not @($Exes | Where-Object { -not (Test-Signed (Join-Path $Stage $_)) }).Count
+    $name = "TransferOS-portable-$version-x64" + $(if ($signed) { '' } else { '-CHUA-KY' })
+
+    $signNote = if ($signed) {
+        @('Các file .exe trong thư mục này đã được ký số (chuột phải > Properties > Digital Signatures để xem).')
+    } else {
+        @(
+            '*** BẢN CHƯA KÝ SỐ ***',
+            'Các file .exe trong thư mục này chưa được ký số, nên Windows SmartScreen hoặc Microsoft Defender có thể',
+            'cảnh báo hoặc chặn.',
+            'Chỉ dùng bản lấy từ nguồn nội bộ tin cậy, và chỉ bỏ qua cảnh báo khi IT cho phép.'
+        )
+    }
+    $readme = @(
+        "TRANSFER OS $version - BẢN CHẠY THẲNG TỪ USB (Windows 11, 64-bit)",
+        ''
+    ) + $signNote + @(
+        '',
+        'CÁCH DÙNG',
+        '1. Chép cả thư mục này vào USB hoặc ổ cứng rời. Để các file .exe chung một thư mục, không tách riêng.',
+        '2. Trên mỗi máy (máy cũ và máy mới), mở tos.exe từ thư mục này. Không cần cài đặt.',
+        '3. Khi Windows hỏi quyền quản trị, chọn "Có" (Yes). Phần xử lý nền tos-agent.exe cần quyền này để đọc',
+        '   và chép dữ liệu, cài đặt của mọi người dùng trên máy.',
+        '4. Làm theo hướng dẫn trên màn hình.',
+        '',
+        'NẾU TOS.EXE BÁO THIẾU "WEBVIEW2"',
+        'Windows 11 thường có sẵn Microsoft Edge WebView2 Runtime. Nếu máy thiếu, tải "Evergreen Bootstrapper" tại',
+        'https://developer.microsoft.com/microsoft-edge/webview2/ , cài xong rồi mở lại tos.exe.',
+        '',
+        'MÁY CŨ',
+        'Transfer OS không thay đổi hay xóa dữ liệu, cài đặt và ứng dụng của bạn trên máy cũ.',
+        'Trên mỗi máy chạy nó, phần mềm chỉ tạo thêm hai thư mục riêng để làm việc:',
+        '  %LOCALAPPDATA%\com.transferos.gui   phần hiển thị giao diện (WebView2)',
+        '  %ProgramData%\TransferOS           tos-agent.exe',
+        '',
+        'TRONG THƯ MỤC',
+        '  tos.exe          giao diện, mở file này',
+        '  tos-agent.exe    phần xử lý nền; tos.exe tự mở khi cần, không mở tay',
+        '  tos-cli.exe      công cụ dòng lệnh cho IT',
+        '  SHA256SUMS.txt   mã SHA-256 của các file .exe, để kiểm file không bị đổi',
+        '  LICENSE.txt      giấy phép MIT của Transfer OS',
+        '  NOTICE.md        ghi công bên thứ ba'
+    )
+    # UTF-8 có BOM, xuống dòng CRLF: Notepad nào cũng hiện đúng tiếng Việt.
+    $utf8Bom = [Text.UTF8Encoding]::new($true)
+    [IO.File]::WriteAllText((Join-Path $Stage 'README-USB.txt'), ($readme -join "`r`n") + "`r`n", $utf8Bom)
+    $sums = foreach ($e in $Exes) {
+        '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Stage $e)).Hash.ToLowerInvariant(), $e
+    }
+    [IO.File]::WriteAllText((Join-Path $Stage 'SHA256SUMS.txt'), ($sums -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
+
+    $zip = Join-Path $OutDir "$name.zip"
+    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+    Compress-Archive -Path $Stage -DestinationPath $zip
+    Write-Host ("{0}: {1:N1} MB, {2}" -f $zip, ((Get-Item -LiteralPath $zip).Length / 1MB),
+        $(if ($signed) { 'đã ký' } else { 'BẢN CHƯA KÝ' }))
+    if ($env:GITHUB_OUTPUT) {
+        $lines = "name=$name", "zip=$zip", "version=$version", "signed=$($signed.ToString().ToLowerInvariant())"
+        [IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]$lines, [Text.UTF8Encoding]::new($false))
+    }
+}
+
+if ($Step -in 'All', 'Build') { Invoke-Build }
+if ($Step -in 'All', 'Package') { Invoke-Package }

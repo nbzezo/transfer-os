@@ -97,6 +97,35 @@
         "size"
       ]
     },
+    "AppApplyContext": {
+      "description": "Ngữ cảnh áp mục tầng B trong phiên user (ADR 0014 mục 9); mục user luôn pha `Create`. Agent là bên tin cậy của pipe;\nGUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.",
+      "type": "object",
+      "properties": {
+        "app_files": {
+          "description": "Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "install_dir": {
+          "description": "Như `ApplyContext::install_dir`.",
+          "type": "string"
+        },
+        "package_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "package_id",
+        "run_id",
+        "app_files",
+        "install_dir"
+      ]
+    },
     "AppBlock": {
       "description": "Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.",
       "oneOf": [
@@ -124,6 +153,11 @@
           "description": "Gói Store/MSIX: không chép nguyên khối được.",
           "type": "string",
           "const": "packaged"
+        },
+        {
+          "description": "Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,\nvẫn cài lại được (ADR 0014 mục 7).",
+          "type": "string",
+          "const": "install_dir_unmapped"
         }
       ]
     },
@@ -132,6 +166,11 @@
       "properties": {
         "app": {
           "$ref": "#/$defs/AppId"
+        },
+        "launch_check": {
+          "description": "Chạy thử exe chính sau khi chép nguyên khối (ADR 0014 mục 9). Thiếu trong JSON = bật.",
+          "type": "boolean",
+          "default": true
         },
         "strategy": {
           "$ref": "#/$defs/AppStrategy"
@@ -183,6 +222,16 @@
           "description": "Người dùng đặt `Skip`.",
           "type": "string",
           "const": "skipped"
+        },
+        {
+          "description": "Chép nguyên khối: mọi thành phần thực thi `Done` (service/task đã bật nếu nguồn bật) hoặc `Skipped` vì đã giống\n(ADR 0014 mục 8).",
+          "type": "string",
+          "const": "copied"
+        },
+        {
+          "description": "Chép nguyên khối chưa trọn: cổng đủ tệp đóng, hoặc có thành phần thực thi `Failed`/`Manual` (ADR 0014 mục 8).",
+          "type": "string",
+          "const": "copied_partly"
         }
       ]
     },
@@ -234,6 +283,25 @@
             }
           ]
         },
+        "install_tree": {
+          "description": "Số mục dưới `install_dir` (tính cả chính nó) trên manifest đầy đủ của máy nguồn (cổng ADR 0014 mục 8).\n`files == 0` (kể cả gói cũ thiếu trường) = app không chép nguyên khối được.",
+          "$ref": "#/$defs/InstallTree",
+          "default": {
+            "dirs": 0,
+            "files": 0
+          }
+        },
+        "main_exe": {
+          "description": "Exe chính để chạy thử: `File` trong `components`, dưới `install_dir`. Thiếu = không chạy thử (ADR 0014 mục 9).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogicalPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -263,6 +331,13 @@
             "string",
             "null"
           ]
+        },
+        "runtimes": {
+          "description": "Mã winget của runtime app tầng B cần (VC++ redist, .NET Desktop Runtime, Java, WebView2). Tối đa\n`MAX_APP_RUNTIMES`, không trùng, mỗi mã đúng dạng mã winget. Máy đích chỉ cài mã có trong bảng tin cậy của chính\nnó (ADR 0014 mục 9). Thiếu trong JSON = rỗng.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "scope": {
           "description": "Cài cho cả máy hay cho một user (ADR 0013 mục 1). `None` = không biết (gói tạo trước ADR 0013):\napp `Reinstall` thành việc làm tay, không tự đoán scope.",
@@ -350,6 +425,17 @@
           ],
           "format": "int32"
         },
+        "launch": {
+          "description": "Kết quả chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9). `None` = không chạy thử.\nKhông đổi `outcome`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaunchOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "message": {
           "description": "Tiếng Việt, dựng từ bảng mã; không chứa chữ in ra của winget.",
           "type": [
@@ -421,6 +507,19 @@
           ]
         },
         {
+          "description": "Đang chạy thử exe chính của app chép nguyên khối (ADR 0014 mục 9).",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "checking"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "outcome": {
@@ -462,12 +561,68 @@
         }
       ]
     },
+    "ApplyState": {
+      "description": "Trạng thái áp bền của một gói đã nhận (ADR 0016 mục 5). Làm gói nền được khi `None` hoặc `RolledBack`.",
+      "type": "string",
+      "enum": [
+        "none",
+        "applying",
+        "applied",
+        "rolled_back"
+      ]
+    },
     "Arch": {
       "type": "string",
       "enum": [
         "x64",
         "arm64",
         "x86"
+      ]
+    },
+    "BaseCandidate": {
+      "description": "Một gói có thể làm gói nền (ADR 0016 mục 6).",
+      "type": "object",
+      "properties": {
+        "created_unix": {
+          "description": "`Manifest::created_unix` khi máy đích đã mở gói (`state.json.opened`); chưa mở thì lúc máy đích nhận xong.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "package_id": {
+          "type": "string"
+        },
+        "source_hostname": {
+          "description": "Tên máy nguồn theo `state.json.opened`; **rỗng** khi máy đích chưa mở gói (GUI máy nguồn hiện tên từ manifest\nnó tự giải mã). Chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "package_id",
+        "created_unix",
+        "source_hostname"
+      ]
+    },
+    "BaseRef": {
+      "description": "Gói nền mà gói tăng dần mượn khối (ADR 0016 mục 2). Cả hai băm là blake3 hex **chữ thường** trên byte blob đúng\nnhư lưu; đổi gói nền (kể cả chỉ manifest) thì bên đọc báo không khớp.",
+      "type": "object",
+      "properties": {
+        "index_blake3": {
+          "description": "blake3 của `index.json` của gói nền (gói mã hóa: index vẫn rõ, ADR 0015 mục 5).",
+          "type": "string"
+        },
+        "manifest_blake3": {
+          "description": "blake3 của `manifest.json` của gói nền (gói mã hóa: bản mã).",
+          "type": "string"
+        },
+        "package_id": {
+          "description": "Mã gói nền (cùng dạng `package_id`), khác mã gói này kể cả khi so không phân biệt hoa thường.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "package_id",
+        "index_blake3",
+        "manifest_blake3"
       ]
     },
     "Check": {
@@ -550,6 +705,11 @@
           "description": "Có app cài lại mà máy đích không chạy được winget trong ngữ cảnh cần (ADR 0013 mục 5).",
           "type": "string",
           "const": "winget"
+        },
+        {
+          "description": "Có app chép nguyên khối bị chặn trên máy đích (không chạy được, đã có, runtime không cài được; ADR 0014 mục 7).",
+          "type": "string",
+          "const": "copy_blocked"
         }
       ]
     },
@@ -692,6 +852,31 @@
           "description": "Lệnh không hợp với trạng thái hiện tại (ví dụ Start khi chưa có Plan).",
           "type": "string",
           "const": "invalid_state"
+        },
+        {
+          "description": "Gói tăng dần mà không có gói nền (thiếu thư mục, thiếu blob, khối nền mất). ADR 0016;\n`ModelError::BaseMissing`, `UnlockError::BaseMissing`.",
+          "type": "string",
+          "const": "base_missing"
+        },
+        {
+          "description": "Gói nền có mà không đúng gói tăng dần tham chiếu (băm khác, khối nền bị sửa). ADR 0016;\n`ModelError::BaseMismatch`, `UnlockError::BaseMismatch`.",
+          "type": "string",
+          "const": "base_mismatch"
+        },
+        {
+          "description": "Gói nền đang áp hoặc đã áp trên máy đích: không làm gói nền được (ADR 0016 mục 5).",
+          "type": "string",
+          "const": "base_already_applied"
+        },
+        {
+          "description": "Gói mã hóa mà chưa có mật khẩu: GUI hỏi mật khẩu rồi gọi lại (ADR 0015 mục 7).",
+          "type": "string",
+          "const": "password_required"
+        },
+        {
+          "description": "Mật khẩu sai **hoặc** thông tin khóa trong gói hỏng; không phân biệt được (ADR 0015 mục 2, 7).",
+          "type": "string",
+          "const": "wrong_password"
         }
       ]
     },
@@ -911,15 +1096,31 @@
             "data": {
               "type": "object",
               "properties": {
+                "base": {
+                  "description": "Mã gói nền khi gói là gói tăng dần (`Manifest::base`). Thiếu = gói đầy đủ.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "encrypted": {
+                  "description": "Gói đã mở bằng mật khẩu (ADR 0015). Luôn ghi, kể cả `false`: màn nhập hiện rõ \"Gói đã mã hóa\" / \"Gói KHÔNG\nmã hóa\" (mã hóa không xác thực người tạo gói, ADR 0015 mục 1). Thiếu trong JSON (agent cũ) = `false`.",
+                  "type": "boolean",
+                  "default": false
+                },
                 "package_id": {
                   "type": "string"
+                },
+                "presync": {
+                  "description": "Gói gửi trước (`Manifest::presync`): GUI hiện màn chờ, không mở bước chọn/áp (ADR 0016 mục 5).",
+                  "type": "boolean"
                 },
                 "source": {
                   "description": "`Manifest::source` của gói.",
                   "$ref": "#/$defs/MachineInfo"
                 },
                 "total_bytes": {
-                  "description": "Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest.",
+                  "description": "Tổng byte dữ liệu gốc (file + luồng ADS + luồng cài đặt) theo manifest: byte **sẽ áp**, gồm cả phần mượn\ngói nền (ADR 0016 mục 7).",
                   "type": "integer",
                   "format": "uint64",
                   "minimum": 0
@@ -940,6 +1141,31 @@
             "event": {
               "type": "string",
               "const": "package_ready"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "description": "Máy đích: đã nhận đủ một gói **mã hóa** qua mạng; chưa đọc được manifest (chưa biết tên máy nguồn hay gói có\nphải gửi trước không). GUI hiện màn nhận gói mã hóa chung, không bắt hỏi mật khẩu ngay; khi người dùng chọn mở\nhoặc áp thì hỏi mật khẩu rồi gọi `Call::Unlock` (ADR 0015 mục 7, ADR 0016 mục 5). Gói rõ nhận qua mạng thì phát\nthẳng `PackageReady`.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "package_id"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "package_locked"
             }
           },
           "required": [
@@ -1089,6 +1315,26 @@
             "user"
           ]
         }
+      ]
+    },
+    "InstallTree": {
+      "description": "Số mục `File`/`Directory` dưới thư mục cài của app trên manifest đầy đủ của máy nguồn (ADR 0014 mục 9).",
+      "type": "object",
+      "properties": {
+        "dirs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "files",
+        "dirs"
       ]
     },
     "IpcError": {
@@ -1497,6 +1743,62 @@
         "action"
       ]
     },
+    "LaunchOutcome": {
+      "description": "Kết quả chạy thử exe chính trong phiên user đích (ADR 0014 mục 9). Đạt = `Running` hoặc `Exited { code: 0 }`.",
+      "oneOf": [
+        {
+          "description": "Còn chạy khi hết giờ: coi là mở được.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "Tự thoát trước hạn. Mã 0 coi là đạt (app một bản chuyển cho bản đang chạy).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "exited"
+            }
+          },
+          "required": [
+            "status",
+            "code"
+          ]
+        },
+        {
+          "description": "Không tạo được tiến trình: mã lỗi Win32 (2 không thấy file, 193 sai định dạng, 740 cần nâng quyền...).",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "start_failed"
+            },
+            "win32": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "status",
+            "win32"
+          ]
+        }
+      ]
+    },
     "LinkKind": {
       "oneOf": [
         {
@@ -1577,6 +1879,17 @@
             "$ref": "#/$defs/AppRecord"
           }
         },
+        "base": {
+          "description": "Gói này mượn khối của gói nền (ADR 0016). `None` = gói thường. Chỉ bản ≥ 4.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaseRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "created_unix": {
           "type": "integer",
           "format": "int64"
@@ -1590,6 +1903,10 @@
         "package_id": {
           "description": "Ngẫu nhiên, hex; dùng để nối lại khi đứt và để hoàn tác đúng lần chuyển.",
           "type": "string"
+        },
+        "presync": {
+          "description": "Gửi trước ngày bàn giao: máy đích nhận và giữ, không đề xuất áp (ADR 0016 mục 5). Chỉ bản ≥ 4; không cùng\nbật với `base`.",
+          "type": "boolean"
         },
         "schema_version": {
           "type": "integer",
@@ -1639,6 +1956,30 @@
       "required": [
         "title",
         "detail"
+      ]
+    },
+    "OpenedInfo": {
+      "description": "Phần manifest máy đích ghi lại khi đã đọc được gói (ADR 0016 mục 5).",
+      "type": "object",
+      "properties": {
+        "created_unix": {
+          "description": "`Manifest::created_unix`.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "presync": {
+          "description": "`Manifest::presync`.",
+          "type": "boolean"
+        },
+        "source_hostname": {
+          "description": "`Manifest::source.hostname`, chỉ để người dùng nhận ra; không dùng để phân quyền, không ghi log.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_hostname",
+        "created_unix",
+        "presync"
       ]
     },
     "PathRoot": {
@@ -1843,6 +2184,49 @@
         "done_items",
         "total_items",
         "bytes_per_sec"
+      ]
+    },
+    "ReceivedPackage": {
+      "description": "Một gói đã nhận qua mạng, theo `state.json` của agent (ADR 0016 mục 5).",
+      "type": "object",
+      "properties": {
+        "apply": {
+          "$ref": "#/$defs/ApplyState"
+        },
+        "encrypted": {
+          "description": "Gói mã hóa: mở bằng `Unlock`. Gói rõ đã mở được ngay lúc nhận.",
+          "type": "boolean"
+        },
+        "incremental": {
+          "description": "Gói tăng dần (mượn khối của một gói nền).",
+          "type": "boolean"
+        },
+        "opened": {
+          "description": "Thông tin đọc từ manifest đã xác thực: lúc nhận với gói rõ, lúc `Unlock` thành công với gói mã hóa. `None` =\nchưa đọc được manifest trên máy này. Không phải dấu hiệu \"đang mở khóa\": khóa chỉ sống trong agent đang chạy.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenedInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package_id": {
+          "type": "string"
+        },
+        "received_unix": {
+          "description": "Lúc nhận xong (giây Unix, giờ máy đích).",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "package_id",
+        "received_unix",
+        "encrypted",
+        "incremental",
+        "apply"
       ]
     },
     "RegData": {
@@ -2236,6 +2620,26 @@
             "type",
             "value"
           ]
+        },
+        {
+          "description": "Kết quả `ListReceived`: mới nhận trước, tối đa [`MAX_RECEIVED_LISTED`] gói.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "received"
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ReceivedPackage"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
         }
       ]
     },
@@ -2514,8 +2918,26 @@
             "params": {
               "type": "object",
               "properties": {
+                "base_dir": {
+                  "description": "Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "dir": {
                   "type": "string"
+                },
+                "password": {
+                  "description": "Mật khẩu mã hóa gói (ADR 0015 mục 7). `None` = gói **không** mã hóa: GUI chỉ gửi `None` khi người dùng đã\nchọn rõ \"Không mã hóa gói\". Ngắn hơn 8 ký tự → `BadRequest`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "presync": {
+                  "description": "Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -2539,8 +2961,22 @@
             "params": {
               "type": "object",
               "properties": {
+                "base_dir": {
+                  "description": "Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong\n`manifest.base` cạnh `dir` (cùng thư mục cha).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "dir": {
                   "type": "string"
+                },
+                "password": {
+                  "description": "Mật khẩu mở gói mã hóa (ADR 0015 mục 7). Gói mã hóa mà `None` → `PasswordRequired`; sai →\n`WrongPassword`. Gói không mã hóa thì bỏ qua (`PackageReady::encrypted = false`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2554,15 +2990,71 @@
           ]
         },
         {
+          "description": "Máy đích: mở gói **đã nhận qua mạng** (sau `Event::PackageLocked`, hoặc mở lại một gói trong\n`Reply::Received`), ADR 0015 mục 7. Agent chỉ tra `package_id` trong `state.json` và `incoming\\` của nó, không\nnhận đường dẫn. Kết quả như `ImportFrom`: `Reply::Ok` rồi `Event::PackageReady`. Gói mã hóa: `password` bắt\nbuộc (`None` → `PasswordRequired`, không tính vào bộ đếm sai); sai → `WrongPassword`, dùng chung bộ đếm sai với\n`ImportFrom` theo mã gói (viết thường). `None` chỉ để mở lại gói rõ đã nhận; gói rõ mà có mật khẩu →\n`BadRequest` \"Gói này không mã hóa.\" (không tính vào bộ đếm). Không có gói nhận qua mạng mã này →\n`InvalidState`.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "unlock"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "package_id": {
+                  "type": "string"
+                },
+                "password": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "package_id"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "description": "Máy đích: các gói đã nhận qua mạng còn giữ trên máy (ADR 0016 mục 5), để GUI mở lại sau khi khởi động lại.\nKết quả: `Reply::Received`. Chỉ qua pipe: không có trong `TargetInfo` (thông tin đó cũng gửi tới máy nguồn).",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_received"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "description": "Máy nguồn: gửi gói qua mạng; máy đích: bắt đầu áp. Trên dây `params` có thể thiếu hoặc `null` (= `None`,\ngói đầy đủ, như trước ADR 0016). Tùy chọn chỉ dành cho máy nguồn; máy đích nhận `Some` khác mặc định →\n`BadRequest`.",
           "type": "object",
           "properties": {
             "method": {
               "type": "string",
               "const": "start"
+            },
+            "params": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StartOptions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
-            "method"
+            "method",
+            "params"
           ]
         },
         {
@@ -2785,21 +3277,45 @@
       ]
     },
     "SettingKind": {
-      "type": "string",
-      "enum": [
-        "wifi_profile",
-        "printer",
-        "mapped_drive",
-        "env_var",
-        "personalization",
-        "regional",
-        "power_plan",
-        "font",
-        "hosts",
-        "proxy",
-        "vpn",
-        "certificate",
-        "credential"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "wifi_profile",
+            "printer",
+            "mapped_drive",
+            "env_var",
+            "personalization",
+            "regional",
+            "power_plan",
+            "font",
+            "hosts",
+            "proxy",
+            "vpn",
+            "certificate",
+            "credential"
+          ]
+        },
+        {
+          "description": "Service Win32 của app tầng B (không bao giờ là driver). ADR 0014 mục 3.",
+          "type": "string",
+          "const": "service"
+        },
+        {
+          "description": "Scheduled task (XML của Task Scheduler) của app tầng B. ADR 0014 mục 4.",
+          "type": "string",
+          "const": "scheduled_task"
+        },
+        {
+          "description": "Shortcut `.lnk` trong Start Menu hoặc Desktop. ADR 0014 mục 5.",
+          "type": "string",
+          "const": "shortcut"
+        },
+        {
+          "description": "Một gốc đăng ký trong `Software\\Classes`: CLSID, ProgID, TypeLib hoặc đuôi file. ADR 0014 mục 6.",
+          "type": "string",
+          "const": "class_registration"
+        }
       ]
     },
     "SettingStream": {
@@ -2831,6 +3347,30 @@
       "description": "SID dạng chữ, ví dụ \"S-1-5-21-…-1001\".",
       "type": "string"
     },
+    "StartOptions": {
+      "description": "Tùy chọn gửi qua mạng của máy nguồn (ADR 0016 mục 7). Đặt ở `Start`, không ở `SetPlan`: mã gói nền chỉ biết sau\nkhi ghép đôi (`TargetInfo::base_candidates` theo thông điệp `info` của máy đích), còn `Plan` là lựa chọn nội dung,\ndùng cả ở máy đích.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "Mã gói nền ở máy đích (một `BaseCandidate::package_id`): gửi gói tăng dần. `None` = gói đầy đủ.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "password": {
+          "description": "Mật khẩu mã hóa gói gửi qua mạng (ADR 0015 mục 1, 7): chỉ máy nguồn dùng để mã hóa, **không bao giờ đi qua dây**\n(giao thức `tos-transport` không mang `Secret`). Máy đích nhận `start` có `password` → `BadRequest`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "presync": {
+          "description": "Gửi trước (ADR 0016 mục 5). Không cùng bật với `base` (agent trả `BadRequest`).",
+          "type": "boolean"
+        }
+      }
+    },
     "StreamFile": {
       "description": "File tạm chứa một luồng của mục cài đặt cho applier phiên user (ADR 0010 mục 6).",
       "type": "object",
@@ -2853,6 +3393,13 @@
       "description": "Chỗ trống máy đích cho màn Chọn (ADR 0009 mục 3). Kết luận đủ/thiếu chỗ là `low_space` của\n`Preflight`; đây chỉ để ước lượng khi người dùng tích chọn.",
       "type": "object",
       "properties": {
+        "base_candidates": {
+          "description": "Gói máy đích đang giữ có thể làm gói nền (ADR 0016 mục 6, phương án B): nhận qua mạng, **mã hóa**, không tăng\ndần, đủ, chưa áp hoặc đã hoàn tác; tối đa 64. Máy đích chưa mở khóa thì không biết gói có phải gửi trước không:\nmáy nguồn tự giải mã manifest bằng mật khẩu của `Start` rồi mới dùng. Trên máy nguồn: chỉ khi kết nối đã ghép\nbằng mã 6 số. Thiếu trong JSON = rỗng.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BaseCandidate"
+          }
+        },
         "drives": {
           "description": "Ổ cố định cục bộ có chữ ổ (không gồm ổ mạng, ổ CD).",
           "type": "array",
@@ -3005,6 +3552,17 @@
           "description": "Máy đích: áp mục. `data_file`: agent giải nội dung ra file tạm chỉ user này đọc được.",
           "type": "object",
           "properties": {
+            "app": {
+              "description": "Ngữ cảnh tầng B do agent dựng (ADR 0014 mục 2.2, 9); chỉ có với mục `shortcut`/`class_registration` của\nuser. GUI đặt `ApplyContext.{package_id, run_id, app_files, install_dir}` đúng từ đây, không tự suy ra.\nThiếu = rỗng (applier tầng B khi đó trả `Failed`).",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AppApplyContext"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "data_file": {
               "type": [
                 "string",
@@ -3070,6 +3628,33 @@
             "app",
             "winget_id",
             "action"
+          ]
+        },
+        {
+          "description": "Máy đích, sau khi áp xong app chép nguyên khối: chạy thử exe chính trong phiên user này (ADR 0014 mục 9).\n`exe`: đường dẫn tuyệt đối do agent đặt; GUI kiểm lại (tuyệt đối, cục bộ, `.exe`, không reparse point).\nKết quả: `UserTaskOutcome::Launched`.",
+          "type": "object",
+          "properties": {
+            "app": {
+              "$ref": "#/$defs/AppId"
+            },
+            "exe": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "launch_check"
+            },
+            "timeout_secs": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "app",
+            "exe",
+            "timeout_secs"
           ]
         }
       ]
@@ -3258,6 +3843,23 @@
               "required": [
                 "message"
               ]
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Kết quả `UserOp::LaunchCheck` (ADR 0014 mục 9).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "launched"
+            },
+            "value": {
+              "$ref": "#/$defs/LaunchOutcome"
             }
           },
           "required": [

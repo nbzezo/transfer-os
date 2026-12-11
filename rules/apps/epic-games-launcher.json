@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "EpicGames.EpicGamesLauncher",
-  "files": [
-    "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\Config\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Epic Games Launcher: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở Epic Games Launcher trên máy mới và đăng nhập lại tài khoản. Dữ liệu chỉ lưu trên máy cũ (nếu có) cần xuất hoặc chép riêng."
+  ],
+  "source": "tos"
 }
