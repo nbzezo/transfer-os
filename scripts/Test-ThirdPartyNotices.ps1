@@ -91,9 +91,29 @@ if (-not $NoticesDir) {
         Check 'dấu # trong chuỗi TOML không bị coi là chú thích' {
             (Remove-TomlComments 'a = ["x#y"] # c') -eq 'a = ["x#y"]'
         }
-        Check 'ci.yml cài đúng phiên bản cargo-about ghim' {
-            $ci = [IO.File]::ReadAllText((Join-Path $Repo '.github/workflows/ci.yml'))
-            $ci -match [regex]::Escape("cargo install cargo-about --version =$(Get-CargoAboutVersion) --locked")
+        # Bản MSI chưa bật (P6-6): khi bật bundle của Tauri, bộ cài phải mang hai file notices.
+        Check 'tauri.conf.json: bundle bật thì bundle.resources có THIRD-PARTY-NOTICES.txt và RUST-STD-COPYRIGHT.html' {
+            Assert-BundleHasNotices ([IO.File]::ReadAllText((Join-Path $Repo 'apps/gui/src-tauri/tauri.conf.json'))); $true
+        }
+        Check 'bundle bật mà thiếu notices trong resources thì lỗi; đủ thì đạt' {
+            (Throws { Assert-BundleHasNotices '{"bundle":{"active":true,"resources":["a.txt"]}}' } 'thiếu') -and
+                (Throws { Assert-BundleHasNotices '{"bundle":{"active":true}}' } 'thiếu') -and
+                ($null -eq (Assert-BundleHasNotices '{"bundle":{"active":true,"resources":{"../../THIRD-PARTY-NOTICES.txt":"x","../../RUST-STD-COPYRIGHT.html":"y"}}}')) -and
+                ($null -eq (Assert-BundleHasNotices '{"bundle":{"active":false}}'))
+        }
+        Check 'scripts/Test-*.ps1 kết thúc bằng exit 0 tường minh (không rò $LASTEXITCODE)' {
+            $bad = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Test-*.ps1' -File | Where-Object {
+                    $last = @([IO.File]::ReadAllLines($_.FullName) | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') })[-1]
+                    $last.Trim() -ne 'exit 0' })
+            if ($bad) { throw "thiếu exit 0 ở cuối: $($bad.Name -join ', ')" }
+            $true
+        }
+        Check 'ci.yml và release.yml cài đúng phiên bản cargo-about ghim' {
+            $want = [regex]::Escape("cargo install cargo-about --version =$(Get-CargoAboutVersion) --locked")
+            $bad = @('ci.yml', 'release.yml' | Where-Object {
+                    [IO.File]::ReadAllText((Join-Path $Repo ".github/workflows/$_")) -notmatch $want })
+            if ($bad) { throw "sai hoặc thiếu ở: $($bad -join ', ')" }
+            $true
         }
 
         # --- native.json -----------------------------------------------------------------------------------------------
@@ -244,11 +264,22 @@ if (-not $NoticesDir) {
 }
 
 # --- Kết quả thật của New-ThirdPartyNotices.ps1 (chỉ đọc) ------------------------------------------------------
+# Đọc được cả bộ file thì mới kiểm tiếp; thiếu hay hỏng file thì báo HỎNG như mọi mục khác (không ném lỗi thô).
+$loaded = $false
 if ($NoticesDir) {
-    $txtPath = Join-Path $NoticesDir 'THIRD-PARTY-NOTICES.txt'
-    $bytes = [IO.File]::ReadAllBytes($txtPath)
-    $txt = [IO.File]::ReadAllText($txtPath)
-    $sum = Get-Content -LiteralPath (Join-Path $NoticesDir 'third-party-notices.json') -Raw | ConvertFrom-Json
+    Check 'thư mục kết quả có đủ THIRD-PARTY-NOTICES.txt, third-party-notices.json, SHA256SUMS.txt' {
+        $miss = @('THIRD-PARTY-NOTICES.txt', 'third-party-notices.json', 'SHA256SUMS.txt' |
+                Where-Object { -not (Test-Path -LiteralPath (Join-Path $NoticesDir $_) -PathType Leaf) })
+        if ($miss) { throw "thiếu: $($miss -join ', ') trong $NoticesDir" }
+        $txtPath = Join-Path $NoticesDir 'THIRD-PARTY-NOTICES.txt'
+        $script:bytes = [IO.File]::ReadAllBytes($txtPath)
+        $script:txt = [IO.File]::ReadAllText($txtPath)
+        $script:sum = Get-Content -LiteralPath (Join-Path $NoticesDir 'third-party-notices.json') -Raw | ConvertFrom-Json
+        $script:loaded = $true
+        $true
+    }
+}
+if ($loaded) {
     $pkg = Get-Content -LiteralPath (Join-Path $Repo 'apps/gui/package.json') -Raw | ConvertFrom-Json
     $npmNames = @($sum.npm | ForEach-Object { $_.name })
     Check 'SHA256SUMS.txt khớp, đủ đúng các file đi kèm' {
@@ -344,3 +375,6 @@ if ($script:failed.Count) {
     exit 1
 }
 Write-Host "`nMọi mục ĐẠT."
+# exit 0 tường minh: không thì mã thoát của bước Actions (pwsh) là $LASTEXITCODE còn sót từ lệnh ngoài cuối cùng
+# (ví dụ ca thử đóng gói lỗi cố ý trả 1).
+exit 0

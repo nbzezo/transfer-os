@@ -6,8 +6,8 @@
 - bản tóm tắt `third-party-notices.json`;
 - `SHA256SUMS.txt` của ba file trên. File này kê giấy phép của mọi thành
 phần bên thứ ba nằm trong `tos.exe`, `tos-agent.exe` và `tos-cli.exe`. `scripts/Test-ThirdPartyNotices.ps1` tự kiểm.
-Job `notices` trong `.github/workflows/ci.yml` chạy cả hai và đính file vào artifact `third-party-notices`. Việc đưa
-file vào gói USB (release.yml, `New-Portable.ps1 -Step Package`) làm ở PR sau.
+Job `notices` trong `.github/workflows/ci.yml` chạy cả hai và đính file vào artifact `third-party-notices`.
+Cách đưa file vào gói USB xem mục "Trong gói phát hành" bên dưới và `docs/PHAT-HANH.md`.
 
 ```powershell
 rustup component add rust-docs
@@ -70,3 +70,37 @@ Người đổi toolchain cập nhật mục tương ứng trong cùng PR:
   thêm mục hoặc sửa `match`, kèm giấy phép của mã đó.
 
 Thêm thành phần native mới (DLL, thư viện C link tĩnh không đi qua crate) cũng ghi vào đây.
+
+## Trong gói phát hành
+
+`release.yml` có hai job:
+
+1. **`notices`** không cầm secret. Job này:
+   - cài cargo-about (ghim, không cache);
+   - sinh notices;
+   - chạy `Test-ThirdPartyNotices.ps1 -AgainstToolchain`;
+   - đẩy artifact `third-party-notices` (4 file);
+   - xuất qua `outputs` hash của `SHA256SUMS.txt`, image runner và phiên bản Rust.
+2. **`portable`** cầm secret ký số, không cài và không chạy cargo-about. Job này:
+   - cài đúng phiên bản Rust của job `notices`, rồi build;
+   - tải artifact của cùng lần chạy;
+   - so hash `SHA256SUMS.txt` với output của job `notices`, so image runner;
+   - chạy `Test-ThirdPartyNotices.ps1 -NoticesDir -Exe tos.exe,tos-agent.exe,tos-cli.exe` (chỉ đọc), rồi mới ký;
+   - chạy `New-Portable.ps1 -Step Package -NoticesDir`. Bước này kiểm lại lần nữa, chép `THIRD-PARTY-NOTICES.txt`
+     và `RUST-STD-COPYRIGHT.html` vào gói, rồi đưa hai file vào `SHA256SUMS.txt` của gói. Thiếu hoặc hỏng notices
+     thì dừng, không tạo gói.
+
+`scripts/Test-PortablePackage.ps1` (job `notices` của `ci.yml`) thử bước Package với gói giả. Thành công thì phải đủ
+file và hash. Các ca phải bị từ chối: thiếu từng file, sửa một byte, sửa nội dung kèm tính lại hash, exe lệch linker.
+
+Giới hạn:
+
+- Hash qua `outputs` chỉ chứng minh artifact không bị đổi giữa hai job. Nó không chứng thực job `notices`, vì job đó
+  tạo cả nội dung lẫn hash. Nội dung đúng là nhờ `-AgainstToolchain` chạy ngay trong job `notices`.
+- Kiểm cùng image chỉ dựa vào biến môi trường `ImageOS`/`ImageVersion`. Phép kiểm thật là `-Exe`: so major.minor của
+  linker trong header PE của exe đã build. Hai job khác image (ví dụ GitHub đổi image giữa chừng) thì đỏ; chạy lại
+  workflow.
+
+Bản MSI chưa có (`bundle.active = false` trong `tauri.conf.json`). Khi bật MSI, đưa hai file notices vào bộ cài
+theo cùng cách: nhận từ artifact, kiểm `-NoticesDir -Exe`, rồi mới đóng gói. `Test-ThirdPartyNotices.ps1` (không
+tham số) đỏ nếu `bundle.active = true` mà `bundle.resources` thiếu một trong hai file.
