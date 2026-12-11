@@ -457,6 +457,42 @@ fn unlock_wrong_password_three_times_shares_counter() {
     assert_no_password_in_states(&l, &wrong);
 }
 
+/// Gói tăng dần do người khác tạo bằng mật khẩu khác, trỏ vào gói nền thật (hợp đồng P6-3 (a2)): mở khóa được gói
+/// tăng dần nhưng không mở được gói nền → `BaseMismatch` ("mật khẩu khác hoặc gói nền hỏng"), đếm theo **mã gói
+/// nền**, không theo gói tăng dần. Mở đúng gói tăng dần thật thì đặt lại bộ đếm của gói nền; đủ 3 lần sai thì mọi
+/// gói tăng dần trên gói nền đó bị từ chối trước Argon2, kể cả mật khẩu đúng (chỉ chặn dùng làm nền, không mất gì).
+#[test]
+fn base_wrong_password_counts_against_the_base() {
+    let pw = test_password();
+    let other = test_password() + "-khac";
+    let mut l = lab();
+    let base = presync_then_incremental(&mut l, &pw);
+    incremental_on(&mut l, &other, &base, TANG_2);
+    let fake = |l: &mut Lab| error_of(unlock(l, TANG_2, Some(&other)));
+    for _ in 0..2 {
+        let e = fake(&mut l);
+        assert_eq!(e.code, ErrorCode::BaseMismatch, "{e:?}");
+        assert!(
+            e.message.contains("mật khẩu khác hoặc gói nền hỏng"),
+            "{e:?}"
+        );
+        assert!(!e.message.contains(&other) && !e.message.contains(&pw));
+    }
+    // Gói tăng dần thật mở được: đặt lại bộ đếm của gói nền.
+    assert!(matches!(
+        unlock(&mut l, PKG, Some(&pw)),
+        Response::Ok { .. }
+    ));
+    for _ in 0..3 {
+        assert_eq!(fake(&mut l).code, ErrorCode::BaseMismatch);
+    }
+    let e = fake(&mut l);
+    assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+    let e = error_of(unlock(&mut l, PKG, Some(&pw)));
+    assert_eq!(e.code, ErrorCode::InvalidState, "gói nền bị khóa: {e:?}");
+    assert_no_password_in_states(&l, &other);
+}
+
 /// Gói nền cùng mã nhưng index khác (gói nền bị thay) → `BaseMismatch`; gói nền đang áp / đã áp →
 /// `BaseAlreadyApplied`; mất `state.json` hay thư mục gói nền → `BaseMissing`. Không lần nào tính vào bộ đếm.
 #[test]

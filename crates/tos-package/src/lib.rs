@@ -20,8 +20,9 @@ mod write;
 pub use base::BaseInput;
 pub use crypt::{
     Completeness, Encryption, KdfParams, MIN_PASSWORD_CHARS, PackageKey, Password, PasswordError,
-    UnlockError, UnlockedWithBase, blob_raw_len, check_complete, check_complete_with_base,
-    encryption, is_encrypted_blob, unlock, unlock_with_base,
+    Pin, UnlockError, Unlocked, UnlockedWithBase, blob_raw_len, check_complete,
+    check_complete_with_base, check_complete_with_base_pinned, encryption, is_encrypted_blob,
+    plain_pin, unlock, unlock_find_base, unlock_pinned, unlock_with_base,
 };
 pub use read::{ItemReader, PackageReader};
 pub use write::{
@@ -57,6 +58,17 @@ pub trait PackageSource {
     fn list(&mut self) -> io::Result<Vec<String>>;
     /// Bên gọi tự kiểm băm theo index trước khi giải nén.
     fn get(&mut self, name: &str) -> io::Result<Vec<u8>>;
+}
+
+/// Nguồn mượn (`&mut nguồn`), để truyền nguồn đang giữ vào hàm nhận nguồn theo giá trị (`unlock_with_base` qua
+/// `unlock_find_base`).
+impl<S: PackageSource + ?Sized> PackageSource for &mut S {
+    fn list(&mut self) -> io::Result<Vec<String>> {
+        (**self).list()
+    }
+    fn get(&mut self, name: &str) -> io::Result<Vec<u8>> {
+        (**self).get(name)
+    }
 }
 
 pub const MANIFEST: &str = "manifest.json";

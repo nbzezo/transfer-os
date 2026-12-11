@@ -256,9 +256,10 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
   mã hóa.", không tính vào bộ đếm (để người dùng không tưởng gói đã mã hóa). Agent chỉ tra `package_id` trong
   `state.json` (gói nhận qua mạng) và `incoming\`, không nhận đường dẫn, từ chối thư mục gói là reparse point; dùng
   chung bộ đếm sai 3 lần với `ImportFrom` theo mã gói viết thường; kết quả như `ImportFrom` (`Reply::Ok` rồi
-  `PackageReady`). Thứ tự: vai/đang áp → mã gói, bộ đếm → `state.json` → gói nền (nếu tăng dần) → gói đủ →
+  `PackageReady`). Thứ tự: vai/đang áp → mã gói, bộ đếm → `state.json` → gói nền (nếu tăng dần; bộ đếm của mã gói
+  nền) → gói đủ →
   `unlock`/`unlock_with_base` (một mật khẩu cho cả hai) → `manifest.base` khớp `state.json.base` hai chiều,
-  `check_complete_with_base` → ghi `state.json` bền → thay gói, manifest và hai khóa đang mở cùng lúc; lỗi giữ nguyên
+  `check_complete_with_base` → ghi `state.json` bền (mở được thì đặt lại bộ đếm của gói và của gói nền) → thay gói, manifest và hai khóa đang mở cùng lúc; lỗi giữ nguyên
   gói đang mở. `state.json` ghi gói mã hóa mà trên ổ là gói rõ cùng mã → từ chối (không hạ âm thầm). Lỗi chỉ mang câu cố
   định và mã gói, không mang metadata giải mã. `Call::ListReceived` (chỉ qua pipe, không vào `TargetInfo` vì
   `TargetInfo` cũng gửi tới máy nguồn) liệt kê các gói đã nhận để GUI mở lại sau khi khởi động lại: khóa chỉ sống trong
@@ -278,8 +279,9 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
 - **Đổi mật khẩu không thu hồi bản cũ**: bản sao gói cũ (trên ổ khác, trên mây, thùng rác) vẫn mở được bằng mật khẩu
   cũ. Muốn đổi khóa thì xuất lại với **mã gói mới** và xóa bản cũ.
 - **Giới hạn 3 lần sai chỉ trong một phiên agent** (sửa 2026-12-11, P6-1b): bộ đếm của `ImportFrom`/`Unlock` nằm trong
-  RAM của tiến trình agent (mỗi kết nối pipe một tiến trình), theo mã gói: mở lại Transfer OS là đếm lại; nhiều gói
-  tăng dần trên cùng một gói nền thì mỗi gói có hạn mức riêng dù cùng thử mật khẩu gói nền. Chỉ làm chậm việc đoán
+  RAM của tiến trình agent (mỗi kết nối pipe một tiến trình), theo mã gói: mở lại Transfer OS là đếm lại. Gói tăng
+  dần mở được mà gói nền thì không (`BaseWrongPassword`, sửa 2026-12-12, P6-3 (a2); ADR 0016 mục 4) được đếm theo
+  **mã gói nền**, nên nhiều gói tăng dần tự tạo trên cùng một gói nền dùng chung một hạn mức. Chỉ làm chậm việc đoán
   qua pipe; không chống dò offline (chỉ Argon2 làm chậm).
 
 ## Ảnh hưởng
