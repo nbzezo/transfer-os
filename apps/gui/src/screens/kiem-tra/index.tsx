@@ -6,6 +6,7 @@ import { go, step } from "../../nav";
 import { PackageWarning, PACKAGE_WARNING } from "../../ui/PackageWarning";
 import { Panel } from "../../ui/Panel";
 import { machineLink, machineRole, writesPackage } from "../chao-mung/role";
+import { packageId, packageReady } from "../dang-nhan/package";
 import "./style.css";
 
 const ICON = { error: CircleX, warning: TriangleAlert, info: Info, ok: CircleCheck };
@@ -17,9 +18,26 @@ export function Preflight() {
   const [checking, setChecking] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
-  // ADR 0008 §5: always shown when this machine stores the package on disk; never closable, never blocks start.
+  // ADR 0008 §5: shown when this machine stores the package on disk in the clear; never closable, never blocks
+  // start. A package received encrypted (ADR 0015 mục 7) needs none; unknown (after a reload) asks the agent's list.
   const [link] = useState(machineLink);
-  const [warnPackage] = useState(() => writesPackage(machineRole(), link));
+  const [warnPackage, setWarnPackage] = useState(
+    () => writesPackage(machineRole(), link) && packageReady()?.encrypted !== true,
+  );
+  useEffect(() => {
+    const id = packageId();
+    if (!warnPackage || packageReady() || !id) return;
+    let live = true;
+    call({ method: "list_received" }).then(
+      (r) => {
+        if (live && expect(r, "received").some((p) => p.package_id === id && p.encrypted)) setWarnPackage(false);
+      },
+      () => {}, // keep the warning when unsure
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
 
   async function check() {
     setChecking(true);

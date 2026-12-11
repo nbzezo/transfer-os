@@ -252,7 +252,8 @@
 .export__row .input {
   flex: 1;
 }
-.export__recovery {
+.export__recovery,
+.export__must-encrypt {
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -261,6 +262,7 @@
 }
 .export__limit,
 .export__same,
+.export__must-encrypt,
 .export__base .faint,
 .export__password .faint {
   margin: 0;

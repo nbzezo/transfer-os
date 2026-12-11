@@ -18,15 +18,51 @@ let manifest: Promise<Manifest> | null = null;
  */
 const presyncApplied = new Set<string>();
 const listeners = new Set<() => void>();
+/**
+ * Encrypted package received over the network and not opened yet (`package_locked`, ADR 0015 mục 7, ADR 0016 mục 5).
+ * Page memory: after a reload `list_received` shows it again.
+ */
+let locked: string | null = null;
+const lockListeners = new Set<() => void>();
+/** Packages opened in this page; with the open package (`packageId`), what `list_received` no longer offers. */
+const openedHere = new Set<string>();
+/** Packages whose third wrong password the agent refused (`invalid_state`): their "Mở gói" stays off. */
+const lockedOut = new Set<string>();
 
 onEvent((e) => {
+  if (e.event === "package_locked") {
+    locked = e.data.package_id;
+    lockListeners.forEach((l) => l());
+    return;
+  }
   if (e.event !== "package_ready") return;
   // A new package replaces the one before (another drive import before start, ADR 0011 mục 2).
   ready = e.data;
   manifest = null;
+  openedHere.add(e.data.package_id);
   setUiState({ package: e.data.package_id });
+  if (locked !== null) {
+    locked = null;
+    lockListeners.forEach((l) => l());
+  }
   listeners.forEach((l) => l());
 });
+
+/** Id of the encrypted package that just came over the network and waits for "Mở gói"; `null` if none. */
+export const lockedPackage = () => locked;
+
+/** Call `l` when a locked package comes, or stops waiting (it was opened). */
+export function onLocked(l: () => void) {
+  lockListeners.add(l);
+  return () => void lockListeners.delete(l);
+}
+
+/** Package `id` was opened on this machine in this session (also the open package after a reload). */
+export const openedInSession = (id: string) => openedHere.has(id) || packageId() === id;
+
+/** The agent refused package `id` after three wrong passwords: no more tries in this page. */
+export const isLockedOut = (id: string) => lockedOut.has(id);
+export const lockOut = (id: string) => void lockedOut.add(id);
 
 /** Id of the package this machine has open, if any (also after a reload). */
 export const packageId = () => ready?.package_id ?? uiState().package ?? null;

@@ -54,14 +54,40 @@ export async function screen(page: Page, title: string, timeout?: number) {
 /** A package password made for this run (never a fixed value in the tests). */
 export const newPassword = () => `tos-${randomBytes(9).toString("base64url")}`;
 
+/** Every console line of the page, to check that no password reaches it. */
+export function consoleLines(page: Page) {
+  const lines: string[] = [];
+  page.on("console", (m) => lines.push(m.text()));
+  page.on("pageerror", (e) => lines.push(String(e)));
+  return lines;
+}
+
+/** Nothing of `secret` in browser storage, the URL, the page or the console (ADR 0015 mục 7, ADR 0018 mục 1). */
+export async function leftNowhere(page: Page, secret: string, lines: string[]) {
+  const kept = await page.evaluate(() => {
+    const all = (s: Storage) => Object.keys(s).map((k) => `${k}=${s.getItem(k)}`);
+    const values = [...document.querySelectorAll("input")].map((i) => i.value);
+    return [...all(sessionStorage), ...all(localStorage), location.href, document.documentElement.outerHTML, ...values];
+  });
+  expect(kept.filter((s) => s.includes(secret))).toEqual([]);
+  expect(lines.filter((s) => s.includes(secret))).toEqual([]);
+}
+
 /** Old machine, drive: the export sheet is open; give it a password (twice) and write the package. */
-export async function exportEncrypted(page: Page, password = newPassword(), visit?: () => Promise<void>) {
-  const sheet = page.getByRole("dialog", { name: vi.export.title });
+export const exportEncrypted = (page: Page, password = newPassword(), visit?: () => Promise<void>) =>
+  encrypted(page, vi.export.title, vi.select.export, password, visit);
+
+/** Old machine, network: the send sheet is open; give it a password (twice) and send the package. */
+export const sendEncrypted = (page: Page, password = newPassword(), visit?: () => Promise<void>) =>
+  encrypted(page, vi.sendSheet.title, vi.select.send, password, visit);
+
+async function encrypted(page: Page, title: string, submit: string, password: string, visit?: () => Promise<void>) {
+  const sheet = page.getByRole("dialog", { name: title });
   await expect(sheet).toBeVisible();
   await sheet.getByLabel(vi.export.password, { exact: true }).fill(password);
   await sheet.getByLabel(vi.export.passwordAgain).fill(password);
   await visit?.();
-  await sheet.getByRole("button", { name: vi.select.export, exact: true }).click();
+  await sheet.getByRole("button", { name: submit, exact: true }).click();
   return password;
 }
 
@@ -113,7 +139,9 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
   await button(page, next).click();
+  // The old machine's package sheet (kind and password, ADR 0015 mục 7): written to the drive, or sent.
   if (path === "drive-export") await exportEncrypted(page, undefined, () => visit("xuat-sheet"));
+  if (path === "old") await sendEncrypted(page, undefined, () => visit("xuat-sheet"));
 
   if (isOld(path)) {
     await expect(page).toHaveURL(/#\/dang-gui$/);
@@ -173,6 +201,25 @@ export async function oldMachineChoosing(page: Page, link: "network" | "drive" =
     sessionStorage.setItem("tos.drive_dir", "E:\\TransferOS");
   }, link);
   await page.goto("/#/chon");
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+}
+
+export const HELD = 1796083200;
+
+/** Old machine paired over the network, on Chọn; the new machine holds one pre-sync from `host` (may be ""). */
+export async function oldPairedChoosing(page: Page, host: string) {
+  await page.goto("/#/chao-mung");
+  await mock(
+    page,
+    `setBaseCandidates([{ package_id: "b1", created_unix: ${HELD}, source_hostname: ${JSON.stringify(host)} }])`,
+  );
+  await pick(page, vi.welcome.old);
+  await button(page, vi.common.continue).click();
+  await pick(page, "DESKTOP-MOI");
+  await button(page, vi.connect.match).click();
+  await expect(page).toHaveURL(/#\/quet$/);
+  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
+  await button(page, vi.common.continue).click();
   await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
 }
 
