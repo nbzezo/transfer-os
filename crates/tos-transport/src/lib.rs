@@ -51,6 +51,9 @@ pub enum Error {
     /// Máy nhận không dọn khối thừa của lần ghi trước (`prune`, ADR 0015 mục 7); kết nối đã đóng.
     #[error("máy nhận từ chối dọn khối cũ: {0}")]
     PruneRefused(net::PruneRefusal),
+    /// Máy nhận không nhận gói mã này lúc này (`open`, ADR 0016 mục 5); kết nối đã đóng.
+    #[error("{0}")]
+    OpenRefused(net::OpenRefusal),
 }
 
 impl From<Error> for io::Error {
@@ -65,7 +68,8 @@ impl From<Error> for io::Error {
             | Error::Rejected(_)
             | Error::PeerCancelled(_)
             | Error::BaseRefused(_)
-            | Error::PruneRefused(_) => K::PermissionDenied,
+            | Error::PruneRefused(_)
+            | Error::OpenRefused(_) => K::PermissionDenied,
             Error::Cancelled => K::Interrupted,
             Error::Timeout(_) => K::TimedOut,
             Error::Remote(_) => K::Other,

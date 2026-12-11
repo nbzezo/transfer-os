@@ -78,6 +78,9 @@ pub(crate) enum Msg {
     /// R→S, trả `open` có `base`: không nhận gói tăng dần trên gói nền này (lý do cố định). Kết nối đóng
     /// sau đó; máy gửi gửi lại bản đầy đủ được.
     RejectBase { reason: FetchRefusal },
+    /// R→S, trả `open`: máy nhận không nhận gói mã này lúc này (lý do cố định, ADR 0016 mục 5). Chưa ghi byte
+    /// nào vào thư mục gói; kết nối đóng sau đó.
+    RejectOpen { reason: OpenRefusal },
     /// S→R, ngay sau là đúng `len` byte dữ liệu rồi `seal`. `raw_len`: byte gốc trước nén (tiến độ).
     Put {
         name: String,
@@ -123,6 +126,7 @@ impl Msg {
             Msg::Accept { .. } => "accept",
             Msg::Reject { .. } => "reject",
             Msg::RejectBase { .. } => "reject_base",
+            Msg::RejectOpen { .. } => "reject_open",
             Msg::Put { .. } => "put",
             Msg::Seal { .. } => "seal",
             Msg::Ack { .. } => "ack",
@@ -182,6 +186,22 @@ pub enum FetchRefusal {
     /// Máy nhận không đọc được blob (lỗi đĩa, quá lớn).
     #[error("Máy nhận không đọc được bản gửi trước; gửi lại bản đầy đủ.")]
     Unreadable,
+}
+
+/// Lý do máy nhận không nhận `open` của một gói (`reject_open`, ADR 0016 mục 5): gói cùng mã trên máy nhận
+/// không được ghi đè. Giá trị cố định trên dây; máy gửi hiện lời tương ứng.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRefusal {
+    /// Gói cùng mã đang được áp trên máy nhận.
+    #[error("Máy nhận đang áp gói này nên không nhận lại; chờ áp xong.")]
+    Applying,
+    /// Gói cùng mã đã được áp trên máy nhận (hoặc máy nhận không chắc là chưa áp).
+    #[error("Máy nhận đã áp gói này nên không nhận lại; hoàn tác lần áp đó rồi gửi lại.")]
+    Applied,
+    /// Gói cùng mã đang là gói nền của một lần nhận dở trên máy nhận.
+    #[error("Gói này đang là gói nền của một lần nhận dở trên máy nhận nên không nhận lại.")]
+    InUseAsBase,
 }
 
 /// Lý do máy nhận không dọn khối thừa (`prune_nack`, ADR 0015 mục 7). Giá trị cố định trên dây.

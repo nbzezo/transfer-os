@@ -19,6 +19,9 @@
 //!   (sau `agreed`: kết nối vừa so mã, hoặc nối lại máy đã ghim trong lần chạy này) lấy `manifest.json`/
 //!   `index.json` của gói nền: `put` + dữ liệu + `seal`, hoặc `fetch_nack{reason}` (lý do cố định). Rồi
 //!   `open{.., base}`; máy nhận không cho gói nền đó thì `reject_base{reason}`.
+//! - **Từ chối `open` theo mã gói** (giao thức 4, ADR 0016 mục 5): gói cùng mã trên máy nhận đang áp, đã áp
+//!   hoặc đang làm nền của một lần nhận dở ([`NetReceiver::set_open_check`]) → `reject_open{reason}` (lý do
+//!   cố định) rồi cắt kết nối, trước khi ghi byte nào vào thư mục gói.
 //! - **Dọn khối thừa** (giao thức 4, ADR 0015 mục 7): khi bên gọi đã bật ([`NetSink::enable_prune`]; máy nhận
 //!   chưa đặt [`NetReceiver::set_prune_check`] thì từ chối), `NetSink::prune` gửi `prune` (không mang dữ liệu) sau
 //!   `put(index.json)`, trước `put(manifest.json)`; máy nhận dọn theo `index.json` đã kiểm băm trong kết nối
@@ -56,7 +59,7 @@ use proto::{
     BIG, Fingerprint, Have, Identity, Msg, PIECE, SMALL, cancel_msg, last_word, recv, send, timed,
     unexpected,
 };
-pub use proto::{BaseCandidate, FetchRefusal, PruneRefusal};
+pub use proto::{BaseCandidate, FetchRefusal, OpenRefusal, PruneRefusal};
 
 /// Sau chừng này lần ghép đôi hỏng (kể cả bên kia ngắt sau khi nhận nonce), dừng hẳn.
 /// Kẻ giả máy nhận có thể ngắt mọi lần mã không trùng ý nó (ADR 0004 §2): không tự thử lại ngầm.
@@ -548,7 +551,8 @@ impl PairedLink {
     }
 
     /// Gửi `open`; sink dùng cho `write_package`. `total_bytes`: tổng byte dữ liệu gốc (tiến độ và kiểm
-    /// chỗ trống). Máy nhận từ chối (vd. không đủ chỗ) → `Error::Rejected` với lời của máy nhận.
+    /// chỗ trống). Máy nhận từ chối (vd. không đủ chỗ) → `Error::Rejected` với lời của máy nhận; gói cùng mã
+    /// trên máy nhận đang áp, đã áp hay đang làm nền → `Error::OpenRefused(lý do)` (ADR 0016 mục 5).
     pub fn open(self, package_id: &str, total_bytes: u64) -> io::Result<NetSink> {
         self.open_core(package_id, total_bytes, total_bytes, None)
     }
@@ -609,6 +613,7 @@ impl PairedLink {
             Ok(Msg::RejectBase { reason }) if base.is_some() => {
                 return Err(Error::BaseRefused(reason).into());
             }
+            Ok(Msg::RejectOpen { reason }) => return Err(Error::OpenRefused(reason).into()),
             Ok(m) => return Err(unexpected(&m)),
             Err(e) => {
                 if is_cancelled(&e) {
@@ -817,6 +822,7 @@ type InfoFn = Box<dyn FnMut(&InfoContext) -> TargetReply + Send>;
 type FetchFn = Box<dyn FnMut(&FetchRequest<'_>) -> Result<Vec<u8>, FetchRefusal> + Send>;
 type BaseCheck = Box<dyn FnMut(&str) -> Result<(), FetchRefusal> + Send>;
 type PruneCheck = Box<dyn FnMut(&str) -> Result<(), PruneRefusal> + Send>;
+type OpenCheck = Box<dyn FnMut(&str) -> Result<(), OpenRefusal> + Send>;
 
 /// Ngữ cảnh của kết nối khi máy nhận dựng `info` (ADR 0016 mục 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -870,6 +876,7 @@ pub struct NetReceiver {
     fetch: Option<FetchFn>,
     base_check: Option<BaseCheck>,
     prune_check: Option<PruneCheck>,
+    open_check: Option<OpenCheck>,
     /// Gói nền đã cho ở lần ghép bằng mã gần nhất (với máy đã ghim): kết nối nối lại chỉ được dùng các gói
     /// này (ADR 0016 mục 6: nối lại máy đã ghim vẫn dùng được cho kết nối đã ghép bằng mã).
     grants: Vec<String>,
@@ -935,6 +942,7 @@ impl NetReceiver {
             fetch: None,
             base_check: None,
             prune_check: None,
+            open_check: None,
             grants: Vec::new(),
             progress: None,
             engaged: false,
@@ -1017,6 +1025,17 @@ impl NetReceiver {
         f: impl FnMut(&str) -> Result<(), PruneRefusal> + Send + 'static,
     ) {
         self.prune_check = Some(Box::new(f));
+    }
+
+    /// Kiểm mã gói máy gửi `open`, trước khi đụng thư mục gói hay nhận khối (ADR 0016 mục 5): `Err(Applying)`
+    /// khi gói cùng mã đang áp, `Err(Applied)` khi đã áp (hoặc không chắc là chưa áp), `Err(InUseAsBase)` khi
+    /// gói đang là gói nền của một lần nhận dở (theo `state.json` của agent). Từ chối → `reject_open` (lý do
+    /// cố định), cắt kết nối; thư mục gói không đổi. Không đặt: nhận mọi `open` qua các kiểm khác (như trước).
+    pub fn set_open_check(
+        &mut self,
+        f: impl FnMut(&str) -> Result<(), OpenRefusal> + Send + 'static,
+    ) {
+        self.open_check = Some(Box::new(f));
     }
 
     /// Gói nền của gói `serve` vừa trả (`open.base`), `None` nếu gói thường. Gói mã hóa: `done` mới chỉ là
@@ -1249,10 +1268,20 @@ impl NetReceiver {
                 Error::Protocol("mã gói trùng một gói gửi trước".into()).into(),
             ));
         }
+        if let Some(b) = &base
+            && (check_package_id(b).is_err() || b.eq_ignore_ascii_case(&id))
+        {
+            return Err(stop(Error::Protocol("gói nền không hợp lệ".into()).into()));
+        }
+        // Gói cùng mã trên máy này không được ghi đè (đang áp, đã áp, đang làm nền): từ chối trước mọi ghi.
+        if let Some(Err(reason)) = self.open_check.as_mut().map(|f| f(&id)) {
+            tracing::info!(package = %id, ?reason, "package open refused");
+            let _ = self
+                .rt
+                .block_on(last_word(s, &Msg::RejectOpen { reason }, t.handshake));
+            return Err(Stop::Retry(EventKind::OpenRefused(reason)));
+        }
         if let Some(b) = &base {
-            if check_package_id(b).is_err() || b.eq_ignore_ascii_case(&id) {
-                return Err(stop(Error::Protocol("gói nền không hợp lệ".into()).into()));
-            }
             let verdict = if listed(&bases, b) {
                 match &mut self.base_check {
                     Some(f) => f(b),

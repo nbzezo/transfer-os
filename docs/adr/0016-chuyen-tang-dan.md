@@ -226,6 +226,11 @@ từ nơi gói nền đang nằm:
     và byte qua callback nhận ngữ cảnh kết nối (đã ghép bằng mã hay chưa), không phải `FnMut()` như `InfoFn` hôm nay.
   - `Open` thêm `base: Option<String>`; máy nhận không có gói nền đủ, gói nền không có trong danh sách của kết nối
     này, hoặc gói nền đã áp → `Reject` có lý do. Sai phiên bản (3 với 4) dừng ở `hello` như ADR 0011.
+  - Máy nhận từ chối `Open` theo **mã gói** (sửa 2026-12-11, lead chính duyệt 2026-12-11): gói cùng mã đang áp, đã áp
+    (hoặc không chắc là chưa áp), hoặc đang là nền của một lần nhận dở (mục 5) → `RejectOpen { reason }` với `reason`
+    ∈ {`applying`, `applied`, `in_use_as_base`} (enum cố định, không chuỗi tự do hay đường dẫn), rồi cắt kết nối,
+    trước khi ghi byte nào vào thư mục gói. Agent đích cấp qua `NetReceiver::set_open_check`; chưa đặt thì nhận như
+    trước. Thông điệp mới của giao thức 4 (chưa phát hành), không nâng bản.
   - Rủi ro còn lại: một máy khác được người ở máy đích xác nhận mã 6 số đọc được **bản mã** manifest và index (rõ) của
     gói gửi trước; không có mật khẩu thì không lộ nội dung manifest. Từ phương án B danh sách gồm cả gói mã hóa không
     phải gửi trước (máy đích không phân biệt được khi chưa mở): máy đó cũng đọc được bản mã manifest và index rõ của
