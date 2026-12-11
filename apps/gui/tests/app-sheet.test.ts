@@ -100,6 +100,9 @@ test("case 10: a winget id without a match, or below the threshold, is unverifie
   assert.equal(wingetUnverified({ ...zalo, winget_match: { how: "rule", confidence: 100 } }), false);
   assert.equal(wingetUnverified({ ...zalo, winget_match: { how: "map", confidence: 80 } }), false, "threshold");
   assert.equal(wingetUnverified({ ...zalo, winget_match: { how: "catalog", confidence: 79 } }), true);
+  // The agent refuses a fuzzy match at the threshold (tos-model); the sheet still never calls one verified.
+  assert.equal(wingetUnverified({ ...zalo, winget_match: { how: "fuzzy", confidence: 95 } }), true, "fuzzy");
+  assert.equal(wingetUnverified({ ...zalo, winget_match: { how: "rule", confidence: 101 } }), true, "over 100");
   assert.equal(wingetUnverified({ ...zalo, winget_id: null, winget_match: null }), false, "no id, nothing to show");
 });
 

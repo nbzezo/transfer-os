@@ -109,12 +109,22 @@ export const partFlags = (a: AppRecord, id: ItemId) => ({
   sensitive: (a.sensitive ?? []).includes(id),
 });
 
-/** Planner proposes a reinstall only from this confidence on (`WINGET_CONFIDENT` in tos-model, ADR 0013 mục 1). */
+/**
+ * Planner proposes a reinstall only from this confidence on (ADR 0013 mục 1). Copied by hand from `WINGET_CONFIDENT`
+ * in crates/tos-model/src/manifest.rs: keep the two equal until the schema carries the constant.
+ */
 export const WINGET_CONFIDENT = 80;
 
-/** A winget id found with no recorded match, or a weak one: shown with "chưa xác minh" (ADR 0013 mục 4.3). */
+/**
+ * A winget id found with no recorded match, a weak one or a fuzzy one: shown with "chưa xác minh" (ADR 0013 mục 4.3).
+ * Same test as `winget_confident` in tos-apps classify.rs, negated.
+ */
 export const wingetUnverified = (a: AppRecord) =>
-  !!a.winget_id && (!a.winget_match || a.winget_match.confidence < WINGET_CONFIDENT);
+  !!a.winget_id &&
+  (!a.winget_match ||
+    a.winget_match.how === "fuzzy" ||
+    a.winget_match.confidence < WINGET_CONFIDENT ||
+    a.winget_match.confidence > 100);
 
 /** Default choice: everything, except the parts of apps that will not be moved and the opt-in parts. */
 export function initial(m: Manifest) {
