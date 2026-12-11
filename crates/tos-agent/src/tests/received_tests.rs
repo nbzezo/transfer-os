@@ -944,6 +944,92 @@ fn removed_base_is_refused() {
     assert!(e.message.contains("đã được dọn"), "{e:?}");
 }
 
+/// Chương trình khác (agent khác, `tos-cli receive`) đang giữ gói đầy đủ P làm nền cho một lần nhận (khóa dùng
+/// `held.lock`): `Start` P ghi `applying` rồi thử khóa dọn, không được → từ chối như `held` trong agent, `apply` trở về
+/// cũ. Bên kia nhả thì áp được.
+#[test]
+fn package_held_as_base_elsewhere_is_not_applied() {
+    let pw = test_password();
+    let mut l = lab();
+    let ev = receive(
+        &mut l,
+        &test_manifest(PKG, vec![]),
+        Some(&key_for(&pw, PKG)),
+        None,
+    );
+    assert_eq!(
+        ev,
+        Event::PackageLocked {
+            package_id: PKG.into()
+        }
+    );
+    open_for_start(&mut l, PKG, &pw);
+    let other = store(&l)
+        .lock(PKG, LockMode::Use)
+        .unwrap()
+        .expect("khóa dùng");
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    assert!(e.message.contains("gói nền"), "{e:?}");
+    assert_eq!(state_of(&l, PKG).apply, Apply::None, "trở về cũ");
+    drop(other);
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    assert_eq!(state_of(&l, PKG).apply, Apply::Applied);
+}
+
+/// Bên áp ghi `applying` trước: lần nhận sau đó lấy được khóa dùng nhưng đọc thấy `applying` → `hold_base` từ chối
+/// (`base_refusal` coi `applying` như đã áp), trả `held` về cũ và nhả khóa (bên dọn lấy được ngay).
+#[test]
+fn applying_package_is_not_held_as_base() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    assert!(hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).is_ok());
+    *l.pairing.2.lock().unwrap() = None;
+    store(&l).set_apply(BASE, Apply::Applying, &WinFs).unwrap();
+    assert_eq!(
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Applied)
+    );
+    assert_eq!(*l.pairing.2.lock().unwrap(), None);
+    assert!(
+        store(&l).lock(BASE, LockMode::Clean).unwrap().is_some(),
+        "đã nhả khóa dùng"
+    );
+}
+
+/// Hai tiến trình đua thật (hai luồng, rào chắn, nhiều lượt): bên áp ghi `applying` rồi thử khóa dọn
+/// (`not_held_elsewhere`), bên nhận `hold_base` (khóa dùng rồi đọc `state.json`). Không lượt nào cả hai cùng được.
+#[test]
+fn apply_and_hold_never_both_succeed() {
+    use std::sync::Barrier;
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    let (st, inc, held) = (store(&l), incoming(&l), l.pairing.2.clone());
+    let before = state_of(&l, BASE);
+    let mut seen = [0usize; 4];
+    for _ in 0..40 {
+        st.write(BASE, &before, &WinFs).unwrap();
+        *held.lock().unwrap() = None;
+        let gate = Arc::new(Barrier::new(2));
+        let (g, s2) = (gate.clone(), st.clone());
+        let applier = std::thread::spawn(move || {
+            g.wait();
+            s2.set_apply(BASE, Apply::Applying, &WinFs).unwrap();
+            tos_core::received::net::not_held_elsewhere(&s2, BASE).is_ok()
+        });
+        gate.wait();
+        let hold = hold_base(&held, &st, &inc, BASE);
+        let applied = applier.join().unwrap();
+        assert!(!(applied && hold.is_ok()), "cả hai cùng được");
+        seen[usize::from(applied) * 2 + usize::from(hold.is_ok())] += 1;
+        drop(hold);
+    }
+    assert_eq!(seen[3], 0, "{seen:?}");
+}
+
 /// Gói nền bị áp xen vào sau khi `Unlock` đã kiểm (P6-3 (a1), Codex): `Start` kiểm lại khi đã cầm khóa dùng, từ chối,
 /// `apply` của gói tăng dần trở về cũ, không đụng máy.
 #[test]

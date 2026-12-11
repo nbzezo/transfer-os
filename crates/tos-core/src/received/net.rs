@@ -16,7 +16,7 @@ use tos_transport::net::{
 };
 
 use super::{
-    BaseLock, Load, LockError, LockMode, NoOpen, NoPrune, NotBase, ReceivedStore, is_link,
+    BaseLock, Load, LockError, LockMode, NoOpen, NoPrune, NotBase, ReceivedStore, Via, is_link,
     opened_on_disk,
 };
 
@@ -209,6 +209,25 @@ pub fn use_base(store: &ReceivedStore, incoming: &Path, base: &str) -> Result<Ba
         return Err(NotUsable::Removed);
     }
     Ok(lock)
+}
+
+/// Bên áp gói `id` (agent `Start`, CLI `apply`; bên gọi **đã ghi `applying`**): có chương trình khác trên máy đang giữ
+/// gói này làm gói nền cho một lần nhận qua mạng không (khóa dùng `held.lock`, [`hold_base`]). Thử khóa dọn rồi nhả
+/// ngay. Thứ tự "ghi trước, đọc sau", đối xứng với `hold_base` (lấy khóa dùng rồi mới đọc `state.json`): bên nhận đã
+/// cầm khóa → ở đây không lấy được khóa dọn (`Busy`); bên nhận lấy khóa sau → đọc thấy `applying` → từ chối làm nền.
+/// Lỗi khóa khác (`Lock`) cũng phải từ chối. Bỏ qua chỉ khi không có `state.json` hay gói không nhận qua mạng (không
+/// gì có thể giữ nó làm nền); `state.json` đọc lỗi thì vẫn thử khóa. Trong cùng tiến trình agent còn kiểm `held`.
+pub fn not_held_elsewhere(store: &ReceivedStore, id: &str) -> Result<(), NotUsable> {
+    match store.read(id) {
+        Load::Missing => return Ok(()),
+        Load::Found(s) if s.via != Via::Network => return Ok(()),
+        Load::Found(_) | Load::Corrupt => {}
+    }
+    match store.lock(id, LockMode::Clean) {
+        Ok(Some(_probe)) => Ok(()),
+        Ok(None) => Err(NotUsable::Busy),
+        Err(e) => Err(NotUsable::Lock(e)),
+    }
 }
 
 /// `info` gửi máy nguồn mỗi lần ghép đôi/nối lại (JSON `TargetInfo`); không có thì gửi `{}`.

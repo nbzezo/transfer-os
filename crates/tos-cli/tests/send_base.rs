@@ -833,3 +833,31 @@ fn cli_two_incrementals_keep_base_and_respect_locks() {
     assert!(dst_state(&lab, &u).removed_unix.is_some());
     drop(user);
 }
+
+/// Gói đầy đủ P (bản gửi trước giữ trong `incoming`) đang được chương trình khác giữ làm gói nền cho một lần nhận (khóa
+/// dùng): `import` P ghi `applying` rồi thử khóa dọn, không được → mã 4, `apply` trở về cũ, chưa chép gì. Nhả thì áp
+/// được và dọn P.
+#[test]
+fn cli_apply_refused_while_package_is_held_as_base_elsewhere() {
+    use tos_core::received::{Apply, LockMode};
+    let lab = lab();
+    let password = random_hex();
+    let (r, p) = cli_receive(&lab, &password, Some(&password), presync_mode());
+    r.unwrap();
+    let other = dst_store(&lab)
+        .lock(&p, LockMode::Use)
+        .unwrap()
+        .expect("khóa dùng");
+    let err = import_received(&lab, &p, &password).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_BLOCKED, "{err:#}");
+    assert!(format!("{err:#}").contains("đang bận"), "{err:#}");
+    assert_eq!(dst_state(&lab, &p).apply, Apply::None, "trở về cũ");
+    assert!(
+        !lab.root.join(r"dst\Documents\a.txt").exists(),
+        "chưa chép gì"
+    );
+    drop(other);
+    import_received(&lab, &p, &password).unwrap();
+    assert_eq!(dst_state(&lab, &p).apply, Apply::Applied);
+    assert!(!dst_incoming(&lab).join(&p).exists(), "dọn P");
+}
