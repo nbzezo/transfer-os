@@ -225,13 +225,31 @@ pub fn is_link(path: &Path) -> io::Result<bool> {
     Ok(reparse || meta.file_type().is_symlink())
 }
 
+/// Phần câu của [`state_error`] đứng trước mã lỗi OS; [`os_code`] đọc lại mã theo đúng dấu này.
+const OS_CODE_TAG: &str = "(mã lỗi ";
+
 /// Lỗi ghi trạng thái gói `id`: câu cố định kèm mã gói và mã lỗi OS, **không** kèm đường dẫn (như [`state_busy`]).
 fn state_error(id: &str) -> impl Fn(io::Error) -> ModelError + '_ {
     move |e| match e.raw_os_error() {
         Some(n) => ModelError::Other(format!(
-            "Không ghi được trạng thái gói {id} trên máy này (mã lỗi {n})."
+            "Không ghi được trạng thái gói {id} trên máy này {OS_CODE_TAG}{n})."
         )),
         None => ModelError::Other(format!("Không ghi được trạng thái gói {id} trên máy này.")),
+    }
+}
+
+/// Mã lỗi OS của một lỗi ghi `state.json` (`set_apply`, `record_received`, `begin_drive_apply`...), cho **nhật ký**:
+/// nhật ký không chép câu lỗi, vì lỗi lớp dưới (khóa DACL thư mục, flush thư mục) có thể kèm đường dẫn
+/// `%ProgramData%`; chỉ câu cố định cộng mã này, như [`state_busy`] (Lead-P6, sau #193). `Io` → mã của nó; câu của
+/// [`state_error`] → mã trong câu; còn lại (bận, liên kết, hỏng...) → `None`.
+pub fn os_code(e: &ModelError) -> Option<i32> {
+    match e {
+        ModelError::Io(e) => e.raw_os_error(),
+        ModelError::Other(s) => s
+            .rsplit_once(OS_CODE_TAG)
+            .and_then(|(_, rest)| rest.split(')').next())
+            .and_then(|n| n.trim().parse().ok()),
+        _ => None,
     }
 }
 
@@ -972,6 +990,29 @@ fn sync_dir(dir: &Path) -> Result<(), ModelError> {
 mod tests {
     use super::*;
     use crate::Meta;
+
+    /// Nhật ký lỗi ghi `state.json` chỉ mang mã OS: đọc được từ câu của `state_error` và từ `Io`; bận hay lỗi khác
+    /// thì không có mã (không đoán). Khóa định dạng: `os_code` tách mã từ câu, nên đổi câu của `state_error` mà làm
+    /// mất mã thì test này hỏng (Lead-P6).
+    #[test]
+    fn os_code_reads_the_code_without_the_message() {
+        for n in [5, 32, 112, 1450] {
+            let e = state_error("goi-1")(io::Error::from_raw_os_error(n));
+            assert_eq!(os_code(&e), Some(n), "{e}");
+            assert_eq!(
+                e.to_string(),
+                format!("Không ghi được trạng thái gói goi-1 trên máy này (mã lỗi {n}).")
+            );
+        }
+        assert_eq!(
+            os_code(&ModelError::Io(io::Error::from_raw_os_error(32))),
+            Some(32)
+        );
+        assert_eq!(os_code(&ModelError::Other(state_busy("goi-1"))), None);
+        assert_eq!(os_code(&state_dir_linked("goi-1")), None);
+        let e = state_error("goi-1")(io::Error::other("không có mã"));
+        assert_eq!(os_code(&e), None, "{e}");
+    }
 
     /// `FsOps` chỉ đếm `protect_dir` (không có ACL ngoài Windows).
     #[derive(Default)]

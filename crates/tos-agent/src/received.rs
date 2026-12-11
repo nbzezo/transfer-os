@@ -182,7 +182,7 @@ impl Agent {
             removed_unix: None,
         };
         if let Err(e) = store.record_received(&id, &state, dir, self.machine.fs(), hold) {
-            tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+            tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
             return warn(format!("Không ghi được trạng thái gói {id}: {e}"));
         }
         if encrypted {
@@ -194,7 +194,7 @@ impl Agent {
                 if let Some(m) = &self.manifest
                     && let Err(e) = store.set_opened(&id, opened_of(dir, m), self.machine.fs())
                 {
-                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                    tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
                 }
                 ready
             }
@@ -314,7 +314,7 @@ impl Agent {
             if let Some(m) = &self.manifest {
                 // `opened` chỉ để hiển thị (ADR 0016 mục 5): ghi lỗi thì gói vẫn mở, lần sau hiện như chưa mở.
                 if let Err(e) = store.set_opened(id, opened_of(&dir, m), self.machine.fs()) {
-                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                    tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
                 }
             }
             self.deferred.push(ready);

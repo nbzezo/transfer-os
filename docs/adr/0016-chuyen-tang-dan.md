@@ -227,7 +227,9 @@ gói nền nằm trong manifest đã mã hóa, nên bên nhập chưa biết gó
     (chữ thường) theo manifest đã xác thực, apply: applying, removed_unix: None }`; đã có `via = drive` → giữ mọi
     trường, chỉ đổi `apply`; `xong` → `applied`, hoàn tác → `rolled_back` như đường mạng. Từ chối trước khi đụng máy
     thì trả `apply` về đúng giá trị cũ (mục vừa tạo thì xóa, như chưa từng áp). Không bao giờ xóa hay dọn gói trên ổ
-    rời (kể cả gói nền).
+    rời (kể cả gói nền). Nhập lại một gói ổ rời đã `applied` (hay `rolled_back`) **vẫn áp lại được**, có chủ ý: người
+    dùng cầm ổ và chủ động chọn áp lại (ADR 0017, máy cũ hỏng). Đường mạng thì khác: gói đã áp không được nhận đè hay
+    mở lại (`open_check`). Đây không phải lỗi; kiểm đối xứng vẫn chặn áp chồng gói tăng dần với gói nền của nó.
   - **Trùng mã giữa hai đường**, từ chối cả hai chiều: áp từ ổ rời gặp mục `via = network` → mã 2 / `BadRequest` ("đã
     nhận qua mạng trên máy này; nhập từ thư mục nhận"), không đụng `state.json`; nhận qua mạng gặp mục `via = drive` →
     `open_check` từ chối (`NoOpen::Applied`), `record_received` kiểm lại dưới khóa (mục `drive` tạo sau `open_check`):
