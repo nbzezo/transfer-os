@@ -1,0 +1,44 @@
+{
+  "$comment": "Thành phần nằm trong exe mà cargo-about và sourcemap không thấy. Ai đổi toolchain (MSVC, Rust, WebView2 SDK qua webview2-com-sys, Vite) cập nhật mục tương ứng; xem scripts/notices/README.md.",
+  "components": [
+    {
+      "name": "Microsoft Visual C++ runtime (CRT tĩnh: libcmt, libvcruntime, libucrt)",
+      "version": "theo bộ công cụ MSVC của runner windows-latest (Visual Studio 2022) lúc build",
+      "source": "Visual Studio Build Tools và Windows SDK (Microsoft), link tĩnh bằng -C target-feature=+crt-static (scripts/New-Portable.ps1)",
+      "license": "Microsoft Software License Terms của Visual Studio, phần Distributable Code (thư viện runtime được phép phân phối lại cùng ứng dụng)",
+      "url": "https://visualstudio.microsoft.com/license-terms/",
+      "reason": "tos-cli.exe và tos-agent.exe link tĩnh CRT để chạy trên Windows sạch không cần cài Visual C++ Redistributable; tos.exe cũng chỉ nạp DLL hệ thống (static_vcruntime)."
+    },
+    {
+      "name": "Thư viện chuẩn Rust (std, core, alloc, compiler_builtins và các phụ thuộc của chúng)",
+      "version": "toolchain stable dùng để build",
+      "version_from": "rustc",
+      "source": "Toolchain Rust cài qua rustup (rust-toolchain.toml), link tĩnh vào mọi exe",
+      "license": "MIT OR Apache-2.0; các phần theo giấy phép khác và phụ thuộc ngoài cây mã ghi trong RUST-STD-COPYRIGHT.html đi kèm",
+      "url": "https://github.com/rust-lang/rust/blob/master/COPYRIGHT",
+      "sysroot_file": "share/doc/rust/COPYRIGHT-library.html",
+      "copy_as": "RUST-STD-COPYRIGHT.html",
+      "reason": "cargo-about chỉ thấy crate trong Cargo.lock; thư viện chuẩn đến từ sysroot của toolchain. File kèm là bản sao nguyên văn COPYRIGHT-library.html của đúng toolchain đó (component rust-docs)."
+    },
+    {
+      "name": "Microsoft WebView2 Loader (WebView2LoaderStatic.lib)",
+      "version": "WebView2 SDK 1.0.3650.58 (đi kèm crate webview2-com-sys 0.39.1)",
+      "source": "Gói NuGet Microsoft.Web.WebView2 1.0.3650.58, các file x64/arm64 do webview2-com-sys mang theo",
+      "license": "Giấy phép của gói NuGet Microsoft.Web.WebView2 (Microsoft)",
+      "url": "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3650.58/License",
+      "reason": "tos.exe link tĩnh bộ nạp WebView2 để mở giao diện; WebView2 Runtime là thành phần của Windows 11, không đóng gói kèm."
+    },
+    {
+      "name": "Mã runtime Vite chèn vào bundle giao diện (module ảo như preload helper)",
+      "version": "đã cài theo apps/gui/package-lock.json",
+      "source": "Gói npm vite (công cụ build của apps/gui); văn bản giấy phép lấy phần \"Vite core license\" của node_modules/vite/LICENSE.md (phần sau là giấy phép của mã chỉ dùng lúc build, không vào bundle)",
+      "license": "MIT",
+      "url": "https://github.com/vitejs/vite/blob/main/LICENSE.md",
+      "match": "^\\u0000|^vite/",
+      "reason": "Vite có thể chèn module ảo (không thuộc src/ hay node_modules/) vào bundle. Script chỉ cho phép nguồn ảo khớp `match`; nguồn lạ khác làm script đỏ. Mục luôn được ghi kể cả khi bundle hiện chưa có module ảo nào.",
+      "license_file": "apps/gui/node_modules/vite/LICENSE.md",
+      "license_section_end": "# Licenses of bundled dependencies",
+      "version_from": "npm:vite"
+    }
+  ]
+}

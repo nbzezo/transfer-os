@@ -26,6 +26,7 @@ jobs:
       testlab: ${{ steps.any.outputs.testlab }}
       workflows: ${{ steps.any.outputs.workflows }}
       deny: ${{ steps.any.outputs.deny }}
+      notices: ${{ steps.any.outputs.notices }}
     steps:
       - uses: actions/checkout@v5
       - id: any
@@ -60,6 +61,16 @@ jobs:
               - deny.toml
               - '**/Cargo.toml'
               - '**/Cargo.lock'
+            notices:
+              - *ci
+              - deny.toml
+              - about.toml
+              - '**/Cargo.toml'
+              - '**/Cargo.lock'
+              - apps/gui/** # import mới trong src/ đổi danh sách gói npm của bundle
+              - scripts/New-ThirdPartyNotices.ps1
+              - scripts/Test-ThirdPartyNotices.ps1
+              - scripts/notices/**
       # Mã Rust của workspace gốc: mọi file trừ tài liệu và các thư mục có job riêng.
       - id: code
         uses: dorny/paths-filter@v3
@@ -238,10 +249,56 @@ jobs:
         with:
           manifest-path: apps/gui/src-tauri/Cargo.toml
 
+  # THIRD-PARTY-NOTICES.txt (scripts/notices/README.md): sinh bằng cargo-about (phiên bản ghim, chỉ là công cụ build,
+  # không vào binary) và sourcemap của bản build giao diện riêng, rồi tự kiểm. Job không cầm secret, chỉ đọc repo.
+  # cargo-about cache theo phiên bản; đổi phiên bản thì sửa cả Notices.psm1 (Test-ThirdPartyNotices.ps1 đối chiếu).
+  notices:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.notices == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/gui/package-lock.json
+      - run: npm ci
+        working-directory: apps/gui
+      - uses: actions/cache@v4
+        id: cargo-about
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: cargo-about-0.9.3-${{ runner.os }}
+      - name: Cài cargo-about
+        if: steps.cargo-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version =0.9.3 --locked --features cli
+      # COPYRIGHT-library.html của thư viện chuẩn Rust nằm trong component rust-docs.
+      - run: rustup component add rust-docs
+      - name: Tự kiểm (dữ liệu giả, about.toml khớp deny.toml)
+        shell: pwsh
+        run: ./scripts/Test-ThirdPartyNotices.ps1
+      - name: Sinh THIRD-PARTY-NOTICES.txt
+        shell: pwsh
+        run: ./scripts/New-ThirdPartyNotices.ps1
+      - name: Kiểm kết quả
+        shell: pwsh
+        run: ./scripts/Test-ThirdPartyNotices.ps1 -NoticesDir target/notices
+      - uses: actions/upload-artifact@v4
+        with:
+          name: third-party-notices
+          path: |
+            target/notices/THIRD-PARTY-NOTICES.txt
+            target/notices/RUST-STD-COPYRIGHT.html
+          if-no-files-found: error
+          retention-days: 14
+
   # Một check duy nhất để đặt làm "required": xanh khi mọi job cần chạy đều xanh, job bị skip vì không
   # liên quan không tính là hỏng. Hỏng hoặc bị hủy ở bất kỳ job nào (kể cả `changes`) thì đỏ.
   ci-ok:
-    needs: [changes, rust, spikes, gui, testlab, workflows, deny]
+    needs: [changes, rust, spikes, gui, testlab, workflows, deny, notices]
     if: always()
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,39 @@
+# cargo-about (=0.9.3, `cargo install cargo-about --version =0.9.3 --locked --features cli`): danh sách crate trong
+# THIRD-PARTY-NOTICES.txt, do scripts/New-ThirdPartyNotices.ps1 gọi. Công cụ build, chạy ở job không cầm secret, không vào
+# binary. `accepted` phải trùng `[licenses] allow` của deny.toml và mỗi `[<crate>] accepted` phải trùng một ngoại lệ
+# trong deny.toml: script kiểm, lệch thì đỏ.
+
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+# Dev-dependency không vào exe. Build-dependency giữ lại (ghi thừa vô hại, mã sinh ra có thể nằm trong exe).
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
+# Crate của dự án: giấy phép MIT của Transfer OS đi kèm riêng (LICENSE.txt).
+private = { ignore = true }
+# Văn bản giấy phép lồng của ring và rustls (cargo-about tự biết cách tách).
+workarounds = ["ring", "rustls"]
+
+# MPL-2.0 chỉ cho đúng các crate dưới đây (lead chính, 2026-12-12), như deny.toml.
+[cssparser]
+accepted = ["MPL-2.0"]
+
+[cssparser-macros]
+accepted = ["MPL-2.0"]
+
+[dtoa-short]
+accepted = ["MPL-2.0"]
+
+[option-ext]
+accepted = ["MPL-2.0"]
+
+[selectors]
+accepted = ["MPL-2.0"]
