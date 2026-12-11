@@ -446,6 +446,15 @@ impl Prepared {
         }
         let item = self.manifest.items.remove(pos);
         self.paths.remove(&id);
+        if let Some(name) = crate::outlook::pst_name(&item) {
+            // P4-9: tệp `.pst` thường bị Outlook giữ (không có bản chụp); câu cố định, không đường dẫn, không lỗi gốc.
+            tracing::warn!(item = id.0, "outlook data file unreadable, skipped");
+            self.unreadable.push(name.to_string());
+            return Some(format!(
+                "không đọc được tệp dữ liệu Outlook {name}. {}; bỏ qua tệp này, tiếp tục các file khác.",
+                crate::outlook::LOCKED
+            ));
+        }
         let rel = match &item.kind {
             ItemKind::File(f) => f.path.rel.clone(),
             _ => format!("mục {}", id.0),
@@ -558,6 +567,9 @@ pub fn prepare(
             });
         }
     }
+    // P4-9: dữ liệu Outlook quét trên bản chụp (một lời gọi riêng). P5-1b đưa các mã mục này vào
+    // `AppRecord::components` của app Outlook khi thay `apps: vec![]` bên dưới.
+    let _outlook_items = add_outlook(&profiles, snapshot.as_ref(), &mut scan, notes);
     add_settings(gathered, &profiles, snapshot.as_ref(), &mut scan, notes)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
@@ -580,6 +592,38 @@ pub fn prepare(
         skipped,
         unreadable: vec![],
     })
+}
+
+/// [`crate::outlook::add_items`] trên máy thật: đọc trong bản chụp nếu có; HKCU của user qua `UserHive` (không bao giờ
+/// HKCU của tiến trình này); tiến trình giữ `.pst` qua Restart Manager.
+fn add_outlook(
+    profiles: &[UserProfile],
+    snapshot: Option<&Snapshot>,
+    scan: &mut Scanned,
+    notes: &mut dyn Notes,
+) -> Vec<ItemId> {
+    let read_path = |p: &Path| match snapshot {
+        Some(s) => s.map(p).ok(),
+        None => Some(p.to_path_buf()),
+    };
+    let reader = |u: &UserProfile| -> Option<Box<dyn tos_apps::outlook::ProfileReader>> {
+        match tos_win::profile::UserHive::open_with(u, snapshot) {
+            Ok(h) => Some(Box::new(h)),
+            // Hồ sơ chưa từng đăng nhập (không có NTUSER.DAT): không có hồ sơ Outlook, không cần cảnh báo.
+            Err(_) if !Path::new(&u.profile_dir).join("NTUSER.DAT").exists() => {
+                Some(Box::new(crate::outlook::NoProfiles))
+            }
+            Err(_) => None,
+        }
+    };
+    let holders = |p: &[PathBuf]| tos_win::locks::locked_by(p).ok();
+    let env = crate::outlook::Env {
+        read_path: &read_path,
+        reader: &reader,
+        holders: &holders,
+        snapshot: snapshot.is_some(),
+    };
+    crate::outlook::add_items(profiles, &env, scan, notes)
 }
 
 /// Tổng byte dữ liệu gốc của `m`: file (luồng chính + ADS) và luồng của mục cài đặt.
@@ -612,11 +656,11 @@ fn unix_now() -> i64 {
 
 /// Mục và nơi đọc dữ liệu của chúng, dựng dần khi quét.
 #[derive(Default)]
-struct Scanned {
-    items: Vec<Item>,
-    paths: HashMap<ItemId, PathBuf>,
-    streams: HashMap<ItemId, Vec<(String, PathBuf)>>,
-    total_bytes: u64,
+pub(crate) struct Scanned {
+    pub(crate) items: Vec<Item>,
+    pub(crate) paths: HashMap<ItemId, PathBuf>,
+    pub(crate) streams: HashMap<ItemId, Vec<(String, PathBuf)>>,
+    pub(crate) total_bytes: u64,
 }
 
 /// Đưa mục cài đặt vào manifest: file (cấu hình lập trình) và luồng (font, hình nền, VPN) đọc từ
@@ -1115,6 +1159,118 @@ mod tests {
         );
         assert_eq!(prep.unreadable, [r"Documents\a.txt"]);
         assert!(prep.drop_unreadable(id, "x").is_none(), "đã bỏ");
+        pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {}).unwrap();
+        prep.finish(&mut notes);
+    }
+
+    /// Mục `.pst` (nhóm Outlook) có tên `name` trong `prep`.
+    fn outlook_pst<'a>(prep: &'a Prepared, name: &str) -> Vec<&'a Item> {
+        prep.manifest
+            .items
+            .iter()
+            .filter(|i| crate::outlook::pst_name(i) == Some(name))
+            .collect()
+    }
+
+    /// P4-9, không bản chụp (lead chính câu 2: giữ `.pst`): `.pst` trong Tài liệu bị giữ độc quyền vẫn là một mục
+    /// nhóm Outlook kèm cảnh báo không chụp và đang mở; đóng gói báo đọc lỗi đúng mục; bỏ mục bằng câu cố định "đóng
+    /// Outlook rồi chạy lại", không đường dẫn, không lỗi gốc; các file khác vẫn đóng gói được.
+    #[test]
+    fn outlook_pst_held_without_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Documents").join("Outlook Files");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("thu.pst"), b"pst").unwrap();
+        fs::write(tmp.path().join("Documents").join("a.txt"), b"x").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("thu.pst"))
+            .unwrap();
+        let u = user(tmp.path());
+        let folders = profile::known_folders(None, &u);
+        let mut notes = Collect::default();
+        let src = find_roots(vec![(u, folders)], vec![], &mut notes);
+        let mut prep = prepare(src, vec![], false, "goi-ol".into(), &mut notes).unwrap();
+        let pst = outlook_pst(&prep, "thu.pst");
+        assert_eq!(pst.len(), 1, "một file một mục");
+        let pst_id = pst[0].id;
+        for w in [crate::outlook::NO_SNAPSHOT, crate::outlook::RUNNING] {
+            assert!(notes.warned.iter().any(|n| n == w), "{:?}", notes.warned);
+        }
+        let Err(PackError::Unreadable(id, e)) =
+            pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {})
+        else {
+            panic!("tệp bị giữ phải báo đọc lỗi")
+        };
+        assert_eq!(id, pst_id);
+        let reason = e.to_string();
+        let msg = prep.drop_unreadable(id, &reason).unwrap();
+        assert!(
+            msg.contains("thu.pst") && msg.contains(crate::outlook::LOCKED),
+            "{msg}"
+        );
+        assert!(!msg.contains(&*tmp.path().to_string_lossy()) && !msg.contains(&reason));
+        assert_eq!(prep.unreadable, ["thu.pst"]);
+        pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {}).unwrap();
+        drop(held);
+        prep.finish(&mut notes);
+        for n in notes.warned.iter().chain(&notes.said) {
+            assert!(!n.contains(&*tmp.path().to_string_lossy()), "{n}");
+        }
+    }
+
+    /// P4-9 với VSS thật: `.pst` LocalAppData bị giữ độc quyền vẫn chép được từ bản chụp (cảnh báo đang mở, không
+    /// cảnh báo không chụp); thay thư mục Outlook bằng junction **sau khi chụp** không đổi dữ liệu đọc.
+    #[test]
+    #[ignore = "cần quyền Administrator (VSS)"]
+    fn win_fs_outlook_pst_from_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let profile_dir = tmp.path().join("hoso");
+        let local = profile_dir.join(r"AppData\Local\Microsoft\Outlook");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("a.pst"), b"noi-dung-pst").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(local.join("a.pst"))
+            .unwrap();
+        let u = user(&profile_dir);
+        let mut notes = Collect::default();
+        let src = find_roots(vec![(u, vec![])], vec![], &mut notes);
+        let prep = prepare(src, vec![], true, "goi-ol-vss".into(), &mut notes).unwrap();
+        let pst = outlook_pst(&prep, "a.pst");
+        assert_eq!(pst.len(), 1, "{:?}", notes.warned);
+        let id = pst[0].id;
+        assert!(notes.warned.iter().any(|n| n == crate::outlook::RUNNING));
+        assert!(
+            !notes
+                .warned
+                .iter()
+                .any(|n| n == crate::outlook::NO_SNAPSHOT)
+        );
+        assert!(
+            !prep.paths[&id].starts_with(tmp.path()),
+            "đọc trong bản chụp"
+        );
+        drop(held);
+        // Sau khi chụp: thư mục Outlook thành junction trỏ ra ngoài.
+        let outside = tmp.path().join("ngoai");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("a.pst"), b"khac").unwrap();
+        fs::rename(&local, tmp.path().join("cu")).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&local)
+            .arg(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+        assert_eq!(fs::read(&prep.paths[&id]).unwrap(), b"noi-dung-pst");
         pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {}).unwrap();
         prep.finish(&mut notes);
     }

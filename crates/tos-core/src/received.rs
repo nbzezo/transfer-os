@@ -23,6 +23,8 @@ pub const PACKAGES_DIR: &str = "packages";
 /// Tên file trạng thái trong `packages\<mã>\`.
 pub const STATE_FILE: &str = "state.json";
 const TEMP_FILE: &str = "state.json.tmp";
+/// Khóa giữ gói (làm gói nền, đang dọn) trong `packages\<mã>\`, file rỗng (ADR 0016 mục 5; [`BaseLock`]).
+pub const LOCK_FILE: &str = "held.lock";
 /// `state.json` thật dưới 2 KiB; lớn hơn trần này là file lạ.
 const MAX_STATE_BYTES: u64 = 16 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -80,6 +82,10 @@ pub struct PackageState {
     pub apply: Apply,
     #[serde(default)]
     pub opened: Option<Opened>,
+    /// Thư mục gói trong `incoming` đã (hoặc đang) được dọn sau khi áp ([`ReceivedStore::remove_received`]): không
+    /// làm gói nền, không mở lại được. Lúc ghi dấu (giây Unix). Nhận lại cùng mã thì ghi `state.json` mới, không dấu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_unix: Option<i64>,
 }
 
 /// Lý do một gói không làm gói nền qua mạng được (ADR 0016 mục 6). Cùng một hàm cho danh sách `Info`, `Fetch` và
@@ -91,7 +97,7 @@ pub enum NotBase {
     NotEncrypted,
     /// Đang áp, đã áp (hay `state.json` hỏng: coi như có thể đã áp).
     Applied,
-    /// Thư mục gói thiếu `manifest.json`/`index.json` hoặc là liên kết.
+    /// Thư mục gói thiếu `manifest.json`/`index.json`, là liên kết, đã được dọn, hoặc đang bị dọn (khóa).
     Unreadable,
 }
 
@@ -104,6 +110,8 @@ impl PackageState {
             Some(NotBase::NotEncrypted)
         } else if !self.apply.not_applied() {
             Some(NotBase::Applied)
+        } else if self.removed_unix.is_some() {
+            Some(NotBase::Unreadable)
         } else {
             None
         }
@@ -316,13 +324,15 @@ impl ReceivedStore {
         self.base_of_unapplied(id).then_some(NoOpen::InUseAsBase)
     }
 
-    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này.
-    fn base_of_unapplied(&self, id: &str) -> bool {
+    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này. Gói tăng
+    /// dần đã dọn (`removed_unix`, thư mục gói không còn, không áp lại được) không tính.
+    pub fn base_of_unapplied(&self, id: &str) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
                 && matches!(load, Load::Found(s)
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
-                        && s.apply != Apply::Applied)
+                        && s.apply != Apply::Applied
+                        && s.removed_unix.is_none())
         })
     }
 
@@ -335,6 +345,73 @@ impl ReceivedStore {
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
                         && !s.apply.not_applied())
         })
+    }
+
+    /// Khóa giữ gói `id` (`packages\<mã>\held.lock`), khóa đọc–ghi bằng chế độ chia sẻ của Windows:
+    /// [`LockMode::Use`] cho nhiều bên cùng lúc, [`LockMode::Clean`] độc quyền. `Ok(None)`: bên kia đang giữ
+    /// (sharing violation). `Err`: thư mục chưa có, là liên kết, file là reparse point hay lỗi khác; bên dùng thì từ
+    /// chối, bên dọn thì không xóa. Mở như journal (ADR 0018): không đi theo reparse point, dưới `packages` chỉ admin
+    /// ghi được. Tạo file nếu chưa có (`OPEN_ALWAYS`), không bao giờ xóa; drop [`BaseLock`] (hay tiến trình chết) là
+    /// nhả.
+    pub fn lock(&self, id: &str, mode: LockMode) -> Result<Option<BaseLock>, ModelError> {
+        let dir = self
+            .package_dir(id)
+            .ok_or_else(|| ModelError::Other(format!("mã gói không hợp lệ: {id}")))?;
+        for d in [&self.dir, &dir] {
+            if is_link(d).map_err(io_at(d))? {
+                return Err(ModelError::Other(format!(
+                    "{} là liên kết; không khóa gói",
+                    d.display()
+                )));
+            }
+        }
+        let path = dir.join(LOCK_FILE);
+        match open_lock(&path, mode) {
+            Ok(file) => Ok(Some(BaseLock { _file: file })),
+            Err(e) if is_sharing_violation(&e) => Ok(None),
+            Err(e) => Err(io_at(&path)(e)),
+        }
+    }
+
+    /// Dọn thư mục gói `id` (`pkg_dir` = `incoming\<mã>`) sau khi áp, chỉ khi an toàn. Thứ tự, **đang cầm khóa
+    /// độc quyền** ([`LockMode::Clean`]): tính lại "không gói chưa áp nào dùng `id` làm nền" → ghi `removed_unix`
+    /// vào `state.json` (ghi thay nguyên tử) → xóa `manifest.json` → xóa cả thư mục → nhả khóa. Bên dùng thấy dấu
+    /// hoặc thiếu manifest thì từ chối, nên xóa dở giữa chừng không bao giờ để lại gói nền trông còn nguyên; lần dọn
+    /// sau xóa tiếp (gói đã có dấu vẫn qua đúng các bước này). Mọi lỗi nghiêng về giữ lại.
+    pub fn remove_received(&self, id: &str, pkg_dir: &Path, ops: &dyn FsOps) -> Removal {
+        let _lock = match self.lock(id, LockMode::Clean) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Removal::Kept(Kept::InUse),
+            Err(e) => return Removal::Kept(Kept::Error(e.to_string())),
+        };
+        if self.base_of_unapplied(id) {
+            return Removal::Kept(Kept::BaseOfUnapplied);
+        }
+        let Load::Found(mut state) = self.read(id) else {
+            return Removal::Kept(Kept::NoState);
+        };
+        if state.removed_unix.is_none() {
+            state.removed_unix = Some(unix_now());
+            if let Err(e) = self.write(id, &state, ops) {
+                return Removal::Kept(Kept::Error(e.to_string()));
+            }
+        }
+        match is_link(pkg_dir) {
+            Ok(false) => {}
+            Ok(true) => return Removal::Kept(Kept::Error("thư mục gói là liên kết".into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Removal::Removed,
+            Err(e) => return Removal::Kept(Kept::Error(e.to_string())),
+        }
+        match fs::remove_file(pkg_dir.join(tos_package::MANIFEST)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Removal::Kept(Kept::Error(e.to_string())),
+        }
+        match fs::remove_dir_all(pkg_dir) {
+            Ok(()) => Removal::Removed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Removal::Removed,
+            Err(e) => Removal::Partial(e.to_string()),
+        }
     }
 
     /// Mọi gói có thư mục trong `packages`, mới nhận trước (file hỏng xếp cuối). Bỏ qua tên không phải mã gói.
@@ -361,6 +438,95 @@ impl ReceivedStore {
         all.sort_by(|a, b| when(&b.1).cmp(&when(&a.1)).then_with(|| a.0.cmp(&b.0)));
         all
     }
+}
+
+/// Chế độ mở [`LOCK_FILE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMode {
+    /// Bên dùng gói (giữ làm nền khi nhận, áp gói tăng dần nền này): quyền đọc, chia sẻ đọc. Nhiều bên dùng cùng
+    /// lúc được; thất bại khi bên dọn đang giữ.
+    Use,
+    /// Bên dọn: đọc + ghi, không chia sẻ. Thất bại khi còn bất kỳ bên dùng nào.
+    Clean,
+}
+
+/// Khóa trên [`LOCK_FILE`] của một gói; drop là nhả. Không chứa gì ngoài handle.
+#[derive(Debug)]
+pub struct BaseLock {
+    _file: File,
+}
+
+/// Kết cục [`ReceivedStore::remove_received`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// Đã xóa thư mục gói (hoặc thư mục không còn).
+    Removed,
+    /// Đã ghi dấu và xóa `manifest.json`, xóa phần còn lại lỗi; lần dọn sau xóa tiếp.
+    Partial(String),
+    /// Giữ nguyên thư mục gói.
+    Kept(Kept),
+}
+
+/// Lý do giữ lại thư mục gói.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// Bên dùng (lần nhận, lần áp khác) đang giữ khóa.
+    InUse,
+    /// Còn gói tăng dần chưa áp dùng gói này làm nền.
+    BaseOfUnapplied,
+    /// Không có `state.json` đọc được.
+    NoState,
+    Error(String),
+}
+
+#[cfg(windows)]
+fn open_lock(path: &Path, mode: LockMode) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let (access, share) = match mode {
+        LockMode::Use => (GENERIC_READ, FILE_SHARE_READ),
+        LockMode::Clean => (GENERIC_READ | GENERIC_WRITE, 0),
+    };
+    // `write(true)` chỉ để std cho tạo file (`OPEN_ALWAYS`, không cắt); quyền thật là `access_mode`. Bên dùng chỉ xin
+    // quyền đọc, cả lúc tạo: xin ghi mà chia sẻ đọc thì hai bên dùng chặn nhau.
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(io::Error::other("held.lock không phải file thường"));
+    }
+    Ok(file)
+}
+
+/// Ngoài Windows (test Linux): không có chế độ chia sẻ, mở là có khóa. Agent và `tos-cli` đích chỉ chạy Windows.
+#[cfg(not(windows))]
+fn open_lock(path: &Path, _mode: LockMode) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn is_sharing_violation(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Nhận lại gói đang áp/đã áp (ADR 0016 mục 5): câu cố định cho agent và CLI, chỉ kèm mã gói. Không mở, không áp bản
@@ -438,6 +604,7 @@ mod tests {
             base: None,
             apply: Apply::None,
             opened: None,
+            removed_unix: None,
         }
     }
 
@@ -681,5 +848,217 @@ mod tests {
         assert!(opened_on_disk(&s, &pkg).is_none());
         fs::remove_dir_all(&pkg).unwrap();
         assert!(opened_on_disk(&s, &pkg).is_none());
+    }
+}
+
+/// Khóa đọc–ghi `held.lock` và dọn gói (ADR 0016 mục 5): hai handle trong cùng tiến trình, chế độ chia sẻ của Windows
+/// áp theo handle như giữa hai tiến trình.
+#[cfg(all(test, windows))]
+mod lock_tests {
+    use super::*;
+    use crate::Meta;
+
+    struct NoAcl;
+
+    impl FsOps for NoAcl {
+        fn copy_full(&self, _: &Path, _: &Path) -> Result<(), ModelError> {
+            unreachable!()
+        }
+        fn read_meta(&self, _: &Path) -> Result<Meta, ModelError> {
+            unreachable!()
+        }
+        fn write_meta(&self, _: &Path, _: Option<&str>, _: u32) -> Result<(), ModelError> {
+            unreachable!()
+        }
+        fn rename_no_replace(&self, _: &Path, _: &Path) -> Result<(), ModelError> {
+            unreachable!()
+        }
+        fn protect_dir(&self, _: &Path) -> Result<(), ModelError> {
+            Ok(())
+        }
+    }
+
+    const P: &str = "goi-nen";
+
+    fn state(base: Option<&str>, apply: Apply) -> PackageState {
+        PackageState {
+            via: Via::Network,
+            received_unix: 1,
+            encrypted: true,
+            base: base.map(str::to_owned),
+            apply,
+            opened: None,
+            removed_unix: None,
+        }
+    }
+
+    /// Kho có gói nền `P` (`state.json`, thư mục gói `incoming\P` có manifest + index + một khối).
+    fn lab() -> (tempfile::TempDir, ReceivedStore, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ReceivedStore::new(tmp.path());
+        store.write(P, &state(None, Apply::None), &NoAcl).unwrap();
+        let pkg = tmp.path().join("incoming").join(P);
+        fs::create_dir_all(pkg.join("chunks")).unwrap();
+        for f in [tos_package::MANIFEST, tos_package::INDEX, r"chunks\0"] {
+            fs::write(pkg.join(f), b"x").unwrap();
+        }
+        (tmp, store, pkg)
+    }
+
+    fn lock_path(tmp: &tempfile::TempDir) -> PathBuf {
+        tmp.path().join(PACKAGES_DIR).join(P).join(LOCK_FILE)
+    }
+
+    /// Ca 1: hai bên dùng cùng lúc đều được, kể cả khi cùng tạo `held.lock` lúc file chưa có (chỉ xin quyền đọc).
+    #[test]
+    fn two_users_share_even_when_creating_the_file() {
+        let (tmp, store, _) = lab();
+        let store = std::sync::Arc::new(store);
+        for _ in 0..20 {
+            let _ = fs::remove_file(lock_path(&tmp));
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let both: Vec<_> = (0..2)
+                .map(|_| {
+                    let (store, gate) = (store.clone(), gate.clone());
+                    std::thread::spawn(move || {
+                        gate.wait();
+                        store.lock(P, LockMode::Use).unwrap().is_some()
+                    })
+                })
+                .collect();
+            for t in both {
+                assert!(t.join().unwrap(), "bên dùng bị chặn");
+            }
+        }
+        let a = store.lock(P, LockMode::Use).unwrap();
+        let b = store.lock(P, LockMode::Use).unwrap();
+        assert!(a.is_some() && b.is_some());
+    }
+
+    /// Ca 2 và 3: bên dùng chặn bên dọn; bên dọn chặn bên dùng và bên dọn khác. Nhả thì mở lại được; `held.lock` còn
+    /// lại, rỗng.
+    #[test]
+    fn user_blocks_cleaner_and_cleaner_blocks_user() {
+        let (tmp, store, pkg) = lab();
+        let user = store.lock(P, LockMode::Use).unwrap().expect("bên dùng");
+        assert!(store.lock(P, LockMode::Clean).unwrap().is_none());
+        assert_eq!(
+            store.remove_received(P, &pkg, &NoAcl),
+            Removal::Kept(Kept::InUse)
+        );
+        assert!(pkg.join(tos_package::MANIFEST).is_file(), "còn nguyên");
+        assert_eq!(store.read(P).found().unwrap().removed_unix, None);
+        drop(user);
+
+        let cleaner = store.lock(P, LockMode::Clean).unwrap().expect("bên dọn");
+        assert!(store.lock(P, LockMode::Use).unwrap().is_none());
+        assert!(store.lock(P, LockMode::Clean).unwrap().is_none());
+        drop(cleaner);
+        assert!(store.lock(P, LockMode::Use).unwrap().is_some());
+        assert_eq!(fs::metadata(lock_path(&tmp)).unwrap().len(), 0);
+    }
+
+    /// Dọn: còn gói tăng dần chưa áp dùng P → giữ; không còn → ghi dấu, xóa thư mục, P không làm nền được nữa. Xóa dở
+    /// (một file đang mở không chia sẻ) → dấu và thiếu manifest, lần sau xóa tiếp.
+    #[test]
+    fn removal_marks_then_deletes_and_resumes() {
+        let (_tmp, store, pkg) = lab();
+        store
+            .write("tang-1", &state(Some(P), Apply::Applying), &NoAcl)
+            .unwrap();
+        assert_eq!(
+            store.remove_received(P, &pkg, &NoAcl),
+            Removal::Kept(Kept::BaseOfUnapplied)
+        );
+        assert!(pkg.join(tos_package::MANIFEST).is_file());
+        store.set_apply("tang-1", Apply::Applied, &NoAcl).unwrap();
+
+        let busy = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(pkg.join(r"chunks\0"))
+                .unwrap()
+        };
+        assert!(matches!(
+            store.remove_received(P, &pkg, &NoAcl),
+            Removal::Partial(_)
+        ));
+        let s = store.read(P).found().unwrap();
+        assert!(s.removed_unix.is_some(), "dấu đã dọn ghi trước khi xóa");
+        assert_eq!(s.base_refusal(), Some(NotBase::Unreadable));
+        assert!(
+            !pkg.join(tos_package::MANIFEST).exists(),
+            "manifest xóa trước"
+        );
+        assert!(pkg.exists());
+        drop(busy);
+        assert_eq!(store.remove_received(P, &pkg, &NoAcl), Removal::Removed);
+        assert!(!pkg.exists());
+        // Gói tăng dần đã dọn rồi hoàn tác: không còn thư mục để áp lại, không giữ gói nền của nó.
+        let mut t = state(Some("nen-2"), Apply::RolledBack);
+        store.write("tang-2", &t, &NoAcl).unwrap();
+        assert!(store.base_of_unapplied("nen-2"));
+        t.removed_unix = Some(1);
+        store.write("tang-2", &t, &NoAcl).unwrap();
+        assert!(!store.base_of_unapplied("nen-2"));
+        // Không có `state.json` (chưa có thư mục trạng thái: không khóa được; có thư mục mà thiếu file) → giữ lại.
+        let other = pkg.with_file_name("la");
+        fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            store.remove_received("la", &other, &NoAcl),
+            Removal::Kept(Kept::Error(_))
+        ));
+        fs::create_dir_all(_tmp.path().join(PACKAGES_DIR).join("la")).unwrap();
+        assert_eq!(
+            store.remove_received("la", &other, &NoAcl),
+            Removal::Kept(Kept::NoState)
+        );
+        assert!(other.exists());
+    }
+
+    /// `held.lock` là liên kết tượng trưng (reparse point): không đi theo, bên dùng không lấy được khóa, bên dọn không
+    /// xóa. Tạo symlink cần quyền (Developer Mode hay admin); không có thì bỏ qua ca này và in lý do.
+    #[test]
+    fn linked_lock_file_is_refused() {
+        let (tmp, store, pkg) = lab();
+        let target = tmp.path().join("dich.txt");
+        fs::write(&target, b"").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, lock_path(&tmp)) {
+            eprintln!("bỏ qua: không tạo được symlink ({e})");
+            return;
+        }
+        assert!(store.lock(P, LockMode::Use).is_err());
+        assert!(store.lock(P, LockMode::Clean).is_err());
+        assert!(matches!(
+            store.remove_received(P, &pkg, &NoAcl),
+            Removal::Kept(Kept::Error(_))
+        ));
+        assert!(pkg.join(tos_package::MANIFEST).is_file());
+    }
+
+    /// Thư mục trạng thái của gói là liên kết (junction): bên dùng không lấy được khóa, bên dọn không xóa.
+    #[test]
+    fn linked_state_dir_is_refused() {
+        let (tmp, store, pkg) = lab();
+        let real = tmp.path().join(PACKAGES_DIR).join(P);
+        let moved = tmp.path().join("noi-khac");
+        fs::rename(&real, &moved).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&real)
+            .arg(&moved)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+        assert!(store.lock(P, LockMode::Use).is_err());
+        assert!(matches!(
+            store.remove_received(P, &pkg, &NoAcl),
+            Removal::Kept(Kept::Error(_))
+        ));
+        assert!(pkg.join(tos_package::MANIFEST).is_file());
     }
 }
