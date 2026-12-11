@@ -97,8 +97,8 @@ pub fn hold_base(
     checked
 }
 
-/// Danh sách gói nền gửi máy nguồn khi ghép bằng mã: mới nhận trước, tối đa `MAX_BASE_CANDIDATES` của làn T (16;
-/// ADR ghi 64 — transport từ chối danh sách dài hơn).
+/// Danh sách gói nền gửi máy nguồn khi ghép bằng mã: mới nhận trước, tối đa 16 (`MAX_BASE_CANDIDATES`, ADR 0016
+/// mục 6; transport từ chối danh sách dài hơn).
 pub fn base_candidates(store: &ReceivedStore, incoming: &Path) -> Vec<BaseCandidate> {
     store
         .list()
