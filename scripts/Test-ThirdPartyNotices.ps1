@@ -101,6 +101,13 @@ if (-not $NoticesDir) {
                 ($null -eq (Assert-BundleHasNotices '{"bundle":{"active":true,"resources":{"../../THIRD-PARTY-NOTICES.txt":"x","../../RUST-STD-COPYRIGHT.html":"y"}}}')) -and
                 ($null -eq (Assert-BundleHasNotices '{"bundle":{"active":false}}'))
         }
+        Check 'scripts/Test-*.ps1 kết thúc bằng exit 0 tường minh (không rò $LASTEXITCODE)' {
+            $bad = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Test-*.ps1' -File | Where-Object {
+                    $last = @([IO.File]::ReadAllLines($_.FullName) | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') })[-1]
+                    $last.Trim() -ne 'exit 0' })
+            if ($bad) { throw "thiếu exit 0 ở cuối: $($bad.Name -join ', ')" }
+            $true
+        }
         Check 'ci.yml và release.yml cài đúng phiên bản cargo-about ghim' {
             $want = [regex]::Escape("cargo install cargo-about --version =$(Get-CargoAboutVersion) --locked")
             $bad = @('ci.yml', 'release.yml' | Where-Object {
@@ -368,3 +375,6 @@ if ($script:failed.Count) {
     exit 1
 }
 Write-Host "`nMọi mục ĐẠT."
+# exit 0 tường minh: không thì mã thoát của bước Actions (pwsh) là $LASTEXITCODE còn sót từ lệnh ngoài cuối cùng
+# (ví dụ ca thử đóng gói lỗi cố ý trả 1).
+exit 0

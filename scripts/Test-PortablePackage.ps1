@@ -133,3 +133,6 @@ if ($script:failed.Count) {
     exit 1
 }
 Write-Host "`nMọi mục ĐẠT."
+# exit 0 tường minh: không thì mã thoát của bước Actions (pwsh) là $LASTEXITCODE còn sót từ lệnh ngoài cuối cùng
+# (ví dụ ca thử đóng gói lỗi cố ý trả 1).
+exit 0
