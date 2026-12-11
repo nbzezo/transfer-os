@@ -108,8 +108,10 @@ icacls C:\IT\mat-khau-goi.txt
 ```
 
   Danh sách cuối chỉ được còn **đúng một** dòng, của tài khoản chạy; còn dòng khác thì chưa đạt. Chạy bằng Intune hay
-  GPO dưới tài khoản máy thì tài khoản chạy là `SYSTEM` (`/grant:r "SYSTEM:(R)"`). Chủ sở hữu file và quản trị viên
-  (chiếm quyền sở hữu) vẫn đổi được quyền, nên chỉ để file trên máy trong lúc chuyển, xóa ngay sau đó.
+  GPO dưới tài khoản máy thì tài khoản chạy là `SYSTEM`: ghi theo SID, `/grant:r "*S-1-5-18:(R)"`. Tài khoản và nhóm
+  dựng sẵn luôn ghi theo SID (ví dụ Administrators là `*S-1-5-32-544`), vì tên của chúng bị dịch trên Windows không
+  phải tiếng Anh và `icacls` theo tên có thể báo không tìm thấy. Chủ sở hữu file và quản trị viên (chiếm quyền sở hữu)
+  vẫn đổi được quyền, nên chỉ để file trên máy trong lúc chuyển, xóa ngay sau đó.
 - Không để file mật khẩu trên ổ rời cùng gói.
 
 ### Biến `TOS_PACKAGE_PASSWORD`
