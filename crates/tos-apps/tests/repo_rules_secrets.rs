@@ -374,6 +374,8 @@ const SESSION_DIRS: &[&str] = &[
     r"%APPDATA%\obs-studio\basic\profiles",
     // Zalo: chưa tách được tin nhắn khỏi phiên đăng nhập (chờ thử máy thật).
     r"%LOCALAPPDATA%\ZaloPC",
+    // VS Code: state.vscdb của globalStorage giữ phiên GitHub/Microsoft và token tiện ích (P4-7).
+    r"%APPDATA%\Code\User\globalStorage",
 ];
 
 /// Khóa cũ của quy tắc nhóm B/C; như `SESSION_DIRS`.

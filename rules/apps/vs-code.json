@@ -2,18 +2,25 @@
   "name": "VS Code",
   "category": "Development",
   "display_match": [
-    "*Visual Studio Code*",
-    "*VSCode*"
+    "*Visual Studio Code",
+    "*Visual Studio Code (User)"
   ],
   "always": false,
   "winget_id": "Microsoft.VisualStudioCode",
   "files": [
     "%APPDATA%\\Code\\User\\settings.json",
     "%APPDATA%\\Code\\User\\keybindings.json",
+    "%APPDATA%\\Code\\User\\tasks.json",
     "%APPDATA%\\Code\\User\\snippets\\"
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Chỉ chép cài đặt, phím tắt, tác vụ và đoạn mã mẫu của hồ sơ mặc định. Không chép globalStorage, workspaceStorage và bộ nhớ đệm: chứa phiên đăng nhập, token của tiện ích và dữ liệu gắn với máy cũ."
+  ],
+  "post": [
+    "Mở VS Code, đăng nhập lại tài khoản GitHub hoặc Microsoft nếu có dùng, rồi cài lại tiện ích (hoặc bật Settings Sync để tự cài).",
+    "Hồ sơ (profile) khác hồ sơ mặc định không được chép: dùng Profiles → Export trên máy cũ và Import trên máy mới."
+  ],
+  "source": "tos"
 }
