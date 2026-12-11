@@ -7,9 +7,16 @@
 
     -Step Build    build bản release rồi gom exe vào <OutDir>\TransferOS-portable\ và kiểm từng exe chỉ nạp DLL
                    của Windows (không cần VC++ Redistributable, không cần WebView2Loader.dll).
-    -Step Package  ghi README-USB.txt, SHA256SUMS.txt và nén thành <OutDir>\<tên>.zip. Tên và README ghi
-                   "CHUA-KY"/"BẢN CHƯA KÝ" khi có exe chưa mang chữ ký Authenticode hợp lệ.
-    -Step All      (mặc định) Build rồi Package, không ký: dùng khi thử trên máy dev.
+    -Step Package  kiểm và chép THIRD-PARTY-NOTICES từ -NoticesDir, ghi README-USB.txt, SHA256SUMS.txt và nén
+                   thành <OutDir>\<tên>.zip. Tên và README ghi "CHUA-KY"/"BẢN CHƯA KÝ" khi có exe chưa mang chữ ký
+                   Authenticode hợp lệ. Thiếu notices hoặc notices không qua scripts/Test-ThirdPartyNotices.ps1
+                   (-NoticesDir, -Exe với 3 exe của gói) thì dừng, không tạo gói.
+    -Step All      (mặc định) Build rồi Package, không ký: dùng khi thử trên máy dev. Chưa có notices trong
+                   -NoticesDir thì sinh bằng scripts/New-ThirdPartyNotices.ps1 (cần cargo-about, xem
+                   scripts/notices/README.md); có rồi thì dùng lại, vẫn phải qua bước kiểm như trên.
+
+  THIRD-PARTY-NOTICES: workflow phát hành sinh ở job riêng không cầm secret (job `notices` của release.yml) rồi
+  chuyển sang job ký bằng artifact; script này không bao giờ chạy cargo-about ở bước Package.
 
   Không đọc chữ in ra của công cụ Windows (AGENTS.md): chỉ mã thoát của cargo/npm, bảng import đọc thẳng từ file
   PE, trạng thái chữ ký lấy qua Get-AuthenticodeSignature.
@@ -21,19 +28,21 @@
     - tos.exe: tauri-build tự link vcruntime tĩnh, UCRT động (`build.windows.staticVCRuntime`, mặc định bật;
       UCRT là thành phần của Windows 10/11).
 
-  Cần: Rust stable (MSVC), Node 24 + npm.
+  Cần: Rust stable (MSVC), Node 24 + npm; -Step All lần đầu cần thêm cargo-about và component rust-docs.
 
 .EXAMPLE
   pwsh -File .\scripts\New-Portable.ps1
 .EXAMPLE
-  pwsh -File .\scripts\New-Portable.ps1 -Step Package -OutDir $env:RUNNER_TEMP\portable
+  pwsh -File .\scripts\New-Portable.ps1 -Step Package -OutDir $env:RUNNER_TEMP\portable -NoticesDir $env:RUNNER_TEMP\notices
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('All', 'Build', 'Package')]
     [string]$Step = 'All',
     # Mặc định <repo>\target\portable (target\ đã nằm trong .gitignore).
-    [string]$OutDir
+    [string]$OutDir,
+    # Thư mục kết quả của scripts/New-ThirdPartyNotices.ps1. Mặc định <OutDir>\notices.
+    [string]$NoticesDir
 )
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
@@ -43,6 +52,10 @@ $Repo = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) { $OutDir = Join-Path $Repo 'target\portable' }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 $Stage = Join-Path $OutDir 'TransferOS-portable'
+if (-not $NoticesDir) { $NoticesDir = Join-Path $OutDir 'notices' }
+$NoticesDir = [IO.Path]::GetFullPath($NoticesDir)
+# File notices chép vào gói (SHA256SUMS.txt và bản tóm tắt JSON của thư mục notices chỉ dùng để kiểm, không chép).
+$NoticeFiles = 'THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html'
 $Triple = 'x86_64-pc-windows-msvc'
 $Exes = 'tos.exe', 'tos-agent.exe', 'tos-cli.exe'
 
@@ -163,8 +176,8 @@ function Invoke-Build {
         'tos-cli.exe'   = Join-Path $Repo "target\$Triple\release\tos-cli.exe"
     }
     foreach ($e in $Exes) { Copy-Item -LiteralPath $from[$e] -Destination $Stage }
-    # Giấy phép của dự án và ghi công dữ liệu Win11Migrator có trong repo. Giấy phép của crate/npm bên thứ ba
-    # chưa sinh tự động (xem docs/PHAT-HANH.md).
+    # Giấy phép của dự án và ghi công dữ liệu Win11Migrator có trong repo. Giấy phép bên thứ ba
+    # (THIRD-PARTY-NOTICES) chép ở bước Package, sau khi kiểm.
     Copy-Item -LiteralPath (Join-Path $Repo 'LICENSE') -Destination (Join-Path $Stage 'LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $Repo 'rules\NOTICE.md') -Destination (Join-Path $Stage 'NOTICE.md')
 
@@ -177,6 +190,26 @@ function Invoke-Build {
     Write-Host "Đã gom bản $version vào $Stage"
 }
 
+# Kiểm thư mục notices bằng scripts/Test-ThirdPartyNotices.ps1 ở chế độ chỉ đọc (-NoticesDir, -Exe với 3 exe của
+# gói: SHA256SUMS, nội dung, MSVC trong notices khớp linker trong header PE). Chạy ở tiến trình pwsh riêng; mã thoát
+# khác 0 là dừng. -Exe nhận một chuỗi "a,b,c" (pwsh -File không truyền được mảng), nên đường dẫn không được có dấu phẩy.
+function Assert-Notices {
+    $missing = @(@($NoticeFiles) + 'third-party-notices.json', 'SHA256SUMS.txt' |
+            Where-Object { -not (Test-Path -LiteralPath (Join-Path $NoticesDir $_) -PathType Leaf) })
+    if ($missing.Count) {
+        throw ("Thiếu THIRD-PARTY-NOTICES trong {0} ({1}). Không đóng gói khi thiếu giấy phép bên thứ ba: chạy " +
+            "scripts/New-ThirdPartyNotices.ps1 -OutDir '{0}' hoặc truyền -NoticesDir.") -f $NoticesDir, ($missing -join ', ')
+    }
+    $exePaths = @($Exes | ForEach-Object { Join-Path $Stage $_ })
+    $bad = @($exePaths + $NoticesDir | Where-Object { $_.Contains(',') })
+    if ($bad.Count) { throw "Đường dẫn có dấu phẩy, không truyền được cho -Exe: $($bad -join '; ')" }
+    $pwsh = (Get-Process -Id $PID).Path
+    Invoke-Checked 'Kiểm THIRD-PARTY-NOTICES (Test-ThirdPartyNotices.ps1 -NoticesDir -Exe)' {
+        & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'Test-ThirdPartyNotices.ps1') `
+            -NoticesDir $NoticesDir -Exe ($exePaths -join ',')
+    }
+}
+
 function Test-Signed([string]$path) {
     (Get-AuthenticodeSignature -LiteralPath $path).Status -eq [Management.Automation.SignatureStatus]::Valid
 }
@@ -186,6 +219,8 @@ function Invoke-Package {
     foreach ($e in $Exes) {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $e))) { throw "Thiếu $e trong $Stage; chạy -Step Build trước" }
     }
+    Assert-Notices
+    foreach ($f in $NoticeFiles) { Copy-Item -LiteralPath (Join-Path $NoticesDir $f) -Destination $Stage -Force }
     $signed = -not @($Exes | Where-Object { -not (Test-Signed (Join-Path $Stage $_)) }).Count
     $name = "TransferOS-portable-$version-x64" + $(if ($signed) { '' } else { '-CHUA-KY' })
 
@@ -225,14 +260,16 @@ function Invoke-Package {
         '  tos.exe          giao diện, mở file này',
         '  tos-agent.exe    phần xử lý nền; tos.exe tự mở khi cần, không mở tay',
         '  tos-cli.exe      công cụ dòng lệnh cho IT',
-        '  SHA256SUMS.txt   mã SHA-256 của các file .exe, để kiểm file không bị đổi',
+        '  SHA256SUMS.txt   mã SHA-256 của các file .exe và file giấy phép bên thứ ba, để kiểm file không bị đổi',
         '  LICENSE.txt      giấy phép MIT của Transfer OS',
-        '  NOTICE.md        ghi công bên thứ ba'
+        '  NOTICE.md        ghi công bên thứ ba (dữ liệu quy tắc ứng dụng)',
+        '  THIRD-PARTY-NOTICES.txt   giấy phép của các thành phần mã nguồn mở và của Microsoft nằm trong các file .exe',
+        '  RUST-STD-COPYRIGHT.html   giấy phép của thư viện chuẩn Rust (THIRD-PARTY-NOTICES.txt dẫn tới)'
     )
     # UTF-8 có BOM, xuống dòng CRLF: Notepad nào cũng hiện đúng tiếng Việt.
     $utf8Bom = [Text.UTF8Encoding]::new($true)
     [IO.File]::WriteAllText((Join-Path $Stage 'README-USB.txt'), ($readme -join "`r`n") + "`r`n", $utf8Bom)
-    $sums = foreach ($e in $Exes) {
+    $sums = foreach ($e in @($Exes) + $NoticeFiles) {
         '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Stage $e)).Hash.ToLowerInvariant(), $e
     }
     [IO.File]::WriteAllText((Join-Path $Stage 'SHA256SUMS.txt'), ($sums -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
@@ -249,4 +286,11 @@ function Invoke-Package {
 }
 
 if ($Step -in 'All', 'Build') { Invoke-Build }
+# Máy dev: chưa có notices thì sinh (cargo-about chỉ chạy ở đây, không bao giờ ở -Step Package). Có rồi thì dùng
+# lại; Invoke-Package vẫn kiểm đầy đủ.
+if ($Step -eq 'All' -and -not (Test-Path -LiteralPath (Join-Path $NoticesDir 'SHA256SUMS.txt'))) {
+    Invoke-Checked 'Sinh THIRD-PARTY-NOTICES (New-ThirdPartyNotices.ps1)' {
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'New-ThirdPartyNotices.ps1') -OutDir $NoticesDir
+    }
+}
 if ($Step -in 'All', 'Package') { Invoke-Package }

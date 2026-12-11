@@ -71,6 +71,8 @@ jobs:
               - scripts/New-ThirdPartyNotices.ps1
               - scripts/Test-ThirdPartyNotices.ps1
               - scripts/notices/**
+              - scripts/New-Portable.ps1 # bước Package kiểm và chép notices
+              - scripts/Test-PortablePackage.ps1
       # Mã Rust của workspace gốc: mọi file trừ tài liệu và các thư mục có job riêng.
       - id: code
         uses: dorny/paths-filter@v3
@@ -287,6 +289,10 @@ jobs:
       - name: Kiểm kết quả
         shell: pwsh
         run: ./scripts/Test-ThirdPartyNotices.ps1 -NoticesDir target/notices -AgainstToolchain
+      # New-Portable.ps1 -Step Package với gói giả: từ chối khi thiếu/hỏng notices hoặc exe lệch linker.
+      - name: Kiểm bước đóng gói với notices
+        shell: pwsh
+        run: ./scripts/Test-PortablePackage.ps1 -NoticesDir target/notices
       - uses: actions/upload-artifact@v4
         with:
           name: third-party-notices

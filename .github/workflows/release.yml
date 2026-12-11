@@ -15,7 +15,75 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # THIRD-PARTY-NOTICES (scripts/notices/README.md, docs/PHAT-HANH.md). Job này KHÔNG cầm secret (không tham chiếu
+  # secrets.*): cargo-about, công cụ build bên thứ ba, chỉ được cài và chạy ở đây, không cache. Kết quả chuyển sang
+  # job `portable` bằng artifact của cùng lần chạy; outputs mang hash của SHA256SUMS.txt, image runner và phiên bản
+  # Rust để job `portable` đối chiếu (cùng image vì -Exe so major.minor linker MSVC; cùng Rust vì notices ghi
+  # nguyên văn bản quyền thư viện chuẩn của đúng toolchain đó).
+  notices:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      sums: ${{ steps.gen.outputs.sums }}
+      image: ${{ steps.gen.outputs.image }}
+      rust: ${{ steps.rust.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # Ghim đúng phiên bản stable lúc này qua RUSTUP_TOOLCHAIN (thắng rust-toolchain.toml); job portable cài đúng nó.
+      - name: Rust stable + rust-docs (rustup của runner)
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-docs --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup thất bại (mã thoát $LASTEXITCODE)" }
+          $v = @(rustup run stable rustc --version)[0]
+          if ($LASTEXITCODE -ne 0 -or $v -notmatch '^rustc (\d+\.\d+\.\d+) ') { throw "Không đọc được phiên bản rustc: '$v'" }
+          "RUSTUP_TOOLCHAIN=stable" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "version=$($Matches[1])" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - name: npm ci
+        working-directory: apps/gui
+        run: npm ci
+      - name: Cài cargo-about (phiên bản ghim, --locked, không cache)
+        run: |
+          cargo install cargo-about --version =0.9.3 --locked --features cli
+          if ($LASTEXITCODE -ne 0) { throw "cargo install cargo-about thất bại (mã thoát $LASTEXITCODE)" }
+      - name: Tự kiểm (dữ liệu giả)
+        run: |
+          ./scripts/Test-ThirdPartyNotices.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Test-ThirdPartyNotices.ps1 HỎNG' }
+      - name: Sinh THIRD-PARTY-NOTICES và đối chiếu toolchain của job này
+        id: gen
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'notices'
+          ./scripts/New-ThirdPartyNotices.ps1 -OutDir $dir
+          ./scripts/Test-ThirdPartyNotices.ps1 -NoticesDir $dir -AgainstToolchain
+          if ($LASTEXITCODE -ne 0) { throw 'Test-ThirdPartyNotices.ps1 -AgainstToolchain HỎNG' }
+          if (-not $env:ImageOS -or -not $env:ImageVersion) { throw 'Runner không có ImageOS/ImageVersion' }
+          $sums = (Get-FileHash -LiteralPath (Join-Path $dir 'SHA256SUMS.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sums=$sums" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+          "image=$env:ImageOS/$env:ImageVersion" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: third-party-notices
+          path: |
+            ${{ runner.temp }}/notices/THIRD-PARTY-NOTICES.txt
+            ${{ runner.temp }}/notices/RUST-STD-COPYRIGHT.html
+            ${{ runner.temp }}/notices/third-party-notices.json
+            ${{ runner.temp }}/notices/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
   portable:
+    needs: notices
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -26,17 +94,21 @@ jobs:
         shell: pwsh
     # Job này cầm secret ký số: chỉ dùng action của GitHub (actions/*), ghim theo SHA commit (chú thích là tag
     # lúc ghim); không action bên thứ ba, không cache (rust-cache, cache npm) để bản phát hành build sạch từ mã
-    # nguồn và không nhận lại cache do nhánh khác ghi. Rust lấy bằng rustup có sẵn trên runner.
+    # nguồn và không nhận lại cache do nhánh khác ghi. Rust lấy bằng rustup có sẵn trên runner, đúng phiên bản job
+    # `notices` đã dùng. Không cài, không chạy cargo-about; THIRD-PARTY-NOTICES nhận từ job `notices` (artifact).
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Rust stable (rustup của runner)
+      - name: Rust (đúng phiên bản của job notices, rustup của runner)
+        env:
+          RUST_VERSION: ${{ needs.notices.outputs.rust }}
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
+          if ($env:RUST_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Phiên bản Rust từ job notices sai dạng: '$env:RUST_VERSION'" }
+          rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { throw "rustup thất bại (mã thoát $LASTEXITCODE)" }
-          rustup default stable
-          if ($LASTEXITCODE -ne 0) { throw "rustup default thất bại (mã thoát $LASTEXITCODE)" }
+          # RUSTUP_TOOLCHAIN thắng rust-toolchain.toml ("stable") cho mọi bước sau.
+          "RUSTUP_TOOLCHAIN=$env:RUST_VERSION" | Add-Content -LiteralPath $env:GITHUB_ENV
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
@@ -46,6 +118,30 @@ jobs:
 
       - name: Build và gom exe (kiểm chỉ nạp DLL của Windows)
         run: ./scripts/New-Portable.ps1 -Step Build -OutDir "$env:RUNNER_TEMP\portable"
+
+      # THIRD-PARTY-NOTICES của cùng lần chạy (không run-id: action lấy run hiện tại), tải đúng tên vào thư mục riêng.
+      # Chỉ đọc dữ liệu, không chạy gì lấy từ artifact. Kiểm trước khi ký: hash SHA256SUMS.txt trùng output của job
+      # notices, cùng image runner, rồi Test-ThirdPartyNotices.ps1 (chỉ đọc) với 3 exe vừa build.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: third-party-notices
+          path: ${{ runner.temp }}/notices
+      - name: Kiểm THIRD-PARTY-NOTICES nhận từ job notices
+        env:
+          SUMS: ${{ needs.notices.outputs.sums }}
+          IMAGE: ${{ needs.notices.outputs.image }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'notices'
+          if ($env:SUMS -notmatch '^[0-9a-f]{64}$') { throw "Hash SHA256SUMS.txt từ job notices sai dạng: '$env:SUMS'" }
+          $got = (Get-FileHash -LiteralPath (Join-Path $dir 'SHA256SUMS.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:SUMS) { throw 'SHA256SUMS.txt nhận được khác bản job notices đã sinh' }
+          if (-not $env:IMAGE -or -not $env:ImageOS -or -not $env:ImageVersion) { throw 'Thiếu thông tin image runner' }
+          if ("$env:ImageOS/$env:ImageVersion" -ne $env:IMAGE) {
+            throw "Job notices chạy image $env:IMAGE, job này $env:ImageOS/$env:ImageVersion: chạy lại workflow"
+          }
+          $exes = (@('tos.exe', 'tos-agent.exe', 'tos-cli.exe') | ForEach-Object { Join-Path "$env:RUNNER_TEMP\portable\TransferOS-portable" $_ }) -join ','
+          ./scripts/Test-ThirdPartyNotices.ps1 -NoticesDir $dir -Exe $exes
+          if ($LASTEXITCODE -ne 0) { throw 'Test-ThirdPartyNotices.ps1 -NoticesDir -Exe HỎNG' }
 
       - name: Tìm signtool
         if: env.HAS_CERT == 'true'
@@ -97,9 +193,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "$($exe.Name): chữ ký không hợp lệ (mã thoát $LASTEXITCODE)" }
           }
 
-      - name: README-USB.txt, SHA256SUMS.txt, zip
+      - name: THIRD-PARTY-NOTICES, README-USB.txt, SHA256SUMS.txt, zip
         id: pkg
-        run: ./scripts/New-Portable.ps1 -Step Package -OutDir "$env:RUNNER_TEMP\portable"
+        run: ./scripts/New-Portable.ps1 -Step Package -OutDir "$env:RUNNER_TEMP\portable" -NoticesDir "$env:RUNNER_TEMP\notices"
 
       - name: Đối chiếu chữ ký, tag và phiên bản
         env:

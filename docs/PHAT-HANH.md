@@ -1,7 +1,8 @@
 # Phát hành bản chạy thẳng từ USB (P6-6)
 
 Bản USB là một thư mục, không có bộ cài: `tos.exe` (giao diện), `tos-agent.exe` (phần xử lý nền, quyền admin),
-`tos-cli.exe`, `README-USB.txt`, `SHA256SUMS.txt`, `LICENSE.txt`, `NOTICE.md`. Chỉ x64, chỉ Windows 11.
+`tos-cli.exe`, `README-USB.txt`, `SHA256SUMS.txt`, `LICENSE.txt`, `NOTICE.md`, `THIRD-PARTY-NOTICES.txt`,
+`RUST-STD-COPYRIGHT.html`. Chỉ x64, chỉ Windows 11.
 
 ## Build
 
@@ -11,7 +12,31 @@ Bản USB là một thư mục, không có bộ cài: `tos.exe` (giao diện), `
   `workflows` của `ci.yml` chỉ parse YAML các workflow (`yq` có sẵn trên runner), kiểm mọi `uses:` của
   `release.yml` là `actions/*` ghim SHA commit, và parse `scripts/*.ps1` (có BOM UTF-8).
 - **Trên máy dev**: `pwsh -File .\scripts\New-Portable.ps1` → `target\portable\TransferOS-portable\` và
-  `target\portable\TransferOS-portable-<phiên bản>-x64-CHUA-KY.zip`. Cần Rust stable (MSVC) và Node 24.
+  `target\portable\TransferOS-portable-<phiên bản>-x64-CHUA-KY.zip`. Cần Rust stable (MSVC) và Node 24. Lần đầu
+  script sinh THIRD-PARTY-NOTICES vào `target\portable\notices` nên cần thêm cargo-about và component `rust-docs`
+  (`scripts/notices/README.md`).
+
+## Giấy phép bên thứ ba (THIRD-PARTY-NOTICES)
+
+Gói nào cũng phải có `THIRD-PARTY-NOTICES.txt` và `RUST-STD-COPYRIGHT.html`. `New-Portable.ps1 -Step Package` dừng,
+không tạo gói, khi thiếu hai file này hoặc khi chúng không qua `scripts/Test-ThirdPartyNotices.ps1 -NoticesDir
+-Exe`. Cách sinh và nội dung: `scripts/notices/README.md`.
+
+Trong `release.yml`:
+
+- **Job `notices`** không cầm secret. Đây là job duy nhất cài và chạy cargo-about: ghim phiên bản, `--locked`,
+  không cache. Nó chạy `-AgainstToolchain` để đối chiếu với toolchain của chính nó, đẩy artifact
+  `third-party-notices`, và xuất qua `outputs` hash của `SHA256SUMS.txt`, image runner và phiên bản Rust.
+- **Job `portable`** cầm secret ký, chạy sau `notices`.
+  - Không cài, không chạy cargo-about, không khôi phục cache nào.
+  - Cài đúng phiên bản Rust của job `notices` (`RUSTUP_TOOLCHAIN`).
+  - Tải artifact của cùng lần chạy, so hash `SHA256SUMS.txt` và image runner với outputs của `notices`.
+  - Chạy `Test-ThirdPartyNotices.ps1 -NoticesDir -Exe` (chỉ đọc, với 3 exe vừa build) **trước khi ký**.
+  - Bước Package kiểm lại lần nữa rồi chép notices vào gói.
+- **Ràng buộc cùng image runner.** Job build exe và job `notices` phải chạy cùng image (`windows-latest` tại cùng
+  thời điểm). `-Exe` so major.minor của linker trong header PE của exe với phiên bản MSVC ghi trong notices, nên hai
+  image có MSVC khác nhau thì đỏ (ví dụ CI có lúc là 14.52 trong khi máy dev là 14.51). Nếu GitHub đổi image giữa
+  hai job, chạy lại workflow.
 
 Script kiểm mỗi exe chỉ nạp DLL có trong `System32` (đọc bảng import của file PE): không cần VC++
 Redistributable, không cần `WebView2Loader.dll`. `tos-cli`/`tos-agent` build với `+crt-static` chỉ trong lần build
@@ -84,8 +109,5 @@ của Microsoft, nút "Mở trang tải về" mở trình duyệt, rồi thoát 
   từ ADR 0010 mục 6 (#67) agent mở `%ProgramData%\TransferOS\staging` ngay lúc khởi động trên mọi máy, kể cả máy
   nguồn, và dọn run cũ ở đó. `README-USB.txt` đã ghi đúng hai thư mục này. Cần lead chọn: ghi vào ADR là ngoại lệ
   "thư mục làm việc của chính Transfer OS", hay chỉ mở staging khi máy đóng vai máy đích (sửa `tos-agent`, làn C).
-- **Giấy phép bên thứ ba**: gói mới có `LICENSE` của dự án và `rules/NOTICE.md`. Ghi công các crate và gói npm nằm
-  trong exe (ví dụ `lucide-react`, ISC) cần sinh tự động lúc đóng gói (`cargo about`, `license-checker`...), phải
-  thêm công cụ vào CI.
 - **Một file chạy hay một thư mục**: `docs/THIET-KE.md` ghi "một file chạy duy nhất", gói hiện có 3 exe vì agent phải
   là tiến trình admin riêng, cùng thư mục với `tos.exe` (ADR 0003).

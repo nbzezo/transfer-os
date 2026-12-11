@@ -91,9 +91,12 @@ if (-not $NoticesDir) {
         Check 'dấu # trong chuỗi TOML không bị coi là chú thích' {
             (Remove-TomlComments 'a = ["x#y"] # c') -eq 'a = ["x#y"]'
         }
-        Check 'ci.yml cài đúng phiên bản cargo-about ghim' {
-            $ci = [IO.File]::ReadAllText((Join-Path $Repo '.github/workflows/ci.yml'))
-            $ci -match [regex]::Escape("cargo install cargo-about --version =$(Get-CargoAboutVersion) --locked")
+        Check 'ci.yml và release.yml cài đúng phiên bản cargo-about ghim' {
+            $want = [regex]::Escape("cargo install cargo-about --version =$(Get-CargoAboutVersion) --locked")
+            $bad = @('ci.yml', 'release.yml' | Where-Object {
+                    [IO.File]::ReadAllText((Join-Path $Repo ".github/workflows/$_")) -notmatch $want })
+            if ($bad) { throw "sai hoặc thiếu ở: $($bad -join ', ')" }
+            $true
         }
 
         # --- native.json -----------------------------------------------------------------------------------------------
@@ -244,11 +247,22 @@ if (-not $NoticesDir) {
 }
 
 # --- Kết quả thật của New-ThirdPartyNotices.ps1 (chỉ đọc) ------------------------------------------------------
+# Đọc được cả bộ file thì mới kiểm tiếp; thiếu hay hỏng file thì báo HỎNG như mọi mục khác (không ném lỗi thô).
+$loaded = $false
 if ($NoticesDir) {
-    $txtPath = Join-Path $NoticesDir 'THIRD-PARTY-NOTICES.txt'
-    $bytes = [IO.File]::ReadAllBytes($txtPath)
-    $txt = [IO.File]::ReadAllText($txtPath)
-    $sum = Get-Content -LiteralPath (Join-Path $NoticesDir 'third-party-notices.json') -Raw | ConvertFrom-Json
+    Check 'thư mục kết quả có đủ THIRD-PARTY-NOTICES.txt, third-party-notices.json, SHA256SUMS.txt' {
+        $miss = @('THIRD-PARTY-NOTICES.txt', 'third-party-notices.json', 'SHA256SUMS.txt' |
+                Where-Object { -not (Test-Path -LiteralPath (Join-Path $NoticesDir $_) -PathType Leaf) })
+        if ($miss) { throw "thiếu: $($miss -join ', ') trong $NoticesDir" }
+        $txtPath = Join-Path $NoticesDir 'THIRD-PARTY-NOTICES.txt'
+        $script:bytes = [IO.File]::ReadAllBytes($txtPath)
+        $script:txt = [IO.File]::ReadAllText($txtPath)
+        $script:sum = Get-Content -LiteralPath (Join-Path $NoticesDir 'third-party-notices.json') -Raw | ConvertFrom-Json
+        $script:loaded = $true
+        $true
+    }
+}
+if ($loaded) {
     $pkg = Get-Content -LiteralPath (Join-Path $Repo 'apps/gui/package.json') -Raw | ConvertFrom-Json
     $npmNames = @($sum.npm | ForEach-Object { $_.name })
     Check 'SHA256SUMS.txt khớp, đủ đúng các file đi kèm' {
