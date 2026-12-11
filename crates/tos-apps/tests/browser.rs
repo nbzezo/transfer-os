@@ -34,6 +34,13 @@ impl Drop for Tmp {
     }
 }
 
+/// Nối đường dẫn tương đối kiểu Windows (`\` ngăn cách) vào `base` theo từng thành phần, để cây thư mục
+/// giống nhau trên mọi nền tảng (trên Linux `Path::join` coi cả chuỗi có `\` là một tên).
+fn at(base: &Path, rel: &str) -> PathBuf {
+    rel.split('\\')
+        .fold(base.to_path_buf(), |p, part| p.join(part))
+}
+
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -179,7 +186,7 @@ const GOOGLE: &str = "https://clients2.google.com/service/update2/crx";
 #[test]
 fn chromium_lists_store_extensions_and_other_profiles_copies_nothing_itself() {
     let t = Tmp::new("chromium");
-    let ud = t.0.join(r"AppData\Local\Google\Chrome\User Data");
+    let ud = at(&t.0, r"AppData\Local\Google\Chrome\User Data");
     let def = ud.join("Default");
     let settings = [
         format!(r#""{ID_A}":{}"#, ext(1, "uBlock Origin", GOOGLE, "")),
@@ -283,7 +290,10 @@ fn chromium_lists_store_extensions_and_other_profiles_copies_nothing_itself() {
 fn opera_profile_is_the_data_dir_and_edge_links_to_edge_store() {
     let t = Tmp::new("opera-edge");
     write(
-        &t.0.join(r"AppData\Roaming\Opera Software\Opera Stable\Preferences"),
+        &at(
+            &t.0,
+            r"AppData\Roaming\Opera Software\Opera Stable\Preferences",
+        ),
         &chrome_prefs(
             "x",
             &format!(
@@ -298,7 +308,10 @@ fn opera_profile_is_the_data_dir_and_edge_links_to_edge_store() {
         ),
     );
     write(
-        &t.0.join(r"AppData\Local\Microsoft\Edge\User Data\Default\Preferences"),
+        &at(
+            &t.0,
+            r"AppData\Local\Microsoft\Edge\User Data\Default\Preferences",
+        ),
         &chrome_prefs(
             "Hồ sơ 1",
             &format!(
@@ -328,7 +341,7 @@ fn opera_profile_is_the_data_dir_and_edge_links_to_edge_store() {
 const FF: &str = r"AppData\Roaming\Mozilla\Firefox";
 
 fn firefox_tree(root: &Path, ini: &str) -> PathBuf {
-    let ff = root.join(FF);
+    let ff = at(root, FF);
     write(&ff.join("profiles.ini"), ini);
     write(
         &ff.join("installs.ini"),
@@ -341,9 +354,9 @@ fn firefox_profile(dir: &Path) {
     for f in FIREFOX_FILES {
         write(&dir.join(f), "data");
     }
-    write(&dir.join(r"extensions\uBlock0@raymondhill.net.xpi"), "xpi");
+    write(&at(dir, r"extensions\uBlock0@raymondhill.net.xpi"), "xpi");
     write(
-        &dir.join(r"bookmarkbackups\bookmarks-2026-12-01.jsonlz4"),
+        &at(dir, r"bookmarkbackups\bookmarks-2026-12-01.jsonlz4"),
         "b",
     );
     plant_secrets(dir);
@@ -366,10 +379,10 @@ const TWO_PROFILES: &str = "[Profile1]\nName=default\nIsRelative=1\nPath=Profile
 fn firefox_copies_allowed_files_of_every_profile_and_never_secrets() {
     let t = Tmp::new("firefox");
     let ff = firefox_tree(&t.0, TWO_PROFILES);
-    firefox_profile(&ff.join(r"Profiles\abc.default-release"));
-    firefox_profile(&ff.join(r"Profiles\xyz.default"));
+    firefox_profile(&at(&ff, r"Profiles\abc.default-release"));
+    firefox_profile(&at(&ff, r"Profiles\xyz.default"));
     // Thư mục khác trong Firefox không phải hồ sơ: không chép.
-    write(&ff.join(r"Crash Reports\x.dmp"), "x");
+    write(&at(&ff, r"Crash Reports\x.dmp"), "x");
 
     let found = scan_user(&sid(), &t.0);
     assert_eq!(found.len(), 1);
@@ -430,7 +443,7 @@ fn firefox_profile_outside_blocks_all_firefox_files() {
                [Profile1]\nName=khac\nIsRelative=0\nPath=D:\\Firefox\\khac\n\n\
                [Profile2]\nName=leo\nIsRelative=1\nPath=../../leo\n";
     let ff = firefox_tree(&t.0, ini);
-    firefox_profile(&ff.join(r"Profiles\abc.default-release"));
+    firefox_profile(&at(&ff, r"Profiles\abc.default-release"));
     let found = scan_user(&sid(), &t.0);
     let f = &found[0];
     assert!(f.files.is_empty(), "{:?}", rels(f));
@@ -491,7 +504,7 @@ fn firefox_unverifiable_metadata_blocks_copy() {
             Some(text) => write(&ff.join("installs.ini"), text),
             None => {}
         }
-        firefox_profile(&ff.join(r"Profiles\abc.default-release"));
+        firefox_profile(&at(&ff, r"Profiles\abc.default-release"));
         let found = scan_user(&sid(), &t.0);
         let f = &found[0];
         assert!(f.files.is_empty(), "{case}: {:?}", rels(f));
@@ -510,7 +523,7 @@ fn firefox_unverifiable_metadata_blocks_copy() {
         &t.0,
         &format!("[InstallAAA]\nDefault=PROFILES/abc.default-release\n\n{good}"),
     );
-    firefox_profile(&ff.join(r"Profiles\abc.default-release"));
+    firefox_profile(&at(&ff, r"Profiles\abc.default-release"));
     let f = &scan_user(&sid(), &t.0)[0];
     assert!(f.warnings.is_empty(), "{:?}", f.warnings);
     assert!(!f.files.is_empty());
@@ -520,9 +533,9 @@ fn firefox_unverifiable_metadata_blocks_copy() {
 fn firefox_wrong_kind_entry_is_reported_not_copied() {
     let t = Tmp::new("ff-kind");
     let ff = firefox_tree(&t.0, TWO_PROFILES);
-    let abc = ff.join(r"Profiles\abc.default-release");
+    let abc = at(&ff, r"Profiles\abc.default-release");
     firefox_profile(&abc);
-    firefox_profile(&ff.join(r"Profiles\xyz.default"));
+    firefox_profile(&at(&ff, r"Profiles\xyz.default"));
     // prefs.js là thư mục, bookmarkbackups là file: sai loại → không chép, báo; phần còn lại vẫn chép.
     std::fs::remove_file(abc.join("prefs.js")).unwrap();
     std::fs::create_dir(abc.join("prefs.js")).unwrap();
@@ -559,16 +572,16 @@ fn firefox_wrong_kind_entry_is_reported_not_copied() {
 #[test]
 fn broken_files_warn_without_losing_the_rest() {
     let t = Tmp::new("broken");
-    let ud = t.0.join(r"AppData\Local\Vivaldi\User Data");
-    write(&ud.join(r"Default\Preferences"), "{ hỏng");
+    let ud = at(&t.0, r"AppData\Local\Vivaldi\User Data");
+    write(&at(&ud, r"Default\Preferences"), "{ hỏng");
     write(
-        &ud.join(r"Profile 3\Preferences"),
+        &at(&ud, r"Profile 3\Preferences"),
         &chrome_prefs("Ba", &format!(r#""{ID_A}":{}"#, ext(1, "A", GOOGLE, ""))),
     );
     let ff = firefox_tree(&t.0, TWO_PROFILES);
-    firefox_profile(&ff.join(r"Profiles\abc.default-release"));
-    firefox_profile(&ff.join(r"Profiles\xyz.default"));
-    write(&ff.join(r"Profiles\xyz.default\extensions.json"), "[");
+    firefox_profile(&at(&ff, r"Profiles\abc.default-release"));
+    firefox_profile(&at(&ff, r"Profiles\xyz.default"));
+    write(&at(&ff, r"Profiles\xyz.default\extensions.json"), "[");
 
     let found = scan_user(&sid(), &t.0);
     let by = |rule: &str| found.iter().find(|f| f.rule == rule).unwrap();
@@ -632,17 +645,17 @@ fn junctions_are_not_followed() {
     let outside = Tmp::new("junction-outside");
     // Hồ sơ Firefox là junction ra ngoài: coi như ngoài thư mục chuẩn.
     let ff = firefox_tree(&t.0, TWO_PROFILES);
-    firefox_profile(&ff.join(r"Profiles\abc.default-release"));
+    firefox_profile(&at(&ff, r"Profiles\abc.default-release"));
     firefox_profile(&outside.0);
-    junction(&ff.join(r"Profiles\xyz.default"), &outside.0);
+    junction(&at(&ff, r"Profiles\xyz.default"), &outside.0);
     // User Data của Chrome là junction: không đọc.
     let chrome_target = outside.0.join("chrome");
     write(
-        &chrome_target.join(r"Default\Preferences"),
+        &at(&chrome_target, r"Default\Preferences"),
         &chrome_prefs("x", &format!(r#""{ID_A}":{}"#, ext(1, "A", GOOGLE, ""))),
     );
     junction(
-        &t.0.join(r"AppData\Local\Google\Chrome\User Data"),
+        &at(&t.0, r"AppData\Local\Google\Chrome\User Data"),
         &chrome_target,
     );
 
@@ -665,6 +678,6 @@ fn junctions_are_not_followed() {
         }]
     );
     // Gỡ junction trước khi xóa cây (remove_dir_all không đi theo junction, nhưng gỡ rõ cho chắc).
-    std::fs::remove_dir(ff.join(r"Profiles\xyz.default")).unwrap();
-    std::fs::remove_dir(t.0.join(r"AppData\Local\Google\Chrome\User Data")).unwrap();
+    std::fs::remove_dir(at(&ff, r"Profiles\xyz.default")).unwrap();
+    std::fs::remove_dir(at(&t.0, r"AppData\Local\Google\Chrome\User Data")).unwrap();
 }

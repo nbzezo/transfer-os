@@ -586,7 +586,7 @@ fn read_pst_paths(
         if seen.contains(&rel.to_lowercase()) {
             continue;
         }
-        let (dir, _) = rel.rsplit_once('\\').unwrap_or(("", &rel));
+        let (dir, leaf) = rel.rsplit_once('\\').unwrap_or(("", &rel));
         let dir_ok = if !root_ok {
             Probe::Bad
         } else if dir.is_empty() {
@@ -595,7 +595,9 @@ fn read_pst_paths(
             probe_dir_under(root, dir)
         };
         let file = match dir_ok {
-            Probe::Found(_) => probe(&root.join(&rel), false),
+            // Nối tên file vào thư mục đã dò từng cấp, không `root.join(&rel)`: `rel` ngăn cách bằng `\`, ngoài
+            // Windows `join` coi cả chuỗi là một tên. Trên Windows cùng một đường dẫn.
+            Probe::Found(d) => probe(&d.join(leaf), false),
             other => other,
         };
         match file {

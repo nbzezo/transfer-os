@@ -42,8 +42,15 @@ impl Drop for Tmp {
     }
 }
 
+/// Nối đường dẫn tương đối kiểu Windows (`\` ngăn cách) vào `base` theo từng thành phần, để cây thư mục
+/// giống nhau trên mọi nền tảng (trên Linux `Path::join` coi cả chuỗi có `\` là một tên).
+fn at(base: &Path, rel: &str) -> PathBuf {
+    rel.split('\\')
+        .fold(base.to_path_buf(), |p, part| p.join(part))
+}
+
 fn write(root: &Path, rel: &str, bytes: usize) {
-    let p = root.join(rel);
+    let p = at(root, rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, vec![b'x'; bytes]).unwrap();
 }
@@ -380,9 +387,9 @@ fn junctions_are_not_followed() {
     write(&outside.0, "ngoai.pst", 7);
     write(&outside.0, "mac-dinh.pst", 7);
     // Thư mục mặc định là junction: không đọc, báo.
-    junction(&t.0.join(r"Documents\Outlook Files"), &outside.0);
+    junction(&at(&t.0, r"Documents\Outlook Files"), &outside.0);
     // Thư mục hồ sơ Outlook trỏ tới là junction: tự chép.
-    junction(&t.0.join(r"Documents\Lien ket"), &outside.0);
+    junction(&at(&t.0, r"Documents\Lien ket"), &outside.0);
     let reg = hkcu(&[r"C:\Users\an\Documents\Lien ket\ngoai.pst"]);
     let f = scan_user(&user(), &t.0, &reg);
     assert!(f.psts.is_empty(), "{:?}", f.psts);
