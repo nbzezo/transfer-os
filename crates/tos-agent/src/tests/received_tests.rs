@@ -9,7 +9,9 @@ use tos_package::BaseInput;
 use tos_transport::net::{FetchRefusal, PruneRefusal};
 
 use super::*;
-use crate::received::{NOT_ENCRYPTED, base_candidate, base_candidates, fetch, prune_verdict};
+use crate::received::{
+    NOT_ENCRYPTED, base_candidate, base_candidates, fetch, hold_base, prune_verdict,
+};
 
 const BASE: &str = "goi-nen-1";
 
@@ -292,8 +294,15 @@ fn unopened_presync_then_incremental_unlock_once_and_apply() {
             plan: test_plan("an"),
         },
     );
-    // Gói nền của gói này đang được lần nhận qua mạng khác giữ: áp xong sẽ dọn nó, nên không áp.
-    *l.pairing.2.lock().unwrap() = Some(BASE.to_ascii_uppercase());
+    // Chạy đua `held` ↔ `applying` ("ghi trước, đọc sau" ở cả hai bên), gọi thẳng hàm kiểm của máy nhận trên cùng
+    // ô `held` mà `start` đọc. Lần nhận giữ gói nền trước → `start` thấy và không áp (áp xong sẽ dọn gói nền).
+    hold_base(
+        &l.pairing.2,
+        &store(&l),
+        &incoming(&l),
+        &BASE.to_ascii_uppercase(),
+    )
+    .unwrap();
     let e = fails(&mut l.agent, Call::Start(None));
     assert_eq!(e.code, ErrorCode::InvalidState);
     assert!(e.message.contains("gói nền"), "{e:?}");
@@ -305,10 +314,15 @@ fn unopened_presync_then_incremental_unlock_once_and_apply() {
     *l.pairing.2.lock().unwrap() = None;
     ok(&mut l.agent, Call::Start(None));
     assert_eq!(state_of(&l, PKG).apply, Apply::Applying);
-    // Gói tăng dần dùng gói nền này đang áp → gói nền không cho lần nhận khác dùng nữa.
+    // `start` ghi `applying` trước → lần nhận sau bị từ chối và không để lại `held`.
     assert_eq!(
-        base_candidate(&store(&l), &incoming(&l), BASE).map(|_| ()),
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE),
         Err(NotBase::Applied)
+    );
+    assert_eq!(
+        *l.pairing.2.lock().unwrap(),
+        None,
+        "bị từ chối thì trả held về"
     );
     let evs = until_finished(&mut l);
     assert!(

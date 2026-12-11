@@ -4,7 +4,7 @@
 //! Log chỉ ghi mã gói (ADR 0008): không mật khẩu, khóa, manifest hay tên máy.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tos_core::received::{
     Apply, Load, NoPrune, NotBase, Opened, PackageState, ReceivedStore, Via, file_blake3, is_link,
@@ -73,6 +73,28 @@ pub fn base_candidate(
         created_unix,
         source_hostname,
     })
+}
+
+/// `Open { base }` của lần nhận qua mạng: giữ gói nền `base` (`held`) tới khi lần nhận kết thúc.
+///
+/// Thứ tự "ghi trước, đọc sau", đối xứng với `Agent::start` (ghi `applying` rồi mới đọc `held`): đặt `held` **trước**
+/// rồi mới kiểm `state.json`; bị từ chối thì trả `held` về như cũ. Mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia:
+/// hoặc `start` thấy `held` và không áp, hoặc ở đây thấy gói tăng dần dùng gói nền này đang áp và từ chối.
+pub fn hold_base(
+    held: &Mutex<Option<String>>,
+    store: &ReceivedStore,
+    incoming: &Path,
+    base: &str,
+) -> Result<(), NotBase> {
+    let prev = held
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace(base.to_string());
+    let checked = base_candidate(store, incoming, base).map(|_| ());
+    if checked.is_err() {
+        *held.lock().unwrap_or_else(|p| p.into_inner()) = prev;
+    }
+    checked
 }
 
 /// Danh sách gói nền gửi máy nguồn khi ghép bằng mã: mới nhận trước, tối đa `MAX_BASE_CANDIDATES` của làn T (16;

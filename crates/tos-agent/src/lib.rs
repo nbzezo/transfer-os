@@ -1420,7 +1420,8 @@ impl Agent {
                 tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
                 return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
             }
-            // Từ đây `Open { base }` mới bị từ chối (`consumed_as_base`); kiểm lại lần nhận vừa kịp giữ gói nền.
+            // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held` rồi mới kiểm `state.json`): đã ghi
+            // `applying` rồi mới đọc `held`, nên mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia.
             if held(self.pairing.as_ref()) {
                 if let Some(prev) = before
                     && let Err(e) = store.set_apply(&id, prev, self.machine.fs())

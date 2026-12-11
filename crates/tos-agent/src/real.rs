@@ -253,9 +253,7 @@ fn wire_received(
     });
     let (st, inc, hold) = (store.clone(), incoming.to_path_buf(), held.clone());
     rx.set_base_check(move |base| {
-        received::base_candidate(&st, &inc, base).map_err(received::fetch_refusal)?;
-        *hold.lock().unwrap_or_else(|p| p.into_inner()) = Some(base.to_string());
-        Ok(())
+        received::hold_base(&hold, &st, &inc, base).map_err(received::fetch_refusal)
     });
     rx.set_prune_check(move |id| received::prune_verdict(&store, id));
 }
