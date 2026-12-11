@@ -1210,7 +1210,9 @@ impl tos_core::FsOps for ProbeOps {
 }
 
 /// Khóa của lần nhận nhả **sau** khi `state.json` (có `base`) đã ghi: trong lúc ghi, bên dọn không lấy được khóa.
-/// Ghi lỗi với gói tăng dần: thư mục gói vừa nhận bị xóa trước khi nhả khóa.
+/// Lỗi trước khi kiểm được trạng thái dưới `state.lock` (ở đây: khóa thư mục `packages` lỗi): giữ thư mục gói (chưa
+/// biết bên áp có đang dùng không). Lỗi ghi **sau** khi đã kiểm (file tạm bị chặn): xóa gói tăng dần vừa nhận trước
+/// khi nhả khóa.
 #[test]
 fn receive_hold_outlives_the_state_write() {
     let pw = test_password();
@@ -1225,10 +1227,24 @@ fn receive_hold_outlives_the_state_write() {
         opened: None,
         removed_unix: None,
     };
-    for fail in [false, true] {
+    let tmp_blocker = l
+        .root
+        .join("data")
+        .join("packages")
+        .join(TANG_2)
+        .join("state.json.tmp");
+    for (fail, write_fails, deleted) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
         let dir = incoming(&l).join(TANG_2);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(tos_package::MANIFEST), b"x").unwrap();
+        if write_fails {
+            // Thư mục không rỗng đúng tên file tạm: `write_state` không xóa được nó, ghi lỗi sau khi đã kiểm.
+            fs::create_dir_all(tmp_blocker.join("x")).unwrap();
+        }
         let ops = ProbeOps {
             store: store(&l),
             cleaner_got_lock: Default::default(),
@@ -1236,13 +1252,20 @@ fn receive_hold_outlives_the_state_write() {
         };
         let hold = HeldLock::new(store(&l).lock(BASE, LockMode::Use).unwrap());
         let r = store(&l).record_received(TANG_2, &state, &dir, &ops, hold);
-        assert_eq!(r.is_err(), fail);
+        assert_eq!(r.is_err(), fail || write_fails);
         let seen = ops.cleaner_got_lock.into_inner().unwrap();
         assert!(!seen.is_empty() && seen.iter().all(|got| !got), "{seen:?}");
         assert!(
             store(&l).lock(BASE, LockMode::Clean).unwrap().is_some(),
             "đã nhả"
         );
-        assert_eq!(dir.exists(), !fail, "ghi lỗi thì xóa gói tăng dần vừa nhận");
+        assert_eq!(
+            dir.exists(),
+            !deleted,
+            "fail={fail} write_fails={write_fails}"
+        );
+        if write_fails {
+            fs::remove_dir_all(&tmp_blocker).unwrap();
+        }
     }
 }
