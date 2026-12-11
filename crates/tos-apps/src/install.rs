@@ -4,7 +4,7 @@
 //!
 //! Chưa có ở đây (việc sau): phân giải `winget.exe` theo danh tính gói App Installer và kiểm nguồn (làn W), chạy
 //! tiến trình thật có thời gian chờ và dừng cây tiến trình, đọc ảnh chụp khóa Uninstall, nối vào planner/agent (làn C),
-//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes_for`]
+//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes`]
 //! (bộ đọc `serde_norway`, chỉ các trường cần, có giới hạn kích thước và số installer).
 //!
 //! Quyết định chỉ bằng mã thoát và dữ liệu cấu trúc, không đọc chữ in ra của winget. Không log tên app, mã winget,
@@ -450,7 +450,112 @@ pub struct ManifestCodes {
     pub installers: Vec<ManifestInstaller>,
 }
 
-/// Phần của manifest YAML mà (f) cần. Các trường khác của winget bị bỏ qua; khai trùng một trường ⇒ lỗi (mơ hồ).
+/// Số mục `AppsAndFeaturesEntries` tối đa ở gốc hay ở một installer; vượt ⇒ (f) không đạt.
+const MAX_MANIFEST_ARP_ENTRIES: usize = 16;
+/// Tổng số mã của mọi installer (kể cả mã kế thừa từ gốc); vượt ⇒ (f) không đạt.
+const MAX_MANIFEST_PRODUCT_CODES: usize = 256;
+/// Độ dài tối đa một `ProductCode` (schema winget: 255).
+const MAX_PRODUCT_CODE_CHARS: usize = 255;
+/// Độ lồng ngoặc flow (`[`, `{`) tối đa, đếm thô theo byte trước khi parse. libyaml chậm siêu tuyến tính với ngoặc
+/// lồng rất sâu (500 000 `[` lồng: > 30 s), nên phải chặn trước khi gọi bộ đọc.
+const MAX_MANIFEST_FLOW_DEPTH: usize = 8;
+/// Cột bắt đầu nội dung tối đa của một dòng: thụt lề cộng các ký hiệu `- `, `? `, `: ` đứng đầu dòng. Mỗi tầng lồng
+/// dạng block cần nội dung lùi vào ít nhất một cột, nên độ lồng block ≤ giá trị này. Cần vì `serde_norway` bỏ qua
+/// trường không dùng mà không kiểm độ sâu (giới hạn đệ quy 128 của nó chỉ áp cho trường được đọc).
+const MAX_MANIFEST_LINE_INDENT: usize = 64;
+
+/// Quét thô trước khi parse, O(n), không cấp phát. Từ chối (`false`):
+/// - **anchor/alias** (`&tên`, `*tên`): alias cho phép một chuỗi lớn được chép vào mọi trường giữ lại (bộ nhớ vượt xa
+///   1 MiB đầu vào) hay "billion laughs"; manifest winget không dùng. Nhận dạng: `&`/`*` không đứng sau chữ/số ASCII
+///   (một nút YAML không thể bắt đầu ngay sau chữ/số) và có ký tự tên theo sau. Chữ trong chuỗi giống mẫu này (ví dụ
+///   `"*beta"`) cũng bị từ chối: chỉ làm (f) không đạt, không bao giờ để lọt alias.
+/// - ngoặc flow lồng quá [`MAX_MANIFEST_FLOW_DEPTH`] (đếm cả ngoặc trong chuỗi: cũng chỉ từ chối thừa);
+/// - dòng có nội dung bắt đầu quá cột [`MAX_MANIFEST_LINE_INDENT`] (giới hạn độ lồng block).
+fn prescan_ok(yaml: &[u8]) -> bool {
+    yaml.split(|&b| b == b'\n')
+        .all(|line| content_column(line) <= MAX_MANIFEST_LINE_INDENT)
+        && flow_and_aliases_ok(yaml)
+}
+
+/// Cột nội dung của một dòng: bỏ khoảng trắng đầu dòng và các ký hiệu block `-`, `?`, `:` (theo sau là khoảng trắng
+/// hay hết dòng) đứng đầu.
+fn content_column(line: &[u8]) -> usize {
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\r');
+    let mut i = line.iter().take_while(|b| is_space(b)).count();
+    while let Some(b'-' | b'?' | b':') = line.get(i) {
+        if !line.get(i + 1).is_none_or(is_space) {
+            break;
+        }
+        i += 1;
+        i += line[i..].iter().take_while(|b| is_space(b)).count();
+    }
+    i
+}
+
+fn flow_and_aliases_ok(yaml: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut prev: Option<u8> = None;
+    for (i, &b) in yaml.iter().enumerate() {
+        match b {
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_MANIFEST_FLOW_DEPTH {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b'&' | b'*' => {
+                let at_node_start = !prev.is_some_and(|p| p.is_ascii_alphanumeric());
+                let named = yaml.get(i + 1).is_some_and(|n| {
+                    !matches!(
+                        n,
+                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                    )
+                });
+                if at_node_start && named {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        prev = Some(b);
+    }
+    true
+}
+
+/// Dãy YAML có tối đa `N` phần tử: lỗi ngay khi gặp phần tử thứ `N + 1`, không đọc tiếp.
+struct Bounded<T, const N: usize>(Vec<T>);
+
+impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::Deserialize<'de> for Bounded<T, N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T, const N: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for V<T, N> {
+            type Value = Bounded<T, N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a sequence of at most {N} items")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    if items.len() == N {
+                        return Err(serde::de::Error::invalid_length(N + 1, &self));
+                    }
+                    items.push(item);
+                }
+                Ok(Bounded(items))
+            }
+        }
+        d.deserialize_seq(V(std::marker::PhantomData))
+    }
+}
+
+type ArpEntries = Bounded<RawArpEntry, MAX_MANIFEST_ARP_ENTRIES>;
+
+/// Phần của manifest YAML mà (f) cần. Các trường khác của winget bị bỏ qua (không cấp phát); khai trùng một trường ⇒
+/// lỗi (mơ hồ).
 #[derive(serde::Deserialize)]
 struct RawManifest {
     #[serde(rename = "PackageIdentifier")]
@@ -463,9 +568,9 @@ struct RawManifest {
     #[serde(rename = "ProductCode")]
     product_code: Option<String>,
     #[serde(rename = "AppsAndFeaturesEntries")]
-    apps_and_features_entries: Option<Vec<RawArpEntry>>,
+    apps_and_features_entries: Option<ArpEntries>,
     #[serde(rename = "Installers")]
-    installers: Vec<RawInstaller>,
+    installers: Bounded<RawInstaller, MAX_MANIFEST_INSTALLERS>,
 }
 
 #[derive(serde::Deserialize)]
@@ -477,7 +582,7 @@ struct RawInstaller {
     #[serde(rename = "ProductCode")]
     product_code: Option<String>,
     #[serde(rename = "AppsAndFeaturesEntries")]
-    apps_and_features_entries: Option<Vec<RawArpEntry>>,
+    apps_and_features_entries: Option<ArpEntries>,
 }
 
 #[derive(serde::Deserialize)]
@@ -506,92 +611,75 @@ fn parse_arch(s: &str) -> Option<Option<Arch>> {
     }
 }
 
-fn arp_codes(entries: &[RawArpEntry]) -> impl Iterator<Item = &String> {
-    entries.iter().filter_map(|e| e.product_code.as_ref())
-}
-
-/// Manifest V đã đọc: mã winget, phiên bản và mã theo từng installer.
-struct ParsedManifest {
-    id: String,
-    version: String,
-    codes: ManifestCodes,
-}
-
-fn parse_manifest(yaml: &[u8]) -> Option<ParsedManifest> {
-    if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES {
+/// Đọc manifest YAML của đúng gói `winget_id`, phiên bản `version` (do `winget download` ghi ra) cho điều kiện (f).
+///
+/// `None` (⇒ (f) không đạt) khi: rỗng hay quá [`MAX_MANIFEST_BYTES`]; có anchor/alias hay ngoặc flow lồng quá sâu
+/// hay dòng thụt quá sâu (quét trước khi parse); YAML lỗi, nhiều tài liệu, kiểu sai, khai trùng trường hay lồng quá giới hạn của
+/// `serde_norway`; thiếu `PackageIdentifier`, `PackageVersion` hay `Installers`; `PackageIdentifier` khác `winget_id`
+/// (không phân biệt hoa thường ASCII, như winget) hay `PackageVersion` khác đúng nguyên văn `version`; không có hoặc
+/// quá [`MAX_MANIFEST_INSTALLERS`] installer, quá 16 mục `AppsAndFeaturesEntries` một chỗ (cả hai kiểm ngay lúc đọc);
+/// tổng quá 256 mã; `Scope` hay `Architecture` có giá trị lạ; một `ProductCode` rỗng hay dài quá 255.
+///
+/// `Scope`, `ProductCode`, `AppsAndFeaturesEntries` ở gốc được áp vào installer không tự khai trường đó (khai ở installer
+/// thì thay gốc, từng trường riêng). `product_codes` của mỗi installer đã sắp xếp, không trùng.
+pub fn read_manifest_codes(yaml: &[u8], winget_id: &str, version: &str) -> Option<ManifestCodes> {
+    if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES || !prescan_ok(yaml) {
         return None;
     }
     // Lỗi cú pháp, kiểu sai, trường trùng, nhiều tài liệu ⇒ `None`. Không log lỗi: nó có thể chứa nội dung (mục 9).
     let raw: RawManifest = serde_norway::from_slice(yaml).ok()?;
-    if raw.installers.is_empty() || raw.installers.len() > MAX_MANIFEST_INSTALLERS {
+    if raw.package_identifier.is_empty()
+        || raw.package_version.is_empty()
+        || !raw.package_identifier.eq_ignore_ascii_case(winget_id)
+        || raw.package_version != version
+    {
         return None;
     }
-    if raw.package_identifier.is_empty() || raw.package_version.is_empty() {
+    let raw_installers = raw.installers.0;
+    if raw_installers.is_empty() {
         return None;
     }
     let root_scope = match raw.scope.as_deref() {
         Some(s) => parse_scope(s)?,
         None => None,
     };
-    let mut installers = Vec::with_capacity(raw.installers.len());
-    for i in &raw.installers {
+    let root_arp = raw.apps_and_features_entries.as_ref().map(|a| &a.0[..]);
+    let mut total_codes = 0usize;
+    let mut installers = Vec::with_capacity(raw_installers.len());
+    for i in &raw_installers {
         let scope = match i.scope.as_deref() {
             Some(s) => parse_scope(s)?,
             None => root_scope,
         };
         let arch = parse_arch(&i.architecture)?;
-        // Khai ở installer thì thay giá trị ở gốc (luật kế thừa của winget), từng trường riêng.
         let code = i.product_code.as_ref().or(raw.product_code.as_ref());
         let arp = i
             .apps_and_features_entries
-            .as_deref()
-            .or(raw.apps_and_features_entries.as_deref())
+            .as_ref()
+            .map(|a| &a.0[..])
+            .or(root_arp)
             .unwrap_or_default();
-        let mut product_codes: Vec<String> = Vec::new();
-        for c in code.into_iter().chain(arp_codes(arp)) {
-            if c.trim().is_empty() {
+        let mut codes = std::collections::BTreeSet::new();
+        for c in code
+            .into_iter()
+            .chain(arp.iter().filter_map(|e| e.product_code.as_ref()))
+        {
+            if c.trim().is_empty() || c.chars().count() > MAX_PRODUCT_CODE_CHARS {
                 return None;
             }
-            if !product_codes.contains(c) {
-                product_codes.push(c.clone());
-            }
+            codes.insert(c.as_str());
+        }
+        total_codes += codes.len();
+        if total_codes > MAX_MANIFEST_PRODUCT_CODES {
+            return None;
         }
         installers.push(ManifestInstaller {
             scope,
             arch,
-            product_codes,
+            product_codes: codes.into_iter().map(str::to_owned).collect(),
         });
     }
-    Some(ParsedManifest {
-        id: raw.package_identifier,
-        version: raw.package_version,
-        codes: ManifestCodes { installers },
-    })
-}
-
-/// Đọc manifest YAML của V (do `winget download` ghi ra), không kiểm mã gói hay phiên bản. Dùng
-/// [`read_manifest_codes_for`] khi biết gói và V (luôn đúng ở (f)).
-///
-/// `None` (⇒ (f) không đạt) khi: rỗng hay quá [`MAX_MANIFEST_BYTES`]; YAML lỗi, nhiều tài liệu, kiểu sai hay khai trùng
-/// trường; thiếu `PackageIdentifier`, `PackageVersion` hay `Installers`; không có hoặc quá
-/// [`MAX_MANIFEST_INSTALLERS`] installer; `Scope` hay `Architecture` có giá trị lạ; một `ProductCode` rỗng. `Scope`,
-/// `ProductCode`, `AppsAndFeaturesEntries` ở gốc được áp vào installer không tự khai trường đó.
-pub fn read_manifest_codes(yaml: &[u8]) -> Option<ManifestCodes> {
-    parse_manifest(yaml).map(|m| m.codes)
-}
-
-/// Như [`read_manifest_codes`], thêm: `PackageIdentifier` phải bằng `winget_id` (không phân biệt hoa thường ASCII, như
-/// winget) và `PackageVersion` phải bằng đúng `version`; lệch ⇒ `None`.
-pub fn read_manifest_codes_for(
-    yaml: &[u8],
-    winget_id: &str,
-    version: &str,
-) -> Option<ManifestCodes> {
-    let m = parse_manifest(yaml)?;
-    if !m.id.eq_ignore_ascii_case(winget_id) || m.version != version {
-        return None;
-    }
-    Some(m.codes)
+    Some(ManifestCodes { installers })
 }
 
 /// Mã của các installer khớp scope `Machine` và kiến trúc `arch` đã cài. Khớp nghĩa là **đã khai và bằng**: installer
