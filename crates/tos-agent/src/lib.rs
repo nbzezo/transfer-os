@@ -53,6 +53,19 @@ pub trait Machine: Send + Sync + 'static {
     /// Applier cài đặt (R-P2-9; máy thật: `tos_core::win::setting_appliers`). Áp mục
     /// `RunContext::Admin` theo `can_apply`; hoàn tác tra theo `name()`. Tạo trên luồng của việc.
     fn settings(&self) -> Vec<Box<dyn Applier>>;
+    /// Applier thành phần ứng dụng (P4-3; máy thật: `tos_core::win::app_appliers`, khóa registry). Tách khỏi
+    /// [`Machine::settings`]: chạy bằng quyền admin cả với mục của user (ghi vào hive của SID đích), không qua phiên GUI.
+    /// Áp và hoàn tác cùng bảng với `settings`.
+    fn apps(&self) -> Vec<Box<dyn Applier>> {
+        Vec::new()
+    }
+    /// User đích đang đăng nhập (máy thật: `tos_core::win::user_signed_in`, lỗi đọc coi như đang đăng nhập).
+    fn user_signed_in(&self, _sid: &Sid) -> bool {
+        false
+    }
+    /// Gỡ hive `NTUSER.DAT` còn nạp ở `HKEY_USERS\TransferOS-<SID>` từ lần chạy trước bị chết giữa chừng (máy thật:
+    /// `tos_core::win::unload_stale_hives`). Gọi một lần trong [`Agent::new`].
+    fn unload_stale_hives(&self) {}
     /// Điền `target.setting_space` cho mục cài đặt có luồng đã chọn (ADR 0010 mục 5; máy thật:
     /// `tos_core::win::fill_setting_space`). Mặc định không điền: planner cảnh báo và ước lượng.
     fn fill_setting_space(&self, _target: &mut TargetMachine, _manifest: &Manifest, _plan: &Plan) {}
@@ -674,6 +687,8 @@ impl Agent {
         pairing: Box<dyn Pairing>,
         emit: Emit,
     ) -> Self {
+        // ADR 0013: hive user còn nạp từ lần áp/hoàn tác trước bị chết giữa chừng → gỡ trước mọi việc.
+        machine.unload_stale_hives();
         Self {
             cfg,
             machine,
@@ -1528,7 +1543,16 @@ impl Agent {
             return Err(failed("Hồ sơ của tài khoản đích vẫn chưa có sau khi tạo."));
         }
         *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
-        // 4. Nhận việc, chạy trên luồng riêng.
+        // 4. Nhận việc, chạy trên luồng riêng. User đích đang đăng nhập: khóa registry của user vẫn áp, nhắc một câu
+        // mỗi user (P4-3b); không dừng tiến trình nào.
+        if let Some(plan) = &self.plan {
+            let machine = self.machine.clone();
+            for message in tos_core::signed_in_warnings(&job.items, &job.ctx, &plan.user_map, |s| {
+                machine.user_signed_in(s)
+            }) {
+                (self.emit)(Event::Warning { message });
+            }
+        }
         let manifest = self.manifest.clone().expect("đã kiểm ở replan");
         let key = self.package_key.clone();
         let base = self.package_base.clone();
@@ -1622,7 +1646,8 @@ impl Agent {
         self.spawn(move |ctrl| {
             let files = FileApplier::new(machine.fs());
             let profiles = ProfileApplier::new(machine.profiles());
-            let settings = machine.settings();
+            let mut settings = machine.settings();
+            settings.extend(machine.apps());
             // Bước GUI ghi (owner `session:…`) đi qua GUI của đúng user (ADR 0007 mục 7).
             let session: Vec<SessionUndo> = SESSION_OWNERS
                 .iter()
@@ -1963,7 +1988,8 @@ fn apply_job(
         }
     };
     let files = FileApplier::new(ctx.machine.fs());
-    let settings = ctx.machine.settings();
+    let mut settings = ctx.machine.settings();
+    settings.extend(ctx.machine.apps());
     let started = unix_now();
     let t0 = Instant::now();
     let total_items = job.items.len() as u64;
@@ -1985,6 +2011,12 @@ fn apply_job(
         let r = if is_user_setting(item) {
             // Không giữ khóa journal: GUI ghi journal qua `journal_record` trong lúc áp.
             user_item(&ctx, &mut reader, item, &job, ctrl)
+        } else if manual_registry_key(item, &job) {
+            ItemResult {
+                id: item.id,
+                status: ItemStatus::Manual,
+                message: Some(MANUAL_REGISTRY_KEY.into()),
+            }
         } else {
             let mut guard = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
             match guard.as_mut() {
@@ -2079,6 +2111,17 @@ fn apply_item<S: tos_package::PackageSource>(
 fn is_user_setting(item: &Item) -> bool {
     item.context == RunContext::User && matches!(item.kind, ItemKind::Setting(_))
 }
+
+/// Khóa registry của user mà hàm quyết định chung `tos_core::admin_applies_user_item` không cho agent (admin) áp:
+/// ánh xạ chưa qua kiểm, chủ mục lệch hive. Thành việc làm tay, không journal. Đã qua kiểm thì `apply_item` gọi applier
+/// registry, ghi vào hive của SID đích (P4-3b).
+fn manual_registry_key(item: &Item, job: &Job) -> bool {
+    item.context == RunContext::User
+        && matches!(item.kind, ItemKind::RegistryKey(_))
+        && !tos_core::admin_applies_user_item(item, &job.ctx)
+}
+
+const MANUAL_REGISTRY_KEY: &str = "làm tay: chưa chép được khóa registry này vào tài khoản đích; đăng nhập tài khoản đó rồi đặt lại cài đặt của ứng dụng";
 
 /// Nhịp kiểm lệnh dừng khi chờ GUI áp một mục.
 const TASK_POLL: Duration = Duration::from_millis(50);

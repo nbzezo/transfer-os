@@ -512,12 +512,23 @@ pub fn apply(
         fmt_bytes(job.total_bytes),
         job.estimate_secs.div_ceil(60)
     );
-    let manual = job.items.iter().filter(|i| settings::is_manual(i)).count();
+    let manual = job
+        .items
+        .iter()
+        .filter(|i| settings::is_manual(i, &job.ctx))
+        .count();
     if manual > 0 {
         println!(
             "{manual} mục cài đặt của user sẽ thành việc làm tay: tos-cli chạy bằng admin, không áp \
              được vào phiên của user (danh sách in ở cuối và trong báo cáo)."
         );
+    }
+    // P4-3b: user đích đang đăng nhập → vẫn áp khóa registry của user, nhắc trước khi hỏi; không dừng tiến trình nào.
+    let signed_in = tos_core::signed_in_warnings(&job.items, &job.ctx, &plan.user_map, |sid| {
+        settings::signed_in(env, sid)
+    });
+    for w in signed_in {
+        (env.warn)(&format!("Cảnh báo: {w}"));
     }
     if !job.create_profiles.is_empty() {
         println!("Hoàn tác sẽ xóa các hồ sơ tos-cli tạo cùng mọi thứ trong đó.");
@@ -533,6 +544,8 @@ pub fn apply(
         .with_context(|| format!("ghi trạng thái gói {id}"))?;
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
+        // ADR 0013: hive user còn nạp từ lần trước bị chết giữa chừng.
+        tos_core::win::unload_stale_hives();
         if !job.create_profiles.is_empty() {
             // Tạo trước, ghi `ProfileCreated` sau và chỉ khi vừa tạo thật (ADR 0009 mục 4).
             for user in &job.create_profiles {
@@ -577,7 +590,7 @@ pub fn apply(
         if stop_at == Some(n) {
             return Err(anyhow::anyhow!("test: dừng giữa lúc áp (mục {n})"));
         }
-        let r = if settings::is_manual(item) {
+        let r = if settings::is_manual(item, &job.ctx) {
             // R-P2-11: không gọi applier, không ghi journal.
             manual_items.push(item);
             settings::manual_result(item)
@@ -750,6 +763,8 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
     }
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
+        // ADR 0013: hive user còn nạp từ lần trước bị chết giữa chừng.
+        tos_core::win::unload_stale_hives();
     }
     let fs_ops = WinFs;
     let applier = FileApplier::new(&fs_ops);

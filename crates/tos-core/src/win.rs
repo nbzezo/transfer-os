@@ -272,8 +272,9 @@ pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
 
 /// Applier thành phần ứng dụng tầng A của máy thật (P4-3, ADR 0013), tách khỏi
 /// [`setting_appliers`]: `tos_win::regkey::RegistryApplier` áp `ItemKind::RegistryKey`. Chạy với
-/// quyền admin (agent hoặc `tos-cli`), cả mục của user: applier tự ghi vào hive của SID đích
-/// (`ApplyContext::sid_map`), không qua phiên user, nên không có dòng `session:` nào.
+/// quyền admin (agent hoặc `tos-cli`), cả mục của user khi `crate::admin_applies_user_item` cho phép: applier tự ghi vào
+/// hive của SID đích (`HKEY_USERS\<SID>`, hoặc `NTUSER.DAT` nạp tạm rồi gỡ), không qua phiên user, nên không có dòng
+/// `session:` nào.
 ///
 /// Nơi gọi: áp mục theo `can_apply` theo đúng thứ tự `Job::items` (planner giữ thứ tự manifest giữa
 /// các mục registry; collector `regkey::collect_key_tree` xếp khóa cha trước khóa con); hoàn tác bằng `FileJournal::rollback` với danh sách applier có các applier này
@@ -281,6 +282,18 @@ pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
 /// đã có cần `privilege::enable_backup_restore()` trước.
 pub fn app_appliers() -> Vec<Box<dyn tos_model::Applier>> {
     vec![Box::new(tos_win::regkey::RegistryApplier::new())]
+}
+
+/// User đích đang đăng nhập trên máy này: hive đã nạp ở `HKEY_USERS\<SID>` (P4-3b). Khóa registry của user vẫn áp, nơi
+/// gọi cảnh báo bằng `crate::signed_in_warnings`. Lỗi đọc → coi như đang đăng nhập (không âm thầm bỏ cảnh báo).
+pub fn user_signed_in(sid: &tos_model::Sid) -> bool {
+    tos_win::regkey::user_signed_in(sid).unwrap_or(true)
+}
+
+/// Gỡ hive `HKEY_USERS\TransferOS-<SID>` còn sót do lần áp/hoàn tác trước chết giữa chừng (còn nạp thì user đó đăng
+/// nhập bị hồ sơ tạm, ADR 0013). Agent gọi lúc khởi tạo, `tos-cli` gọi đầu lần áp và hoàn tác. Trả số hive đã gỡ.
+pub fn unload_stale_hives() -> usize {
+    tos_win::regkey::unload_stale_hives()
 }
 
 /// Điền `target.setting_space` cho các mục cài đặt có luồng đã chọn (ADR 0010 mục 5), trước

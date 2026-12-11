@@ -11,6 +11,7 @@ pub mod received;
 mod regkey_tests;
 mod report;
 mod rewrite;
+mod route;
 mod run;
 #[cfg(windows)]
 pub mod source;
@@ -29,5 +30,8 @@ pub use profile::{
 };
 pub use report::{render_html, status_label, write_report};
 pub use rewrite::{is_config_file, rewrite_bytes, rewrite_paths};
+pub use route::{
+    admin_applies_user_item, registry_target_user, signed_in_warning, signed_in_warnings,
+};
 pub use run::{AwakeGuard, SleepBlocker, init_file_log, init_screen_log};
 pub use streams::{DroppedStream, copy_exact, normalize_user_streams};

@@ -196,7 +196,7 @@ fn print_settings_summary(m: &Manifest) {
         if data {
             continue;
         }
-        let manual = usize::from(crate::settings::is_manual(i));
+        let manual = usize::from(crate::settings::is_manual_at_source(i));
         match groups.iter_mut().find(|g| g.0 == i.group) {
             Some(g) => {
                 g.1 += 1;

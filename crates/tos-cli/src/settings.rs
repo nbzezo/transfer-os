@@ -8,7 +8,8 @@
 //! - Máy mới: `tos-cli` chỉ là **một tiến trình admin**, không có phiên của user đích. Mục
 //!   `RunContext::Admin` đi qua applier theo `Applier::name()`, ghi journal trước khi sửa máy. Mục
 //!   `RunContext::User` không gọi applier, không ghi journal: thành `ItemStatus::Manual` và một
-//!   [`ManualTask`], trừ các loại trong [`admin_applies_user_item`].
+//!   [`ManualTask`], trừ các loại `tos_core::admin_applies_user_item` cho tiến trình admin áp (file trong hồ sơ, khóa
+//!   registry của app ghi vào hive của SID đích).
 //! - Không bao giờ đưa payload/undo vào thông báo, nhật ký hay việc làm tay (ADR 0008): chỉ tên mục.
 
 use std::collections::BTreeMap;
@@ -57,27 +58,30 @@ fn real_appliers() -> Vec<Box<dyn Applier>> {
     all
 }
 
-/// R-P2-11: mục `RunContext::User` mà một tiến trình admin vẫn áp đúng cho user đích. Chỉ những
-/// loại ghi vào hồ sơ/hive của SID đích, không ghi HKCU của tiến trình đang chạy.
-pub(crate) fn admin_applies_user_item(item: &Item) -> bool {
-    match &item.kind {
-        // devconfig (`.ssh`, `.gitconfig`...): `FileApplier` ghi vào thư mục hồ sơ của user đích
-        // (gốc `Profile(SID nguồn)` → hồ sơ đích theo `--map`) và đổi SID trong ACL sang SID đích,
-        // nên khóa SSH vẫn chỉ chủ hồ sơ đọc được. Test: `user_settings_become_manual_tasks`.
-        ItemKind::File(f) => matches!(f.path.root, PathRoot::Profile(_)),
-        ItemKind::Directory(d) => matches!(d.path.root, PathRoot::Profile(_)),
-        // Applier cài đặt của user ghi HKCU của phiên đang chạy (ở tos-cli là phiên admin, không
-        // phải user đích). Hoàn tác đã theo hive của SID đích (R-P2-2), nhưng áp thì chưa: biến
-        // môi trường, vùng, proxy của user vẫn làm tay tới khi applier áp được theo SID đích.
-        // Khóa registry của app: `RegistryApplier` đã ghi vào hive của SID đích, nhưng tos-cli chưa
-        // bật cho mục của user (chờ quyết định, P4-3); vẫn là việc làm tay.
-        ItemKind::Setting(_) | ItemKind::RegistryKey(_) => false,
-    }
+/// Mục sẽ thành việc làm tay khi áp bằng `tos-cli` (R-P2-11): mục của user mà hàm quyết định chung
+/// [`tos_core::admin_applies_user_item`] không cho tiến trình admin áp (cài đặt ghi HKCU của phiên đang chạy, khóa
+/// registry của user chưa qua kiểm ánh xạ...). Dùng `job.ctx` của kế hoạch máy đích.
+pub(crate) fn is_manual(item: &Item, ctx: &ApplyContext) -> bool {
+    item.context == RunContext::User && !tos_core::admin_applies_user_item(item, ctx)
 }
 
-/// Mục sẽ thành việc làm tay khi áp bằng `tos-cli`.
-pub(crate) fn is_manual(item: &Item) -> bool {
-    item.context == RunContext::User && !admin_applies_user_item(item)
+/// Như [`is_manual`] lúc quét ở máy cũ, khi chưa có ánh xạ: giả sử ánh xạ của chủ mục sẽ qua kiểm ở máy mới (không
+/// qua thì kế hoạch bị chặn, không áp mục nào). Chỉ để báo trước.
+pub(crate) fn is_manual_at_source(item: &Item) -> bool {
+    let mut ctx = ApplyContext::default();
+    if let Some(owner) = &item.owner {
+        ctx.roots
+            .insert(PathRoot::Profile(owner.clone()), String::new());
+    }
+    is_manual(item, &ctx)
+}
+
+/// User đích đang đăng nhập (test: `TestMachine::signed_in`).
+pub(crate) fn signed_in(env: &Env, sid: &Sid) -> bool {
+    match &env.test {
+        Some(t) => t.signed_in.contains(sid),
+        None => tos_core::win::user_signed_in(sid),
+    }
 }
 
 /// Kết quả của một mục làm tay: không gọi applier, không ghi journal.
@@ -322,26 +326,48 @@ mod tests {
             Some(sid),
             setting(SettingKind::EnvVar, "A"),
         );
-        assert!(is_manual(&env));
+        let ctx = {
+            let mut c = ApplyContext::default();
+            c.roots
+                .insert(PathRoot::Profile(Sid(sid.into())), r"C:\Users\an".into());
+            c
+        };
+        assert!(is_manual(&env, &ctx));
         let sys = item(
             1,
             RunContext::Admin,
             None,
             setting(SettingKind::EnvVar, "B"),
         );
-        assert!(!is_manual(&sys));
+        assert!(!is_manual(&sys, &ctx));
         let dir = ItemKind::Directory(tos_model::DirItem {
             path: LogicalPath::new(PathRoot::Profile(Sid(sid.into())), ".ssh").unwrap(),
             sddl: None,
             attributes: 0x10,
         });
-        assert!(!is_manual(&item(2, RunContext::User, Some(sid), dir)));
+        assert!(!is_manual(&item(2, RunContext::User, Some(sid), dir), &ctx));
         let outside = ItemKind::Directory(tos_model::DirItem {
             path: LogicalPath::new(PathRoot::ProgramData, "x").unwrap(),
             sddl: None,
             attributes: 0x10,
         });
-        assert!(is_manual(&item(3, RunContext::User, Some(sid), outside)));
+        assert!(is_manual(
+            &item(3, RunContext::User, Some(sid), outside),
+            &ctx
+        ));
+        // Khóa registry của user (P4-3b): tự áp khi ánh xạ đã qua kiểm; chưa thì việc làm tay.
+        let key = ItemKind::RegistryKey(tos_model::RegistryItem {
+            hive: tos_model::RegHive::User(Sid(sid.into())),
+            key: r"Software\Acme".into(),
+            view: tos_model::RegView::Native,
+            sddl: None,
+            values: vec![],
+        });
+        let key = item(4, RunContext::User, Some(sid), key);
+        assert!(!is_manual(&key, &ctx));
+        assert!(is_manual(&key, &ApplyContext::default()));
+        assert!(!is_manual_at_source(&key));
+        assert!(is_manual_at_source(&env));
     }
 
     #[test]
