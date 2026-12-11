@@ -13,8 +13,8 @@
 //!   `AppBlock::InstallDirUnmapped` ([`install_dir_unmapped`]).
 //! - Driver có `ImagePath` trong thư mục cài, hay file `.sys` trong thư mục cài (kể cả thư mục con) → `AppBlock::Driver`;
 //!   [`TierBSource::drivers_in`] lỗi → coi như có driver.
-//! - [`TierBSource::components_in`] lỗi → không gắn thành phần, chặn chép nguyên khối bằng
-//!   `AppBlock::InstallDirUnmapped` (mã có sẵn duy nhất chặn `CopyWhole` mà không chặn `Reinstall`), kèm ghi chú.
+//! - [`TierBSource::components_in`] lỗi → không gắn thành phần, `AppBlock::ComponentsUnreadable` (chặn `CopyWhole`,
+//!   không chặn `Reinstall`), kèm ghi chú.
 //! - Một thành phần chỉ gắn vào app có thư mục cài **sâu nhất** trong các thư mục nó trỏ vào; trỏ vào hai thư mục
 //!   không lồng nhau → không gắn vào app nào.
 //! - `main_exe` theo ba bước của ADR 0014 mục 9: `DisplayIcon` ([`parse_display_icon`]), rồi exe duy nhất ở thẳng gốc
@@ -286,8 +286,8 @@ fn attach_components(
         Ok(f) => f,
         Err(_) => {
             parts.notes.push(NOTE_COMPONENTS_UNREADABLE.into());
-            // Không có mã riêng; `InstallDirUnmapped` chặn chép nguyên khối mà vẫn cho cài lại (ADR 0014 mục 7).
-            parts.blocks.push(AppBlock::InstallDirUnmapped);
+            // Chặn chép nguyên khối, vẫn cho cài lại (ADR 0014 mục 7).
+            parts.blocks.push(AppBlock::ComponentsUnreadable);
             return;
         }
     };

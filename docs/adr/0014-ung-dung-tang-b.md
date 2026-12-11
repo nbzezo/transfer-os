@@ -515,6 +515,7 @@ Dùng `AppBlock` của ADR 0013 (máy nguồn) và `Check` của planner (máy �
 | `AppBlock::Driver` | ADR 0013; thêm: driver có ImagePath trong thư mục cài, hoặc file `.sys` trong thư mục cài |
 | `AppBlock::System`, `Packaged`, `Antivirus`, `MachineLicense` | ADR 0013 |
 | **`AppBlock::InstallDirUnmapped`** (mới) | `install_dir` không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)` (ví dụ `D:\Apps\X`, `C:\X`, `ProgramData`). Không chặn `Reinstall` |
+| **`AppBlock::ComponentsUnreadable`** (mới, P5-1a) | Collector tầng B lỗi khi đọc dịch vụ/tác vụ/lối tắt/đăng ký lớp trỏ vào thư mục cài (`TierBSource::components_in`): không biết đủ thành phần thực thi nên không chép nguyên khối; `notes` có `NOTE_COMPONENTS_UNREADABLE`. Không chặn `Reinstall` |
 
 **Bắt buộc ở planner, không dựa GUI.** Planner máy đích kiểm lại khi `set_plan`/`start`: `AppChoice` `CopyWhole` cho app
 có mã chặn ở trên → `CheckCode::PlanInvalid` (`Error`). Mục `Setting` của 4 loại mới, và mục `File`/`Directory` dưới
@@ -686,7 +687,7 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
   hay trường mới của mục 9 (kiểm gói báo lỗi); `install_tree` thiếu = 0 nên app `CopyWhole` của gói cũ tự bị chặn (mục
   9). Bản cũ gặp gói 3 thì từ chối rõ ràng theo số phiên bản, không lỗi giải mã giữa chừng. `PROTOCOL_VERSION` giữ 1
   (giao thức mạng VERSION 3 đã chặn khác bản). ADR 0016 (Lead-P6), nếu đổi manifest, tăng tiếp lên 4.
-- Biến thể thêm vào enum của ADR 0013: `AppBlock::InstallDirUnmapped`, `AppOutcome::{Copied, CopiedPartly}`,
+- Biến thể thêm vào enum của ADR 0013: `AppBlock::{InstallDirUnmapped, ComponentsUnreadable}`, `AppOutcome::{Copied, CopiedPartly}`,
   `AppState::Checking`, `CheckCode::CopyBlocked`.
 - Kiểm gói (cùng chỗ ADR 0013 kiểm `AppRecord`): `main_exe` hợp lệ và là `File` trong `components` dưới `install_dir`;
   `install_tree.files`/`dirs` không nhỏ hơn số `File`/`Directory` dưới `install_dir` còn trong manifest; app `CopyWhole`

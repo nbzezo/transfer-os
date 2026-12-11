@@ -422,7 +422,7 @@ khung/payload (ADR 0008).
   search --id Microsoft.DesktopAppInstaller --exact --source winget` trả 0 (có mạng tới nguồn).
 - **Cưỡng chế khi nhận Plan** (máy nguồn `set_plan` và máy đích), lỗi `CheckCode::PlanInvalid`:
   `Reinstall` đòi `winget_id`; `CopyWhole` bị cấm khi `blocks` có `Driver`, `System`, `Packaged` (ADR 0014 thêm
-  `InstallDirUnmapped`); app `Tier::Red` chỉ nhận `ManualOnly`/`Skip`. Máy đích tự cưỡng chế cả ba (cùng với
+  `InstallDirUnmapped`, `ComponentsUnreadable`); app `Tier::Red` chỉ nhận `ManualOnly`/`Skip`. Máy đích tự cưỡng chế cả ba (cùng với
   `blocks`↔`tier` trong `check_apps`), không dựa vào việc máy nguồn hay GUI đã lọc. `check_apps` chỉ kiểm **nhất quán**,
   không xác thực phân loại: gói bỏ `blocks` rồi khai `Green` vẫn qua. Vì vậy mọi kiểm an toàn phía đích (mã đã xác minh,
   danh sách khóa cấm, danh sách tiến trình được đóng, điều kiện hoàn tác) dùng dữ liệu của chính máy đích, không tin

@@ -461,7 +461,8 @@ export type Arch = "x64" | "arm64" | "x86";
 /**
  * Lý do chặn phía nguồn (ADR 0013 mục 1). Thêm biến thể là đổi hợp đồng.
  */
-export type AppBlock = "driver" | "antivirus" | "machine_license" | "system" | "packaged" | "install_dir_unmapped";
+export type AppBlock =
+  "driver" | "antivirus" | "machine_license" | "system" | "packaged" | "install_dir_unmapped" | "components_unreadable";
 export type AppSource = "uninstall_key" | "msi" | "appx" | "winget" | "program_files";
 export type Tier = "green" | "yellow" | "red";
 export type WingetHow = "catalog" | "rule" | "map" | "fuzzy";

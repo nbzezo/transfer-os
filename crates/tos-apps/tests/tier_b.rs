@@ -408,7 +408,7 @@ fn components_error_blocks_copy_whole() {
     let parts = run(&fake, &app(None), &pf("Acme"), &[], &acme_tree());
     assert!(parts.components.is_empty());
     assert!(parts.notes.iter().any(|n| n == NOTE_COMPONENTS_UNREADABLE));
-    assert_eq!(parts.blocks, [AppBlock::InstallDirUnmapped]);
+    assert_eq!(parts.blocks, [AppBlock::ComponentsUnreadable]);
     assert!(tos_apps::classify::forbids_copy_whole(&parts.blocks));
     assert!(!tos_apps::classify::forces_red(&parts.blocks));
     // Lỗi của collector không lọt vào ghi chú.
