@@ -11,7 +11,9 @@
     "HKCU\\SOFTWARE\\SimonTatham\\PuTTY\\Sessions",
     "HKCU\\SOFTWARE\\SimonTatham\\PuTTY\\SshHostKeys"
   ],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa phiên và khóa máy chủ PuTTY: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }

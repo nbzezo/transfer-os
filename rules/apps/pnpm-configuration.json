@@ -7,10 +7,12 @@
   "always": false,
   "winget_id": null,
   "files": [
-    "%LOCALAPPDATA%\\pnpm\\"
+    "%LOCALAPPDATA%\\pnpm\\config\\rc"
   ],
   "registry": [],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa token đăng nhập registry npm: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }

@@ -69,26 +69,15 @@ fn resolves_for_one_user() {
     let sid = Sid(USER.into());
     assert_eq!(
         t.files,
-        [
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    r"AppData\Roaming\UltraViewer\ConnectionOutHistory.ini"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone()),
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    r"AppData\Roaming\UltraViewer\ChatSuggestion.ini"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone()),
-            },
-        ]
+        [FileTarget {
+            path: LogicalPath::new(
+                PathRoot::Profile(sid.clone()),
+                r"AppData\Roaming\UltraViewer\ChatSuggestion.ini"
+            )
+            .unwrap(),
+            is_dir: false,
+            owner: Some(sid.clone()),
+        }]
     );
     assert!(t.excludes.is_empty());
     assert!(t.registry.is_empty());

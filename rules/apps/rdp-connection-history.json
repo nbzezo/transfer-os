@@ -4,13 +4,13 @@
   "display_match": [],
   "always": true,
   "winget_id": null,
-  "files": [
-    "%LOCALAPPDATA%\\Microsoft\\Terminal Server Client\\"
-  ],
+  "files": [],
   "registry": [
     "HKCU\\SOFTWARE\\Microsoft\\Terminal Server Client"
   ],
   "sensitive": false,
-  "notes": [],
+  "notes": [
+    "Chỉ chép danh sách máy đã kết nối và tên đăng nhập gợi ý trong registry (mật khẩu không nằm đó). Không chép %LOCALAPPDATA%\\Microsoft\\Terminal Server Client\\Cache: bộ đệm ảnh màn hình các phiên RDP, lộ nội dung máy từ xa và vô dụng trên máy mới."
+  ],
   "source": "win11migrator@0b749eef0a7c"
 }

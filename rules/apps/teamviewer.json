@@ -6,13 +6,14 @@
   ],
   "always": false,
   "winget_id": "TeamViewer.TeamViewer",
-  "files": [
-    "%APPDATA%\\TeamViewer\\"
-  ],
-  "registry": [
-    "HKCU\\SOFTWARE\\TeamViewer"
-  ],
+  "files": [],
+  "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu TeamViewer: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở TeamViewer trên máy mới và đăng nhập lại tài khoản. Dữ liệu chỉ lưu trên máy cũ (nếu có) cần xuất hoặc chép riêng."
+  ],
+  "source": "tos"
 }

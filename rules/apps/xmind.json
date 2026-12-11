@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "XMind.XMind",
-  "files": [
-    "%APPDATA%\\XMind\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu XMind: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Tệp sơ đồ .xmind do phần chép dữ liệu người dùng mang sang; mở XMind và đăng nhập lại để kích hoạt."
+  ],
+  "source": "tos"
 }

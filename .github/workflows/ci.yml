@@ -84,6 +84,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Bộ lọc DPAPI của script nhập Win11Migrator (không sinh lại quy tắc chép Credential Manager, khóa DPAPI).
+      - name: Test script nhập quy tắc (Python)
+        run: python -m unittest rules/tools/test_import_win11migrator.py
       # Runner windows-latest chạy quyền Administrator: chạy các test #[ignore] cần admin của tos-win
       # (VSS, đọc file bị ACL chặn nhờ SeBackupPrivilege, luật tường lửa tạm).
       # Không chạy reads_other_users_hive_as_admin: runner không chắc có user khác chưa đăng nhập.

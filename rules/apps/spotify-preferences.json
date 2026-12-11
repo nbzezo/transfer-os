@@ -6,12 +6,14 @@
   ],
   "always": false,
   "winget_id": "Spotify.Spotify",
-  "files": [
-    "%APPDATA%\\Spotify\\prefs",
-    "%LOCALAPPDATA%\\Spotify\\Storage\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Spotify Preferences: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Mở Spotify Preferences trên máy mới và đăng nhập lại tài khoản. Dữ liệu chỉ lưu trên máy cũ (nếu có) cần xuất hoặc chép riêng."
+  ],
+  "source": "tos"
 }

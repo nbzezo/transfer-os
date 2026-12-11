@@ -6,11 +6,14 @@
   ],
   "always": false,
   "winget_id": "JoplinApp.Joplin",
-  "files": [
-    "%APPDATA%\\Joplin\\"
-  ],
+  "files": [],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép dữ liệu Joplin: thư mục của ứng dụng chứa phiên đăng nhập, token hoặc bộ đệm gắn với máy cũ."
+  ],
+  "post": [
+    "Bật đồng bộ của Joplin, hoặc trên máy cũ dùng Tệp → Xuất (JEX) rồi nhập trên máy mới."
+  ],
+  "source": "tos"
 }

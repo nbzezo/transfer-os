@@ -7,12 +7,16 @@
   "always": false,
   "winget_id": "Google.AndroidStudio",
   "files": [
-    "%USERPROFILE%\\.android\\"
+    "%USERPROFILE%\\.android\\debug.keystore",
+    "%USERPROFILE%\\.android\\adbkey",
+    "%USERPROFILE%\\.android\\adbkey.pub"
   ],
   "registry": [
     "HKCU\\SOFTWARE\\Google\\AndroidStudio"
   ],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Chứa khóa ký ứng dụng debug và khóa ADB: mặc định không tích; chỉ chọn khi máy mới cũng là máy của bạn."
+  ],
+  "source": "tos"
 }

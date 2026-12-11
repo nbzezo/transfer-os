@@ -24,7 +24,8 @@
   ],
   "sensitive": false,
   "notes": [
-    "Không chép thông tin đăng nhập, token và giấy phép Office (khóa Identity, Licensing): chúng gắn với máy cũ."
+    "Không chép thông tin đăng nhập, token và giấy phép Office (khóa Identity, Licensing): chúng gắn với máy cũ.",
+    "Thư mục khởi động Word (STARTUP) và Excel (XLSTART) có thể chứa macro hoặc add-in tự chạy; chúng được chép theo."
   ],
   "license": "Đăng nhập tài khoản Microsoft trên máy mới để kích hoạt Office.",
   "post": [

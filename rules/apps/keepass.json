@@ -7,10 +7,15 @@
   "always": false,
   "winget_id": "DominikReichl.KeePass",
   "files": [
-    "%APPDATA%\\KeePass\\"
+    "%APPDATA%\\KeePass\\KeePass.config.xml"
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép ProtectedUserKey.bin: khóa tài khoản Windows của KeePass gắn với máy cũ."
+  ],
+  "post": [
+    "Chép tệp cơ sở dữ liệu .kdbx sang máy mới. Nếu cơ sở dữ liệu khóa bằng tài khoản Windows, đổi sang mật khẩu chính trên máy cũ trước khi chuyển, nếu không sẽ không mở được."
+  ],
+  "source": "tos"
 }
