@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 import { Cable, EthernetPort, LoaderCircle, Monitor, Network, Wifi } from "lucide-react";
 import { t } from "../../i18n";
 import { call, expect, IpcFailure, useIpcEvent, type Event } from "../../ipc";
-import { step } from "../../nav";
+import { go, step } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { machineRole } from "../chao-mung/role";
+import { openedInSession } from "../dang-nhan/package";
+import { openable } from "../dang-nhan/received";
 import "./style.css";
 
 const LINK_ICON = { wifi: Wifi, ethernet: EthernetPort, cable: Cable, other: Network } as const;
@@ -21,6 +23,8 @@ export function Connect() {
   const [code, setCode] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  /** New machine: encrypted packages received earlier wait to be opened (ADR 0016 mục 5); no need to pair for them. */
+  const [kept, setKept] = useState(false);
 
   function pair(peer?: string) {
     call({ method: "pair", params: { role, peer } })
@@ -29,6 +33,17 @@ export function Connect() {
   }
 
   useEffect(() => pair(), []); // once on open: source starts searching, target starts waiting
+  useEffect(() => {
+    if (role !== "target") return;
+    let live = true;
+    call({ method: "list_received" }).then(
+      (r) => live && setKept(openable(expect(r, "received"), openedInSession).length > 0),
+      () => {}, // only a shortcut; Đang nhận lists them too
+    );
+    return () => {
+      live = false;
+    };
+  }, [role]);
 
   /** Back to the start of pairing: the source searches again, the target waits again. */
   function restart(why: string | null) {
@@ -158,6 +173,14 @@ export function Connect() {
             {!code && (
               <p className="muted connect__waiting">
                 <LoaderCircle size={16} className="spin" aria-hidden="true" /> {t("connect.target.waiting")}
+              </p>
+            )}
+            {kept && (
+              <p className="connect__kept">
+                <span className="muted">{t("locked.connectHint")}</span>
+                <button className="btn" onClick={() => void cancelPair().then((ok) => ok && go("dang-nhan"))}>
+                  {t("locked.connectOpen")}
+                </button>
               </p>
             )}
           </div>

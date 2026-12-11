@@ -2,7 +2,19 @@
 // per test (P6-1d, P6-2d). Passwords are made per run; none is fixed in the tests.
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
-import { button, exportEncrypted, mock, newPassword, oldMachineChoosing, pick, screen, vi } from "./walk";
+import {
+  button,
+  consoleLines,
+  exportEncrypted,
+  leftNowhere,
+  mock,
+  newPassword,
+  oldMachineChoosing,
+  oldPairedChoosing,
+  pick,
+  screen,
+  vi,
+} from "./walk";
 
 const sheet = (page: Page) => page.getByRole("dialog", { name: vi.export.title });
 const kind = (page: Page, k: "full" | "presync" | "handover") =>
@@ -30,44 +42,6 @@ async function importFromDrive(page: Page, setup?: string) {
   await pick(page, vi.welcome.driveImport);
   await page.getByLabel(vi.welcome.driveDir).fill("E:\\TransferOS\\0123456789abcdef");
   await button(page, vi.common.continue).click();
-}
-
-const HELD = 1796083200;
-
-/** Old machine paired over the network, on Chọn; the new machine holds one pre-sync from `host` (may be ""). */
-async function oldPairedChoosing(page: Page, host: string) {
-  await page.goto("/#/chao-mung");
-  await mock(
-    page,
-    `setBaseCandidates([{ package_id: "b1", created_unix: ${HELD}, source_hostname: ${JSON.stringify(host)} }])`,
-  );
-  await pick(page, vi.welcome.old);
-  await button(page, vi.common.continue).click();
-  await pick(page, "DESKTOP-MOI");
-  await button(page, vi.connect.match).click();
-  await expect(page).toHaveURL(/#\/quet$/);
-  await expect(button(page, vi.common.continue)).toBeEnabled({ timeout: 15_000 });
-  await button(page, vi.common.continue).click();
-  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
-}
-
-/** Every console line of the page, to check that no password reaches it. */
-function consoleLines(page: Page) {
-  const lines: string[] = [];
-  page.on("console", (m) => lines.push(m.text()));
-  page.on("pageerror", (e) => lines.push(String(e)));
-  return lines;
-}
-
-/** Nothing of `secret` in browser storage, the URL, the page or the console (ADR 0015 mục 7, ADR 0018 mục 1). */
-async function leftNowhere(page: Page, secret: string, lines: string[]) {
-  const kept = await page.evaluate(() => {
-    const all = (s: Storage) => Object.keys(s).map((k) => `${k}=${s.getItem(k)}`);
-    const values = [...document.querySelectorAll("input")].map((i) => i.value);
-    return [...all(sessionStorage), ...all(localStorage), location.href, document.documentElement.outerHTML, ...values];
-  });
-  expect(kept.filter((s) => s.includes(secret))).toEqual([]);
-  expect(lines.filter((s) => s.includes(secret))).toEqual([]);
 }
 
 test("1. export is encrypted by default; short or mismatched passwords stop it; unticking warns and sends none", async ({
@@ -249,21 +223,21 @@ test("6b. pre-sync on the drive is encrypted by default and sends presync", asyn
   expect(await exports(page)).toEqual([{ dir: "E:\\TransferOS", presync: true, base_dir: null, encrypted: true }]);
 });
 
-test("7. over the network: no encryption, pre-sync or hand-over choice yet, nor a word on held packages", async ({
+test("7. over the network the pre-sync packages the new machine holds are named only once Bàn giao is picked", async ({
   page,
 }) => {
-  // What the new machine holds may be any encrypted package, not only a pre-sync (#126); the old machine knows
-  // which only after decrypting it itself (P6-1b), so nothing is said about it yet.
+  // What the new machine holds may be any encrypted package, not only a pre-sync (#126): nothing is said about it
+  // until the user asks to hand over on one.
   await oldPairedChoosing(page, "LAPTOP-KETOAN");
   await expect(page.getByText("LAPTOP-KETOAN", { exact: false })).toHaveCount(0);
-  await expect(page.locator('input[type="password"]')).toHaveCount(0);
-  await expect(
-    page.getByRole("radio", { name: new RegExp(vi.export.kindDesc.presync.replace(/[()]/g, "\\$&")) }),
-  ).toHaveCount(0);
-  await expect(page.getByText(vi.export.kindDesc.handover, { exact: true })).toHaveCount(0);
   await button(page, vi.select.send).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(page).toHaveURL(/#\/dang-gui$/);
+  const s = page.getByRole("dialog", { name: vi.sendSheet.title });
+  await expect(s).toBeVisible();
+  await expect(s.getByText("LAPTOP-KETOAN", { exact: false })).toHaveCount(0);
+  await s.getByRole("radio", { name: new RegExp(`^${vi.export.kindDesc.presync.replace(/[()]/g, "\\$&")}`) }).check();
+  await expect(s.getByText("LAPTOP-KETOAN", { exact: false })).toHaveCount(0);
+  await s.getByRole("radio", { name: new RegExp(`^${vi.export.kindDesc.handover}`) }).check();
+  await expect(s.getByText("LAPTOP-KETOAN", { exact: false })).toHaveCount(1);
 });
 
 test("8. the password reaches neither storage, the URL, the page nor the console", async ({ page }) => {

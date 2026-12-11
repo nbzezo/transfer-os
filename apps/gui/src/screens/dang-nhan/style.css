@@ -14,3 +14,54 @@
   font-size: var(--text-lg);
   font-weight: var(--weight-semibold);
 }
+
+/* Encrypted package received over the network (ADR 0015 mục 7): opened only when the user asks. */
+.locked {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  max-width: 640px;
+  margin: var(--space-6) auto 0;
+}
+.locked__intro {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: center;
+}
+.locked__icon {
+  color: var(--accent);
+}
+.locked__body {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+.locked__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.locked__row {
+  align-items: flex-start;
+}
+.locked__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.locked__form .faint {
+  margin: 0;
+}
+.locked__field {
+  display: flex;
+  gap: var(--space-2);
+}
+.locked__field .input {
+  flex: 1;
+}
+.locked__error {
+  margin: var(--space-2) 0 0;
+  color: var(--red);
+}

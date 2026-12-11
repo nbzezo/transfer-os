@@ -18,7 +18,7 @@ test("no warning when nothing is written here", () => {
 test("warning text names the risk and what to do", () => {
   const w = vi.preflight.packageWarning;
   assert.match(w.title, /chưa được mã hóa/);
-  for (const text of [w.drive, w.network]) {
+  for (const text of [w.drive, w.network, w.send]) {
     assert.match(text, /mật khẩu Wi-Fi/);
     assert.match(text, /token/);
     assert.match(text, /Giữ ổ cẩn thận/);

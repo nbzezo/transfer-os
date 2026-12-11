@@ -226,7 +226,8 @@
     "packageWarning": {
       "title": "Gói chuyển chưa được mã hóa",
       "drive": "Gói lưu ra ổ rời có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói khỏi ổ sau khi chuyển xong.",
-      "network": "Gói nhận qua mạng được lưu xuống ổ máy này và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói sau khi chuyển xong."
+      "network": "Gói nhận qua mạng được lưu xuống ổ máy này và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói sau khi chuyển xong.",
+      "send": "Gói gửi đi được lưu xuống ổ máy mới ở dạng không mã hóa và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói trên máy mới sau khi chuyển xong."
     },
     "checking": "Đang kiểm tra máy mới…",
     "recheck": "Kiểm tra lại",
@@ -327,7 +328,10 @@
       "title": "Đang gửi sang máy mới",
       "subtitle": "Đừng tắt máy hoặc cho máy ngủ cho tới khi gửi xong.",
       "done": "Đã gửi xong",
-      "next": "Máy mới đã nhận đủ dữ liệu. Tiếp tục trên máy mới: chọn tài khoản nhận dữ liệu, bỏ bớt mục nếu cần, rồi bắt đầu chuyển."
+      "next": "Máy mới đã nhận đủ dữ liệu. Tiếp tục trên máy mới: chọn tài khoản nhận dữ liệu, bỏ bớt mục nếu cần, rồi bắt đầu chuyển.",
+      "failed": "Đã dừng gửi",
+      "failedNext": "Ghép đôi lại với máy mới rồi quét và gửi lại.",
+      "repair": "Ghép đôi lại"
     },
     "drive": {
       "title": "Đang ghi gói ra ổ rời",
@@ -402,5 +406,41 @@
     "apply": "Áp bản này",
     "applyTitle": "Áp bản gửi trước ngay?",
     "applyBody": "Chỉ nên áp khi không còn ngày bàn giao, ví dụ máy cũ đã hỏng. Sau khi áp, bản này không dùng để bàn giao được nữa."
+  },
+  "sendSheet": {
+    "title": "Gửi sang máy mới",
+    "kindHint": {
+      "full": "Máy mới nhận rồi áp ngay.",
+      "presync": "Máy mới nhận gói rồi giữ lại, chưa áp. Hôm bàn giao chỉ cần gửi phần thay đổi.",
+      "handover": "Chỉ gửi phần thay đổi so với một bản gửi trước đã gửi sang máy mới."
+    },
+    "base": "Bản gửi trước dùng làm nền",
+    "baseFrom": "Bản gửi trước từ {name}, ngày {date}",
+    "baseDate": "Bản gửi trước ngày {date}",
+    "noBase": "Máy mới không có bản gửi trước nào dùng được cho lần bàn giao này. Gửi gói đầy đủ, hoặc gửi trước lại.",
+    "mustEncrypt": "Bản gửi trước và bản bàn giao qua mạng luôn được mã hóa, nên không bỏ mã hóa được.",
+    "problem": {
+      "baseRequired": "Chọn bản gửi trước để bàn giao."
+    }
+  },
+  "locked": {
+    "title": "Đã nhận gói (đã mã hóa)",
+    "body": "Gói đã nằm trên máy này nhưng còn khóa, nên chưa biết gói từ máy nào hay có phải bản gửi trước không.",
+    "later": "Không cần mở ngay. Khi muốn xem hoặc áp, mở gói bằng mật khẩu đã đặt trên máy cũ.",
+    "earlier": "Gói đã nhận trên máy này",
+    "earlierHint": "Gói nhận qua mạng, còn giữ trên máy này và chưa áp. Mở một gói để xem hoặc áp.",
+    "received": "Gói nhận ngày {date}",
+    "from": "Gói từ {name}, tạo ngày {date}",
+    "presync": "Bản gửi trước",
+    "handover": "Bản bàn giao",
+    "open": "Mở gói",
+    "password": "Mật khẩu gói",
+    "passwordPrompt": "Nhập mật khẩu đã đặt khi gửi gói trên máy cũ.",
+    "unlock": "Mở khóa",
+    "unlocking": "Đang mở gói…",
+    "listError": "Không đọc được danh sách gói đã nhận.",
+    "connectHint": "Máy này đang giữ gói đã nhận qua mạng.",
+    "connectOpen": "Xem gói đã nhận",
+    "justNow": "Gói vừa nhận"
   }
 }

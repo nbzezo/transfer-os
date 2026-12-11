@@ -1,11 +1,13 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CircleCheck, CircleMinus, LoaderCircle, Pause, Play, TriangleAlert, type LucideIcon } from "lucide-react";
 import { formatBytes, formatNumber, formatSpeed, t, type Key } from "../../i18n";
 import { call, IpcFailure, useIpcEvent, type Call, type Manifest, type Progress } from "../../ipc";
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { machineLink } from "../chao-mung/role";
-import { onPackage, packageManifest, packageReady } from "../dang-nhan/package";
+import { LockedPanel, ReceivedPackages } from "../dang-nhan/Locked";
+import { lockedPackage, onLocked, onPackage, packageManifest, packageReady } from "../dang-nhan/package";
+import { isInterruption, RECONNECT_GRACE_MS } from "../dang-nhan/received";
 import { forgetScan } from "../quet/scan";
 import { setUiState } from "../../uiState.ts";
 import { appStates, onAppStates } from "./app-store";
@@ -27,8 +29,17 @@ const TONE_ICON: Record<Tone, LucideIcon> = {
 };
 
 export const Send = () => <Transfer mode="send" />;
-export const Receive = () => <Transfer mode="receive" />;
 export const Apply = () => <Transfer mode="apply" />;
+
+/** Interruption warnings held back on the new machine, and the timer that shows them. */
+type Held = { messages: string[]; timer?: ReturnType<typeof setTimeout> };
+
+/** Đang nhận: the package on its way, or an encrypted one that came and waits for "Mở gói" (ADR 0015 mục 7). */
+export function Receive() {
+  const locked = useSyncExternalStore(onLocked, lockedPackage);
+  const [link] = useState(machineLink);
+  return link === "network" && locked ? <LockedPanel id={locked} /> : <Transfer mode="receive" />;
+}
 
 function Transfer({ mode }: { mode: Mode }) {
   const [p, setP] = useState<Progress>();
@@ -36,7 +47,16 @@ function Transfer({ mode }: { mode: Mode }) {
   const [sent, setSent] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string>();
+  /** Old machine, network: sending stopped for good (`SendFailed`, then `unpaired`); the agent's words. */
+  const [stopped, setStopped] = useState<string>();
   const [opened, setOpened] = useState<Manifest>();
+  /**
+   * New machine, network: "Kết nối với máy cũ bị gián đoạn…" held back while the old machine may come back (it drops
+   * the connection on purpose to run Argon2, ADR 0016 mục 6); shown only if nothing comes within
+   * `RECONNECT_GRACE_MS`. Not cleared on unmount: the timer is.
+   */
+  const held = useRef<Held | null>(null);
+  const lastWarning = useRef<string>(undefined);
   const apps = useSyncExternalStore(onAppStates, appStates);
   const [link] = useState(machineLink);
 
@@ -60,10 +80,41 @@ function Transfer({ mode }: { mode: Mode }) {
     }
   }, [mode]);
 
+  useEffect(() => () => clearTimeout(held.current?.timer), []);
+
+  /** The old machine is back (progress, or the package): the held-back interruption is dropped. */
+  function reconnected() {
+    if (!held.current) return;
+    clearTimeout(held.current.timer);
+    held.current = null;
+  }
+
   useIpcEvent((e) => {
+    if (mode === "receive" && link === "network") {
+      if (e.event === "warning" && isInterruption(e.data.message)) {
+        if (held.current) held.current.messages.push(e.data.message);
+        else {
+          const h: Held = { messages: [e.data.message] };
+          h.timer = setTimeout(() => {
+            if (held.current !== h) return;
+            held.current = null;
+            setWarnings((w) => [...w, ...h.messages]);
+          }, RECONNECT_GRACE_MS);
+          held.current = h;
+        }
+        return;
+      }
+      if (e.event === "progress" || e.event === "package_locked" || e.event === "package_ready") reconnected();
+    }
+    // `SendFailed` is the agent's warning (why) and `unpaired` right after it.
+    const justBefore = lastWarning.current;
+    lastWarning.current = e.event === "warning" ? e.data.message : undefined;
     if (e.event === "progress") setP(e.data);
     else if (e.event === "warning") setWarnings((w) => [...w, e.data.message]);
-    else if (e.event === "package_sent" && mode === "send") {
+    else if (e.event === "unpaired" && mode === "send" && link === "network" && !sent) {
+      // The new machine refused or cancelled, or the old one gave up reconnecting: the agent's words as they are.
+      setStopped(justBefore ?? t(`connect.unpaired.${e.data.reason}`));
+    } else if (e.event === "package_sent" && mode === "send") {
       forgetScan(); // choosing again means a new scan and a new package (ADR 0011 mục 1)
       setSent(true);
     } else if (e.event === "finished" && mode === "apply") {
@@ -91,11 +142,24 @@ function Transfer({ mode }: { mode: Mode }) {
   const minutesLeft = p && speed ? Math.ceil((p.total_bytes - p.done_bytes) / speed / 60) : 0;
   const rows = mode === "apply" ? appRows(opened, apps) : [];
   const key = mode === "send" ? `send.${link}` : mode === "receive" ? `receive.${link}` : "transfer";
-  const title = sent ? t(`${key}.done` as Key) : paused ? t("transfer.paused") : t(`${key}.title` as Key);
+  const title = stopped
+    ? t("send.network.failed")
+    : sent
+      ? t(`${key}.done` as Key)
+      : paused
+        ? t("transfer.paused")
+        : t(`${key}.title` as Key);
 
   const footer =
     mode === "receive" ? (
       <p className="panel__footer-info" />
+    ) : stopped ? (
+      <>
+        <p className="panel__footer-info" />
+        <button className="btn btn--primary" onClick={() => go("ket-noi")}>
+          {t("send.network.repair")}
+        </button>
+      </>
     ) : sent ? (
       <>
         <p className="panel__footer-info" />
@@ -129,8 +193,16 @@ function Transfer({ mode }: { mode: Mode }) {
     );
 
   return (
-    <Panel title={title} subtitle={sent ? undefined : t(`${key}.subtitle` as Key)} footer={footer}>
-      {sent ? (
+    <Panel title={title} subtitle={sent || stopped ? undefined : t(`${key}.subtitle` as Key)} footer={footer}>
+      {stopped ? (
+        <div className="transfer transfer--sent">
+          <TriangleAlert size={40} strokeWidth={1.5} className="transfer__warn" aria-hidden="true" />
+          <p className="transfer__error" role="alert">
+            {stopped}
+          </p>
+          <p className="transfer__next">{t("send.network.failedNext")}</p>
+        </div>
+      ) : sent ? (
         <div className="transfer transfer--sent" role="status">
           <CircleCheck size={40} strokeWidth={1.5} className="transfer__done-icon" aria-hidden="true" />
           <p className="transfer__next">{t(`send.${link}.next` as Key)}</p>
@@ -179,6 +251,8 @@ function Transfer({ mode }: { mode: Mode }) {
               </dd>
             </div>
           </dl>
+
+          {mode === "receive" && link === "network" && !p && <ReceivedPackages />}
 
           {p?.current && (
             <p className="transfer__now">

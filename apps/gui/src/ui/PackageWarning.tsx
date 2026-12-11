@@ -7,11 +7,11 @@ import "./PackageWarning.css";
 export const PACKAGE_WARNING = "package-warning-detail";
 
 /**
- * ADR 0008 §5, ADR 0015 mục 7: this machine is about to write a package in the clear. Never closable, never
- * blocking: the export sheet on the old machine when its user unticked encryption, Kiểm tra trước on the new
- * machine that received it over the network (in the clear until P6-1b).
+ * ADR 0008 §5, ADR 0015 mục 7: a package is about to be written in the clear. Never closable, never blocking: the
+ * export sheet (`drive`) and the send sheet (`send`: the new machine stores it) on the old machine when its user
+ * unticked encryption, Kiểm tra trước on the new machine that received a package in the clear (`network`).
  */
-export function PackageWarning({ link }: { link: Link }) {
+export function PackageWarning({ link }: { link: Link | "send" }) {
   return (
     <section className="package-warning" role="note" aria-labelledby="package-warning-title">
       <TriangleAlert size={22} strokeWidth={1.75} className="package-warning__icon" aria-hidden="true" />

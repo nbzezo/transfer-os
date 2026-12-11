@@ -10,6 +10,7 @@ import type {
   Phase,
   Plan,
   Preflight,
+  ReceivedPackage,
   Reply,
 } from "./types";
 import { MANIFEST, report } from "./mock-data.ts";
@@ -92,15 +93,36 @@ export const AGENT_TEXT = {
   wrongPassword: "Mật khẩu không đúng, hoặc thông tin khóa trong gói bị hỏng.",
   tooManyWrong: "Đã nhập sai mật khẩu 3 lần cho gói này; đóng rồi mở lại Transfer OS để thử tiếp.",
   shortPassword: "Mật khẩu phải có ít nhất 8 ký tự.",
+  notEncrypted: "Gói này không mã hóa.",
+  presyncWithBase: "Không gửi trước và bàn giao trên bản gửi trước trong cùng một lần gửi.",
+  presyncNeedsPassword:
+    "Bản gửi trước qua mạng phải mã hóa: đặt mật khẩu. Bản gửi trước chưa mã hóa không dùng làm nền qua mạng được.",
+  baseNeedsPassword: "Bàn giao trên bản gửi trước cần đúng mật khẩu đã đặt cho bản gửi trước.",
+  baseNotListed: "Máy mới không cho dùng bản gửi trước này làm nền qua kết nối này; chọn lại, hoặc gửi bản đầy đủ.",
 } as const;
+
+/** `PairingEvent::Interrupted` on the new machine, as the agent words it (`Warning`, crates/tos-agent/src/lib.rs). */
+export const interruptedText = (why: string) => `Kết nối với máy cũ bị gián đoạn (${why}); đang chờ nối lại.`;
 const MAX_UNLOCK_FAILURES = 3;
 
-/** What the next package to arrive is like (tests). `password`: encrypted with it (drive only, like the agent). */
+/**
+ * What the next package to arrive is like (tests). `password`: encrypted with it; over the network it then comes
+ * locked (`package_locked`) and opens with `unlock`, like the agent.
+ */
 export interface NextPackage {
   password?: string;
   presync?: boolean;
   /** Base package id: a hand-over package (ADR 0016). */
   base?: string;
+}
+
+/** A `start` of the old machine the mock accepted. Only whether a password came: the mock keeps none. */
+export interface StartSeen {
+  /** `params: null`: a full package in the clear, as the GUI sends it. */
+  nullParams: boolean;
+  presync: boolean;
+  base: string | null;
+  encrypted: boolean;
 }
 
 /** An `export_to` the mock accepted. Only whether a password came: the mock keeps none. */
@@ -125,9 +147,22 @@ export interface MockBackend extends Backend {
   /** Tests: the next package (drive import or network) is encrypted, pre-sync or a hand-over. */
   nextPackage(p: NextPackage): void;
   /** Tests: the next call of this method fails with `code` (the agent's base errors of ADR 0016). */
-  failNext(method: "export_to" | "import_from", code: ErrorCode, message?: string): void;
+  failNext(method: "export_to" | "import_from" | "unlock" | "start", code: ErrorCode, message?: string): void;
   /** Tests: every `export_to` accepted so far. */
   exports(): ExportSeen[];
+  /** Tests: every `start` of the old machine accepted so far. */
+  starts(): StartSeen[];
+  /** New machine, network: the connection drops mid-receive (the old machine runs Argon2); progress stops. */
+  interrupt(why?: string): void;
+  /** New machine, network: the old machine is back; progress goes on. */
+  reconnect(): void;
+  /** Old machine, network: sending stops for good (`SendFailed`): the agent's words, then `unpaired`. */
+  sendFailed(message: string): void;
+  /**
+   * Tests, after a reload: which password opens received package `id`. The mock keeps no password, nor anything
+   * made from one, in browser storage (the real agent checks it against the package on disk).
+   */
+  relock(id: string, password: string): void;
   /** Tests: pre-sync packages the new machine holds (`TargetInfo::base_candidates`). */
   setBaseCandidates(list: BaseCandidate[]): void;
 }
@@ -139,6 +174,18 @@ type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | 
 // Survives a page reload like the real agent does, so a reloaded page can `get_manifest` again. Only ids and the
 // pre-sync/hand-over flags: the mock rebuilds the manifest from sample data, nothing secret is stored.
 const STORE = "tos.mock";
+/** Packages received over the network (`state.json` of the agent, ADR 0016 mục 5): no password, ever. */
+const RECEIVED = "tos.mock.received";
+
+/**
+ * A package the mock received over the network: what `list_received` says, and what it is once opened. Kept in
+ * storage as ids and flags only: `opened` is rebuilt from the sample data, so no manifest text is stored.
+ */
+interface Received {
+  entry: Omit<ReceivedPackage, "opened"> & { opened?: true };
+  presync?: boolean;
+  base?: string;
+}
 
 /** Manifest of an opened package: the sample data under this id, pre-sync or hand-over as it came. */
 function opened(pkg: string, kind: NextPackage = {}): Manifest {
@@ -210,6 +257,13 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   let unlockFailures = 0;
   let candidates: BaseCandidate[] = [];
   const exportsSeen: ExportSeen[] = [];
+  const startsSeen: StartSeen[] = [];
+  let received: Received[] = JSON.parse(storage()?.getItem(RECEIVED) ?? "[]");
+  /** Password of each encrypted package received over the network: page memory only (see `relock`). */
+  const locks = new Map<string, string>();
+  /** Wrong `unlock` passwords per package id (lower case), like the agent's count. */
+  const unlockWrong = new Map<string, number>();
+  const keepReceived = () => storage()?.setItem(RECEIVED, JSON.stringify(received));
   const failures = new Map<string, { code: ErrorCode; message: string }>();
   let pendingImport: NextPackage & { encrypted: boolean } = { encrypted: false };
   /** The failure a test asked for, once. */
@@ -282,16 +336,65 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     });
   }
 
-  /** New machine: the old one sends what its user chose, counted in source bytes on both ends. */
+  /**
+   * New machine: the old one sends what its user chose, counted in source bytes on both ends. Kept as received
+   * (`state.json`); an encrypted package then waits locked for `unlock`, one in the clear opens at once.
+   */
   function receive() {
     if (job || state === "applying") return;
     state = "receiving";
-    // Over the network the package comes in the clear until P6-1b (ADR 0015 mục 1).
-    const { presync, base } = next;
+    const { presync, base, password } = next;
     next = {};
-    run(["transferring"], bytesOf(MANIFEST), MANIFEST.items.length, () =>
-      open(`mock-pkg-${Date.now()}`, { presync, base }),
-    );
+    run(["transferring"], bytesOf(MANIFEST), MANIFEST.items.length, () => {
+      const id = `mock-pkg-${Date.now()}`;
+      const encrypted = password !== undefined;
+      const entry: Received["entry"] = {
+        package_id: id,
+        received_unix: Math.floor(Date.now() / 1000),
+        encrypted,
+        incremental: base !== undefined,
+        apply: "none",
+        ...(!encrypted && { opened: true as const }),
+      };
+      received = [{ entry, presync, base }, ...received];
+      keepReceived();
+      if (!encrypted) return open(id, { presync, base });
+      locks.set(id, password);
+      state = "idle";
+      emit({ event: "package_locked", data: { package_id: id } });
+    });
+  }
+
+  const openedInfo = (presync?: boolean) => ({
+    source_hostname: MANIFEST.source.hostname,
+    created_unix: MANIFEST.created_unix,
+    presync: presync === true,
+  });
+
+  /** `unlock` in the agent's order (crates/tos-agent/src/received.rs): role, wrong count, package, password. */
+  function unlock(id: string, password: string | null | undefined): Promise<Reply> | Reply {
+    if (role === "source" && state !== "idle")
+      return fail("invalid_state", "Máy này đang gửi gói (máy cũ); không mở gói đã nhận được.");
+    const tries = id.toLowerCase();
+    if ((unlockWrong.get(tries) ?? 0) >= MAX_UNLOCK_FAILURES) return fail("invalid_state", AGENT_TEXT.tooManyWrong);
+    const r = received.find((x) => x.entry.package_id === id);
+    if (!r) return fail("invalid_state", `Không có gói ${id} nhận qua mạng trên máy này.`);
+    if (!r.entry.encrypted && password != null) return fail("bad_request", AGENT_TEXT.notEncrypted);
+    const failed = failure("unlock");
+    if (failed) return failed;
+    if (r.entry.encrypted) {
+      if (password == null) return fail("password_required", AGENT_TEXT.passwordRequired);
+      if (password !== locks.get(id)) {
+        unlockWrong.set(tries, Math.min((unlockWrong.get(tries) ?? 0) + 1, MAX_UNLOCK_FAILURES));
+        return fail("wrong_password", AGENT_TEXT.wrongPassword);
+      }
+    }
+    unlockWrong.delete(tries);
+    r.entry.opened = true;
+    keepReceived();
+    // The reply comes first, the package after (ADR 0011 mục 2).
+    later(() => open(id, { presync: r.presync, base: r.base, encrypted: r.entry.encrypted }));
+    return { type: "ok" };
   }
 
   /** Old machine: snapshot, pack and send (or export) the plan, then `package_sent`. */
@@ -435,9 +538,23 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
         if (role === "source") {
           if (state !== "scanned" || !plan || !manifest) return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
           if (!paired) return fail("invalid_state", "Chưa ghép đôi với máy mới.");
+          // Checks in the agent's order (`source_start`), before the scan is used.
+          const { presync = false, base = null, password = null } = c.params ?? {};
+          if (presync && base) return fail("bad_request", AGENT_TEXT.presyncWithBase);
+          if (presync && password == null) return fail("bad_request", AGENT_TEXT.presyncNeedsPassword);
+          if (base != null && password == null) return fail("bad_request", AGENT_TEXT.baseNeedsPassword);
+          if (base != null && !candidates.some((b) => b.package_id.toLowerCase() === base.toLowerCase()))
+            return fail("bad_request", AGENT_TEXT.baseNotListed);
+          if (password != null && [...password.normalize("NFC")].length < 8)
+            return fail("bad_request", AGENT_TEXT.shortPassword);
+          const failed = failure("start");
+          if (failed) return failed;
+          startsSeen.push({ nullParams: c.params === null, presync, base, encrypted: password != null });
           send(plan, manifest);
           return { type: "ok" };
         }
+        if (c.params?.password != null)
+          return fail("bad_request", "Máy mới không nhận mật khẩu khi bắt đầu áp; mật khẩu nhập lúc mở gói.");
         if (state !== "opened" || !plan || !manifest || plan.selected.length === 0)
           return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
         if (preflight(plan, free).checks.some((k) => k.severity === "error"))
@@ -451,7 +568,10 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
         moving.forEach(({ app, strategy }) =>
           emit({
             event: "app",
-            data: { app, state: strategy === "reinstall" ? { state: "installing", attempt: 1 } : { state: "applying" } },
+            data: {
+              app,
+              state: strategy === "reinstall" ? { state: "installing", attempt: 1 } : { state: "applying" },
+            },
           }),
         );
         run(["applying", "verifying"], bytesOf(manifest, plan.selected), plan.selected.length, () => {
@@ -495,10 +615,17 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
       case "journal_record":
       case "user_task_done":
         return { type: "ok" };
-      // Contract of #126; the agent answers like this until P6-1b (b), and the GUI does not call them yet.
       case "unlock":
+        if (job || state === "applying") return busy();
+        return unlock(c.params.package_id, c.params.password);
       case "list_received":
-        return fail("bad_request", "Bản này chưa mở được gói mã hóa nhận qua mạng.");
+        return {
+          type: "received",
+          value: received.slice(0, 64).map(({ entry: { opened, ...e }, presync }) => ({
+            ...e,
+            ...(opened && { opened: openedInfo(presync) }),
+          })),
+        };
     }
   }
 
@@ -524,6 +651,29 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     },
     failNext: (method, code, message = code) => void failures.set(method, { code, message }),
     exports: () => exportsSeen.map((e) => ({ ...e })),
+    starts: () => startsSeen.map((e) => ({ ...e })),
+    interrupt: (why = "máy cũ đóng kết nối") => {
+      if (job && !job.paused) {
+        job.paused = true;
+        clearTimeout(job.timer);
+      }
+      emit({ event: "warning", data: { message: interruptedText(why) } });
+    },
+    reconnect: () => {
+      if (job?.paused) {
+        job.paused = false;
+        job.resume();
+      }
+    },
+    sendFailed: (message) => {
+      if (job) clearTimeout(job.timer);
+      job = null;
+      state = "idle";
+      paired = false;
+      emit({ event: "warning", data: { message } });
+      emit({ event: "unpaired", data: { reason: "connection_lost" } });
+    },
+    relock: (id, password) => void locks.set(id, password),
     setBaseCandidates: (list) => (candidates = [...list]),
   };
 }

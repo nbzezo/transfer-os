@@ -1,7 +1,7 @@
 // App sheet on Chọn and app rows on Đang chuyển (P4-10, ADR 0013 mục 1, 3), on the mock backend.
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { appButton, button, mock, newMachineChoosing, oldMachineChoosing, vi } from "./walk";
+import { appButton, button, mock, newMachineChoosing, oldMachineChoosing, sendEncrypted, vi } from "./walk";
 
 const S = vi.select.sheet;
 
@@ -64,6 +64,7 @@ test("Git sheet: name, tier word, reasons, notes, unverified winget id, opt-in p
   );
   await button(page, vi.common.done).click();
   await button(page, vi.select.send).click(); // set_plan, then start fails: not paired in this test
+  await sendEncrypted(page);
   const plan = (await mock(page, "plan()")) as { selected: number[] };
   expect(plan.selected).toEqual(expect.arrayContaining([config, credentials]));
   expect(plan.selected).not.toContain(guessed);

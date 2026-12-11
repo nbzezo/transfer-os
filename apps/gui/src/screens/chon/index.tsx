@@ -58,6 +58,7 @@ import {
   type Group,
 } from "./model";
 import { ExportSheet } from "./ExportSheet";
+import { SendSheet } from "./SendSheet";
 import { VirtualList } from "./VirtualList";
 import "./style.css";
 
@@ -142,6 +143,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [sending, setSending] = useState(false);
   // New machine: what `package_ready` said (null after a reload, then the labels are left out).
   const [ready] = useState(packageReady);
 
@@ -247,9 +249,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
         }}
         disabled={disabled || ids.length === 0}
         onChange={(e) =>
-          bulk
-            ? setSelected((s) => withBulk(s, ids, e.target.checked, optInParts))
-            : set(ids, e.target.checked)
+          bulk ? setSelected((s) => withBulk(s, ids, e.target.checked, optInParts)) : set(ids, e.target.checked)
         }
       />
     );
@@ -405,24 +405,22 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       setSection("users");
       return;
     }
-    // The drive's package kind and password are asked first (ADR 0015 mục 7, ADR 0016 mục 5).
-    if (role === "source" && link === "drive") {
+    // The package kind and password are asked first, for the drive and the network alike (ADR 0015 mục 7, ADR 0016
+    // mục 5–7). Over the network the new machine's pre-sync packages are read again for the hand-over choice.
+    if (role === "source") {
       setError(null);
-      setExporting(true);
+      if (link === "drive") setExporting(true);
+      else {
+        refreshTarget();
+        setSending(true);
+      }
       return;
     }
     setBusy(true);
     setError(null);
     try {
       await call({ method: "set_plan", params: { plan } });
-      if (role === "target") {
-        step("chon", 1);
-        return;
-      }
-      // The old machine packs exactly this choice and sends it (ADR 0011 mục 1, 3). Sending an encrypted, pre-sync
-      // or hand-over package over the network waits for the agent's `unlock` (P6-1b): a full package, no options.
-      await call({ method: "start", params: null });
-      go("dang-gui");
+      step("chon", 1);
     } catch (e) {
       if (!(e instanceof IpcFailure)) throw e;
       setError(failureText(e, e.message));
@@ -430,8 +428,11 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
     }
   }
 
-  /** Old machine, drive: this choice, then the package written as the sheet says. */
-  async function exportTo(c: Extract<Call, { method: "export_to" }>) {
+  /**
+   * Old machine: this choice, then the package written to the drive (`export_to`) or packed and sent to the paired
+   * new machine (`start`, ADR 0011 mục 1, 3) as the sheet says.
+   */
+  async function packAndGo(c: Extract<Call, { method: "export_to" | "start" }>) {
     try {
       await call({
         method: "set_plan",
@@ -573,7 +574,15 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       </Panel>
 
       {role === "source" && link === "drive" && (
-        <ExportSheet open={exporting} dir={driveDir()} onClose={() => setExporting(false)} onExport={exportTo} />
+        <ExportSheet open={exporting} dir={driveDir()} onClose={() => setExporting(false)} onExport={packAndGo} />
+      )}
+      {role === "source" && link === "network" && (
+        <SendSheet
+          open={sending}
+          candidates={target?.base_candidates ?? []}
+          onClose={() => setSending(false)}
+          onSend={packAndGo}
+        />
       )}
 
       <Sheet open={openApp !== null} onClose={() => setOpenApp(null)} label={openApp?.name ?? ""}>
