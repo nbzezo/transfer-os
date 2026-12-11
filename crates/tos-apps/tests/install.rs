@@ -1305,52 +1305,113 @@ fn manifest_yaml_anchors_and_aliases_are_rejected() {
 }
 
 #[test]
-fn manifest_yaml_deep_nesting_is_rejected_quickly() {
+fn manifest_yaml_deep_nesting_is_bounded() {
     let inst = "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n";
     let deep = |root_extra: String| manifest_with(&root_extra, inst);
-    let mut block_seq = String::from("X:\n");
-    let mut block_map = String::from("X:\n");
-    for i in 1..1_400 {
-        block_seq.push_str(&format!("{}- \n", " ".repeat(i)));
-        block_map.push_str(&format!("{}a:\n", " ".repeat(i)));
-    }
-    let cases = [
-        deep(format!(
-            "X: {}{}\n",
-            "[".repeat(500_000),
-            "]".repeat(500_000)
-        )),
-        deep(format!(
-            "X: {}x{}\n",
-            "{a: ".repeat(200_000),
-            "}".repeat(200_000)
-        )),
-        deep(block_seq),
-        deep(block_map),
-        deep(format!("X:\n{}a\n", "- ".repeat(400_000))),
-        deep(format!("X:\n{}a\n", "? ".repeat(400_000))),
-    ];
+    let expected = read_ok(&deep(String::new()));
     let start = std::time::Instant::now();
-    for y in &cases {
+    // Lồng flow (libyaml tốn thời gian theo bình phương độ lồng): bị chặn trước khi parse, kể cả khi ngoặc đóng nằm
+    // trong chuỗi trích dẫn (bộ đếm theo độ lồng thô chỉ thấy sâu 1).
+    let n = 100_000;
+    let flow = [
+        deep(format!("X: {}{}\n", "[".repeat(n), "]".repeat(n))),
+        deep(format!("X: {}x{}\n", "{a: ".repeat(n), "}".repeat(n))),
+        deep(format!("X: {}x{}\n", "['[\"]\", ".repeat(n), "]".repeat(n))),
+        deep(format!("X: {}x{}\n", "[\"]\", ".repeat(n), "]".repeat(n))),
+    ];
+    for y in &flow {
         assert!(y.len() <= MAX_MANIFEST_BYTES);
         assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None, "{:.60}", y);
     }
+    // Lồng block ở trường bỏ qua (LF, CR đơn, CRLF; dãy, ánh xạ, dãy gọn `- - -`, khóa phức `? ? ?`): libyaml và
+    // `serde_norway` xử lý tuyến tính, không giới hạn riêng: đọc đúng mã, nhanh.
+    for eol in ["\n", "\r", "\r\n"] {
+        let mut block_seq = format!("X:{eol}");
+        let mut block_map = format!("X:{eol}");
+        for i in 1..1_400 {
+            block_seq.push_str(&format!("{}-{eol}", " ".repeat(i)));
+            block_map.push_str(&format!("{}a:{eol}", " ".repeat(i)));
+        }
+        let cases = [
+            deep(block_seq),
+            deep(block_map),
+            deep(format!("X:{eol}{}a{eol}", "- ".repeat(200_000))),
+            deep(format!("X:{eol}  {}a{eol}", "? ".repeat(200_000))),
+        ];
+        for y in &cases {
+            assert!(y.len() <= MAX_MANIFEST_BYTES);
+            assert_eq!(
+                read_manifest_codes(y.as_bytes(), ID, V).as_ref(),
+                Some(&expected),
+                "{eol:?} {:.40}",
+                y
+            );
+        }
+    }
+    // Lồng sâu ở trường được đọc: sai kiểu hay quá giới hạn đệ quy ⇒ `None`.
+    let kept = manifest_with(
+        "",
+        &format!(
+            "  - Architecture: x64\n    ProductCode:\n{}a\n",
+            (1..1_000)
+                .map(|i| format!("{}- \n", " ".repeat(i + 4)))
+                .collect::<String>()
+        ),
+    );
+    assert_eq!(read_manifest_codes(kept.as_bytes(), ID, V), None);
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "{:?}",
         start.elapsed()
     );
-    // Trong giới hạn vẫn đọc: ngoặc flow 8 tầng, block lồng tới cột 64.
-    let eight = deep("Tags: [[[[[[[[x]]]]]]]]\n".into());
-    let nine = deep("Tags: [[[[[[[[[x]]]]]]]]]\n".into());
-    assert!(read_manifest_codes(eight.as_bytes(), ID, V).is_some());
-    assert_eq!(read_manifest_codes(nine.as_bytes(), ID, V), None);
-    let column = |c: usize| deep(format!("X:\n{}a: b\n", " ".repeat(c)));
-    assert!(read_manifest_codes(column(64).as_bytes(), ID, V).is_some());
-    assert_eq!(read_manifest_codes(column(65).as_bytes(), ID, V), None);
-    let compact = |n: usize| deep(format!("X:\n{}a\n", "- ".repeat(n)));
-    assert!(read_manifest_codes(compact(32).as_bytes(), ID, V).is_some());
-    assert_eq!(read_manifest_codes(compact(33).as_bytes(), ID, V), None);
+    // Giới hạn tổng số ngoặc mở: 1 024 (rải hay lồng, tính cả `{` của mã) vẫn đọc, 1 025 thì không.
+    let base = deep(String::new())
+        .bytes()
+        .filter(|b| matches!(b, b'[' | b'{'))
+        .count();
+    let limit = 1_024 - base;
+    let spread = |k: usize| deep(format!("ReleaseNotes: \"{}\"\n", "[x] ".repeat(k)));
+    assert_eq!(
+        read_manifest_codes(spread(limit).as_bytes(), ID, V),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        read_manifest_codes(spread(limit + 1).as_bytes(), ID, V),
+        None
+    );
+    let nested = |k: usize| deep(format!("Tags: {}x{}\n", "[".repeat(k), "]".repeat(k)));
+    assert_eq!(
+        read_manifest_codes(nested(limit).as_bytes(), ID, V),
+        Some(expected)
+    );
+    assert_eq!(
+        read_manifest_codes(nested(limit + 1).as_bytes(), ID, V),
+        None
+    );
+}
+
+#[test]
+fn manifest_yaml_text_that_only_looks_like_yaml_syntax_is_read() {
+    let inst = "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n";
+    let expected = read_ok(&manifest_with("", inst));
+    let root = concat!(
+        "PackageUrl: \"https://host.invalid/?&x=1\"\n",
+        "ReleaseNotesUrl: https://host.invalid/notes?a=1&b=2*c\n",
+        "Copyright: \"&copy; Acme\"\n",
+        "ShortDescription: Save & share, 5 * 3, 2*x\n",
+        "ReleaseNotes: |-\n",
+        "  **New** [beta] [[docs]] {x} {{y}} [link](https://host.invalid/a?b&c)\n",
+        "  - *Added* support for *.yaml and *.yml, a*b, &&, **\n",
+        "  * item [1]\n",
+        "                                                                                  deeply indented text\n",
+        "Tags:\n",
+        "  - c++\n",
+        "  - \"[x]\"\n",
+        "Description: >\n",
+        "  [ { unbalanced\n",
+    );
+    let y = manifest_with(root, inst);
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), Some(expected));
 }
 
 fn arp(n: usize, tag: &str) -> String {
@@ -1409,6 +1470,40 @@ fn manifest_yaml_entry_and_code_limits() {
     };
     assert!(read_manifest_codes(code(255).as_bytes(), ID, V).is_some());
     assert_eq!(read_manifest_codes(code(256).as_bytes(), ID, V), None);
+    assert_eq!(read_manifest_codes(code(900_000).as_bytes(), ID, V), None);
+    // Tổng đếm trước khi khử trùng: 16 installer × 17 mã giống nhau = 272 > 256.
+    let same = |installers: usize| {
+        manifest_with(
+            "",
+            &format!(
+                "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{{S}}\"\n    AppsAndFeaturesEntries:\n{}",
+                "      - ProductCode: \"{S}\"\n".repeat(16)
+            )
+            .repeat(installers),
+        )
+    };
+    assert_eq!(
+        read_manifest_codes(same(15).as_bytes(), ID, V)
+            .map(|m| m.installers[0].product_codes.clone()),
+        Some(vec!["{S}".to_string()])
+    );
+    assert_eq!(read_manifest_codes(same(16).as_bytes(), ID, V), None);
+    // Mã gói, phiên bản tối đa 128 ký tự; Scope, Architecture tối đa 16.
+    let long_id = "A".repeat(129);
+    let y = format!(
+        "PackageIdentifier: {long_id}\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n"
+    );
+    assert_eq!(read_manifest_codes(y.as_bytes(), &long_id, V), None);
+    let long_v = "1".repeat(129);
+    let y = format!(
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"{long_v}\"\nInstallers:\n  - Architecture: x64\n"
+    );
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, &long_v), None);
+    let y = manifest_with("", &format!("  - Architecture: x64{}\n", " x".repeat(10)));
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None);
+    // Phần tử thứ 65 sai kiểu vẫn bị chặn vì vượt giới hạn (không được dựng).
+    let y = format!("{}  - 42\n", with_installers(MAX_MANIFEST_INSTALLERS));
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None);
 }
 
 #[test]
