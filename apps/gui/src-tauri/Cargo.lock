@@ -3780,6 +3780,7 @@ name = "tos-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde",
  "serde_json",
  "tos-model",
  "tos-package",
@@ -3860,6 +3861,7 @@ dependencies = [
  "windows",
  "windows-core",
  "winreg",
+ "zeroize",
 ]
 
 [[package]]

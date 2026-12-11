@@ -1,6 +1,6 @@
 //! `tos-cli send --presync` / `--base <mã>` (P6-2c mục 6; ADR 0016 mục 5–7): gửi trước, rồi gửi tăng dần trên bản gửi
-//! trước nằm ở máy mới. Máy mới ở đây là `NetReceiver` giả đóng vai agent đích (danh sách gói nền, `fetch` từ
-//! `incoming\`), vì `tos-cli receive` không cho gói nền. Mật khẩu thử sinh lúc chạy.
+//! trước nằm ở máy mới. Máy mới là `NetReceiver` giả đóng vai agent đích (danh sách gói nền, `fetch` từ `incoming\`)
+//! hoặc `tos-cli receive` thật (cho gói nền và áp gói tăng dần, P6-3 (a1)). Mật khẩu thử sinh lúc chạy.
 
 use std::fs;
 use std::io;
@@ -598,4 +598,238 @@ fn cli_receive_holds_presync_package() {
         tos_core::received::Load::Found(s) => assert!(s.apply.not_applied()),
         _ => panic!("thiếu state.json"),
     }
+}
+
+// ---- P6-3 (a1): `tos-cli receive`/`import` máy mới cho gói nền và áp gói tăng dần ----
+
+/// Máy mới `tos-cli` (dữ liệu ở `dst-data`): mật khẩu `password` như biến môi trường; `None` = không có mật khẩu và
+/// không hỏi được (mã 7).
+fn dst_env(lab: &Lab, password: Option<&str>) -> Env {
+    // Hồ sơ đích của `olduser` trên máy mới đã có.
+    fs::create_dir_all(lab.root.join("dst")).unwrap();
+    let mut e = env(lab, "", &Arc::new(Mutex::new(Vec::new())));
+    e.data_dir = lab.root.join("dst-data");
+    e.secrets = Secrets {
+        from_env: password.map(|p| Zeroizing::new(p.to_string())),
+        prompt: None,
+        ..Secrets::default()
+    };
+    e
+}
+
+fn dst_incoming(lab: &Lab) -> PathBuf {
+    lab.root.join(r"dst-data\incoming")
+}
+
+fn dst_store(lab: &Lab) -> tos_core::received::ReceivedStore {
+    tos_core::received::ReceivedStore::new(&lab.root.join("dst-data"))
+}
+
+fn dst_state(lab: &Lab, id: &str) -> tos_core::received::PackageState {
+    dst_store(lab).read(id).found().expect("state.json")
+}
+
+/// Máy cũ gửi (`mode`) tới một `tos-cli receive` thật; trả kết quả của `receive` và mã gói vừa nhận.
+fn cli_receive(
+    lab: &Lab,
+    password: &str,
+    dst: Option<&str>,
+    mode: SendMode,
+) -> (anyhow::Result<()>, String) {
+    let mut e = dst_env(lab, dst);
+    let ids = || -> Vec<String> {
+        dst_store(lab)
+            .list()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let before = ids();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        tos_cli::target::receive(
+            &mut e,
+            "127.0.0.1:0".parse().unwrap(),
+            &tos_cli::target::ApplyOpts::default(),
+            &mut |addr| tx.send(addr).unwrap(),
+        )
+    });
+    let addr = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    send(
+        &mut env(lab, password, &Arc::new(Mutex::new(Vec::new()))),
+        addr,
+        mode,
+    )
+    .unwrap();
+    let r = receiver.join().unwrap();
+    // Gói mới có `state.json` (thư mục có thể đã bị dọn).
+    let mut new: Vec<String> = ids()
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    (r, new.remove(0))
+}
+
+fn presync_mode() -> SendMode {
+    SendMode {
+        presync: true,
+        ..SendMode::default()
+    }
+}
+
+fn base_mode(base: &str) -> SendMode {
+    SendMode {
+        base: Some(base.to_string()),
+        ..SendMode::default()
+    }
+}
+
+fn import_received(lab: &Lab, id: &str, password: &str) -> anyhow::Result<()> {
+    tos_cli::target::import(
+        &mut dst_env(lab, Some(password)),
+        &dst_incoming(lab).join(id),
+        None,
+        &tos_cli::target::ApplyOpts::default(),
+    )
+}
+
+/// `tos-cli receive` giữ bản gửi trước P, cho P làm gói nền, nhận gói tăng dần T (chỉ truyền phần đổi), áp T cùng P,
+/// rồi dọn cả hai qua `remove_received` (dấu `removed_unix`, thư mục đã xóa, `state.json` còn).
+#[test]
+fn cli_receive_applies_incremental_and_cleans_both() {
+    let lab = lab();
+    let password = random_hex();
+    let (r, p) = cli_receive(&lab, &password, Some(&password), presync_mode());
+    r.unwrap();
+    assert!(dst_incoming(&lab).join(&p).join("manifest.json").is_file());
+
+    fs::write(lab.src.join(r"Documents\a.txt"), "bản đã sửa".as_bytes()).unwrap();
+    let (r, t) = cli_receive(&lab, &password, Some(&password), base_mode(&p));
+    r.unwrap();
+    assert_eq!(dst_state(&lab, &t).base.as_deref(), Some(p.as_str()));
+    assert_eq!(
+        fs::read_to_string(lab.root.join(r"dst\Documents\a.txt")).unwrap(),
+        "bản đã sửa"
+    );
+    assert_eq!(
+        fs::read(lab.root.join(r"dst\Documents\lon.bin")).unwrap(),
+        fs::read(lab.src.join(r"Documents\lon.bin")).unwrap(),
+        "file lớn lấy từ gói nền"
+    );
+    for id in [&p, &t] {
+        assert!(!dst_incoming(&lab).join(id).exists(), "đã dọn {id}");
+        assert!(
+            dst_state(&lab, id).removed_unix.is_some(),
+            "dấu đã dọn {id}"
+        );
+    }
+    assert_eq!(
+        dst_state(&lab, &t).apply,
+        tos_core::received::Apply::Applied
+    );
+    assert!(
+        dst_state(&lab, &p).apply.not_applied(),
+        "gói nền không tự thành đã áp"
+    );
+}
+
+/// `receive` gói tăng dần mà máy mới không có mật khẩu: mã 7, gói và gói nền còn nguyên, `state.json` chưa áp. Sai mật
+/// khẩu lúc `import` → 7, không đổi gì. Gói nền bị xóa → 9; gói nền đã áp → 2; đúng mật khẩu → áp và dọn cả hai.
+#[test]
+fn cli_import_received_incremental_checks_base_first() {
+    let lab = lab();
+    let password = random_hex();
+    let (r, p) = cli_receive(&lab, &password, Some(&password), presync_mode());
+    r.unwrap();
+    fs::write(lab.src.join(r"Documents\a.txt"), "bản đã sửa".as_bytes()).unwrap();
+    let (r, t) = cli_receive(&lab, &password, None, base_mode(&p));
+    assert_eq!(exit_code(&r.unwrap_err()), tos_cli::EXIT_PASSWORD);
+    let (inc, store) = (dst_incoming(&lab), dst_store(&lab));
+    let untouched = || {
+        assert!(inc.join(&t).join("manifest.json").is_file());
+        assert!(inc.join(&p).join("manifest.json").is_file());
+        assert_eq!(dst_state(&lab, &t).apply, tos_core::received::Apply::None);
+        assert!(!lab.root.join(r"dst\Documents\a.txt").exists());
+    };
+    untouched();
+
+    let err = import_received(&lab, &t, &random_hex()).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_PASSWORD, "{err:#}");
+    untouched();
+
+    // Gói nền đã áp (máy này đã chép bản gửi trước) → 2.
+    let mut ps = dst_state(&lab, &p);
+    let saved = ps.clone();
+    ps.apply = tos_core::received::Apply::Applied;
+    store.write(&p, &ps, &tos_core::win::WinFs).unwrap();
+    let err = import_received(&lab, &t, &password).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_USAGE, "{err:#}");
+    store.write(&p, &saved, &tos_core::win::WinFs).unwrap();
+    untouched();
+
+    // Thiếu thư mục gói nền → 9.
+    let moved = lab.root.join("p-moved");
+    fs::rename(inc.join(&p), &moved).unwrap();
+    let err = import_received(&lab, &t, &password).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_BAD_PACKAGE, "{err:#}");
+    fs::rename(&moved, inc.join(&p)).unwrap();
+    untouched();
+
+    import_received(&lab, &t, &password).unwrap();
+    assert_eq!(
+        fs::read_to_string(lab.root.join(r"dst\Documents\a.txt")).unwrap(),
+        "bản đã sửa"
+    );
+    assert!(
+        !inc.join(&t).exists() && !inc.join(&p).exists(),
+        "dọn cả hai"
+    );
+}
+
+/// Hai gói tăng dần T, U cùng nền P: áp T xong giữ P (U chưa áp); áp U xong mới dọn P. Bên dọn khác đang cầm khóa của
+/// P → áp bị từ chối mã 4, `apply` của gói trở về cũ; bên dùng khác đang cầm khóa → áp được, P được giữ.
+#[test]
+fn cli_two_incrementals_keep_base_and_respect_locks() {
+    use tos_core::received::{Apply, LockMode};
+    let lab = lab();
+    let password = random_hex();
+    let (r, p) = cli_receive(&lab, &password, Some(&password), presync_mode());
+    r.unwrap();
+    fs::write(lab.src.join(r"Documents\a.txt"), "T".as_bytes()).unwrap();
+    let (r, t) = cli_receive(&lab, &password, None, base_mode(&p));
+    assert_eq!(exit_code(&r.unwrap_err()), tos_cli::EXIT_PASSWORD);
+    fs::write(lab.src.join(r"Documents\a.txt"), "U".as_bytes()).unwrap();
+    let (r, u) = cli_receive(&lab, &password, None, base_mode(&p));
+    assert_eq!(exit_code(&r.unwrap_err()), tos_cli::EXIT_PASSWORD);
+    let (inc, store) = (dst_incoming(&lab), dst_store(&lab));
+
+    // Chương trình khác đang dọn P.
+    let cleaner = store.lock(&p, LockMode::Clean).unwrap().expect("khóa dọn");
+    let err = import_received(&lab, &t, &password).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_BLOCKED, "{err:#}");
+    assert_eq!(dst_state(&lab, &t).apply, Apply::None, "trở về cũ");
+    assert!(!lab.root.join(r"dst\Documents\a.txt").exists());
+    drop(cleaner);
+
+    import_received(&lab, &t, &password).unwrap();
+    assert!(!inc.join(&t).exists(), "dọn T");
+    assert!(inc.join(&p).join("manifest.json").is_file(), "U còn cần P");
+    tos_cli::target::rollback(&mut dst_env(&lab, None), true).unwrap();
+
+    // Chương trình khác đang dùng P (ví dụ đang nhận gói khác trên P): áp U được, P được giữ.
+    let user = store.lock(&p, LockMode::Use).unwrap().expect("khóa dùng");
+    import_received(&lab, &u, &password).unwrap();
+    assert_eq!(
+        fs::read_to_string(lab.root.join(r"dst\Documents\a.txt")).unwrap(),
+        "U"
+    );
+    assert!(!inc.join(&u).exists(), "dọn U");
+    assert!(
+        inc.join(&p).join("manifest.json").is_file(),
+        "P đang được dùng"
+    );
+    assert!(dst_state(&lab, &p).removed_unix.is_none());
+    assert!(dst_state(&lab, &u).removed_unix.is_some());
+    drop(user);
 }

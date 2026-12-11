@@ -18,14 +18,13 @@ use tos_ipc::{LinkKind, Role, UnpairReason};
 use tos_package::{INDEX, MANIFEST};
 use tos_transport::net::{
     BaseCandidate, CancelHandle, DEFAULT_PORT, EventKind, FetchRefusal, PairedLink, PruneRefusal,
-    TargetReply, Timeouts, advertise, discover_with, space_check,
+    Timeouts, advertise, discover_with, space_check,
 };
 use tos_transport::{NetReceiver, NetSender};
 use tos_win::WinError;
 use tos_win::firewall::InboundRule;
 use tos_win::user_backup::{UserBackups, is_in_use};
 
-use crate::received;
 use crate::{
     BackupError, BaseUnlock, Deliver, HeldLock, Machine, Pairing, PairingEvent, SendError, SendJob,
     SendOrder, StageArea, StagedFiles, UserBackupArea,
@@ -242,50 +241,6 @@ fn serve_failed(e: &std::io::Error) -> PairingEvent {
         }
         _ => PairingEvent::Failed(format!("Ghép đôi dừng: {e}")),
     }
-}
-
-/// Máy đích (P6-1b): `info` kèm gói nền, `Fetch`, kiểm `Open { base }`, `prune` theo `state.json`, cùng một hàm điều
-/// kiện (`received::base_candidate`) ở mọi bước, kiểm lại ở từng lần (ADR 0016 mục 6). Gói nền qua được `Open` thì
-/// giữ trong `held` tới khi lần nhận kết thúc. `open` (nhận đè gói đang/đã áp, gói đang làm nền) bị chặn trước khi
-/// ghi byte nào (`received::open_verdict`, ADR 0016 mục 5).
-fn wire_received(
-    rx: &mut NetReceiver,
-    store: ReceivedStore,
-    incoming: &Path,
-    info: Option<Info>,
-    held: &Arc<Mutex<Option<String>>>,
-    held_lock: &Arc<Mutex<Option<BaseLock>>>,
-) {
-    let (st, inc) = (store.clone(), incoming.to_path_buf());
-    rx.set_target_info(move |_ctx| TargetReply {
-        target: info.as_ref().map_or_else(|| b"{}".to_vec(), |f| f()),
-        // Kết nối nối lại: transport chỉ giữ gói đã cho ở lần ghép bằng mã gần nhất.
-        bases: received::base_candidates(&st, &inc),
-    });
-    let (st, inc) = (store.clone(), incoming.to_path_buf());
-    rx.set_fetch(move |req| {
-        if !req.listed {
-            // Chỉ để có lý do; không đọc byte nào.
-            received::base_candidate(&st, &inc, req.package_id).map_err(received::fetch_refusal)?;
-            return Err(tos_transport::net::FetchRefusal::NotListed);
-        }
-        received::fetch(&st, &inc, req.package_id, req.name)
-    });
-    let (st, inc, hold, slot) = (
-        store.clone(),
-        incoming.to_path_buf(),
-        held.clone(),
-        held_lock.clone(),
-    );
-    rx.set_base_check(move |base| {
-        let lock = received::hold_base(&hold, &st, &inc, base).map_err(received::fetch_refusal)?;
-        // Khóa mới lấy xong mới thả khóa cũ (cùng gói: hai khóa dùng chung được).
-        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock);
-        Ok(())
-    });
-    let st = store.clone();
-    rx.set_open_check(move |id| received::open_verdict(&st, id));
-    rx.set_prune_check(move |id| received::prune_verdict(&store, id));
 }
 
 /// Máy nguồn: thời gian tối đa cố nối lại sau khi đứt trong lúc gửi (như `tos-cli send --retry`).
@@ -507,13 +462,14 @@ impl Pairing for NetPairing {
             space_check(total, free)
         });
         if let Some(store) = self.store.clone() {
-            wire_received(
+            tos_core::received::net::wire(
                 &mut rx,
                 store,
                 &self.incoming,
                 self.info.clone(),
                 &self.held,
                 &self.held_lock,
+                |_, _| {},
             );
         } else if let Some(info) = self.info.clone() {
             rx.set_info(move || info());
@@ -921,6 +877,7 @@ mod resolve_tests {
 #[cfg(test)]
 mod serve_failure_tests {
     use super::*;
+    use tos_transport::net::TargetReply;
     use tos_transport::net::{BaseCandidate, MAX_BASE_CANDIDATES};
 
     /// Máy mới từ chối `prune` → dừng hẳn với câu cố định (không thử nối lại tới hết hạn); mất kết nối → thử lại.
@@ -992,6 +949,7 @@ mod serve_failure_tests {
 mod use_link_tests {
     use super::*;
     use crate::SendSink;
+    use tos_transport::net::TargetReply;
 
     #[derive(Default)]
     struct Job {

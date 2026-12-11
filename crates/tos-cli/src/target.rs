@@ -4,11 +4,13 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use tos_core::received::net::{NotUsable, package_dir, use_base};
 use tos_core::received::{
-    Apply, Load, NoOpen, NoPrune, PackageState, ReceivedStore, Via, already_applied,
+    Apply, BaseLock, Kept, Load, NoOpen, PackageState, ReceivedStore, Removal, Via, already_applied,
 };
 use tos_core::win::{WinFs, WinProbe, WinProfiles, WinSleep, detect_target};
 use tos_core::{
@@ -18,8 +20,7 @@ use tos_model::{
     Applier, ConflictPolicy, Item, ItemKind, ItemResult, ItemStatus, JournalAction, JournalEntry,
     ManualTask, Plan, Report, UserMapping,
 };
-use tos_package::{Encryption, PackageReader, PackageSource};
-use tos_transport::net::{OpenRefusal, PruneRefusal};
+use tos_package::{Completeness, Encryption, PackageReader, PackageSource};
 use tos_transport::{FileSource, NetReceiver};
 
 use crate::{
@@ -53,7 +54,89 @@ pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpt
     }
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
-    apply(env, &id, source, opts, Origin::Import).map(drop)
+    // Gói đã nhận qua mạng (`import --from "<incoming>\<mã>"` sau khi `receive` dừng): đường gói đã nhận, kể cả gói
+    // tăng dần. Gói ở chỗ khác (ổ rời) không bao giờ đụng `state.json` hay bị dọn, kể cả khi trùng mã.
+    let Some(state) = received_here(env, &root, &id) else {
+        return apply(env, &id, source, None, false, opts, Origin::Import).map(drop);
+    };
+    if state.removed_unix.is_some() {
+        return Err(fail(EXIT_BAD_PACKAGE, removed_line(&id)));
+    }
+    let base = incremental_base(env, &id, &state)?;
+    apply(env, &id, source, base, true, opts, Origin::Import).map(drop)
+}
+
+/// `state.json` của gói `id` nếu thư mục gói `root\<id>` thật sự là `incoming\<id>` của máy này (so đường dẫn đã
+/// chuẩn hóa, không phải liên kết) và gói nhận qua mạng.
+fn received_here(env: &Env, root: &Path, id: &str) -> Option<PackageState> {
+    let incoming = env.incoming_dir();
+    let same = matches!(
+        (fs::canonicalize(root), fs::canonicalize(&incoming)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if !same || package_dir(&incoming, id).is_none() {
+        return None;
+    }
+    ReceivedStore::new(&env.data_dir)
+        .read(id)
+        .found()
+        .filter(|s| s.via == Via::Network)
+}
+
+/// Gói `id` đã được dọn sau khi áp.
+fn removed_line(id: &str) -> String {
+    format!("gói {id} đã được dọn khỏi máy này sau khi áp; không mở lại được")
+}
+
+/// Gói nền của gói tăng dần đã nhận qua mạng (`state.base`), kiểm như agent `Unlock` trước khi hỏi mật khẩu
+/// (ADR 0016 mục 4–5): `state.json` gói nền đọc được (không → 9), chưa áp (không → 2), chưa dọn, nhận qua mạng, không
+/// tăng dần, còn thư mục (không → 9); rồi băm lại mọi khối của gói và mọi khối nền được mượn (`check_complete_with_base`,
+/// lỗi → 9); chế độ mã hóa trên ổ khác lúc nhận → 9. Gói không tăng dần → `None`.
+fn incremental_base(
+    env: &Env,
+    id: &str,
+    state: &PackageState,
+) -> Result<Option<(String, FileSource)>> {
+    let Some(base) = state.base.clone() else {
+        return Ok(None);
+    };
+    let incoming = env.incoming_dir();
+    let store = ReceivedStore::new(&env.data_dir);
+    let missing = || {
+        fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id}: máy này không còn gói nền {base} nhận qua mạng"),
+        )
+    };
+    let bs = store.read(&base).found().ok_or_else(missing)?;
+    if !bs.apply.not_applied() {
+        return Err(fail(
+            crate::EXIT_USAGE,
+            format!(
+                "gói {id}: gói nền {base} đã được áp trên máy này; hoàn tác lần áp đó (tos-cli rollback) rồi nhận lại"
+            ),
+        ));
+    }
+    if bs.removed_unix.is_some() {
+        return Err(fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id}: gói nền {base} đã được dọn khỏi máy này"),
+        ));
+    }
+    if bs.via != Via::Network || bs.base.is_some() || package_dir(&incoming, &base).is_none() {
+        return Err(missing());
+    }
+    let open = |p: &str| FileSource::open(&incoming, p).map_err(|_| missing());
+    let complete = tos_package::check_complete_with_base(&mut open(id)?, &mut open(&base)?, id)
+        .map_err(|e| fail(EXIT_BAD_PACKAGE, format!("gói {id} chưa đủ hoặc hỏng: {e}")))?;
+    if (complete == Completeness::ReceivedUnverified) != state.encrypted {
+        return Err(fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id}: gói trên ổ đã bị thay sau khi nhận; nhận lại gói"),
+        ));
+    }
+    let src = open(&base)?;
+    Ok(Some((base, src)))
 }
 
 /// Gói đến từ đâu: `import` hỏi rõ trước khi nhập gói không mã hóa (ADR 0015 mục 7); `receive` đã cảnh báo gói rõ
@@ -74,16 +157,30 @@ fn open_package<S: PackageSource>(
     env: &mut Env,
     id: &str,
     mut source: S,
+    base: Option<S>,
     origin: Origin,
     dry_run: bool,
 ) -> Result<(tos_model::Manifest, PackageReader<S>)> {
     match tos_package::encryption(&mut source).context("đọc gói")? {
         Encryption::Encrypted { .. } => {
-            let key = env
-                .secrets
-                .unlock(&mut env.warn, id, |p| tos_package::unlock(&mut source, p))?;
-            println!("Gói {id} đã mã hóa; mật khẩu đúng.");
-            Ok(PackageReader::open_encrypted(source, &key).context("đọc gói")?)
+            let opened = match base {
+                None => {
+                    let key = env
+                        .secrets
+                        .unlock(&mut env.warn, id, |p| tos_package::unlock(&mut source, p))?;
+                    println!("Gói {id} đã mã hóa; mật khẩu đúng.");
+                    PackageReader::open_encrypted(source, &key)
+                }
+                // Gói tăng dần: một mật khẩu mở cả gói nền (ADR 0016 mục 4, Argon2 hai lần).
+                Some(mut base) => {
+                    let keys = env.secrets.unlock(&mut env.warn, id, |p| {
+                        tos_package::unlock_with_base(&mut source, &mut base, p)
+                    })?;
+                    println!("Gói {id} (gói tăng dần) đã mã hóa; mật khẩu đúng.");
+                    PackageReader::open_encrypted_with_base(source, &keys.key, base, &keys.base_key)
+                }
+            };
+            opened.map_err(|e| read_error(id, e))
         }
         Encryption::Plain => {
             env.secrets.check_sources()?;
@@ -113,8 +210,25 @@ fn open_package<S: PackageSource>(
                     "không nhập gói không mã hóa; chưa thay đổi gì trên máy này",
                 ));
             }
-            Ok(PackageReader::open(source).context("đọc gói")?)
+            match base {
+                None => PackageReader::open(source),
+                Some(base) => PackageReader::open_with_base(source, base),
+            }
+            .map_err(|e| read_error(id, e))
         }
+    }
+}
+
+/// Lỗi đọc gói: thiếu hay sai gói nền (ADR 0016) → 9; còn lại như trước (mã 1, kèm lỗi).
+fn read_error(id: &str, e: tos_model::ModelError) -> anyhow::Error {
+    match e {
+        tos_model::ModelError::BaseMissing(why) | tos_model::ModelError::BaseMismatch(why) => fail(
+            EXIT_BAD_PACKAGE,
+            format!(
+                "gói {id}: {why}. tos-cli chỉ áp gói tăng dần đã nhận qua mạng cùng gói nền của nó (`tos-cli receive`)"
+            ),
+        ),
+        e => anyhow::Error::from(e).context("đọc gói"),
     }
 }
 
@@ -206,19 +320,21 @@ pub fn receive(
         let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
         tos_transport::net::space_check(total, free)
     });
-    // ADR 0015 mục 7: dọn khối thừa chỉ khi gói chưa áp và không là nền của gói tăng dần chưa áp (`state.json`).
-    // CLI không cho gói nền (`info` không có danh sách), nên `Fetch`/`Open { base }` luôn bị từ chối.
+    // Cùng hàm với agent (ADR 0015 mục 7, ADR 0016 mục 5–6): danh sách gói nền và `Fetch`/`Open { base }` (gói nền giữ
+    // bằng khóa dùng `held.lock` tới khi ghi xong `state.json`), `open` (nhận đè gói đang áp/đã áp/đang làm nền bị chặn
+    // trước khi ghi byte nào; chặn sau khi nhận xong, dưới, giữ làm lớp dự phòng), `prune`.
     let store = ReceivedStore::new(&env.data_dir);
-    let prune_store = store.clone();
-    receiver.set_prune_check(move |id| match prune_store.prune_refusal(id) {
-        None => Ok(()),
-        Some(NoPrune::Applied) => Err(PruneRefusal::Applied),
-        Some(NoPrune::InUseAsBase) => Err(PruneRefusal::InUseAsBase),
-    });
-    // ADR 0016 mục 5: nhận đè gói đang áp/đã áp/đang làm nền bị chặn ngay ở `open`, trước khi ghi byte nào (cùng hàm
-    // `open_refusal` với agent). Chặn sau khi nhận xong (dưới) giữ làm lớp dự phòng.
-    let open_store = store.clone();
-    receiver.set_open_check(move |id| open_check(&open_store, id, &mut |m| eprintln!("{m}")));
+    let held = Arc::new(Mutex::new(None));
+    let held_lock: Arc<Mutex<Option<BaseLock>>> = Arc::new(Mutex::new(None));
+    tos_core::received::net::wire(
+        &mut receiver,
+        store.clone(),
+        &incoming,
+        None,
+        &held,
+        &held_lock,
+        |id, why| eprintln!("{}", open_refused_line(id, why)),
+    );
     // R-P1-17: một phiên đứt mà máy này vẫn chờ kết nối khác.
     receiver.on_event(|ev| {
         if ev.peer {
@@ -253,7 +369,10 @@ pub fn receive(
         declined = !ok; // theo lần hỏi cuối: lỗi sau khi đã đồng ý lại không bị báo là "từ chối"
         ok
     };
-    let dir = match receiver.serve(&incoming, &mut confirm) {
+    let served = receiver.serve(&incoming, &mut confirm);
+    // Khóa dùng gói nền của lần nhận: giữ tới khi `state.json` của gói vừa nhận bền (`record_received`); lỗi thì nhả.
+    let hold = held_lock.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let dir = match served {
         Ok(d) => d,
         Err(_) if declined => {
             return Err(fail(EXIT_DECLINED, "bạn chưa đồng ý mã ghép đôi; đã dừng"));
@@ -300,13 +419,16 @@ pub fn receive(
         removed_unix: None,
     };
     store
-        .write(&id, &state, &WinFs)
+        .record_received(&id, &state, &dir, &WinFs, hold)
         .with_context(|| format!("ghi trạng thái gói {id}"))?;
     // `apply` đổi `applying`/`applied` (chỉ khi đã có `state.json`), cả khi áp tiếp bằng `import`.
+    let base = incremental_base(env, &id, &state)?;
     let outcome = apply(
         env,
         &id,
         FileSource::open(&incoming, &id)?,
+        base,
+        true,
         opts,
         Origin::Receive,
     )
@@ -328,13 +450,6 @@ pub fn receive(
         );
         return Ok(());
     }
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => println!("Đã xóa gói đã nhận ({}).", dir.display()),
-        Err(e) => eprintln!(
-            "Cảnh báo: không xóa được {} ({e}); xóa tay khi không cần nữa.",
-            dir.display()
-        ),
-    }
     Ok(())
 }
 
@@ -355,24 +470,6 @@ pub fn open_refused_line(id: &str, why: NoOpen) -> String {
     }
 }
 
-/// `open` của máy cũ: cùng điều kiện với agent (`ReceivedStore::open_refusal`), đổi sang `OpenRefusal` của làn T;
-/// bị từ chối thì báo người chạy CLI một dòng (`note`), vì máy này vẫn chờ kết nối khác.
-pub fn open_check(
-    store: &ReceivedStore,
-    id: &str,
-    note: &mut dyn FnMut(String),
-) -> Result<(), OpenRefusal> {
-    let Some(why) = store.open_refusal(id) else {
-        return Ok(());
-    };
-    note(open_refused_line(id, why));
-    Err(match why {
-        NoOpen::Applying => OpenRefusal::Applying,
-        NoOpen::Applied => OpenRefusal::Applied,
-        NoOpen::InUseAsBase => OpenRefusal::InUseAsBase,
-    })
-}
-
 /// Kết cục của [`apply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -383,14 +480,33 @@ pub enum Outcome {
 }
 
 /// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
-pub fn apply(
+/// `base`: gói nền (mã, nguồn) của gói tăng dần nhận qua mạng, đã kiểm ([`incremental_base`]). `received`: gói nằm
+/// trong `incoming` và có `state.json` nhận qua mạng: áp xong không mục nào lỗi thì dọn gói và gói nền
+/// ([`ReceivedStore::remove_received`]).
+pub fn apply<S: PackageSource>(
     env: &mut Env,
     id: &str,
-    source: impl PackageSource,
+    source: S,
+    base: Option<(String, S)>,
+    received: bool,
     opts: &ApplyOpts,
     origin: Origin,
 ) -> Result<Outcome> {
-    let (manifest, mut reader) = open_package(env, id, source, origin, opts.dry_run)?;
+    let (base_id, base_src) = base.unzip();
+    let (manifest, mut reader) = open_package(env, id, source, base_src, origin, opts.dry_run)?;
+    // Gói tăng dần: mã gói nền trong manifest đã xác thực phải khớp `state.base` (hai chiều, không phân biệt hoa
+    // thường); gói không có `state.base` mà manifest có nền thì `open_package` đã từ chối (thiếu gói nền).
+    if !same_base(
+        manifest.base.as_ref().map(|b| b.package_id.as_str()),
+        base_id.as_deref(),
+    ) {
+        return Err(fail(
+            EXIT_BAD_PACKAGE,
+            format!(
+                "gói {id}: gói nền trong gói khác gói nền đã nhận qua mạng; gói hỏng hoặc bị sửa"
+            ),
+        ));
+    }
     // Manifest không tin cậy: mã gói được nối vào đường dẫn báo cáo và journal.
     tos_transport::file::check_package_id(&manifest.package_id)?;
     if manifest.package_id != id {
@@ -564,12 +680,35 @@ pub fn apply(
     if !opts.yes && !env.ask("Bắt đầu chép vào máy này?") {
         return Err(fail(EXIT_DECLINED, "đã hủy; chưa thay đổi gì trên máy này"));
     }
-    // ADR 0016 mục 5: gói nhận qua mạng (có `state.json`) thành `applying` ngay trước khi đụng máy: sau khi đọc gói,
-    // kiểm tra, mở journal và người dùng đồng ý. Gói từ ổ rời không có `state.json`: không ghi gì.
-    let received = ReceivedStore::new(&env.data_dir);
-    received
-        .set_apply(id, Apply::Applying, &WinFs)
-        .with_context(|| format!("ghi trạng thái gói {id}"))?;
+    // ADR 0016 mục 5: gói nhận qua mạng (`received`: nằm trong `incoming`, có `state.json`) thành `applying` ngay trước
+    // khi đụng máy: sau khi đọc gói, kiểm tra, mở journal và người dùng đồng ý. Gói ở chỗ khác (ổ rời) không đụng
+    // `state.json`, kể cả khi trùng mã với một gói đã nhận (như agent).
+    let store = ReceivedStore::new(&env.data_dir);
+    let before = store.read(id).found().map(|s| s.apply);
+    if received {
+        store
+            .set_apply(id, Apply::Applying, &WinFs)
+            .with_context(|| format!("ghi trạng thái gói {id}"))?;
+    }
+    // Gói tăng dần: `applying` đã bền (gói nền không còn được cho làm nền), giờ mới lấy khóa dùng gói nền, giữ tới hết
+    // lần áp: bên dọn (agent hay tos-cli khác) không xóa được gói nền đang áp dở (ADR 0016 mục 5, "ghi trước, đọc sau").
+    let _base_lock = match &base_id {
+        None => None,
+        Some(b) => match use_base(&store, &env.incoming_dir(), b) {
+            Ok(l) => Some(l),
+            Err(why) => {
+                let err = base_unusable(id, b, why);
+                if let Some(a) = before
+                    && let Err(e) = store.set_apply(id, a, &WinFs)
+                {
+                    return Err(err.context(format!(
+                        "không trả được trạng thái gói {id} về như cũ ({e}); gói có thể bị coi là đang áp"
+                    )));
+                }
+                return Err(err);
+            }
+        },
+    };
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
         // ADR 0013: hive user còn nạp từ lần trước bị chết giữa chừng.
@@ -671,13 +810,18 @@ pub fn apply(
         apps: vec![],
     };
     // Đã chạy hết các mục (kể cả lỗi từng mục): như agent, `applied` (hoàn tác thì `rolled_back`).
-    if let Err(e) = received.set_apply(id, Apply::Applied, &fs_ops) {
+    if received && let Err(e) = store.set_apply(id, Apply::Applied, &fs_ops) {
         eprintln!("Cảnh báo: không ghi được trạng thái gói {id} ({e}).");
     }
     let report_dir = env.reports_dir().join(&manifest.package_id);
     tos_core::write_report(&report_dir, &report, &manifest)?;
     let failed = print_summary(&report);
     print_manual_tasks(&report.manual_tasks);
+    drop(_base_lock);
+    if received && failed == 0 {
+        // Hoàn tác dùng bản sao lưu của journal, không cần gói.
+        clean_received(&store, &env.incoming_dir(), id, base_id.as_deref());
+    }
     println!(
         "Báo cáo: {}\nKiểm tra máy mới rồi chạy `tos-cli accept` để giữ kết quả, hoặc `tos-cli rollback` để hoàn tác.",
         report_dir.join("report.html").display()
@@ -689,6 +833,77 @@ pub fn apply(
         ));
     }
     Ok(Outcome::Applied)
+}
+
+/// Mã gói nền trong manifest và trong `state.json` cùng có hoặc cùng không, và trùng nhau (không phân biệt hoa thường).
+fn same_base(in_manifest: Option<&str>, received: Option<&str>) -> bool {
+    match (in_manifest, received) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Lỗi khi lấy khóa dùng gói nền ([`use_base`]); chưa thay đổi gì trên máy.
+fn base_unusable(id: &str, base: &str, why: NotUsable) -> anyhow::Error {
+    match why {
+        NotUsable::Busy => fail(
+            EXIT_BLOCKED,
+            format!(
+                "gói nền {base} đang được dọn hoặc đang bận ở chương trình khác trên máy này; thử lại sau ít phút. Chưa thay đổi gì"
+            ),
+        ),
+        NotUsable::Lock(e) => fail(EXIT_ERROR, format!("gói {id}: {e}; chưa thay đổi gì")),
+        NotUsable::Applied => fail(
+            crate::EXIT_USAGE,
+            format!(
+                "gói {id}: gói nền {base} đã được áp trên máy này; hoàn tác lần áp đó (tos-cli rollback) rồi nhận lại. Chưa thay đổi gì"
+            ),
+        ),
+        NotUsable::Removed => fail(
+            EXIT_BAD_PACKAGE,
+            format!("gói {id}: gói nền {base} đã được dọn khỏi máy này; chưa thay đổi gì"),
+        ),
+    }
+}
+
+/// Dọn gói vừa áp và gói nền của nó trong `incoming` qua [`ReceivedStore::remove_received`] (khóa dọn, dấu
+/// `removed_unix`, xóa `manifest.json` trước), rồi dọn nốt gói đã có dấu mà thư mục còn (lần dọn trước dở).
+fn clean_received(store: &ReceivedStore, incoming: &Path, id: &str, base: Option<&str>) {
+    for p in std::iter::once(id).chain(base) {
+        report_removal(p, remove_received(store, incoming, p));
+    }
+    for (p, s) in store.list() {
+        if s.found().is_some_and(|s| s.removed_unix.is_some())
+            && package_dir(incoming, &p).is_some()
+        {
+            report_removal(&p, remove_received(store, incoming, &p));
+        }
+    }
+}
+
+fn remove_received(store: &ReceivedStore, incoming: &Path, id: &str) -> Removal {
+    match tos_transport::file::package_dir(incoming, id) {
+        Ok(dir) => store.remove_received(id, &dir, &WinFs),
+        Err(_) => Removal::Kept(Kept::NoState),
+    }
+}
+
+fn report_removal(id: &str, r: Removal) {
+    match r {
+        Removal::Removed => println!("Đã xóa gói đã nhận {id}."),
+        Removal::Partial(e) => eprintln!("Cảnh báo: xóa dở gói {id} ({e}); lần áp sau xóa tiếp."),
+        Removal::Kept(Kept::InUse) => {
+            println!("Giữ gói {id}: chương trình khác trên máy này đang dùng; lần áp sau dọn.")
+        }
+        Removal::Kept(Kept::BaseOfUnapplied) => {
+            println!("Giữ gói nền {id}: còn gói tăng dần chưa áp dùng gói này.")
+        }
+        Removal::Kept(Kept::NoState) => {}
+        Removal::Kept(Kept::Error(e)) => {
+            eprintln!("Cảnh báo: không xóa được gói {id} ({e}); xóa tay khi không cần nữa.")
+        }
+    }
 }
 
 /// In kiểm tra trước theo mức (đã sắp sẵn: lỗi → cảnh báo → lưu ý → đạt).
@@ -808,8 +1023,14 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
     let failures = journal.rollback(&all)?;
     if failures.is_empty() {
         let _ = fs::remove_file(env.journal_dir().join(PACKAGE_MARKER));
-        // ADR 0016 mục 5: gói nhận qua mạng làm gói nền được lại (gói từ ổ rời không có `state.json`).
-        if let Err(e) = ReceivedStore::new(&env.data_dir).set_apply(&id, Apply::RolledBack, &fs_ops)
+        // ADR 0016 mục 5: gói nhận qua mạng làm gói nền được lại. Chỉ khi `state.json` đang `applying`/`applied` (lần áp
+        // này là của gói trong `incoming`): lần áp từ ổ rời trùng mã không ghi gì vào `state.json`, hoàn tác cũng không.
+        let store = ReceivedStore::new(&env.data_dir);
+        if store
+            .read(&id)
+            .found()
+            .is_some_and(|s| !s.apply.not_applied())
+            && let Err(e) = store.set_apply(&id, Apply::RolledBack, &fs_ops)
         {
             eprintln!("Cảnh báo: không ghi được trạng thái gói {id} ({e}).");
         }
@@ -939,6 +1160,16 @@ pub fn test_target(users: Vec<tos_core::TargetUser>, drive: char) -> TargetMachi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tos_transport::net::OpenRefusal;
+
+    fn check(store: &ReceivedStore, id: &str, lines: &mut Vec<String>) -> Result<(), OpenRefusal> {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let r = tos_core::received::net::open_check(store, id, |id, why| {
+            seen.borrow_mut().push(open_refused_line(id, why))
+        });
+        lines.extend(seen.into_inner());
+        r
+    }
 
     /// ADR 0016 mục 5, CLI `receive`: `open` bị từ chối theo `state.json` (cùng `open_refusal` với agent) và người chạy
     /// CLI thấy một dòng câu cố định chỉ kèm mã gói; gói mới hay đã hoàn tác thì nhận, không in gì.
@@ -956,17 +1187,14 @@ mod tests {
             removed_unix: None,
         };
         let mut lines = Vec::new();
-        assert_eq!(open_check(&store, "goi-1", &mut |m| lines.push(m)), Ok(()));
+        assert_eq!(check(&store, "goi-1", &mut lines), Ok(()));
         for (apply, want, why) in [
             (Apply::Applying, OpenRefusal::Applying, NoOpen::Applying),
             (Apply::Applied, OpenRefusal::Applied, NoOpen::Applied),
         ] {
             store.write("goi-1", &state(apply, None), &WinFs).unwrap();
             lines.clear();
-            assert_eq!(
-                open_check(&store, "goi-1", &mut |m| lines.push(m)),
-                Err(want)
-            );
+            assert_eq!(check(&store, "goi-1", &mut lines), Err(want));
             assert_eq!(lines, vec![open_refused_line("goi-1", why)]);
             assert!(lines[0].contains("goi-1"));
         }
@@ -978,7 +1206,7 @@ mod tests {
             .unwrap();
         lines.clear();
         assert_eq!(
-            open_check(&store, "goi-1", &mut |m| lines.push(m)),
+            check(&store, "goi-1", &mut lines),
             Err(OpenRefusal::InUseAsBase)
         );
         assert_eq!(lines, vec![open_refused_line("goi-1", NoOpen::InUseAsBase)]);
@@ -986,7 +1214,7 @@ mod tests {
             .write("tang-1", &state(Apply::Applied, Some("goi-1")), &WinFs)
             .unwrap();
         lines.clear();
-        assert_eq!(open_check(&store, "goi-1", &mut |m| lines.push(m)), Ok(()));
+        assert_eq!(check(&store, "goi-1", &mut lines), Ok(()));
         assert!(lines.is_empty());
     }
 

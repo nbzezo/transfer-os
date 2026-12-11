@@ -944,6 +944,24 @@ fn removed_base_is_refused() {
     assert!(e.message.contains("đã được dọn"), "{e:?}");
 }
 
+/// Gói nền bị áp xen vào sau khi `Unlock` đã kiểm (P6-3 (a1), Codex): `Start` kiểm lại khi đã cầm khóa dùng, từ chối,
+/// `apply` của gói tăng dần trở về cũ, không đụng máy.
+#[test]
+fn base_applied_after_unlock_is_refused_at_start() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    open_for_start(&mut l, PKG, &pw);
+    let mut s = state_of(&l, BASE);
+    s.apply = Apply::Applied;
+    store(&l).write(BASE, &s, &WinFs).unwrap();
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::Failed);
+    assert!(e.message.contains("đã được áp"), "{e:?}");
+    assert_eq!(state_of(&l, PKG).apply, Apply::None);
+    assert!(!l.profile.join(r"Documents\a.txt").exists());
+}
+
 /// Khóa dùng gói nền của lần nhận đi theo `Received` và chỉ nhả khi `state.json` của gói vừa nhận (có `base`) đã ghi.
 #[test]
 fn receive_hold_is_released_after_state_is_written() {
@@ -1028,7 +1046,7 @@ fn receive_hold_outlives_the_state_write() {
             fail,
         };
         let hold = HeldLock::new(store(&l).lock(BASE, LockMode::Use).unwrap());
-        let r = crate::received::record_received(&store(&l), TANG_2, &state, &dir, &ops, hold);
+        let r = store(&l).record_received(TANG_2, &state, &dir, &ops, hold);
         assert_eq!(r.is_err(), fail);
         let seen = ops.cleaner_got_lock.into_inner().unwrap();
         assert!(!seen.is_empty() && seen.iter().all(|got| !got), "{seen:?}");
