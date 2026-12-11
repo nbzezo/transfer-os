@@ -20,6 +20,8 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tos-model = { path = "../tos-model" }
+# Mật khẩu gói lấy từ biến môi trường (ADR 0015 mục 7): xóa khỏi bộ nhớ khi bỏ.
+zeroize = "1"
 # Cùng bản 0.62 với spike P0-4 (ADR 0002).
 windows = { version = "0.62", features = [
     "Wdk_Foundation",
@@ -50,6 +52,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     # BSTR từ VARIANT (kết quả WMI).
     "Win32_System_Com_StructuredStorage",
+    # Mật khẩu gói từ biến môi trường (ADR 0015 mục 7): đọc thẳng vào bộ đệm xóa được.
+    "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",

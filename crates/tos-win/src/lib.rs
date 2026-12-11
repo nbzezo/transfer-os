@@ -14,6 +14,8 @@
 //! - [`regkey`]: thu/áp/hoàn tác khóa registry của ứng dụng (P4-3 phần W).
 //! - [`staging`]: file tạm cho mục cài đặt phiên user, tạo/xóa bằng handle (ADR 0010 mục 6).
 //! - [`onedrive`]: file OneDrive chưa tải lên, để cảnh báo trước khi chuyển (P4-12).
+//! - [`take_env_var_at_startup`], [`child_command`]: mật khẩu gói qua biến môi trường, lấy rồi xóa lúc
+//!   khởi động, không truyền sang tiến trình con (ADR 0015 mục 7).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
@@ -33,6 +35,7 @@ pub mod pipe;
 pub mod privilege;
 pub mod profile;
 pub mod regkey;
+mod secret_env;
 pub mod settings;
 pub mod staging;
 pub mod system;
@@ -45,6 +48,8 @@ pub mod webview_data;
 mod wlan;
 
 use std::path::{Component, Path, PathBuf, Prefix};
+
+pub use secret_env::{PACKAGE_PASSWORD_ENV, child_command, take_env_var_at_startup};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WinError {

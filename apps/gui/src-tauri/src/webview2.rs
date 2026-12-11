@@ -109,7 +109,7 @@ pub fn ensure() -> Result<(), i32> {
 fn open_download_page() {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let explorer = std::path::Path::new(&root).join("explorer.exe");
-    if std::process::Command::new(explorer)
+    if tos_win::child_command(explorer)
         .arg(DOWNLOAD_URL)
         .spawn()
         .is_err()
