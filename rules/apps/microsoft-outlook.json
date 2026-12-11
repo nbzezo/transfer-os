@@ -16,11 +16,12 @@
   ],
   "notes": [
     "Không chép tài khoản email, mật khẩu và hồ sơ Outlook: chúng được mã hóa gắn với máy cũ.",
-    "Không chép tệp .ost: đó là bộ đệm hộp thư Exchange, Microsoft 365 hoặc IMAP, Outlook tự đồng bộ lại từ máy chủ."
+    "Không chép tệp .ost: đó là bộ đệm hộp thư Exchange, Microsoft 365 hoặc IMAP, Outlook tự đồng bộ lại từ máy chủ.",
+    "Tệp dữ liệu .pst, mẫu thư .oft và danh sách tự điền được chọn từng tệp ở bước Outlook; .pst nằm ngoài thư mục người dùng hoặc là liên kết thì phải tự chép."
   ],
   "post": [
     "Mở Outlook trên máy mới và thêm lại tài khoản email (Tệp → Thêm tài khoản).",
-    "Nếu dùng tệp dữ liệu .pst: chép tệp đó sang máy mới rồi mở bằng Tệp → Mở và Xuất → Mở tệp dữ liệu Outlook."
+    "Mở lại các tệp dữ liệu .pst đã chép bằng Tệp → Mở và Xuất → Mở tệp dữ liệu Outlook; tệp có mật khẩu vẫn dùng mật khẩu cũ."
   ],
   "source": "tos"
 }

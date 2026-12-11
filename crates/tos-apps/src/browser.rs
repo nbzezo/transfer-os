@@ -653,9 +653,9 @@ fn read_json(path: &Path) -> Result<Value, ()> {
     serde_json::from_slice(&text).map_err(|_| ())
 }
 
-/// Kết quả xem một mục trên đĩa: có (đúng loại, không liên kết), không có, hoặc có mà không dùng được (sai loại,
+/// Kết quả xem một mục trên đĩa (dùng chung với [`crate::outlook`]): có (đúng loại, không liên kết), không có, hoặc có mà không dùng được (sai loại,
 /// liên kết/junction, lỗi đọc như từ chối truy cập).
-enum Probe {
+pub(crate) enum Probe {
     Found(PathBuf),
     Missing,
     Bad,
@@ -663,7 +663,7 @@ enum Probe {
 
 /// Mọi reparse point đều là `Bad`, kể cả file giữ chỗ của OneDrive hay file dedup: cố ý, đã duyệt (lead chính,
 /// #124). Chỉ sinh cảnh báo, không mất an toàn. Đừng nới thành "chỉ symlink/junction" mà không có ADR.
-fn probe(path: &Path, want_dir: bool) -> Probe {
+pub(crate) fn probe(path: &Path, want_dir: bool) -> Probe {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
         Err(_) => Probe::Bad,
@@ -676,7 +676,7 @@ fn probe(path: &Path, want_dir: bool) -> Probe {
 }
 
 /// `base\rel` nếu mọi cấp từ `base` xuống là thư mục thật; cấp đầu tiên không có/không dùng được quyết định kết quả.
-fn probe_dir_under(base: &Path, rel: &str) -> Probe {
+pub(crate) fn probe_dir_under(base: &Path, rel: &str) -> Probe {
     let mut cur = base.to_path_buf();
     for part in rel.split('\\') {
         cur.push(part);
