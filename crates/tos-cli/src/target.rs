@@ -109,6 +109,15 @@ fn incremental_base(
         )
     };
     let bs = store.read(&base).found().ok_or_else(missing)?;
+    // Gói nền đã bị gói tăng dần khác dùng làm nền (áp chồng sẽ trộn lẫn, ADR 0016 mục 5): hoàn tác không giúp gì.
+    if store.consumed_as_base_by_other(&base, Some(id)) {
+        return Err(fail(
+            crate::EXIT_USAGE,
+            format!(
+                "gói {id}: gói nền {base} đã làm nền cho một gói tăng dần khác đã áp trên máy này; áp chồng sẽ trộn lẫn. Gửi lại bản đầy đủ từ máy cũ"
+            ),
+        ));
+    }
     if !bs.apply.not_applied() {
         return Err(fail(
             crate::EXIT_USAGE,
@@ -707,7 +716,7 @@ pub fn apply<S: PackageSource>(
     }
     let _base_lock = match &base_id {
         None => None,
-        Some(b) => match use_base(&store, &env.incoming_dir(), b) {
+        Some(b) => match use_base(&store, &env.incoming_dir(), id, b) {
             Ok(l) => Some(l),
             Err(why) => return Err(restore(base_unusable(id, b, why))),
         },
@@ -873,7 +882,7 @@ fn base_unusable(id: &str, base: &str, why: NotUsable) -> anyhow::Error {
         NotUsable::Applied => fail(
             crate::EXIT_USAGE,
             format!(
-                "gói {id}: gói nền {base} đã được áp trên máy này; hoàn tác lần áp đó (tos-cli rollback) rồi nhận lại. Chưa thay đổi gì"
+                "gói {id}: gói nền {base} đã được áp, hoặc đã làm nền cho một gói tăng dần khác, trên máy này; không áp được. Chưa thay đổi gì"
             ),
         ),
         NotUsable::Removed => fail(

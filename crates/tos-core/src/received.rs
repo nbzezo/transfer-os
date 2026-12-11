@@ -327,8 +327,10 @@ impl ReceivedStore {
         self.base_of_unapplied(id).then_some(NoOpen::InUseAsBase)
     }
 
-    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này. Gói tăng
-    /// dần đã dọn (`removed_unix`, thư mục gói không còn, không áp lại được) không tính.
+    /// Gói `id` là gói nền của một gói tăng dần chưa áp xong (`none`, `applying`, `rolled_back`) trên máy này mà **còn áp
+    /// được**. Không tính: gói tăng dần đã dọn (`removed_unix`, thư mục gói không còn), và gói tăng dần mà gói nền đã bị
+    /// một gói tăng dần **khác** dùng **hẳn** (`applied` hay `rolled_back`: gói đó không bao giờ áp được nữa, nên không
+    /// giữ gói nền mãi trên ổ). Gói khác chỉ đang `applying` thì chưa chắc (đua nhau, bên thua trả về cũ): vẫn giữ.
     pub fn base_of_unapplied(&self, id: &str) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
@@ -336,17 +338,37 @@ impl ReceivedStore {
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
                         && s.apply != Apply::Applied
                         && s.removed_unix.is_none())
+                && !self.settled_base_of_other(id, &other)
         })
     }
 
-    /// Gói `id` là gói nền của một gói tăng dần đang áp/đã áp trên máy này (áp xong sẽ dọn cả gói nền): không cho làm
-    /// gói nền của lần nhận khác nữa (ADR 0016 mục 5–6).
-    pub fn consumed_as_base(&self, id: &str) -> bool {
+    /// Có gói tăng dần nào khác `except` đã dùng hẳn gói `id` làm nền (`applied` hay `rolled_back`).
+    fn settled_base_of_other(&self, id: &str, except: &str) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
+                && !other.eq_ignore_ascii_case(except)
                 && matches!(load, Load::Found(s)
                     if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
-                        && !s.apply.not_applied())
+                        && matches!(s.apply, Apply::Applied | Apply::RolledBack))
+        })
+    }
+
+    /// Gói `id` đã bị một gói tăng dần dùng làm nền để áp (`applying`, `applied` hay `rolled_back`): không cho làm gói
+    /// nền của lần nhận khác nữa (ADR 0016 mục 5–6). Cùng điều kiện với bên áp ([`Self::consumed_as_base_by_other`]).
+    pub fn consumed_as_base(&self, id: &str) -> bool {
+        self.consumed_as_base_by_other(id, None)
+    }
+
+    /// Có gói tăng dần nào khác `except` đã dùng gói `id` làm nền để áp: đang áp, đã áp **hay đã hoàn tác** (kể cả đã
+    /// dọn). Gói tăng dần chỉ mang phần khác so với gói nền, không so với gói nền cộng một gói tăng dần khác đã áp, nên
+    /// áp chồng sẽ trộn lẫn (ADR 0016 mục 5, sửa 2026-12-12); hoàn tác cũng chặn cho đơn giản (máy nguồn gửi bản đầy đủ).
+    pub fn consumed_as_base_by_other(&self, id: &str, except: Option<&str>) -> bool {
+        self.list().into_iter().any(|(other, load)| {
+            !other.eq_ignore_ascii_case(id)
+                && !except.is_some_and(|e| e.eq_ignore_ascii_case(&other))
+                && matches!(load, Load::Found(s)
+                    if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
+                        && s.apply != Apply::None)
         })
     }
 
@@ -1007,6 +1029,36 @@ mod lock_tests {
 
     /// Dọn: còn gói tăng dần chưa áp dùng P → giữ; không còn → ghi dấu, xóa thư mục, P không làm nền được nữa. Xóa dở
     /// (một file đang mở không chia sẻ) → dấu và thiếu manifest, lần sau xóa tiếp.
+    /// Hai gói tăng dần Q, R cùng nền P (ADR 0016 mục 5, sửa 2026-12-12): P được giữ khi còn gói tăng dần có thể áp; khi
+    /// cả hai chỉ đang `applying` (đua nhau, một bên sẽ trả về cũ) thì không bên nào được coi là hết đường (Codex), nên
+    /// `open`/`prune` P vẫn bị chặn. Chỉ khi một gói đã dùng hẳn P (`applied`/`rolled_back`) thì gói kia mới hết đường.
+    #[test]
+    fn base_kept_while_a_racing_incremental_may_still_apply() {
+        let (_tmp, store, _pkg) = lab();
+        let put = |id: &str, a: Apply| store.write(id, &state(Some(P), a), &NoAcl).unwrap();
+        put("q", Apply::Applying);
+        put("r", Apply::Applying);
+        assert!(store.base_of_unapplied(P));
+        assert_eq!(store.open_refusal(P), Some(NoOpen::InUseAsBase));
+        assert_eq!(store.prune_refusal(P), Some(NoPrune::InUseAsBase));
+        assert!(store.consumed_as_base(P));
+        put("r", Apply::None);
+        assert!(store.base_of_unapplied(P), "Q đang áp");
+        put("q", Apply::Applied);
+        assert!(!store.base_of_unapplied(P), "R không bao giờ áp được nữa");
+        assert!(store.consumed_as_base_by_other(P, Some("r")));
+        put("q", Apply::RolledBack);
+        assert!(store.base_of_unapplied(P), "Q đã hoàn tác áp lại được");
+        assert!(
+            !store.consumed_as_base_by_other(P, Some("q")),
+            "không tự chặn mình"
+        );
+        assert!(
+            store.consumed_as_base_by_other(P, Some("r")),
+            "hoàn tác cũng chặn gói khác"
+        );
+    }
+
     #[test]
     fn removal_marks_then_deletes_and_resumes() {
         let (_tmp, store, pkg) = lab();

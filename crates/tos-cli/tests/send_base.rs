@@ -787,10 +787,11 @@ fn cli_import_received_incremental_checks_base_first() {
     );
 }
 
-/// Hai gói tăng dần T, U cùng nền P: áp T xong giữ P (U chưa áp); áp U xong mới dọn P. Bên dọn khác đang cầm khóa của
-/// P → áp bị từ chối mã 4, `apply` của gói trở về cũ; bên dùng khác đang cầm khóa → áp được, P được giữ.
+/// Hai gói tăng dần T, U cùng nền P (ADR 0016 mục 5, sửa 2026-12-12): chỉ một gói áp được, vì U chỉ mang phần khác so
+/// với P, không so với P + T. Bên dọn khác đang cầm khóa của P → áp T bị từ chối mã 4, `apply` trở về cũ; bên dùng khác
+/// đang cầm khóa → áp T được, P được giữ. Rồi U bị từ chối mã 2 (kể cả sau khi hoàn tác T), chưa chép gì.
 #[test]
-fn cli_two_incrementals_keep_base_and_respect_locks() {
+fn cli_two_incrementals_apply_only_one_and_respect_locks() {
     use tos_core::received::{Apply, LockMode};
     let lab = lab();
     let password = random_hex();
@@ -812,26 +813,35 @@ fn cli_two_incrementals_keep_base_and_respect_locks() {
     assert!(!lab.root.join(r"dst\Documents\a.txt").exists());
     drop(cleaner);
 
-    import_received(&lab, &t, &password).unwrap();
-    assert!(!inc.join(&t).exists(), "dọn T");
-    assert!(inc.join(&p).join("manifest.json").is_file(), "U còn cần P");
-    tos_cli::target::rollback(&mut dst_env(&lab, None), true).unwrap();
-
-    // Chương trình khác đang dùng P (ví dụ đang nhận gói khác trên P): áp U được, P được giữ.
+    // Chương trình khác đang dùng P (ví dụ đang nhận gói khác trên P): áp T được, P được giữ.
     let user = store.lock(&p, LockMode::Use).unwrap().expect("khóa dùng");
-    import_received(&lab, &u, &password).unwrap();
+    import_received(&lab, &t, &password).unwrap();
     assert_eq!(
         fs::read_to_string(lab.root.join(r"dst\Documents\a.txt")).unwrap(),
-        "U"
+        "T"
     );
-    assert!(!inc.join(&u).exists(), "dọn U");
+    assert!(!inc.join(&t).exists(), "dọn T");
     assert!(
         inc.join(&p).join("manifest.json").is_file(),
         "P đang được dùng"
     );
-    assert!(dst_state(&lab, &p).removed_unix.is_none());
-    assert!(dst_state(&lab, &u).removed_unix.is_some());
     drop(user);
+
+    // U không áp chồng được lên P đã làm nền cho T: mã 2, trước khi hỏi mật khẩu, kể cả sau khi hoàn tác T.
+    let err = import_received(&lab, &u, &password).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_USAGE, "{err:#}");
+    assert!(
+        format!("{err:#}").contains("làm nền cho một gói tăng dần khác"),
+        "{err:#}"
+    );
+    tos_cli::target::rollback(&mut dst_env(&lab, None), true).unwrap();
+    let err = import_received(&lab, &u, &password).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_USAGE, "{err:#}");
+    assert_eq!(dst_state(&lab, &u).apply, Apply::None);
+    assert!(
+        !lab.root.join(r"dst\Documents\a.txt").exists(),
+        "chưa chép gì của U"
+    );
 }
 
 /// Gói đầy đủ P (bản gửi trước giữ trong `incoming`) đang được chương trình khác giữ làm gói nền cho một lần nhận (khóa

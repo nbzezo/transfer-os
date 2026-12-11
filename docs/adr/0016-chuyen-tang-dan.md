@@ -148,6 +148,13 @@ khẩu sai báo một lỗi chung như ADR 0015.
   `presync = true` sau khi tự giải mã manifest (mục 6). Gói **đang áp hoặc đã áp** không làm gói nền được: máy
   đích từ chối gói tăng dần với lỗi `BaseAlreadyApplied` ("Gói gửi trước đã được áp; hoàn tác lần áp đó rồi nhận
   lại"), vì áp chồng sẽ đụng các hạn chế ở mục Bối cảnh.
+- Một gói nền chỉ cho **một** gói tăng dần áp (sửa 2026-12-12, lead chính chốt): gói tăng dần chỉ mang phần khác so với
+  gói nền, không so với gói nền cộng một gói tăng dần khác, nên áp chồng sẽ trộn lẫn. Gói nền đã bị một gói tăng dần
+  khác dùng (`applying`, `applied` **hay `rolled_back`**, kể cả gói đó đã dọn) thì: bên áp (`use_base`, sau khi đã ghi
+  `applying` của chính mình — hai gói đua nhau thì nhiều nhất một gói đi tiếp) và `Unlock`/`import` từ chối
+  `BaseAlreadyApplied` / mã 2; bên nhận (`base_candidate`, `hold_base`) không cho làm nền, máy nguồn gửi bản đầy đủ
+  ngay. `rolled_back` cũng chặn cho đơn giản. Gói tăng dần chưa áp mà gói nền đã bị gói khác dùng không bao giờ áp được
+  nữa, nên không giữ gói nền khi dọn (`base_of_unapplied`).
 - Trạng thái áp không suy từ sự có mặt của `reports\<mã>\` (báo cáo được ghi cả cho lần áp lỗi, và còn lại sau hoàn
   tác). Agent và CLI đích ghi trạng thái bền cho từng gói đã nhận, `state.json`:
   `{ via: "network" | "drive", received_unix, encrypted, base: Option<mã>, apply: "none" | "applying" | "applied" |
