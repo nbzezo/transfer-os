@@ -701,12 +701,22 @@ fn state_lock(id: &str, path: &Path) -> Result<File, ModelError> {
         match open_state_lock(path) {
             Ok(Some(f)) => return Ok(f),
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(retry_pause());
             }
             Ok(None) => return Err(ModelError::Other(state_busy(id))),
             Err(e) => return Err(io_at(path)(e)),
         }
     }
+}
+
+/// Chờ 2–17 ms trước lần thử lại, lệch theo đồng hồ: hai bên đang chờ không thử cùng nhịp, và bên vừa nhả khóa (ghi
+/// liền nhau) khó lấy lại trước bên đang chờ mãi. Bận quá [`STATE_LOCK_WAIT`] vẫn có thể xảy ra (đĩa chậm, ghi dồn
+/// dập); khi đó `update` báo bận và không ghi.
+fn retry_pause() -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    std::time::Duration::from_millis(2 + u64::from(nanos % 16))
 }
 
 /// Windows: như `held.lock` của bên dọn (đọc + ghi, chia sẻ 0, không đi theo reparse point); sharing violation → bận.
@@ -894,6 +904,10 @@ mod tests {
     /// ADR 0016 mục 5: nhận đè bị chặn ngay ở `open` theo `state.json`.
     /// Hai luồng cùng `update` một mã (đọc–sửa–ghi, mỗi luồng cộng 1 vào `received_unix` 100 lần): không mất lần ghi
     /// nào. Song song đó `set_apply` và `set_opened` đua nhau trên mã khác: trường của mỗi bên còn nguyên.
+    ///
+    /// Bận (chờ quá `STATE_LOCK_WAIT`, gặp trên runner CI đĩa chậm) là kết quả hợp lệ của hợp đồng nếu `f` không chạy
+    /// và không có gì được ghi: lần đó được thử lại (đếm số lần bận), và tổng vẫn phải đúng 200 — bận mà vẫn ghi, hay
+    /// ghi mà không khóa, đều làm lệch tổng. Lỗi khác bận → test đỏ.
     #[test]
     fn concurrent_updates_lose_no_write() {
         let tmp = tempfile::tempdir().unwrap();
@@ -908,19 +922,41 @@ mod tests {
             created_unix: 7,
             presync: false,
         };
+        let busy = std::sync::atomic::AtomicUsize::new(0);
+        let is_busy = |e: &ModelError, id: &str| {
+            e.to_string() == ModelError::Other(state_busy(id)).to_string()
+        };
+        // Thử lại `op` tới khi không bận; trả kết quả, đếm số lần bận.
+        let until_not_busy = |id: &str, op: &mut dyn FnMut() -> Result<bool, ModelError>| loop {
+            match op() {
+                Err(e) if is_busy(&e, id) => {
+                    busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                r => return r.unwrap(),
+            }
+        };
         std::thread::scope(|sc| {
             for _ in 0..2 {
                 sc.spawn(|| {
                     for _ in 0..100 {
-                        store
-                            .update("goi-1", &ops, |load| {
+                        until_not_busy("goi-1", &mut || {
+                            let mut called = false;
+                            let r = store.update("goi-1", &ops, |load| {
+                                called = true;
                                 let Load::Found(mut s) = load else {
                                     panic!("phải có state.json")
                                 };
                                 s.received_unix += 1;
                                 Ok::<_, ModelError>(Some(s))
-                            })
-                            .unwrap();
+                            });
+                            if let Err(e) = &r {
+                                assert!(
+                                    !(is_busy(e, "goi-1") && called),
+                                    "bận thì không được gọi f"
+                                );
+                            }
+                            r.map(|w| w.is_some())
+                        });
                     }
                 });
             }
@@ -931,25 +967,35 @@ mod tests {
                     } else {
                         Apply::None
                     };
-                    assert!(store.set_apply("goi-2", a, &ops).unwrap());
+                    assert!(until_not_busy("goi-2", &mut || store.set_apply("goi-2", a, &ops)));
                 }
-                assert!(store.set_apply("goi-2", Apply::Applied, &ops).unwrap());
+                assert!(until_not_busy("goi-2", &mut || store.set_apply(
+                    "goi-2",
+                    Apply::Applied,
+                    &ops
+                )));
             });
             sc.spawn(|| {
                 for i in 0..50 {
                     let o = (i % 2 == 0).then(|| opened.clone());
-                    assert!(store.set_opened("goi-2", o, &ops).unwrap());
+                    assert!(until_not_busy("goi-2", &mut || store.set_opened(
+                        "goi-2",
+                        o.clone(),
+                        &ops
+                    )));
                 }
-                assert!(
-                    store
-                        .set_opened("goi-2", Some(opened.clone()), &ops)
-                        .unwrap()
-                );
+                assert!(until_not_busy("goi-2", &mut || store.set_opened(
+                    "goi-2",
+                    Some(opened.clone()),
+                    &ops
+                )));
             });
         });
         assert_eq!(store.read("goi-1").found().unwrap().received_unix, 200);
         let s2 = store.read("goi-2").found().unwrap();
         assert_eq!((s2.apply, s2.opened), (Apply::Applied, Some(opened)));
+        // Số lần bận chỉ để đọc khi test đỏ; không có ngưỡng (phụ thuộc tốc độ đĩa).
+        eprintln!("bận {} lần", busy.into_inner());
     }
 
     /// `state.lock` đang bị giữ: `update` chờ tới `STATE_LOCK_WAIT` rồi báo bận, không gọi `f`, không ghi. Nhả thì ghi
