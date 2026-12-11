@@ -282,6 +282,7 @@ fn state(apply: Apply, base: Option<&str>) -> PackageState {
         base: base.map(str::to_owned),
         apply,
         opened: None,
+        removed_unix: None,
     }
 }
 

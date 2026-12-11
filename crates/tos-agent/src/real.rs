@@ -13,7 +13,7 @@ use tos_core::{DestProbe, FsOps, ProfileOps, TargetMachine};
 use tos_ipc::DriveSpace;
 use tos_model::ModelError;
 
-use tos_core::received::ReceivedStore;
+use tos_core::received::{BaseLock, ReceivedStore};
 use tos_ipc::{LinkKind, Role, UnpairReason};
 use tos_package::{INDEX, MANIFEST};
 use tos_transport::net::{
@@ -27,7 +27,7 @@ use tos_win::user_backup::{UserBackups, is_in_use};
 
 use crate::received;
 use crate::{
-    BackupError, BaseUnlock, Deliver, Machine, Pairing, PairingEvent, SendError, SendJob,
+    BackupError, BaseUnlock, Deliver, HeldLock, Machine, Pairing, PairingEvent, SendError, SendJob,
     SendOrder, StageArea, StagedFiles, UserBackupArea,
 };
 
@@ -202,6 +202,8 @@ pub struct NetPairing {
     store: Option<ReceivedStore>,
     /// Gói nền của lần nhận đang chạy ([`Pairing::held_base`]).
     held: Arc<Mutex<Option<String>>>,
+    /// Khóa dùng gói nền đó (`held.lock`, giữa các tiến trình); đi theo `Received` tới khi `state.json` đã ghi.
+    held_lock: Arc<Mutex<Option<BaseLock>>>,
     /// Thời hạn của máy nhận (`NetReceiver::timeouts`); `None` = mặc định của transport. Test đặt `idle` ngắn để
     /// kiểm máy nguồn không chạy Argon2 khi đang giữ kết nối (ADR 0016 mục 6).
     pub receiver_timeouts: Option<Timeouts>,
@@ -252,6 +254,7 @@ fn wire_received(
     incoming: &Path,
     info: Option<Info>,
     held: &Arc<Mutex<Option<String>>>,
+    held_lock: &Arc<Mutex<Option<BaseLock>>>,
 ) {
     let (st, inc) = (store.clone(), incoming.to_path_buf());
     rx.set_target_info(move |_ctx| TargetReply {
@@ -268,9 +271,17 @@ fn wire_received(
         }
         received::fetch(&st, &inc, req.package_id, req.name)
     });
-    let (st, inc, hold) = (store.clone(), incoming.to_path_buf(), held.clone());
+    let (st, inc, hold, slot) = (
+        store.clone(),
+        incoming.to_path_buf(),
+        held.clone(),
+        held_lock.clone(),
+    );
     rx.set_base_check(move |base| {
-        received::hold_base(&hold, &st, &inc, base).map_err(received::fetch_refusal)
+        let lock = received::hold_base(&hold, &st, &inc, base).map_err(received::fetch_refusal)?;
+        // Khóa mới lấy xong mới thả khóa cũ (cùng gói: hai khóa dùng chung được).
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock);
+        Ok(())
     });
     let st = store.clone();
     rx.set_open_check(move |id| received::open_verdict(&st, id));
@@ -296,6 +307,7 @@ impl NetPairing {
             info: None,
             store: None,
             held: Arc::default(),
+            held_lock: Arc::default(),
             receiver_timeouts: None,
         }
     }
@@ -501,6 +513,7 @@ impl Pairing for NetPairing {
                 &self.incoming,
                 self.info.clone(),
                 &self.held,
+                &self.held_lock,
             );
         } else if let Some(info) = self.info.clone() {
             rx.set_info(move || info());
@@ -540,11 +553,12 @@ impl Pairing for NetPairing {
         });
         let cancel = rx.cancel_handle();
         let (decide, decided) = mpsc::channel();
-        let (deliver, incoming, stopped, held) = (
+        let (deliver, incoming, stopped, held, held_lock) = (
             self.deliver.clone(),
             self.incoming.clone(),
             cancel.clone(),
             self.held.clone(),
+            self.held_lock.clone(),
         );
         let thread = std::thread::spawn(move || {
             let mut confirm = |code: &str| {
@@ -565,8 +579,14 @@ impl Pairing for NetPairing {
             drop((advert, rule)); // dừng mDNS, gỡ luật tường lửa
             let base = rx.received_base().map(str::to_owned);
             *held.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            // Khóa dùng gói nền: nhận xong thì đi theo `Received` (agent nhả sau khi ghi `state.json`), lỗi thì nhả.
+            let lock = held_lock.lock().unwrap_or_else(|p| p.into_inner()).take();
             let ev = match r {
-                Ok(dir) => PairingEvent::Received { dir, base },
+                Ok(dir) => PairingEvent::Received {
+                    dir,
+                    base,
+                    hold: HeldLock::new(lock),
+                },
                 Err(_) if stopped.is_cancelled() => return, // chính máy này hủy
                 Err(e) => serve_failed(&e),
             };

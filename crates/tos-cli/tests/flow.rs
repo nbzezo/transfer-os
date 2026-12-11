@@ -694,6 +694,7 @@ fn received_state_follows_cli_apply() {
                 base: None,
                 apply: Apply::None,
                 opened: None,
+                removed_unix: None,
             },
             &tos_core::win::WinFs,
         )

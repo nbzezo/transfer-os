@@ -297,6 +297,7 @@ pub fn receive(
         base: receiver.received_base().map(str::to_owned),
         apply: apply_state,
         opened: None,
+        removed_unix: None,
     };
     store
         .write(&id, &state, &WinFs)
@@ -950,6 +951,7 @@ mod tests {
             base: base.map(str::to_owned),
             apply,
             opened: None,
+            removed_unix: None,
         };
         let mut lines = Vec::new();
         assert_eq!(open_check(&store, "goi-1", &mut |m| lines.push(m)), Ok(()));
