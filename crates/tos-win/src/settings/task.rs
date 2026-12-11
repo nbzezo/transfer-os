@@ -1060,10 +1060,20 @@ enum Registered {
 }
 
 /// Truy cập Task Scheduler máy đích; bản thật gọi COM, test dùng bản giả trong bộ nhớ.
+///
+/// Bật/tắt và dừng đi qua đối tượng [`TaskStore::Task`] đã lấy để đọc dấu ([`TaskStore::open`]),
+/// không lấy lại theo tên giữa bước kiểm dấu và bước ghi. Task Scheduler chỉ xóa được theo tên
+/// (`DeleteTask`), nên trước khi xóa phải lấy lại và kiểm dấu ngay trước đó (xem `undo_with`).
 trait TaskStore {
     type Def: TaskDef;
+    /// Đối tượng task đã đăng ký (`IRegisteredTask`).
+    type Task;
     /// Task đã đăng ký; không có → `None`.
-    fn get(&self, path: &str) -> Result<Option<ExistingTask>, ModelError>;
+    fn get(&self, path: &str) -> Result<Option<ExistingTask>, ModelError> {
+        Ok(self.open(path)?.map(|(_, ex)| ex))
+    }
+    /// Lấy task (một lần) và đọc nó; không có → `None`.
+    fn open(&self, path: &str) -> Result<Option<(Self::Task, ExistingTask)>, ModelError>;
     fn folder_exists(&self, folder: &str) -> Result<bool, ModelError>;
     /// Tạo một thư mục (cha đã có); đã có → `Ok`.
     fn create_folder(&self, folder: &str) -> Result<(), ModelError>;
@@ -1080,10 +1090,11 @@ trait TaskStore {
         user: &str,
         logon: TaskLogonType,
     ) -> Result<Registered, ModelError>;
-    /// `IRegisteredTask::put_Enabled`.
-    fn set_enabled(&self, path: &str, enabled: bool) -> Result<(), ModelError>;
-    /// `IRegisteredTask::Stop`, chờ hết instance tối đa [`STOP_TIMEOUT`]; `false` = còn chạy.
-    fn stop_and_wait(&self, path: &str) -> Result<bool, ModelError>;
+    /// `IRegisteredTask::put_Enabled` trên chính `task`.
+    fn set_enabled(&self, task: &Self::Task, enabled: bool) -> Result<(), ModelError>;
+    /// `IRegisteredTask::Stop` trên chính `task`, chờ hết instance tối đa [`STOP_TIMEOUT`]; `false`
+    /// = còn chạy.
+    fn stop_and_wait(&self, task: &Self::Task) -> Result<bool, ModelError>;
     /// Xóa task; không có → `Ok`.
     fn delete_task(&self, path: &str) -> Result<(), ModelError>;
     /// SID có tài khoản trên máy này.
@@ -1446,6 +1457,16 @@ impl<'a> UndoCheck<'a> {
                 .iter()
                 .any(|e| action_points_into(e, self.install_dir, &system_env))
     }
+
+    /// Task không mang dấu của lần chạy: trỏ vào thư mục cài → "không chứng minh được sở hữu";
+    /// không → giữ, `Ok`. Không bao giờ ghi gì.
+    fn foreign(&self, ex: &ExistingTask) -> Result<(), TaskError> {
+        if self.uses_install_dir(ex) {
+            return Err(self.not_owned());
+        }
+        tracing::warn!(task = %self.path, "scheduled task not created by this run, kept");
+        Ok(())
+    }
 }
 
 /// Lý do loại "lỗi khi kiểm/gỡ"; `error` có mã HRESULT/Win32 (hiển thị của `WinError::Api`).
@@ -1683,7 +1704,8 @@ fn conflict(
     })
 }
 
-/// Pha bật (ADR 0014 mục 2.10, 4) với `store` đã tiêm. Không ghi journal.
+/// Pha bật (ADR 0014 mục 2.10, 4) với `store` đã tiêm: lấy task một lần, dấu khớp → bật trên chính
+/// đối tượng đó. Không ghi journal.
 fn activate_with<S: TaskStore>(store: &S, p: &TaskPayload, run_id: &str) -> Result<(), ModelError> {
     check_task_path(&p.path)?;
     let marker = marker_of(run_id)?;
@@ -1693,11 +1715,12 @@ fn activate_with<S: TaskStore>(store: &S, p: &TaskPayload, run_id: &str) -> Resu
             p.path
         ))
     };
-    match store.get(&p.path).map_err(not_enabled)? {
-        Some(ex) if ex.source == marker => {
+    // Bật qua chính đối tượng vừa đọc dấu, không lấy lại theo tên.
+    match store.open(&p.path).map_err(not_enabled)? {
+        Some((task, ex)) if ex.source == marker => {
             // Chạy lại pha bật: đã bật thì không ghi nữa.
             if p.enabled && !ex.enabled {
-                store.set_enabled(&p.path, true).map_err(not_enabled)?;
+                store.set_enabled(&task, true).map_err(not_enabled)?;
             }
             Ok(())
         }
@@ -1718,20 +1741,27 @@ fn undo_with<S: TaskStore>(store: &S, u: &TaskUndo) -> Result<(), TaskError> {
         TaskUndo::Task(t) => {
             check_marker(&t.marker)?;
             let c = UndoCheck::new(&t.path, &t.install_dir)?;
-            let Some(ex) = c.check("mở", store.get(&t.path))? else {
+            let Some((task, ex)) = c.check("mở", store.open(&t.path))? else {
                 return Ok(());
             };
-            if ex.source == t.marker {
-                c.check("tắt", store.set_enabled(&t.path, false))?;
-                if !c.check("dừng", store.stop_and_wait(&t.path))? {
-                    return Err(c.running());
-                }
-                c.check("xóa", store.delete_task(&t.path))?;
-            } else if c.uses_install_dir(&ex) {
-                return Err(c.not_owned());
-            } else {
-                tracing::warn!(task = %t.path, "scheduled task not created by this run, kept");
+            if ex.source != t.marker {
+                return c.foreign(&ex);
             }
+            // Tắt, dừng trên chính đối tượng vừa đọc dấu.
+            c.check("tắt", store.set_enabled(&task, false))?;
+            if !c.check("dừng", store.stop_and_wait(&task))? {
+                return Err(c.running());
+            }
+            drop(task);
+            // `DeleteTask` chỉ nhận tên: lấy lại và kiểm dấu ngay trước khi xóa để thu hẹp khoảng
+            // hở (còn lại: task bị thay giữa lần lấy này và `DeleteTask`, xem mô tả PR).
+            let Some((_, again)) = c.check("mở lại", store.open(&t.path))? else {
+                return Ok(());
+            };
+            if again.source != t.marker {
+                return c.foreign(&again);
+            }
+            c.check("xóa", store.delete_task(&t.path))?;
         }
         TaskUndo::Guard(g) => {
             let c = UndoCheck::new(&g.guard, &g.install_dir)?;
@@ -1876,10 +1906,17 @@ impl ComTaskStore {
     }
 }
 
+/// Task đã đăng ký của Task Scheduler thật và đường dẫn đã dùng để lấy nó.
+struct ComTask {
+    t: IRegisteredTask,
+    path: String,
+}
+
 impl TaskStore for ComTaskStore {
     type Def = ComTaskDef;
+    type Task = ComTask;
 
-    fn get(&self, path: &str) -> Result<Option<ExistingTask>, ModelError> {
+    fn open(&self, path: &str) -> Result<Option<(ComTask, ExistingTask)>, ModelError> {
         let Some(t) = self.get_task(path)? else {
             return Ok(None);
         };
@@ -1894,12 +1931,19 @@ impl TaskStore for ComTaskStore {
             (ComTaskDef { def }, enabled != VARIANT_FALSE)
         };
         let (total, exec) = def.read_actions()?;
-        Ok(Some(ExistingTask {
+        let ex = ExistingTask {
             source: source.to_string(),
             enabled,
             total,
             exec,
-        }))
+        };
+        Ok(Some((
+            ComTask {
+                t,
+                path: path.to_string(),
+            },
+            ex,
+        )))
     }
 
     fn folder_exists(&self, folder: &str) -> Result<bool, ModelError> {
@@ -1994,20 +2038,16 @@ impl TaskStore for ComTaskStore {
         Ok(Registered::Created((hr != HRESULT(0)).then_some(hr)))
     }
 
-    fn set_enabled(&self, path: &str, enabled: bool) -> Result<(), ModelError> {
-        let t = self
-            .get_task(path)?
-            .ok_or_else(|| failed(format!("Không còn tác vụ \"{path}\" trên máy.")))?;
+    fn set_enabled(&self, task: &ComTask, enabled: bool) -> Result<(), ModelError> {
+        let (t, path) = (&task.t, &task.path);
         let v = if enabled { VARIANT_TRUE } else { VARIANT_FALSE };
         // SAFETY: COM call on the owning thread.
         unsafe { t.SetEnabled(v) }.ctx(format!("bật/tắt tác vụ {path}"))?;
         Ok(())
     }
 
-    fn stop_and_wait(&self, path: &str) -> Result<bool, ModelError> {
-        let Some(t) = self.get_task(path)? else {
-            return Ok(true);
-        };
+    fn stop_and_wait(&self, task: &ComTask) -> Result<bool, ModelError> {
+        let (t, path) = (&task.t, &task.path);
         // SAFETY: COM call on the owning thread.
         unsafe { t.Stop(0) }.ctx(format!("dừng tác vụ {path}"))?;
         let start = Instant::now();
@@ -2079,9 +2119,10 @@ impl ComScheduler {
 
 impl TaskStore for ComScheduler {
     type Def = ComTaskDef;
+    type Task = ComTask;
 
-    fn get(&self, path: &str) -> Result<Option<ExistingTask>, ModelError> {
-        self.store()?.get(path)
+    fn open(&self, path: &str) -> Result<Option<(ComTask, ExistingTask)>, ModelError> {
+        self.store()?.open(path)
     }
 
     fn folder_exists(&self, folder: &str) -> Result<bool, ModelError> {
@@ -2110,12 +2151,12 @@ impl TaskStore for ComScheduler {
         self.store()?.register(path, def, user, logon)
     }
 
-    fn set_enabled(&self, path: &str, enabled: bool) -> Result<(), ModelError> {
-        self.store()?.set_enabled(path, enabled)
+    fn set_enabled(&self, task: &ComTask, enabled: bool) -> Result<(), ModelError> {
+        self.store()?.set_enabled(task, enabled)
     }
 
-    fn stop_and_wait(&self, path: &str) -> Result<bool, ModelError> {
-        self.store()?.stop_and_wait(path)
+    fn stop_and_wait(&self, task: &ComTask) -> Result<bool, ModelError> {
+        self.store()?.stop_and_wait(task)
     }
 
     fn delete_task(&self, path: &str) -> Result<(), ModelError> {
@@ -2777,6 +2818,16 @@ mod tests {
         running: bool,
         /// Thao tác COM lỗi (`get`, `set_enabled`, `stop`, `delete`).
         fail: Option<&'static str>,
+        /// Định danh riêng của từng đối tượng task (đường dẫn → id); task mới cùng đường dẫn có id
+        /// mới.
+        ids: RefCell<BTreeMap<String, u64>>,
+        next_id: Cell<u64>,
+        /// Ngay sau bước này (`open` = sau lần đọc đầu, `reopen` = sau lần thứ hai, `stop`), task bị
+        /// xóa và bên khác tạo task
+        /// cùng đường dẫn (id mới, dấu khác) với chương trình này.
+        swap_after: Option<(&'static str, String)>,
+        /// Số lần `open` đã gọi (để `swap_after` chỉ áp sau lần đọc đầu).
+        opens: Cell<u32>,
         def: FakeDef,
         warning: Option<HRESULT>,
         registered: RefCell<Vec<Reg>>,
@@ -2796,6 +2847,10 @@ mod tests {
                 race: false,
                 running: false,
                 fail: None,
+                ids: RefCell::default(),
+                next_id: Cell::new(1),
+                swap_after: None,
+                opens: Cell::new(0),
                 def: FakeDef {
                     principal: RawPrincipal {
                         user_id: SRC.into(),
@@ -2831,8 +2886,43 @@ mod tests {
             self.tasks.borrow().get(path).cloned()
         }
 
+        /// Đối tượng mới ở `path`: id mới.
+        fn renew(&self, path: &str) {
+            let id = self.next_id.get();
+            self.next_id.set(id + 1);
+            self.ids.borrow_mut().insert(path.into(), id);
+        }
+
+        /// Id của đối tượng đang ở `path` (task do test đặt thẳng vào `tasks`: cấp id lần đầu).
+        fn id_of(&self, path: &str) -> u64 {
+            if !self.ids.borrow().contains_key(path) {
+                self.renew(path);
+            }
+            self.ids.borrow()[path]
+        }
+
+        /// `h` còn là đúng đối tượng đang ở đường dẫn đó; không → lỗi, không đụng task mới.
+        fn live(&self, h: &FakeTask) -> Result<(), ModelError> {
+            if self.task(&h.path).is_some() && self.id_of(&h.path) == h.id {
+                return Ok(());
+            }
+            Err(failed(format!("tác vụ {} đã bị thay (0x80070002)", h.path)))
+        }
+
+        fn swap_if(&self, step: &'static str, path: &str) {
+            if let Some((s, exe)) = &self.swap_after
+                && *s == step
+            {
+                assert_eq!(path, TASK);
+                self.foreign(exe, "", "");
+                // Task mới đang tắt: thấy ngay nếu bị bật nhầm.
+                self.tasks.borrow_mut().get_mut(TASK).unwrap().enabled = false;
+            }
+        }
+
         /// Đặt task của bên khác (dấu khác) với một hành động `Exec`.
         fn foreign(&self, exe: &str, args: &str, dir: &str) {
+            self.renew(TASK);
             self.tasks.borrow_mut().insert(
                 TASK.into(),
                 ExistingTask {
@@ -2859,11 +2949,31 @@ mod tests {
         }
     }
 
+    /// Đối tượng task giả: đường dẫn và id của đúng đối tượng đã lấy.
+    struct FakeTask {
+        path: String,
+        id: u64,
+    }
+
     impl TaskStore for Fake {
         type Def = FakeDef;
-        fn get(&self, path: &str) -> Result<Option<ExistingTask>, ModelError> {
+        type Task = FakeTask;
+        fn open(&self, path: &str) -> Result<Option<(FakeTask, ExistingTask)>, ModelError> {
             self.op("get")?;
-            Ok(self.task(path))
+            let Some(ex) = self.task(path) else {
+                return Ok(None);
+            };
+            let h = FakeTask {
+                path: path.into(),
+                id: self.id_of(path),
+            };
+            self.opens.set(self.opens.get() + 1);
+            match self.opens.get() {
+                1 => self.swap_if("open", path),
+                2 => self.swap_if("reopen", path),
+                _ => {}
+            }
+            Ok(Some((h, ex)))
         }
         fn folder_exists(&self, folder: &str) -> Result<bool, ModelError> {
             Ok(self.folders.borrow().contains(folder))
@@ -2902,6 +3012,7 @@ mod tests {
                 return Ok(Registered::AlreadyExists);
             }
             self.log.borrow_mut().push(format!("register {path}"));
+            self.renew(path);
             self.tasks.borrow_mut().insert(
                 path.into(),
                 ExistingTask {
@@ -2919,8 +3030,10 @@ mod tests {
             });
             Ok(Registered::Created(self.warning))
         }
-        fn set_enabled(&self, path: &str, enabled: bool) -> Result<(), ModelError> {
+        fn set_enabled(&self, h: &FakeTask, enabled: bool) -> Result<(), ModelError> {
             self.op("set_enabled")?;
+            let path = &h.path;
+            self.live(h)?;
             self.log
                 .borrow_mut()
                 .push(format!("set_enabled {path} {enabled}"));
@@ -2928,9 +3041,11 @@ mod tests {
             tasks.get_mut(path).expect("task").enabled = enabled;
             Ok(())
         }
-        fn stop_and_wait(&self, path: &str) -> Result<bool, ModelError> {
+        fn stop_and_wait(&self, h: &FakeTask) -> Result<bool, ModelError> {
             self.op("stop")?;
-            self.log.borrow_mut().push(format!("stop {path}"));
+            self.live(h)?;
+            self.log.borrow_mut().push(format!("stop {}", h.path));
+            self.swap_if("stop", &h.path);
             Ok(!self.running)
         }
         fn delete_task(&self, path: &str) -> Result<(), ModelError> {
@@ -4185,6 +4300,99 @@ mod tests {
         fs::remove_file(app.join("alias.exe")).unwrap();
         let r = apply(&p, &base);
         assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
+    }
+
+    /// TOCTOU (phản biện Codex): task A bị xóa và B cùng đường dẫn được tạo ngay sau lần đọc dấu
+    /// hay sau bước dừng. Tắt/bật/dừng đi qua đối tượng của A nên không đụng B; trước `DeleteTask`
+    /// lấy lại và kiểm dấu nên không xóa B. Hoàn tác: `UndoBlocked`, hoặc theo quy tắc trỏ vào thư
+    /// mục cài (ADR 0014 mục 2.4).
+    #[test]
+    fn replaced_task_is_never_touched() {
+        let it = task_item(&payload());
+        let into = r"D:\Apps\Acme\update.exe".to_string();
+        let elsewhere = r"C:\Tools\x.exe".to_string();
+        let with = |a: TaskApplier<Fake>, swap: Option<(&'static str, String)>| {
+            TaskApplier::with_store(
+                Fake {
+                    swap_after: swap,
+                    opens: Cell::new(0),
+                    ..a.store
+                },
+                a.tree,
+            )
+        };
+        let untouched = |a: &TaskApplier<Fake>, exe: &str| {
+            let b = a.store.task(TASK).expect("B còn");
+            assert_eq!(b.source, "Acme");
+            assert_eq!(b.exec[0].path, exe);
+            assert!(!b.enabled, "B không bị bật");
+        };
+        for (step, exe) in [
+            ("open", &into),
+            ("open", &elsewhere),
+            ("stop", &into),
+            ("stop", &elsewhere),
+        ] {
+            let l = log();
+            let a = task_applier(Fake::new(&l));
+            let mut j = TaskJournal::default();
+            a.apply(&it, None, &app_ctx(ApplyPhase::Create), &mut j);
+            let a = with(a, Some((step, exe.clone())));
+            l.borrow_mut().clear();
+            let r = a.undo(&j.entries[1]);
+            match step {
+                // Tắt qua đối tượng của A đã bị thay: lỗi khi kiểm/gỡ.
+                "open" => assert_undo_blocked(r),
+                // Lấy lại trước `DeleteTask` thấy B: theo quy tắc trỏ vào.
+                _ if exe == &into => assert_undo_blocked(r),
+                _ => r.unwrap(),
+            }
+            untouched(&a, exe);
+            let after: Vec<String> = l.borrow().clone();
+            let expected: Vec<String> = match step {
+                "open" => vec![],
+                _ => vec![format!("set_enabled {TASK} false"), format!("stop {TASK}")],
+            };
+            assert_eq!(after, expected, "{step} {exe}: không thao tác gì trên B");
+        }
+
+        // `Activate`: B thay A ngay sau lần đọc dấu → không bật B, `Failed`.
+        let l = log();
+        let a = task_applier(Fake::new(&l));
+        let mut j = TaskJournal::default();
+        a.apply(&it, None, &app_ctx(ApplyPhase::Create), &mut j);
+        let a = with(a, Some(("open", into.clone())));
+        l.borrow_mut().clear();
+        let r = a.apply(&it, None, &app_ctx(ApplyPhase::Activate), &mut j);
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        assert!(r.message.unwrap().contains("chưa bật được"));
+        untouched(&a, &into);
+        assert!(l.borrow().is_empty());
+    }
+
+    /// Giới hạn còn lại (ghi trong mô tả PR): `DeleteTask` chỉ nhận đường dẫn, nên nếu task bị thay
+    /// đúng giữa lần lấy lại để kiểm dấu và `DeleteTask`, task mới bị xóa. Test giữ hành vi này
+    /// hiển nhiên để không ai tưởng đã đóng hẳn khoảng hở.
+    #[test]
+    fn residual_gap_between_recheck_and_delete_task() {
+        let it = task_item(&payload());
+        let l = log();
+        let a = task_applier(Fake::new(&l));
+        let mut j = TaskJournal::default();
+        a.apply(&it, None, &app_ctx(ApplyPhase::Create), &mut j);
+        let a = TaskApplier::with_store(
+            Fake {
+                swap_after: Some(("reopen", r"C:\Tools\x.exe".into())),
+                opens: Cell::new(0),
+                ..a.store
+            },
+            a.tree,
+        );
+        a.undo(&j.entries[1]).unwrap();
+        assert!(
+            a.store.task(TASK).is_none(),
+            "giới hạn đã biết: task thay vào bị xóa"
+        );
     }
 
     // "Trỏ vào thư mục cài": test ở `guard.rs` (W0).

@@ -989,15 +989,36 @@ pub(crate) fn write_values(key: &RegKey, values: &[RegValue]) -> Result<(), Mode
 // SCM: trait + bản Win32
 // ---------------------------------------------------------------------------------------------
 
-/// `CreateServiceW` có tạo được không.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CreateOutcome {
-    Created,
+/// `CreateServiceW` có tạo được không; `Created` mang handle của **chính** service vừa tạo (các
+/// bước sau thao tác qua handle này, không mở lại theo tên).
+#[derive(Debug, PartialEq, Eq)]
+pub enum CreateOutcome<H> {
+    Created(H),
     /// `ERROR_SERVICE_EXISTS` / `ERROR_SERVICE_MARKED_FOR_DELETE`: bên khác có trước.
     AlreadyExists,
 }
 
-/// Service khi kiểm (hoàn tác, pha `Activate`).
+/// Quyền mở một service theo việc cần làm ([`Scm::open`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvcAccess {
+    /// Chỉ đọc ImagePath và dấu (`SERVICE_QUERY_CONFIG`): bản ghi bảo vệ, `Activate` với
+    /// `disabled`.
+    Read,
+    /// Đọc và đổi kiểu khởi động (`SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG`): pha `Activate`.
+    Activate,
+    /// Đọc, dừng, xóa (`SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE`):
+    /// hoàn tác.
+    Remove,
+}
+
+/// Dấu sở hữu ([`MARKER_VALUE`], `None` = không có) và ImagePath thô của service sau một handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvcState {
+    pub marker: Option<String>,
+    pub image_path: String,
+}
+
+/// Service khi kiểm chỉ đọc ([`probe`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probe {
     /// `OpenServiceW` trả `ERROR_SERVICE_DOES_NOT_EXIST`.
@@ -1009,14 +1030,14 @@ pub enum Probe {
     },
 }
 
-/// Kết quả mở lại service (`SERVICE_QUERY_STATUS`) sau `DeleteService`.
+/// Trạng thái của service sau `DeleteService`, đọc qua chính handle đã xóa.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recheck {
-    /// `ERROR_SERVICE_DOES_NOT_EXIST`: đã gỡ hẳn.
+    /// Đã gỡ hẳn (chỉ bản giả trả được: handle còn mở thì SCM chưa gỡ).
     Absent,
-    /// Mở được, `STOPPED`: SCM gỡ hẳn khi handle cuối đóng.
+    /// `STOPPED`: SCM gỡ hẳn khi handle cuối đóng.
     Stopped,
-    /// Mở được, trạng thái khác `STOPPED`.
+    /// Trạng thái khác `STOPPED`.
     NotStopped,
 }
 
@@ -1045,31 +1066,56 @@ impl ScmError {
 }
 
 /// Truy cập Service Control Manager của máy đích (bản thật [`Win32Scm`], test dùng bản giả).
+///
+/// Mọi thao tác ghi (ghi dấu, cấu hình, đổi kiểu khởi động, dừng, xóa) đi qua một handle
+/// [`Scm::Svc`] tới **đúng một** service: handle lấy từ [`Scm::create`] (service vừa tạo) hoặc
+/// [`Scm::open`] (mở **một lần** rồi đọc dấu bằng [`Scm::inspect`]), không bao giờ mở lại theo tên
+/// giữa bước kiểm dấu và bước ghi. Khi còn giữ handle, SCM không gỡ service đó (kể cả khi đã đánh
+/// dấu xóa) và `CreateServiceW` cùng tên trả `ERROR_SERVICE_MARKED_FOR_DELETE`, nên tên — và khóa
+/// registry `Services\<tên>` chứa dấu, `Parameters` — vẫn thuộc service của handle.
 pub trait Scm {
+    /// Handle tới một service cụ thể; đóng khi drop.
+    type Svc;
     /// `OpenServiceW(name)` thấy service (kể cả khi không đủ quyền đọc hay đã đánh dấu xóa).
     fn exists(&self, name: &str) -> Result<bool, ModelError>;
     /// `CreateServiceW` theo payload với dòng lệnh `command`, **luôn** `SERVICE_DISABLED` (ADR
-    /// mục 2.10, xem [`create_flags`]); không khởi động.
-    fn create(&self, p: &ServicePayload, command: &str) -> Result<CreateOutcome, ModelError>;
-    /// Ghi dấu sở hữu [`MARKER_VALUE`] vào khóa service.
-    fn set_marker(&self, name: &str, marker: &str) -> Result<(), ModelError>;
-    /// `ChangeServiceConfig2W`: mô tả, delayed auto-start, SID type, required privileges.
-    fn configure(&self, p: &ServicePayload) -> Result<(), ModelError>;
-    /// Ghi `Services\<name>\Parameters` (rỗng → không làm gì).
-    fn write_parameters(&self, name: &str, values: &[RegValue]) -> Result<(), ModelError>;
-    /// `ChangeServiceConfigW(dwStartType)` (pha `Activate`); không khởi động.
-    fn set_start(&self, name: &str, start: StartType) -> Result<(), ModelError>;
-    /// Mở theo tên (`SERVICE_QUERY_CONFIG`), đọc ImagePath và dấu sở hữu.
-    fn probe(&self, name: &str) -> Result<Probe, ScmError>;
-    /// Đang chạy/đang dừng → STOP, chờ `STOPPED` tối đa `timeout`. `true` = đã dừng (hoặc đã không
-    /// còn); `false` = còn chạy (kể cả khi service phụ thuộc đang chạy).
-    fn stop(&self, name: &str, timeout: Duration) -> Result<bool, ScmError>;
-    /// `DeleteService` rồi đóng handle. Không còn, hoặc đã đánh dấu xóa → `Ok` (bước
-    /// [`Scm::recheck`] quyết định).
-    fn delete(&self, name: &str) -> Result<(), ScmError>;
-    /// Mở lại bằng `SERVICE_QUERY_STATUS` sau `delete`. `ERROR_SERVICE_MARKED_FOR_DELETE` và lỗi
-    /// khác → `Err` (không có handle để xác minh).
-    fn recheck(&self, name: &str) -> Result<Recheck, ScmError>;
+    /// mục 2.10, xem [`create_flags`]); không khởi động. Trả handle của service vừa tạo.
+    fn create(
+        &self,
+        p: &ServicePayload,
+        command: &str,
+    ) -> Result<CreateOutcome<Self::Svc>, ModelError>;
+    /// Ghi dấu sở hữu [`MARKER_VALUE`] vào khóa của service `svc`.
+    fn set_marker(&self, svc: &Self::Svc, marker: &str) -> Result<(), ModelError>;
+    /// `ChangeServiceConfig2W` trên `svc`: mô tả, delayed auto-start, SID type, required
+    /// privileges.
+    fn configure(&self, svc: &Self::Svc, p: &ServicePayload) -> Result<(), ModelError>;
+    /// Ghi `Services\<tên>\Parameters` của `svc` (rỗng → không làm gì).
+    fn write_parameters(&self, svc: &Self::Svc, values: &[RegValue]) -> Result<(), ModelError>;
+    /// Mở theo tên với quyền `access`; không có → `None`.
+    fn open(&self, name: &str, access: SvcAccess) -> Result<Option<Self::Svc>, ScmError>;
+    /// Đọc ImagePath và dấu sở hữu của `svc`.
+    fn inspect(&self, svc: &Self::Svc) -> Result<SvcState, ScmError>;
+    /// `ChangeServiceConfigW(dwStartType)` trên `svc` (pha `Activate`); không khởi động.
+    fn set_start(&self, svc: &Self::Svc, start: StartType) -> Result<(), ModelError>;
+    /// Đang chạy/đang dừng → STOP, chờ `STOPPED` tối đa `timeout`. `true` = đã dừng; `false` =
+    /// còn chạy (kể cả khi service phụ thuộc đang chạy).
+    fn stop(&self, svc: &Self::Svc, timeout: Duration) -> Result<bool, ScmError>;
+    /// `DeleteService(svc)`; đã đánh dấu xóa → `Ok` (bước [`Scm::recheck`] quyết định).
+    fn delete(&self, svc: &Self::Svc) -> Result<(), ScmError>;
+    /// Trạng thái của `svc` sau `delete` (`QueryServiceStatus` trên chính handle).
+    fn recheck(&self, svc: &Self::Svc) -> Result<Recheck, ScmError>;
+}
+
+/// Kiểm chỉ đọc theo tên: mở ([`SvcAccess::Read`]) rồi đọc dấu, ImagePath.
+pub fn probe<S: Scm + ?Sized>(scm: &S, name: &str) -> Result<Probe, ScmError> {
+    match scm.open(name, SvcAccess::Read)? {
+        None => Ok(Probe::Absent),
+        Some(h) => {
+            let SvcState { marker, image_path } = scm.inspect(&h)?;
+            Ok(Probe::Present { marker, image_path })
+        }
+    }
 }
 
 /// Loại, kiểu khởi động, mức lỗi cho `CreateServiceW`: kiểu khởi động **luôn**
@@ -1102,6 +1148,21 @@ fn start_flag(start: StartType) -> Option<SERVICE_START_TYPE> {
 pub struct Win32Scm;
 
 struct ScHandle(SC_HANDLE);
+
+/// Handle của [`Win32Scm`]: service (đóng trước) và SCM đã mở nó, kèm tên đã dùng.
+pub struct Win32Svc {
+    h: ScHandle,
+    _scm: ScHandle,
+    name: String,
+}
+
+impl fmt::Debug for Win32Svc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Win32Svc")
+            .field("name", &self.name)
+            .finish()
+    }
+}
 
 impl Drop for ScHandle {
     fn drop(&mut self) {
@@ -1496,6 +1557,8 @@ fn change_config2<T>(
 }
 
 impl Scm for Win32Scm {
+    type Svc = Win32Svc;
+
     fn exists(&self, name: &str) -> Result<bool, ModelError> {
         let scm = open_manager(SC_MANAGER_CONNECT)?;
         match open_service(&scm, name, SERVICE_QUERY_STATUS) {
@@ -1506,7 +1569,11 @@ impl Scm for Win32Scm {
         }
     }
 
-    fn create(&self, p: &ServicePayload, command: &str) -> Result<CreateOutcome, ModelError> {
+    fn create(
+        &self,
+        p: &ServicePayload,
+        command: &str,
+    ) -> Result<CreateOutcome<Win32Svc>, ModelError> {
         let scm = open_manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
         let (service_type, start, error) = create_flags(p);
         let group = p
@@ -1524,7 +1591,7 @@ impl Scm for Win32Scm {
                 scm.0,
                 &HSTRING::from(p.name.as_str()),
                 &HSTRING::from(p.display_name.as_str()),
-                SERVICE_QUERY_STATUS,
+                SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS,
                 service_type,
                 start,
                 error,
@@ -1537,10 +1604,11 @@ impl Scm for Win32Scm {
             )
         };
         match r {
-            Ok(h) => {
-                drop(ScHandle(h));
-                Ok(CreateOutcome::Created)
-            }
+            Ok(h) => Ok(CreateOutcome::Created(Win32Svc {
+                h: ScHandle(h),
+                _scm: scm,
+                name: p.name.clone(),
+            })),
             Err(e)
                 if is_err(&e, ERROR_SERVICE_EXISTS)
                     || is_err(&e, ERROR_SERVICE_MARKED_FOR_DELETE) =>
@@ -1551,7 +1619,9 @@ impl Scm for Win32Scm {
         }
     }
 
-    fn set_marker(&self, name: &str, marker: &str) -> Result<(), ModelError> {
+    fn set_marker(&self, svc: &Win32Svc, marker: &str) -> Result<(), ModelError> {
+        // Khóa theo tên vẫn là của `svc`: còn giữ handle thì tên không đổi chủ (xem [`Scm`]).
+        let name = &svc.name;
         let key = RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey_with_flags(service_key(name), KEY_SET_VALUE)
             .ctx(format!("mở khóa registry của service {name}"))?;
@@ -1560,22 +1630,20 @@ impl Scm for Win32Scm {
         Ok(())
     }
 
-    fn configure(&self, p: &ServicePayload) -> Result<(), ModelError> {
-        let scm = open_manager(SC_MANAGER_CONNECT)?;
-        let h = open_service(&scm, &p.name, SERVICE_CHANGE_CONFIG)
-            .ctx(format!("mở service {}", p.name))?;
+    fn configure(&self, svc: &Win32Svc, p: &ServicePayload) -> Result<(), ModelError> {
+        let h = &svc.h;
         if let Some(d) = &p.description {
             let mut w = wide_nul(d);
             let info = SERVICE_DESCRIPTIONW {
                 lpDescription: PWSTR(w.as_mut_ptr()),
             };
-            change_config2(&h, SERVICE_CONFIG_DESCRIPTION, &info, &p.name)?;
+            change_config2(h, SERVICE_CONFIG_DESCRIPTION, &info, &p.name)?;
         }
         if p.start == StartType::AutoDelayed {
             let info = SERVICE_DELAYED_AUTO_START_INFO {
                 fDelayedAutostart: true.into(),
             };
-            change_config2(&h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &info, &p.name)?;
+            change_config2(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &info, &p.name)?;
         }
         let sid = match p.sid_type {
             SidType::None => 0,
@@ -1586,18 +1654,19 @@ impl Scm for Win32Scm {
             let info = SERVICE_SID_INFO {
                 dwServiceSidType: sid,
             };
-            change_config2(&h, SERVICE_CONFIG_SERVICE_SID_INFO, &info, &p.name)?;
+            change_config2(h, SERVICE_CONFIG_SERVICE_SID_INFO, &info, &p.name)?;
         }
         if let Some(mut w) = multi_sz_buf(&p.required_privileges) {
             let info = SERVICE_REQUIRED_PRIVILEGES_INFOW {
                 pmszRequiredPrivileges: PWSTR(w.as_mut_ptr()),
             };
-            change_config2(&h, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &info, &p.name)?;
+            change_config2(h, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &info, &p.name)?;
         }
         Ok(())
     }
 
-    fn write_parameters(&self, name: &str, values: &[RegValue]) -> Result<(), ModelError> {
+    fn write_parameters(&self, svc: &Win32Svc, values: &[RegValue]) -> Result<(), ModelError> {
+        let name = &svc.name;
         if values.is_empty() {
             return Ok(());
         }
@@ -1610,13 +1679,11 @@ impl Scm for Win32Scm {
         write_values(&key, values)
     }
 
-    fn set_start(&self, name: &str, start: StartType) -> Result<(), ModelError> {
+    fn set_start(&self, svc: &Win32Svc, start: StartType) -> Result<(), ModelError> {
         let Some(start) = start_flag(start) else {
             return Ok(());
         };
-        let scm = open_manager(SC_MANAGER_CONNECT)?;
-        let h = open_service(&scm, name, SERVICE_CHANGE_CONFIG)
-            .map_err(|e| api_err(e, format!("mở service {name}")))?;
+        let (h, name) = (&svc.h, &svc.name);
         // SAFETY: live handle with SERVICE_CHANGE_CONFIG; SERVICE_NO_CHANGE keeps type and error
         // control; null strings and tag id keep every other field.
         unsafe {
@@ -1637,34 +1704,44 @@ impl Scm for Win32Scm {
         .map_err(|e| api_err(e, format!("bật service {name}")))
     }
 
-    fn probe(&self, name: &str) -> Result<Probe, ScmError> {
+    fn open(&self, name: &str, access: SvcAccess) -> Result<Option<Win32Svc>, ScmError> {
         let scm = connect()?;
-        let h = match open_service(&scm, name, SERVICE_QUERY_CONFIG) {
-            Ok(h) => h,
-            Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(Probe::Absent),
-            Err(e) => return Err(ScmError::win("mở được", &e)),
+        let mask = match access {
+            SvcAccess::Read => SERVICE_QUERY_CONFIG,
+            SvcAccess::Activate => SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG,
+            SvcAccess::Remove => {
+                SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE_ACCESS
+            }
         };
-        let image_path = query_config(&h)
+        match open_service(&scm, name, mask) {
+            Ok(h) => Ok(Some(Win32Svc {
+                h,
+                _scm: scm,
+                name: name.to_string(),
+            })),
+            Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
+            Err(e) => Err(ScmError::win("mở được", &e)),
+        }
+    }
+
+    fn inspect(&self, svc: &Win32Svc) -> Result<SvcState, ScmError> {
+        let image_path = query_config(&svc.h)
             .map_err(|e| ScmError::win("đọc được cấu hình của", &e))?
             .binary_path;
+        // Khóa theo tên vẫn là của `svc` khi còn giữ handle (xem [`Scm`]).
         let key = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(service_key(name), KEY_READ)
+            .open_subkey_with_flags(service_key(&svc.name), KEY_READ)
             .map_err(|e| ScmError::io("đọc được dấu sở hữu của", &e))?;
         let marker = match key.get_value::<String, _>(MARKER_VALUE) {
             Ok(m) => Some(m),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(ScmError::io("đọc được dấu sở hữu của", &e)),
         };
-        Ok(Probe::Present { marker, image_path })
+        Ok(SvcState { marker, image_path })
     }
 
-    fn stop(&self, name: &str, timeout: Duration) -> Result<bool, ScmError> {
-        let scm = connect()?;
-        let h = match open_service(&scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS) {
-            Ok(h) => h,
-            Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(true),
-            Err(e) => return Err(ScmError::win("mở được", &e)),
-        };
+    fn stop(&self, svc: &Win32Svc, timeout: Duration) -> Result<bool, ScmError> {
+        let h = &svc.h;
         let query = |status: &mut SERVICE_STATUS| {
             // SAFETY: live handle with SERVICE_QUERY_STATUS; `status` is a live out-pointer.
             unsafe { QueryServiceStatus(h.0, status) }
@@ -1697,39 +1774,20 @@ impl Scm for Win32Scm {
         }
     }
 
-    fn delete(&self, name: &str) -> Result<(), ScmError> {
-        let scm = connect()?;
-        let h = match open_service(&scm, name, DELETE_ACCESS) {
-            Ok(h) => h,
-            Err(e)
-                if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST)
-                    || is_err(&e, ERROR_SERVICE_MARKED_FOR_DELETE) =>
-            {
-                return Ok(());
-            }
-            Err(e) => return Err(ScmError::win("mở được", &e)),
-        };
-        // SAFETY: live handle opened with DELETE access.
-        let r = unsafe { DeleteService(h.0) };
-        // Đóng handle ngay: SCM chỉ gỡ service khi mọi handle đã đóng.
-        drop(h);
-        match r {
+    fn delete(&self, svc: &Win32Svc) -> Result<(), ScmError> {
+        // SAFETY: live handle opened with DELETE access. SCM gỡ hẳn khi handle cuối đóng (drop
+        // `svc` sau `recheck`).
+        match unsafe { DeleteService(svc.h.0) } {
             Ok(()) => Ok(()),
             Err(e) if is_err(&e, ERROR_SERVICE_MARKED_FOR_DELETE) => Ok(()),
             Err(e) => Err(ScmError::win("xóa được", &e)),
         }
     }
 
-    fn recheck(&self, name: &str) -> Result<Recheck, ScmError> {
-        let scm = connect()?;
-        let h = match open_service(&scm, name, SERVICE_QUERY_STATUS) {
-            Ok(h) => h,
-            Err(e) if is_err(&e, ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(Recheck::Absent),
-            Err(e) => return Err(ScmError::win("kiểm tra lại được", &e)),
-        };
+    fn recheck(&self, svc: &Win32Svc) -> Result<Recheck, ScmError> {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: live handle with SERVICE_QUERY_STATUS; `status` is a local out-pointer.
-        unsafe { QueryServiceStatus(h.0, &mut status) }
+        unsafe { QueryServiceStatus(svc.h.0, &mut status) }
             .map_err(|e| ScmError::win("kiểm tra lại được", &e))?;
         Ok(if status.dwCurrentState == SERVICE_STOPPED {
             Recheck::Stopped
@@ -1893,10 +1951,11 @@ fn prepare(
 /// tài khoản `user` → `Manual` → đã có service cùng tên → **xung đột** (`Manual`, ghi
 /// [`ServiceGuard`]) → `record(ServiceUndo)` (journal **trước**) → `CreateServiceW` luôn
 /// `SERVICE_DISABLED` (`ERROR_SERVICE_EXISTS`/`MARKED_FOR_DELETE` → xung đột, ghi
-/// [`ServiceGuard`]) → `set_marker` → `configure` → `write_parameters`. Không khởi động service;
+/// [`ServiceGuard`]) → `set_marker` → `configure` → `write_parameters`, cả ba trên handle mà
+/// `CreateServiceW` trả về (không mở lại theo tên). Không khởi động service;
 /// kiểu khởi động thật đặt ở [`activate_service`].
-pub fn apply_service(
-    scm: &dyn Scm,
+pub fn apply_service<S: Scm + ?Sized>(
+    scm: &S,
     payload: &ServicePayload,
     ctx: &ApplyContext,
     env: &ServiceEnv<'_>,
@@ -1928,8 +1987,8 @@ fn conflict(
     ))
 }
 
-fn apply_inner(
-    scm: &dyn Scm,
+fn apply_inner<S: Scm + ?Sized>(
+    scm: &S,
     p: &ServicePayload,
     ctx: &ApplyContext,
     env: &ServiceEnv<'_>,
@@ -1963,12 +2022,16 @@ fn apply_inner(
         marker: marker.clone(),
         install_dir: install_dir.to_string(),
     }))?;
-    if scm.create(p, &command)? == CreateOutcome::AlreadyExists {
-        return conflict(name, install_dir, record);
-    }
-    scm.set_marker(name, &marker)?;
-    scm.configure(p)?;
-    scm.write_parameters(name, &p.parameters)?;
+    // Ghi dấu, cấu hình, `Parameters` qua handle của chính service vừa tạo (không mở lại theo
+    // tên); handle đóng khi ra khỏi hàm.
+    let svc = match scm.create(p, &command)? {
+        CreateOutcome::Created(svc) => svc,
+        CreateOutcome::AlreadyExists => return conflict(name, install_dir, record),
+    };
+    scm.set_marker(&svc, &marker)?;
+    scm.configure(&svc, p)?;
+    scm.write_parameters(&svc, &p.parameters)?;
+    drop(svc);
     tracing::info!(service = %name, "service created disabled (not started)");
     let mut message = format!(
         "Đã tạo dịch vụ {name} nhưng chưa chạy. Dịch vụ sẽ tự chạy khi bạn khởi động lại máy \
@@ -1984,33 +2047,43 @@ fn apply_inner(
     Ok(outcome(ItemStatus::Done, message))
 }
 
-/// Pha `Activate` (ADR 0014 mục 2.10, 3): service còn mang đúng `marker` → `ChangeServiceConfigW`
-/// đặt kiểu khởi động của payload (bỏ qua khi `disabled`); dấu mất/khác, không còn service hay lỗi
-/// khi kiểm → `Err` (lõi đổi mục thành `Failed` "đã tạo nhưng chưa bật được"). Không khởi động
-/// service; không ghi journal.
-pub fn activate_service(scm: &dyn Scm, p: &ServicePayload, marker: &str) -> Result<(), ModelError> {
+/// Pha `Activate` (ADR 0014 mục 2.10, 3): mở service **một lần**, đọc dấu qua handle đó; còn mang
+/// đúng `marker` → `ChangeServiceConfigW` trên **cùng handle** đặt kiểu khởi động của payload (bỏ
+/// qua khi `disabled`); dấu mất/khác, không còn service hay lỗi khi kiểm → `Err` (lõi đổi mục
+/// thành `Failed` "đã tạo nhưng chưa bật được"). Không khởi động service; không ghi journal.
+pub fn activate_service<S: Scm + ?Sized>(
+    scm: &S,
+    p: &ServicePayload,
+    marker: &str,
+) -> Result<(), ModelError> {
     p.validate()?;
     let name = &p.name;
-    match scm.probe(name) {
-        Ok(Probe::Present {
-            marker: Some(m), ..
-        }) if m == marker => {}
-        Ok(_) => {
-            return Err(invalid(format!(
-                "Dịch vụ {name} đã được tạo nhưng chưa bật được, vì có vẻ dịch vụ đã bị thay \
-                 đổi sau khi tạo."
-            )));
-        }
-        Err(e) => {
-            return Err(invalid(format!(
-                "Đã tạo dịch vụ {name} nhưng chưa bật được: không {} dịch vụ này (mã lỗi \
-                 0x{:08X}).",
-                e.action, e.code
-            )));
-        }
+    let access = if start_flag(p.start).is_some() {
+        SvcAccess::Activate
+    } else {
+        SvcAccess::Read
+    };
+    let check_err = |e: ScmError| {
+        invalid(format!(
+            "Đã tạo dịch vụ {name} nhưng chưa bật được: không {} dịch vụ này (mã lỗi 0x{:08X}).",
+            e.action, e.code
+        ))
+    };
+    let changed = || {
+        invalid(format!(
+            "Dịch vụ {name} đã được tạo nhưng chưa bật được, vì có vẻ dịch vụ đã bị thay đổi sau \
+             khi tạo."
+        ))
+    };
+    let svc = scm
+        .open(name, access)
+        .map_err(check_err)?
+        .ok_or_else(changed)?;
+    if scm.inspect(&svc).map_err(check_err)?.marker.as_deref() != Some(marker) {
+        return Err(changed());
     }
     if start_flag(p.start).is_some() {
-        scm.set_start(name, p.start).map_err(|e| {
+        scm.set_start(&svc, p.start).map_err(|e| {
             invalid(format!(
                 "Đã tạo dịch vụ {name} nhưng chưa bật được: {e}. Hãy bật dịch vụ bằng tay."
             ))
@@ -2067,24 +2140,30 @@ fn check_failed(name: &str, e: ScmError, install_dir: &str) -> ServiceUndoError 
 /// [`ServiceUndoError::Blocked`] giữ thư mục cài, không bao giờ lỗi thường; bản ghi hỏng →
 /// [`ServiceUndoError::Invalid`] (không gọi SCM).
 ///
-/// [`ServiceUndo`]: không còn → `Ok`; dấu mất/khác mà ImagePath không trỏ vào thư mục cài → `Ok`,
-/// `tracing::warn!`; dấu mất/khác mà trỏ vào (kể cả mất điện giữa `CreateServiceW` và ghi dấu) →
-/// "không chứng minh được sở hữu"; dấu khớp → dừng (chờ tối đa [`STOP_TIMEOUT`]), còn chạy → "còn
-/// chạy"; đã dừng → `DeleteService`, mở lại: không còn hoặc `STOPPED` → `Ok`, khác → "còn chạy".
+/// [`ServiceUndo`]: mở **một lần** ([`SvcAccess::Remove`]); không còn → `Ok`; dấu mất/khác mà
+/// ImagePath không trỏ vào thư mục cài → `Ok`, `tracing::warn!`; dấu mất/khác mà trỏ vào (kể cả mất
+/// điện giữa `CreateServiceW` và ghi dấu) → "không chứng minh được sở hữu"; dấu khớp → dừng (chờ tối
+/// đa [`STOP_TIMEOUT`]), còn chạy → "còn chạy"; đã dừng → `DeleteService`, đọc trạng thái:
+/// `STOPPED` → `Ok`, khác → "còn chạy". Đọc dấu, dừng, xóa, kiểm lại đều trên cùng handle, nên
+/// service cùng tên do bên khác tạo sau đó không bị đụng (xem [`Scm`]). Không mở được với quyền
+/// xóa → mở chỉ đọc để quyết định: dấu khớp → "lỗi khi kiểm/gỡ", khác → như trên.
 ///
 /// [`ServiceGuard`]: không bao giờ xóa gì; không còn hoặc không trỏ vào thư mục cài → `Ok`; còn trỏ
 /// vào → "không chứng minh được sở hữu".
-pub fn undo_service(scm: &dyn Scm, record: &ServiceRecord) -> Result<(), ServiceUndoError> {
+pub fn undo_service<S: Scm + ?Sized>(
+    scm: &S,
+    record: &ServiceRecord,
+) -> Result<(), ServiceUndoError> {
     match record {
         ServiceRecord::Owned(u) => undo_owned(scm, u),
         ServiceRecord::Guard(g) => undo_guard(scm, g),
     }
 }
 
-fn undo_guard(scm: &dyn Scm, g: &ServiceGuard) -> Result<(), ServiceUndoError> {
+fn undo_guard<S: Scm + ?Sized>(scm: &S, g: &ServiceGuard) -> Result<(), ServiceUndoError> {
     g.validate()?;
     let (name, dir) = (&g.guard, &g.install_dir);
-    match scm.probe(name) {
+    match probe(scm, name) {
         Ok(Probe::Absent) => Ok(()),
         Ok(Probe::Present { image_path, .. }) if !points_into_command(&image_path, dir) => Ok(()),
         Ok(Probe::Present { .. }) => Err(not_owned(name, dir)),
@@ -2092,26 +2171,48 @@ fn undo_guard(scm: &dyn Scm, g: &ServiceGuard) -> Result<(), ServiceUndoError> {
     }
 }
 
-fn undo_owned(scm: &dyn Scm, u: &ServiceUndo) -> Result<(), ServiceUndoError> {
+/// Dấu mất/khác: trỏ vào thư mục cài → "không chứng minh được sở hữu"; không → để yên, `Ok`.
+fn foreign(state: &SvcState, name: &str, dir: &str) -> Result<(), ServiceUndoError> {
+    if points_into_command(&state.image_path, dir) {
+        return Err(not_owned(name, dir));
+    }
+    tracing::warn!(service = %name, "service not created by this transfer, left untouched");
+    Ok(())
+}
+
+fn undo_owned<S: Scm + ?Sized>(scm: &S, u: &ServiceUndo) -> Result<(), ServiceUndoError> {
     u.validate()?;
     let (name, dir) = (&u.name, &u.install_dir);
     let fail = |e| check_failed(name, e, dir);
-    match scm.probe(name).map_err(fail)? {
-        Probe::Absent => return Ok(()),
-        Probe::Present { marker, image_path } if marker.as_deref() != Some(u.marker.as_str()) => {
-            if points_into_command(&image_path, dir) {
-                return Err(not_owned(name, dir));
+    // Mở một lần; đọc dấu, dừng, xóa, kiểm lại đều trên handle này (không mở lại theo tên).
+    let svc = match scm.open(name, SvcAccess::Remove) {
+        Ok(Some(svc)) => svc,
+        Ok(None) => return Ok(()),
+        // Không mở được để gỡ (ví dụ service của bên khác chặn quyền xóa): chỉ đọc để quyết định,
+        // không bao giờ ghi qua handle này.
+        Err(e) => {
+            let Some(r) = scm.open(name, SvcAccess::Read).map_err(fail)? else {
+                return Ok(());
+            };
+            let state = scm.inspect(&r).map_err(fail)?;
+            if state.marker.as_deref() == Some(u.marker.as_str()) {
+                return Err(fail(e));
             }
-            tracing::warn!(service = %name, "service not created by this transfer, left untouched");
-            return Ok(());
+            return foreign(&state, name, dir);
         }
-        Probe::Present { .. } => {}
+    };
+    let state = scm.inspect(&svc).map_err(fail)?;
+    if state.marker.as_deref() != Some(u.marker.as_str()) {
+        return foreign(&state, name, dir);
     }
-    if !scm.stop(name, STOP_TIMEOUT).map_err(fail)? {
+    if !scm.stop(&svc, STOP_TIMEOUT).map_err(fail)? {
         return Err(still_running(name, dir));
     }
-    scm.delete(name).map_err(fail)?;
-    match scm.recheck(name).map_err(fail)? {
+    scm.delete(&svc).map_err(fail)?;
+    let recheck = scm.recheck(&svc).map_err(fail)?;
+    // Đóng handle: SCM gỡ hẳn service đã đánh dấu xóa khi handle cuối đóng.
+    drop(svc);
+    match recheck {
         Recheck::Absent | Recheck::Stopped => {
             tracing::info!(service = %name, "service removed");
             Ok(())
@@ -2815,14 +2916,24 @@ mod tests {
 
     #[derive(Clone, Debug)]
     struct FakeSvc {
+        /// Định danh riêng của đối tượng: service khác cùng tên có id khác.
+        id: u64,
         marker: Option<String>,
         image_path: String,
         start: StartType,
     }
 
+    /// Handle giả: tên và id của đúng đối tượng đã mở/tạo.
+    #[derive(Debug)]
+    struct FakeHandle {
+        name: String,
+        id: u64,
+    }
+
     /// SCM giả: tên (chữ thường) → service; ghi lại thứ tự gọi.
     struct FakeScm {
         services: RefCell<BTreeMap<String, FakeSvc>>,
+        next_id: std::cell::Cell<u64>,
         commands: RefCell<Vec<String>>,
         log: RefCell<Vec<String>>,
         fail_create: bool,
@@ -2831,18 +2942,27 @@ mod tests {
         /// Bên khác tạo service cùng tên (ImagePath này) giữa `exists` và `create`.
         race: Option<String>,
         stops: bool,
-        /// Lỗi API giả ở bước (`probe`, `stop`, `delete`, `recheck`).
+        /// Lỗi API giả ở bước (`probe` = mở/đọc dấu, `open_remove` = mở với quyền xóa, `stop`,
+        /// `delete`, `recheck`).
         fault: Option<&'static str>,
         /// Sau `delete`, `recheck` thấy service còn (ví dụ còn handle mở).
         linger: Option<Recheck>,
+        /// Ngay sau bước này (`create`, `inspect`, `stop`), đối tượng bị xóa và bên khác tạo
+        /// service cùng tên với ImagePath này (id mới, không dấu). Trên SCM thật điều này không
+        /// xảy ra khi còn giữ handle; bản giả mô phỏng để chứng minh không thao tác lại theo tên.
+        swap_after: Option<(&'static str, String)>,
     }
 
     const ACCESS_DENIED: u32 = 0x8007_0005;
+    /// HRESULT của `ERROR_SERVICE_MARKED_FOR_DELETE`: thao tác trên handle của đối tượng đã bị
+    /// thay.
+    const STALE: u32 = 0x8007_0430;
 
     impl FakeScm {
         fn new() -> Self {
             let f = Self {
                 services: RefCell::default(),
+                next_id: std::cell::Cell::new(1),
                 commands: RefCell::default(),
                 log: RefCell::default(),
                 fail_create: false,
@@ -2851,6 +2971,7 @@ mod tests {
                 stops: true,
                 fault: None,
                 linger: None,
+                swap_after: None,
             };
             f.add(
                 "Tcpip",
@@ -2860,15 +2981,20 @@ mod tests {
             f
         }
 
-        fn add(&self, name: &str, marker: Option<&str>, image_path: &str) {
+        /// Tạo (hoặc thay) service `name` bằng đối tượng mới; trả id.
+        fn add(&self, name: &str, marker: Option<&str>, image_path: &str) -> u64 {
+            let id = self.next_id.get();
+            self.next_id.set(id + 1);
             self.services.borrow_mut().insert(
                 name.to_lowercase(),
                 FakeSvc {
+                    id,
                     marker: marker.map(str::to_string),
                     image_path: image_path.into(),
                     start: StartType::Demand,
                 },
             );
+            id
         }
 
         fn get(&self, name: &str) -> Option<FakeSvc> {
@@ -2896,13 +3022,51 @@ mod tests {
             }
             Ok(())
         }
+
+        /// `h` còn trỏ tới đúng đối tượng đang mang tên đó không.
+        fn live(&self, h: &FakeHandle) -> Result<(), ScmError> {
+            match self.get(&h.name) {
+                Some(s) if s.id == h.id => Ok(()),
+                _ => Err(ScmError {
+                    action: "thao tác được trên",
+                    code: STALE,
+                }),
+            }
+        }
+
+        fn live_model(&self, h: &FakeHandle) -> Result<(), ModelError> {
+            self.live(h)
+                .map_err(|_| ModelError::Other("handle của service đã bị thay".into()))
+        }
+
+        /// Đối tượng của `h` (đúng id) để sửa; không bao giờ đụng đối tượng khác cùng tên.
+        fn with_obj(&self, h: &FakeHandle, f: impl FnOnce(&mut FakeSvc)) {
+            let mut s = self.services.borrow_mut();
+            let o = s.get_mut(&h.name.to_lowercase()).unwrap();
+            assert_eq!(o.id, h.id, "bản giả: sửa nhầm đối tượng khác cùng tên");
+            f(o);
+        }
+
+        fn swap_if(&self, step: &'static str, name: &str) {
+            if let Some((s, image)) = &self.swap_after
+                && *s == step
+            {
+                self.add(name, None, image);
+            }
+        }
     }
 
     impl Scm for FakeScm {
+        type Svc = FakeHandle;
+
         fn exists(&self, name: &str) -> Result<bool, ModelError> {
             Ok(self.get(name).is_some())
         }
-        fn create(&self, p: &ServicePayload, command: &str) -> Result<CreateOutcome, ModelError> {
+        fn create(
+            &self,
+            p: &ServicePayload,
+            command: &str,
+        ) -> Result<CreateOutcome<FakeHandle>, ModelError> {
             self.push(format!("create {}", p.name));
             if self.fail_create {
                 return Err(ModelError::Other("giả lỗi tạo".into()));
@@ -2914,67 +3078,80 @@ mod tests {
             // Như `Win32Scm::create`: kiểu khởi động lấy từ `create_flags`.
             assert_eq!(create_flags(p).1, SERVICE_DISABLED);
             self.commands.borrow_mut().push(command.into());
-            self.add(&p.name, None, command);
-            self.services
-                .borrow_mut()
-                .get_mut(&p.name.to_lowercase())
-                .unwrap()
-                .start = StartType::Disabled;
-            Ok(CreateOutcome::Created)
+            let id = self.add(&p.name, None, command);
+            let h = FakeHandle {
+                name: p.name.clone(),
+                id,
+            };
+            self.with_obj(&h, |o| o.start = StartType::Disabled);
+            self.swap_if("create", &p.name);
+            Ok(CreateOutcome::Created(h))
         }
-        fn set_marker(&self, name: &str, marker: &str) -> Result<(), ModelError> {
-            self.push(format!("marker {name}"));
+        fn set_marker(&self, h: &FakeHandle, marker: &str) -> Result<(), ModelError> {
+            self.push(format!("marker {}", h.name));
             if self.fail_marker {
                 return Err(ModelError::Other("giả mất điện".into()));
             }
-            let mut s = self.services.borrow_mut();
-            s.get_mut(&name.to_lowercase()).unwrap().marker = Some(marker.into());
+            self.live_model(h)?;
+            self.with_obj(h, |o| o.marker = Some(marker.into()));
             Ok(())
         }
-        fn configure(&self, p: &ServicePayload) -> Result<(), ModelError> {
+        fn configure(&self, h: &FakeHandle, p: &ServicePayload) -> Result<(), ModelError> {
             self.push(format!("configure {}", p.name));
-            Ok(())
+            self.live_model(h)
         }
-        fn write_parameters(&self, name: &str, values: &[RegValue]) -> Result<(), ModelError> {
-            self.push(format!("parameters {name} {}", values.len()));
-            Ok(())
+        fn write_parameters(&self, h: &FakeHandle, values: &[RegValue]) -> Result<(), ModelError> {
+            self.push(format!("parameters {} {}", h.name, values.len()));
+            self.live_model(h)
         }
-        fn set_start(&self, name: &str, start: StartType) -> Result<(), ModelError> {
-            self.push(format!("set_start {name} {start:?}"));
-            let mut s = self.services.borrow_mut();
-            s.get_mut(&name.to_lowercase()).unwrap().start = start;
-            Ok(())
-        }
-        fn probe(&self, name: &str) -> Result<Probe, ScmError> {
+        fn open(&self, name: &str, access: SvcAccess) -> Result<Option<FakeHandle>, ScmError> {
             self.fault("probe")?;
-            Ok(match self.get(name) {
-                None => Probe::Absent,
-                Some(s) => Probe::Present {
-                    marker: s.marker,
-                    image_path: s.image_path,
-                },
+            if access == SvcAccess::Remove {
+                self.fault("open_remove")?;
+            }
+            Ok(self.get(name).map(|s| FakeHandle {
+                name: name.to_string(),
+                id: s.id,
+            }))
+        }
+        fn inspect(&self, h: &FakeHandle) -> Result<SvcState, ScmError> {
+            self.live(h)?;
+            let s = self.get(&h.name).unwrap();
+            self.swap_if("inspect", &h.name);
+            Ok(SvcState {
+                marker: s.marker,
+                image_path: s.image_path,
             })
         }
-        fn stop(&self, name: &str, _: Duration) -> Result<bool, ScmError> {
-            self.push(format!("stop {name}"));
+        fn set_start(&self, h: &FakeHandle, start: StartType) -> Result<(), ModelError> {
+            self.push(format!("set_start {} {start:?}", h.name));
+            self.live_model(h)?;
+            self.with_obj(h, |o| o.start = start);
+            Ok(())
+        }
+        fn stop(&self, h: &FakeHandle, _: Duration) -> Result<bool, ScmError> {
+            self.push(format!("stop {}", h.name));
             self.fault("stop")?;
+            self.live(h)?;
+            self.swap_if("stop", &h.name);
             Ok(self.stops)
         }
-        fn delete(&self, name: &str) -> Result<(), ScmError> {
-            self.push(format!("delete {name}"));
+        fn delete(&self, h: &FakeHandle) -> Result<(), ScmError> {
+            self.push(format!("delete {}", h.name));
             self.fault("delete")?;
+            self.live(h)?;
             if self.linger.is_none() {
-                self.services.borrow_mut().remove(&name.to_lowercase());
+                self.services.borrow_mut().remove(&h.name.to_lowercase());
             }
             Ok(())
         }
-        fn recheck(&self, name: &str) -> Result<Recheck, ScmError> {
-            self.push(format!("recheck {name}"));
+        fn recheck(&self, h: &FakeHandle) -> Result<Recheck, ScmError> {
+            self.push(format!("recheck {}", h.name));
             self.fault("recheck")?;
-            Ok(match (self.linger, self.get(name)) {
+            Ok(match (self.linger, self.live(h)) {
                 (Some(r), _) => r,
-                (None, None) => Recheck::Absent,
-                (None, Some(_)) => Recheck::NotStopped,
+                (None, Err(_)) => Recheck::Absent,
+                (None, Ok(())) => Recheck::NotStopped,
             })
         }
     }
@@ -4118,6 +4295,109 @@ mod tests {
         assert!(a.scm.calls().is_empty());
     }
 
+    /// TOCTOU (phản biện Codex): A bị xóa và B cùng tên được tạo ngay sau bước đọc dấu, sau bước
+    /// dừng (hoàn tác, `Activate`) hay ngay sau `CreateServiceW` (tạo). Bước tiếp theo đi qua handle
+    /// của A nên B không bao giờ bị dừng, xóa, bật hay đóng dấu; hoàn tác cho `UndoBlocked`, lần
+    /// chạy lại sau đó theo quy tắc trỏ vào thư mục cài (ADR 0014 mục 2.4). Trên SCM thật điều này
+    /// không xảy ra khi còn giữ handle (xem `Scm`); bản giả mô phỏng để chứng minh không mở lại
+    /// theo tên.
+    #[test]
+    fn replaced_service_is_never_touched_through_old_handle() {
+        let t = target();
+        let ctx = app_ctx(&t, ApplyPhase::Create);
+        let it = svc_item(&sample());
+        let into_dir = format!("\"{}\"", t.exe.display());
+        let elsewhere = r"C:\Other\x.exe".to_string();
+        let untouched = |a: &ServiceApplier<FakeScm>, image: &str| {
+            let b = a.scm.get("AcmeSync").expect("B còn");
+            assert_eq!(b.image_path, image);
+            assert_eq!(b.marker, None, "B không bị đóng dấu");
+            assert_eq!(b.start, StartType::Demand, "B không bị đổi kiểu khởi động");
+        };
+        let with = |a: ServiceApplier<FakeScm>, swap: Option<(&'static str, String)>| {
+            ServiceApplier::with_parts(
+                FakeScm {
+                    swap_after: swap,
+                    ..a.scm
+                },
+                a.tree,
+            )
+        };
+        for step in ["inspect", "stop"] {
+            for image in [&into_dir, &elsewhere] {
+                let a = applier(FakeScm::new());
+                let mut j = StepJournal::default();
+                assert_eq!(a.apply(&it, None, &ctx, &mut j).status, ItemStatus::Done);
+                let a = with(a, Some((step, image.clone())));
+                assert_undo_blocked(a.undo(&j.entries[0]), &t);
+                untouched(&a, image);
+                // Chạy lại hoàn tác: B không mang dấu → trỏ vào thư mục cài thì chặn, không thì để
+                // yên.
+                let a = with(a, None);
+                let r = a.undo(&j.entries[0]);
+                if image == &into_dir {
+                    assert_undo_blocked(r, &t);
+                } else {
+                    r.unwrap();
+                }
+                untouched(&a, image);
+            }
+        }
+
+        // `Activate`: B thay A sau bước đọc dấu → không bật B, `Failed`.
+        let a = applier(FakeScm::new());
+        let mut j = StepJournal::default();
+        a.apply(&it, None, &ctx, &mut j);
+        let a = with(a, Some(("inspect", into_dir.clone())));
+        let r = a.apply(&it, None, &app_ctx(&t, ApplyPhase::Activate), &mut j);
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        assert!(r.message.unwrap().contains("chưa bật được"));
+        untouched(&a, &into_dir);
+
+        // Tạo: B thay A ngay sau `CreateServiceW` → không đóng dấu, không cấu hình B; hoàn tác theo
+        // quy tắc trỏ vào.
+        for image in [&into_dir, &elsewhere] {
+            let a = applier(FakeScm {
+                swap_after: Some(("create", image.clone())),
+                ..FakeScm::new()
+            });
+            let mut j = StepJournal::default();
+            assert_eq!(a.apply(&it, None, &ctx, &mut j).status, ItemStatus::Failed);
+            untouched(&a, image);
+            let r = a.undo(&j.entries[0]);
+            if image == &into_dir {
+                assert_undo_blocked(r, &t);
+            } else {
+                r.unwrap();
+            }
+            untouched(&a, image);
+        }
+    }
+
+    /// Không mở được với quyền xóa: chỉ đọc để quyết định; dấu khớp → chặn, không gọi dừng/xóa.
+    #[test]
+    fn undo_without_delete_access_only_reads() {
+        let t = target();
+        let it = svc_item(&sample());
+        let a = applier(FakeScm::new());
+        let mut j = StepJournal::default();
+        a.apply(&it, None, &app_ctx(&t, ApplyPhase::Create), &mut j);
+        let a = ServiceApplier::with_parts(
+            FakeScm {
+                fault: Some("open_remove"),
+                ..a.scm
+            },
+            a.tree,
+        );
+        a.scm.clear();
+        assert_undo_blocked(a.undo(&j.entries[0]), &t);
+        assert!(a.scm.calls().is_empty());
+        // Service của bên khác cùng tên, không trỏ vào: để yên, `Ok`.
+        a.scm.add("AcmeSync", None, r"C:\Other\x.exe");
+        a.undo(&j.entries[0]).unwrap();
+        assert!(a.scm.calls().is_empty());
+    }
+
     // ---- máy thật ----
 
     /// Chỉ đọc, không cần admin: liệt kê service thật của Windows (`%SystemRoot%` làm "thư mục
@@ -4148,9 +4428,12 @@ mod tests {
         assert!(!has_kernel_driver_in(std::slice::from_ref(&tmp.0)).unwrap());
         assert!(collect_services(&[], &roots).unwrap().services.is_empty());
         // Kiểm (chỉ đọc) một service thật và một tên không có.
-        assert!(matches!(Win32Scm.probe("Tcpip"), Ok(Probe::Present { .. })));
+        assert!(matches!(
+            probe(&Win32Scm, "Tcpip"),
+            Ok(Probe::Present { .. })
+        ));
         assert_eq!(
-            Win32Scm.probe("TransferOS-khong-co-service-nay"),
+            probe(&Win32Scm, "TransferOS-khong-co-service-nay"),
             Ok(Probe::Absent)
         );
     }
@@ -4204,7 +4487,7 @@ mod tests {
         let mut j = StepJournal::default();
         let r = a.apply(&it, None, &ctx, &mut j);
         assert_eq!(r.status, ItemStatus::Done, "{:?}", r.message);
-        let Ok(Probe::Present { marker: m, .. }) = Win32Scm.probe(&name) else {
+        let Ok(Probe::Present { marker: m, .. }) = probe(&Win32Scm, &name) else {
             panic!("service vừa tạo phải có");
         };
         assert_eq!(m, Some(marker()));
@@ -4228,7 +4511,7 @@ mod tests {
         a.undo(&j.entries[0]).unwrap();
         a.undo(&j.entries[0]).unwrap();
         a.undo(&again.entries[0]).unwrap();
-        assert_eq!(Win32Scm.probe(&name), Ok(Probe::Absent));
+        assert_eq!(probe(&Win32Scm, &name), Ok(Probe::Absent));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
