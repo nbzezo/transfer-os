@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use tos_cli::secret::Secrets;
 use tos_cli::target::{ApplyOpts, test_target};
 use tos_cli::{
     EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, PACKAGE_UNENCRYPTED_WARNING,
@@ -131,6 +132,11 @@ fn env_warned(
             }
             logs.lock().unwrap().push(file.map(Path::to_path_buf));
         }),
+        // Các test ở đây dùng gói không mã hóa (gói mã hóa: `tests/encrypted.rs`); nhập gói rõ được hỏi, `ask` trả lời có.
+        secrets: Secrets {
+            no_encrypt: true,
+            ..Secrets::default()
+        },
     }
 }
 
@@ -389,9 +395,9 @@ fn send_receive_loopback_then_rollback() {
     assert_eq!(a.len(), 6);
     assert_eq!(a, b, "hai máy phải hiện cùng mã");
 
-    // ADR 0008 mục 5: máy nhận ghi gói xuống đĩa nên cảnh báo; máy gửi không ghi gói nên không.
+    // ADR 0008 mục 5: gửi `--no-encrypt` → cả máy gửi (người chọn tắt mã hóa) và máy nhận (gói nằm trên đĩa) cảnh báo.
     assert_eq!(warnings(&dst_warned), [PACKAGE_UNENCRYPTED_WARNING]);
-    assert!(warnings(&src_warned).is_empty());
+    assert_eq!(warnings(&src_warned), [PACKAGE_UNENCRYPTED_WARNING]);
 
     // Bị chặn trước khi ghi gói (lần chuyển trước chưa xong): không cảnh báo, giữ mã thoát.
     let err = target::receive(

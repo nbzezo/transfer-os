@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod run;
+pub mod secret;
 pub mod settings;
 pub mod source;
 pub mod target;
@@ -108,8 +109,8 @@ pub type Warn = Box<dyn FnMut(&str) + Send>;
 /// Mở nhật ký: `Some(file)` = ghi vào file, `None` = chỉ ra màn hình (máy cũ chỉ được đọc).
 pub type OpenLog = Box<dyn FnMut(Option<&Path>) + Send>;
 
-/// Cảnh báo khi ghi gói xuống đĩa (`export` ra ổ rời, `receive` vào `incoming\`), cho tới khi gói
-/// được mã hóa (P6-2). ADR 0008 mục 5: luôn hiện, không dò nội dung gói, không chặn chuyển.
+/// Cảnh báo khi gói **không mã hóa** (`export`/`send --no-encrypt`, gói rõ nhận qua mạng; ADR 0008 mục 5, ADR 0015
+/// mục 7 (b)): luôn hiện, không dò nội dung gói, không chặn chuyển.
 pub const PACKAGE_UNENCRYPTED_WARNING: &str = "Cảnh báo: gói chuyển máy CHƯA được mã hóa và có thể \
      chứa mật khẩu Wi-Fi, token đăng nhập. Hãy giữ ổ đĩa và thư mục chứa gói cẩn thận, và xóa gói \
      sau khi chuyển xong.";
@@ -124,6 +125,8 @@ pub struct Env {
     pub warn: Warn,
     /// Mỗi lệnh gọi đúng một lần. Máy thật: `tracing` ra file hoặc stderr.
     pub log: OpenLog,
+    /// Nguồn mật khẩu gói và lựa chọn mã hóa (P6-2c).
+    pub secrets: secret::Secrets,
 }
 
 /// Cấu hình thử cho test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm; bỏ VSS (trừ khi
@@ -163,6 +166,7 @@ impl Env {
                 }
                 tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-cli start");
             }),
+            secrets: secret::Secrets::keyboard(),
         }
     }
 

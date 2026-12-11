@@ -11,6 +11,13 @@
 
 #[cfg(windows)]
 fn main() {
+    // ADR 0015 mục 7: lấy rồi bỏ ngay TOS_PACKAGE_PASSWORD, trước mọi luồng. Agent không dùng biến này (mật khẩu đi
+    // qua IPC), nhưng khi GUI mở agent bằng quyền admin (`ShellExecuteExW` "runas") thì agent thừa hưởng môi trường
+    // của GUI; không xóa thì tiến trình con của agent (winget, bước cài ứng dụng...) sẽ thấy mật khẩu. Lỗi (biến không
+    // phải Unicode) thì biến vẫn đã bị xóa: bỏ qua.
+    drop(tos_win::take_env_var_at_startup(
+        tos_win::PACKAGE_PASSWORD_ENV,
+    ));
     std::process::exit(match win::run() {
         Ok(()) => 0,
         Err((code, msg)) => {

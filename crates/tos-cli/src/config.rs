@@ -104,11 +104,13 @@ struct RawTarget {
     password: Option<Spanned<IgnoredAny>>,
 }
 
+/// Dùng chung cho cả hai vai: `encrypt` cho máy cũ, `require_encrypted` cho máy mới, `password_file` cho cả hai.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPackage {
-    encrypt: Option<Spanned<bool>>,
-    password_file: Option<Spanned<IgnoredAny>>,
+    encrypt: Option<bool>,
+    password_file: Option<Spanned<String>>,
+    require_encrypted: Option<bool>,
     password: Option<Spanned<IgnoredAny>>,
 }
 
@@ -163,6 +165,17 @@ impl Job {
     }
 }
 
+/// Bảng `[package]` (P6-2c, ADR 0017 mục 5). Không có mật khẩu: chỉ đường dẫn tới file mật khẩu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageOpts {
+    /// Máy cũ: mã hóa gói (mặc định có).
+    pub encrypt: bool,
+    /// File mật khẩu; đường dẫn tương đối tính từ thư mục của file cấu hình ghi khóa này.
+    pub password_file: Option<PathBuf>,
+    /// Máy mới: gói không mã hóa → mã 9, không hỏi.
+    pub require_encrypted: bool,
+}
+
 /// Cấu hình cuối cùng (file nền + file chính + cờ dòng lệnh).
 #[derive(Clone, Debug)]
 pub struct RunConfig {
@@ -172,6 +185,7 @@ pub struct RunConfig {
     pub job: Job,
     /// Máy mới: chép báo cáo vào `<dir>\<mã gói>\`.
     pub report_dir: Option<PathBuf>,
+    pub package: PackageOpts,
 }
 
 /// Lỗi cấu hình: thông báo tiếng Việt không chứa giá trị người dùng ghi.
@@ -239,32 +253,67 @@ pub fn load(
         check_unsupported(p, src, raw, role)?;
     }
     check_unsupported(path, &top_src, &top, role)?;
-    // `encrypt` theo giá trị cuối: file chính ghi `false` thắng `true` của file nền.
-    let encrypt = |r: &RawFile| {
-        r.package
-            .as_ref()
-            .and_then(|p| p.encrypt.as_ref())
-            .map(|e| (*e.get_ref(), e.span().start))
-    };
-    let effective = match encrypt(&top) {
-        Some(e) => Some((path, top_src.as_str(), e)),
-        None => base
-            .as_ref()
-            .and_then(|(p, src, raw)| encrypt(raw).map(|e| (p.as_path(), src.as_str(), e))),
-    };
-    if let Some((p, src, (true, off))) = effective {
-        return Err(at(
-            p,
-            src,
-            off,
-            "CLI chưa hỗ trợ mã hóa gói; đặt `encrypt = false` hoặc bỏ khóa này",
-        ));
-    }
+    let package = package_opts(
+        (path, &top_src, &top),
+        base.as_ref()
+            .map(|(p, src, raw)| (p.as_path(), src.as_str(), raw)),
+    )?;
     let merged = match base {
         Some((_, _, b)) => merge(b, top),
         None => top,
     };
-    resolve(path, merged, role, cli_unattended)
+    resolve(path, merged, role, cli_unattended, package)
+}
+
+/// `[package]` theo giá trị cuối từng khóa (file chính thắng file nền); `password_file` tương đối tính từ thư mục
+/// của file ghi nó.
+fn package_opts(
+    top: (&Path, &str, &RawFile),
+    base: Option<(&Path, &str, &RawFile)>,
+) -> Result<PackageOpts, ConfigError> {
+    let layers: Vec<(&Path, &str, &RawPackage)> = std::iter::once(top)
+        .chain(base)
+        .filter_map(|(p, src, raw)| raw.package.as_ref().map(|k| (p, src, k)))
+        .collect();
+    let encrypt = layers
+        .iter()
+        .find_map(|(_, _, k)| k.encrypt)
+        .unwrap_or(true);
+    let require_encrypted = layers
+        .iter()
+        .find_map(|(_, _, k)| k.require_encrypted)
+        .unwrap_or(false);
+    let file = layers
+        .iter()
+        .find_map(|(p, src, k)| k.password_file.as_ref().map(|f| (*p, *src, f)));
+    let password_file = match file {
+        None => None,
+        Some((p, src, f)) => {
+            let name = f.get_ref().trim();
+            if name.is_empty() {
+                return Err(at(
+                    p,
+                    src,
+                    f.span().start,
+                    "`package.password_file` để trống",
+                ));
+            }
+            if !encrypt {
+                return Err(at(
+                    p,
+                    src,
+                    f.span().start,
+                    "`encrypt = false` không đi cùng `password_file`: bỏ một bên",
+                ));
+            }
+            Some(p.parent().unwrap_or(Path::new("")).join(name))
+        }
+    };
+    Ok(PackageOpts {
+        encrypt,
+        password_file,
+        require_encrypted,
+    })
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -348,14 +397,6 @@ fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Resul
             "không ghi mật khẩu trong file cấu hình; xóa khóa `password` trong `[target.user_map]`",
         ));
     }
-    if let Some(f) = raw.package.as_ref().and_then(|p| p.password_file.as_ref()) {
-        return Err(at(
-            path,
-            src,
-            f.span().start,
-            "chưa hỗ trợ `password_file` (dùng được khi CLI hỗ trợ mã hóa gói)",
-        ));
-    }
     if let Some(a) = &raw.apps {
         return Err(at(
             path,
@@ -432,6 +473,7 @@ fn resolve(
     m: RawFile,
     role: Role,
     cli_unattended: bool,
+    package: PackageOpts,
 ) -> Result<RunConfig, ConfigError> {
     let unattended = cli_unattended || m.unattended.unwrap_or(false);
     let network = |what: &str, instead: &str| {
@@ -566,6 +608,7 @@ fn resolve(
         unattended,
         job,
         report_dir,
+        package,
     })
 }
 

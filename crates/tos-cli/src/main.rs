@@ -6,6 +6,10 @@
 //! qua), 7 mật khẩu gói, 8 hết thời gian chờ, 9 gói hỏng, 10 cần người trả lời khi chạy không
 //! người, 130 bấm Ctrl+C.
 //!
+//! Mật khẩu gói (P6-2c, ADR 0015 mục 7): `export`/`send` mã hóa mặc định (`--no-encrypt` để tắt); mật khẩu lấy từ
+//! `--password-file`, biến `TOS_PACKAGE_PASSWORD` (lấy rồi xóa ngay đầu `main`, trước mọi luồng) hoặc hỏi bàn phím;
+//! không bao giờ từ đối số (`--password <x>` → mã 2).
+//!
 //! Nhật ký: máy mới ghi `%ProgramData%\TransferOS\logs\tos.log`; máy cũ chỉ được đọc nên `scan`,
 //! `send` chỉ in ra màn hình, `export` ghi `tos-export.log` trong thư mục gói trên ổ rời.
 
@@ -14,12 +18,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tos_cli::config::Role;
 use tos_cli::run::RunArgs;
+use tos_cli::secret::PASSWORD_ARG_REFUSED;
 use tos_cli::target::ApplyOpts;
 use tos_cli::{
-    EXIT_CANCELLED, EXIT_NOT_ADMIN, Env, ask_stdin, cancel_cleanup, exit_code, fail, source, target,
+    EXIT_CANCELLED, EXIT_NOT_ADMIN, EXIT_USAGE, Env, ask_stdin, cancel_cleanup, exit_code, fail,
+    source, target,
 };
 use tos_model::ConflictPolicy;
 use tos_transport::net::DEFAULT_PORT;
@@ -46,12 +54,14 @@ enum Cmd {
         #[arg(long = "user")]
         users: Vec<String>,
     },
-    /// Máy cũ: đóng gói vào thư mục trên ổ rời, ví dụ `--to E:\`.
+    /// Máy cũ: đóng gói vào thư mục trên ổ rời, ví dụ `--to E:\`. Gói được mã hóa bằng mật khẩu (hỏi hai lần).
     Export {
         #[arg(long)]
         to: PathBuf,
         #[arg(long = "user")]
         users: Vec<String>,
+        #[command(flatten)]
+        secret: WriteSecret,
     },
     /// Máy mới: chép gói từ ổ rời vào máy này, ví dụ `--from E:\`.
     Import {
@@ -62,6 +72,8 @@ enum Cmd {
         package: Option<String>,
         #[command(flatten)]
         apply: ApplyArgs,
+        #[command(flatten)]
+        secret: ReadSecret,
     },
     /// Máy cũ: gửi qua mạng LAN/cáp tới máy mới đang chạy `receive`, ví dụ `--to 192.168.1.20:47820`.
     Send {
@@ -75,13 +87,12 @@ enum Cmd {
         /// Gửi tiếp gói của lần trước (mã gói in ra khi bắt đầu gửi).
         #[arg(long)]
         resume: Option<String>,
-        /// Chưa hỗ trợ (P6-2c): có cờ là báo lỗi, không bỏ qua. Giá trị (nếu ai lỡ gõ) không bao giờ được in.
-        #[arg(long, num_args = 0..=1, hide = true)]
-        password: Option<Option<String>>,
-        /// Chưa hỗ trợ (P6-2c).
+        #[command(flatten)]
+        secret: WriteSecret,
+        /// Chưa hỗ trợ: có cờ là báo lỗi, không bỏ qua.
         #[arg(long, hide = true)]
         base: Option<String>,
-        /// Chưa hỗ trợ (P6-2c).
+        /// Chưa hỗ trợ.
         #[arg(long, hide = true)]
         presync: bool,
     },
@@ -91,6 +102,8 @@ enum Cmd {
         port: u16,
         #[command(flatten)]
         apply: ApplyArgs,
+        #[command(flatten)]
+        secret: ReadSecret,
     },
     /// Máy mới: hoàn tác lần chuyển gần nhất chưa được giữ.
     Rollback {
@@ -122,7 +135,44 @@ enum Cmd {
         /// Ghi tóm tắt kết quả dạng JSON (máy cũ: chỉ tên file, ghi trong thư mục gói).
         #[arg(long)]
         summary_json: Option<PathBuf>,
+        #[command(flatten)]
+        refused: PasswordArg,
     },
+}
+
+/// Cờ `--password` bị từ chối (mã 2): mật khẩu trên dòng lệnh lộ trong danh sách tiến trình và lịch sử lệnh. Giá
+/// trị lỡ gõ bị bỏ ngay khi đọc tham số, không giữ, không in.
+#[derive(Args)]
+struct PasswordArg {
+    #[arg(long, num_args = 0..=1, hide = true, value_parser = discard)]
+    password: Option<Option<()>>,
+}
+
+fn discard(_: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Nguồn mật khẩu khi ghi gói (`export`, `send`).
+#[derive(Args)]
+struct WriteSecret {
+    /// File chứa mật khẩu gói (bỏ đúng một xuống dòng cuối). Không có thì đọc biến TOS_PACKAGE_PASSWORD, rồi hỏi.
+    #[arg(long)]
+    password_file: Option<PathBuf>,
+    /// Không mã hóa gói (gói có thể chứa mật khẩu Wi-Fi, token đăng nhập).
+    #[arg(long)]
+    no_encrypt: bool,
+    #[command(flatten)]
+    refused: PasswordArg,
+}
+
+/// Nguồn mật khẩu khi mở gói mã hóa (`import`, `receive`).
+#[derive(Args)]
+struct ReadSecret {
+    /// File chứa mật khẩu gói (bỏ đúng một xuống dòng cuối). Không có thì đọc biến TOS_PACKAGE_PASSWORD, rồi hỏi.
+    #[arg(long)]
+    password_file: Option<PathBuf>,
+    #[command(flatten)]
+    refused: PasswordArg,
 }
 
 #[derive(Args)]
@@ -161,6 +211,13 @@ impl ApplyArgs {
     }
 }
 
+impl WriteSecret {
+    fn apply(self, env: &mut Env) {
+        env.secrets.file = self.password_file;
+        env.secrets.no_encrypt = self.no_encrypt;
+    }
+}
+
 fn parse_map(s: &str) -> Result<(String, String), String> {
     match s.split_once('=') {
         Some((a, b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
@@ -171,8 +228,15 @@ fn parse_map(s: &str) -> Result<(String, String), String> {
 }
 
 fn main() -> ExitCode {
+    // Trước mọi thứ khác: chưa có luồng, runtime hay log nào.
+    let from_env = startup_password();
+    // Trước clap: lỗi cú pháp của clap có thể in nguyên văn đối số (vd. mật khẩu bắt đầu bằng `--`).
+    if password_on_command_line(std::env::args_os().skip(1)) {
+        eprintln!("Lỗi: {PASSWORD_ARG_REFUSED}");
+        return ExitCode::from(EXIT_USAGE as u8);
+    }
     let cli = Cli::parse();
-    match run(cli) {
+    match from_env.and_then(|p| run(cli, p)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Lỗi: {e:#}");
@@ -182,21 +246,45 @@ fn main() -> ExitCode {
     }
 }
 
-/// `send` với tùy chọn chưa làm (P6-2c): lỗi `EXIT_USAGE` câu cố định, trước khi đụng gì.
+/// ADR 0015 mục 7: lấy rồi xóa `TOS_PACKAGE_PASSWORD` khỏi môi trường của tiến trình, để tiến trình con (kể cả
+/// sinh bằng `Command` thường) không thừa hưởng nó. Chỉ gọi ở đầu `main`, trước khi sinh luồng nào.
+fn startup_password() -> anyhow::Result<Option<Zeroizing<String>>> {
+    tos_win::take_env_var_at_startup(tos_win::PACKAGE_PASSWORD_ENV).map_err(|_| {
+        fail(
+            EXIT_USAGE,
+            "biến môi trường TOS_PACKAGE_PASSWORD không đọc được (không phải chuỗi Unicode hợp lệ)",
+        )
+    })
+}
+
+/// Có `--password` (đứng riêng hoặc `--password=...`) trong đối số không. Không nhầm với `--password-file`.
+fn password_on_command_line(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter().any(|a| {
+        let a = a.to_string_lossy();
+        a == "--password" || a.starts_with("--password=")
+    })
+}
+
+/// `--password` ở bất kỳ lệnh nào, và tùy chọn `send` chưa làm: lỗi `EXIT_USAGE` câu cố định, trước khi đụng gì.
 fn refuse_unsupported(cmd: &Cmd) -> anyhow::Result<()> {
-    if let Cmd::Send {
-        password,
-        base,
-        presync,
-        ..
-    } = cmd
-    {
-        source::refuse_send_options(password.is_some(), base.is_some(), *presync)?;
+    let password = match cmd {
+        Cmd::Export { secret, .. } | Cmd::Send { secret, .. } => secret.refused.password.is_some(),
+        Cmd::Import { secret, .. } | Cmd::Receive { secret, .. } => {
+            secret.refused.password.is_some()
+        }
+        Cmd::Run { refused, .. } => refused.password.is_some(),
+        _ => false,
+    };
+    if password {
+        return Err(fail(EXIT_USAGE, PASSWORD_ARG_REFUSED));
+    }
+    if let Cmd::Send { base, presync, .. } = cmd {
+        source::refuse_send_options(base.is_some(), *presync)?;
     }
     Ok(())
 }
 
-fn run(cli: Cli) -> anyhow::Result<()> {
+fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
     refuse_unsupported(&cli.cmd)?;
     if !matches!(cli.cmd, Cmd::Report { .. }) && !tos_win::privilege::is_elevated()? {
         return Err(fail(
@@ -214,33 +302,52 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         eprintln!("Cảnh báo: không bắt được Ctrl+C ({e})");
     }
     let mut env = Env::real(Box::new(ask_stdin));
+    env.secrets.from_env = from_env;
     match cli.cmd {
         Cmd::Scan { users } => source::scan(&mut env, &users),
-        Cmd::Export { to, users } => source::export(&mut env, &to, &users),
+        Cmd::Export { to, users, secret } => {
+            secret.apply(&mut env);
+            source::export(&mut env, &to, &users)
+        }
         Cmd::Send {
             to,
             users,
             retry_minutes,
             resume,
+            secret,
             ..
-        } => source::send(
-            &mut env,
-            &to,
-            &users,
-            Duration::from_secs(retry_minutes * 60),
-            resume.as_deref(),
-        ),
+        } => {
+            secret.apply(&mut env);
+            source::send(
+                &mut env,
+                &to,
+                &users,
+                Duration::from_secs(retry_minutes * 60),
+                resume.as_deref(),
+            )
+        }
         Cmd::Import {
             from,
             package,
             apply,
-        } => target::import(&mut env, &from, package.as_deref(), &apply.opts()),
-        Cmd::Receive { port, apply } => target::receive(
-            &mut env,
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-            &apply.opts(),
-            &mut print_addresses,
-        ),
+            secret,
+        } => {
+            env.secrets.file = secret.password_file;
+            target::import(&mut env, &from, package.as_deref(), &apply.opts())
+        }
+        Cmd::Receive {
+            port,
+            apply,
+            secret,
+        } => {
+            env.secrets.file = secret.password_file;
+            target::receive(
+                &mut env,
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+                &apply.opts(),
+                &mut print_addresses,
+            )
+        }
         Cmd::Rollback { yes } => target::rollback(&mut env, yes),
         Cmd::Accept => target::accept(&mut env),
         Cmd::Report { package } => target::report(&mut env, package.as_deref()),
@@ -250,6 +357,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             non_interactive,
             dry_run,
             summary_json,
+            ..
         } => tos_cli::run::run(
             &mut env,
             &RunArgs {
@@ -292,15 +400,159 @@ fn print_addresses(addr: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Output};
 
-    /// P6-2c chưa làm: `send --password/--base/--presync` báo lỗi rõ (mã 2, câu cố định), không bỏ qua; giá trị lỡ gõ
-    /// sau `--password` không lọt vào lời báo.
+    /// Mật khẩu thử ngẫu nhiên, sinh lúc chạy (không có mật khẩu cố định trong mã).
+    fn random_password() -> String {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).unwrap();
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Tiến trình con chỉ làm việc khi có cờ này (chạy `--ignored` cả bộ thì các test con trả về ngay).
+    const CHILD: &str = "TOS_CLI_STARTUP_CHILD";
+
+    fn run_self(test: &str, password: Option<&str>) -> Output {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            &format!("tests::{test}"),
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1");
+        match password {
+            Some(p) => cmd.env(tos_win::PACKAGE_PASSWORD_ENV, p),
+            None => cmd.env_remove(tos_win::PACKAGE_PASSWORD_ENV),
+        };
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "tiến trình con {test} lỗi: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn said(out: &Output, marker: &str) -> bool {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.ends_with(marker))
+    }
+
+    /// ADR 0015 tiêu chí P6-2c: tiến trình con sinh ra sau khi `tos-cli` đọc `TOS_PACKAGE_PASSWORD` (bằng đúng hàm
+    /// `main` gọi đầu tiên) không thấy biến đó, kể cả khi sinh bằng `Command` thường (không qua `child_command`).
+    #[test]
+    fn child_spawned_after_startup_does_not_see_password() {
+        let pw = random_password();
+        let out = run_self("startup_child", Some(&pw));
+        assert!(said(&out, "STARTUP-GOT-PASSWORD"), "đọc được mật khẩu");
+        assert!(said(&out, "GRANDCHILD-CLEAN"), "tiến trình cháu thấy biến");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&pw));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&pw));
+    }
+
+    #[test]
+    #[ignore = "tiến trình con của child_spawned_after_startup_does_not_see_password"]
+    fn startup_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let got = startup_password().unwrap().expect("có biến");
+        assert!(!got.is_empty());
+        println!("STARTUP-GOT-PASSWORD");
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::startup_grandchild",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        if text.lines().any(|l| l.ends_with("GRANDCHILD-CLEAN")) {
+            println!("GRANDCHILD-CLEAN");
+        }
+    }
+
+    #[test]
+    #[ignore = "tiến trình cháu của child_spawned_after_startup_does_not_see_password"]
+    fn startup_grandchild() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        if std::env::var_os(tos_win::PACKAGE_PASSWORD_ENV).is_none() {
+            println!("GRANDCHILD-CLEAN");
+        }
+    }
+
+    /// Không có biến → `None`; biến rỗng vẫn được trả (lệnh dùng nó báo mã 2).
+    #[test]
+    fn startup_without_password_is_none() {
+        let out = run_self("startup_none_child", None);
+        assert!(said(&out, "STARTUP-NONE"));
+    }
+
+    #[test]
+    #[ignore = "tiến trình con của startup_without_password_is_none"]
+    fn startup_none_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        if startup_password().unwrap().is_none() {
+            println!("STARTUP-NONE");
+        }
+    }
+
+    /// `--password` ở mọi lệnh có mật khẩu → mã 2, câu cố định, giá trị lỡ gõ không lọt vào lời báo.
+    #[test]
+    fn password_argument_is_refused_everywhere() {
+        let typed = random_password();
+        let cmds: [&[&str]; 5] = [
+            &["export", "--to", "E:\\"],
+            &["send", "--to", "may-moi"],
+            &["import", "--from", "E:\\"],
+            &["receive"],
+            &["run", "--config", "a.toml"],
+        ];
+        for cmd in cmds {
+            for tail in [
+                vec!["--password".to_string()],
+                vec!["--password".into(), typed.clone()],
+                vec![format!("--password={typed}")],
+            ] {
+                let mut argv = vec!["tos-cli".to_string()];
+                argv.extend(cmd.iter().map(|s| s.to_string()));
+                argv.extend(tail.clone());
+                let cli = Cli::try_parse_from(&argv).expect("cú pháp hợp lệ");
+                let e = refuse_unsupported(&cli.cmd).unwrap_err();
+                assert_eq!(exit_code(&e), EXIT_USAGE, "{argv:?}");
+                let text = format!("{e:#}");
+                assert!(text.contains("--password-file"), "{text}");
+                assert!(!text.contains(&typed), "{text}");
+            }
+        }
+    }
+
+    /// Codex review: `--password --bi-mat` làm clap báo "đối số lạ" kèm nguyên văn; dò trước clap.
+    #[test]
+    fn password_is_found_before_clap() {
+        let found = |v: &[&str]| password_on_command_line(v.iter().map(std::ffi::OsString::from));
+        assert!(found(&["export", "--to", "E:\\", "--password"]));
+        assert!(found(&["export", "--password", "--bi-mat"]));
+        assert!(found(&["import", "--password=x"]));
+        assert!(!found(&["import", "--password-file", "C:\\mk.txt"]));
+        assert!(!found(&["scan"]));
+    }
+
+    /// `send --base/--presync` chưa làm: báo lỗi rõ (mã 2, câu cố định), không bỏ qua.
     #[test]
     fn send_refuses_unsupported_options() {
-        let typed = "khong-bao-gio-in-ra";
         for (args, flag) in [
-            (vec!["--password"], "--password"),
-            (vec!["--password", typed], "--password"),
             (vec!["--base", "goi-nen-1"], "--base"),
             (vec!["--presync"], "--presync"),
         ] {
@@ -311,7 +563,6 @@ mod tests {
             assert_eq!(exit_code(&e), tos_cli::EXIT_USAGE, "{args:?}");
             let text = format!("{e:#}");
             assert!(text.contains(flag), "{text}");
-            assert!(!text.contains(typed), "{text}");
         }
         let cli = Cli::try_parse_from(["tos-cli", "send", "--to", "may-moi"]).unwrap();
         refuse_unsupported(&cli.cmd).unwrap();

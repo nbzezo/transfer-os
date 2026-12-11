@@ -15,7 +15,7 @@ pub use tos_core::source::{DATA_FOLDERS, Prepared, Sources};
 use tos_core::win::WinSleep;
 use tos_core::{AwakeGuard, fmt_bytes};
 use tos_model::{ItemId, ItemKind, Manifest, RunContext, UserProfile};
-use tos_package::{PackageIndex, PackageSink};
+use tos_package::{PackageIndex, PackageKey, PackageSink, Password};
 use tos_transport::net::DEFAULT_PORT;
 use tos_transport::{FileSink, NetSender};
 use tos_win::profile;
@@ -134,13 +134,14 @@ fn collect_settings(env: &Env, profiles: &[UserProfile]) -> Gathered {
     out
 }
 
-/// Đóng gói; in tiến độ đọc mỗi ~2 giây.
+/// Đóng gói (`key` có → gói mã hóa); in tiến độ đọc mỗi ~2 giây.
 fn pack(
     prep: &Prepared,
     sink: &mut (impl PackageSink + Send),
+    key: Option<&PackageKey>,
 ) -> std::result::Result<PackageIndex, PackError> {
     let mut last = Instant::now();
-    source::pack(prep, sink, None, None, &mut |_, n, total| {
+    source::pack(prep, sink, key, None, &mut |_, n, total| {
         if last.elapsed() >= Duration::from_secs(2) {
             last = Instant::now();
             println!("  đã đọc {n}/{total} file");
@@ -217,6 +218,43 @@ fn print_settings_summary(m: &Manifest) {
     }
 }
 
+/// Mật khẩu để ghi gói (`--no-encrypt` → `None`, kèm cảnh báo gói chưa mã hóa). Gọi trước khi quét hay ghi gì.
+fn write_password(env: &mut Env) -> Result<Option<Password>> {
+    let password = env.secrets.for_writing(&mut env.warn)?;
+    if password.is_none() {
+        env.warn_unencrypted_package();
+    }
+    Ok(password)
+}
+
+/// Khóa của gói `id` (Argon2 một lần; mật khẩu bị xóa khi `password` drop).
+fn package_key(password: Option<Password>, id: &str) -> Result<Option<PackageKey>> {
+    password
+        .map(|p| PackageKey::derive(&p, id))
+        .transpose()
+        .context("tạo khóa mã hóa gói")
+}
+
+/// Gói dở `id` trong `to` có cùng chế độ (mã hóa hay không) với lần này không (ADR 0015 mục 7): xem khối đầu tiên đã
+/// ghi. Chưa có khối nào thì coi như cùng.
+fn same_mode(to: &Path, id: &str, encrypted: bool) -> bool {
+    use std::io::Read;
+    let chunks = to.join(id).join("chunks");
+    let first = fs::read_dir(&chunks).ok().and_then(|it| {
+        it.flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "zst"))
+    });
+    let Some(first) = first else {
+        return true;
+    };
+    let mut head = [0u8; 16];
+    let n = fs::File::open(&first)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    tos_package::is_encrypted_blob(&head[..n]) == encrypted
+}
+
 /// Gói dở trong `to` (đã ghi khối, chưa có `manifest.json`): dùng lại mã gói để chỉ ghi phần thiếu.
 fn unfinished_package(to: &Path) -> Option<String> {
     let found: Vec<String> = fs::read_dir(to)
@@ -240,19 +278,35 @@ fn unfinished_package(to: &Path) -> Option<String> {
 /// tiếp tục gói dở: khối đã ghi đúng băm không ghi lại. Nhật ký nằm trong thư mục gói
 /// (`tos-export.log`): không ghi gì lên ổ của máy cũ.
 pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
-    env.warn_unencrypted_package();
+    let password = write_password(env)?;
+    let encrypted = password.is_some();
     let src = find_sources(env, users)?;
     // Kiểm tra trước khi tạo thư mục: không được ghi gì lên ổ của máy cũ.
     if env.test.is_none() {
         check_export_target(to, &src.drives())?;
     }
     let id = match unfinished_package(to) {
-        Some(id) => {
+        Some(id) if same_mode(to, &id, encrypted) => {
             println!("Tiếp tục gói dở {id} trong {}.", to.display());
             id
         }
+        Some(old) => {
+            // Không trộn khối rõ với khối mã hóa trong một gói (ADR 0015 mục 7).
+            let (was, now) = if encrypted {
+                ("không mã hóa", "có mã hóa")
+            } else {
+                ("đã mã hóa", "không mã hóa")
+            };
+            eprintln!(
+                "Gói dở {old} trong {} là gói {was}, không dùng tiếp được cho lần xuất {now}; tos-cli tạo gói mới. \
+                 Có thể xóa thư mục {old}.",
+                to.display()
+            );
+            new_package_id()?
+        }
         None => new_package_id()?,
     };
+    let key = package_key(password, &id)?;
     let dir = tos_transport::file::package_dir(to, &id)?;
     fs::create_dir_all(&dir).with_context(|| format!("tạo {}", dir.display()))?;
     (env.log)(Some(&dir.join("tos-export.log")));
@@ -266,7 +320,7 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
     );
     let index = loop {
         let mut sink = FileSink::create(to, &id).context("mở thư mục gói")?;
-        match pack(&prep, &mut sink) {
+        match pack(&prep, &mut sink, key.as_ref()) {
             Ok(i) => break i,
             Err(PackError::Unreadable(item, e)) => {
                 drop_unreadable(&mut prep, item, &e.into(), &mut env.warn)
@@ -277,8 +331,9 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
     let partial = unreadable_result(&prep);
     prep.finish(&mut Screen);
     println!(
-        "Xong: gói {id} ({} khối) ở {}.\nTrên máy mới chạy: tos-cli import --from \"{}\"",
+        "Xong: gói {id} ({} khối{}) ở {}.\nTrên máy mới chạy: tos-cli import --from \"{}\"",
         index.chunks.len(),
+        if encrypted { ", đã mã hóa" } else { "" },
         dir.display(),
         to.display()
     );
@@ -350,19 +405,14 @@ fn judge_export_drive(
 /// máy này không phải mất kết nối: bỏ file đó, cảnh báo, gửi tiếp ngay.
 /// `resume`: mã gói của lần gửi trước bị dừng hẳn; máy nhận chỉ nhận phần còn thiếu.
 /// Không ghi gì lên máy này: nhật ký chỉ ra màn hình.
-/// `send --password`: chưa có ở CLI (P6-2c). Câu cố định, không kèm giá trị đã gõ.
-pub const SEND_PASSWORD_NOT_YET: &str = "tos-cli send chưa hỗ trợ --password (gửi gói mã hóa qua mạng); dùng giao diện Transfer OS để gửi gói mã hóa";
 /// `send --base`: chưa có ở CLI (P6-2c).
 pub const SEND_BASE_NOT_YET: &str = "tos-cli send chưa hỗ trợ --base (gửi tăng dần qua mạng); bỏ --base để gửi bản đầy đủ, hoặc dùng giao diện Transfer OS";
 /// `send --presync`: chưa có ở CLI (P6-2c).
 pub const SEND_PRESYNC_NOT_YET: &str = "tos-cli send chưa hỗ trợ --presync (gửi trước qua mạng); bỏ --presync để gửi bản đầy đủ, hoặc dùng giao diện Transfer OS";
 
-/// Tùy chọn `send` chưa làm (P6-2c: gửi mã hóa, gửi trước, tăng dần qua mạng đều cần mật khẩu): lỗi `EXIT_USAGE`
-/// câu cố định, không âm thầm bỏ qua.
-pub fn refuse_send_options(password: bool, base: bool, presync: bool) -> Result<()> {
-    let why = if password {
-        SEND_PASSWORD_NOT_YET
-    } else if base {
+/// Tùy chọn `send` chưa làm (gửi trước, tăng dần qua mạng): lỗi `EXIT_USAGE` câu cố định, không âm thầm bỏ qua.
+pub fn refuse_send_options(base: bool, presync: bool) -> Result<()> {
+    let why = if base {
         SEND_BASE_NOT_YET
     } else if presync {
         SEND_PRESYNC_NOT_YET
@@ -381,6 +431,9 @@ pub fn send(
 ) -> Result<()> {
     (env.log)(None);
     let addr = resolve(to)?;
+    // `--no-encrypt`: cảnh báo ADR 0008 ở cả máy gửi (người chọn tắt mã hóa) và máy nhận (nơi gói nằm trên đĩa).
+    let password = write_password(env)?;
+    let encrypted = password.is_some();
     let id = match resume {
         Some(id) => {
             tos_transport::file::check_package_id(id)?;
@@ -389,6 +442,8 @@ pub fn send(
         None => new_package_id()?,
     };
     println!("Mã gói: {id} (bị dừng hẳn thì chạy lại lệnh này kèm --resume {id}).");
+    // Argon2 một lần; khóa giữ qua các lần nối lại, mật khẩu xóa ngay (như `send_order` của agent).
+    let key = package_key(password, &id)?;
     let mut prep = prepare(env, find_sources(env, users)?, true, id.clone())?;
     let _awake = AwakeGuard::new(&WinSleep)?;
     let mut sender = NetSender::new()?;
@@ -399,10 +454,13 @@ pub fn send(
     let mut declined = false;
     let mut deadline: Option<Instant> = None;
     println!(
-        "Gửi {} mục ({}) tới {addr}...",
+        "Gửi {} mục ({}{}) tới {addr}...",
         prep.manifest.items.len(),
-        fmt_bytes(prep.total_bytes)
+        fmt_bytes(prep.total_bytes),
+        if encrypted { ", mã hóa" } else { "" }
     );
+    // Máy mới đang giữ gói cùng mã làm gói nền (ADR 0016 mục 5–6): không gửi đè, dừng hẳn.
+    let mut base_conflict = false;
     loop {
         let ask = &mut env.ask;
         let mut confirm = |code: &str| {
@@ -414,14 +472,22 @@ pub fn send(
         };
         // (mục đọc lỗi, lỗi): mục `None` = lỗi nơi ghi/mạng.
         let attempt: std::result::Result<(), (Option<ItemId>, anyhow::Error)> =
-            match sender.connect(addr, &id, &mut confirm) {
+            match sender.pair(addr, &mut confirm).and_then(|link| {
+                if is_base_candidate(link.base_candidates(), &id) {
+                    base_conflict = true;
+                    return Err(std::io::Error::other(base_in_use_line(&id)));
+                }
+                link.open(&id, prep.total_bytes)
+            }) {
                 Ok(mut sink) => {
                     // P6-1b: máy nhận (agent, CLI) kiểm `state.json` trước khi dọn khối thừa (ADR 0015 mục 7).
                     sink.enable_prune();
-                    pack(&prep, &mut sink).map(|_| ()).map_err(|e| match e {
-                        PackError::Unreadable(item, e) => (Some(item), e.into()),
-                        PackError::Other(e) => (None, e.into()),
-                    })
+                    pack(&prep, &mut sink, key.as_ref())
+                        .map(|_| ())
+                        .map_err(|e| match e {
+                            PackError::Unreadable(item, e) => (Some(item), e.into()),
+                            PackError::Other(e) => (None, e.into()),
+                        })
                 }
                 Err(e) => Err((None, e.into())),
             };
@@ -435,6 +501,9 @@ pub fn send(
         };
         if declined {
             return Err(fail(EXIT_DECLINED, "bạn chưa đồng ý mã ghép đôi; đã dừng"));
+        }
+        if base_conflict {
+            return Err(fail(crate::EXIT_BLOCKED, base_in_use_line(&id)));
         }
         if let Some(why) = refused_by_target(&e) {
             return Err(fail(crate::EXIT_BLOCKED, why));
@@ -453,6 +522,19 @@ pub fn send(
     prep.finish(&mut Screen);
     println!("Đã gửi xong gói {id}. Máy mới sẽ tự kiểm tra và chép.");
     partial
+}
+
+/// Mã gói `id` có trong danh sách gói nền máy mới gửi (`PairedLink::base_candidates`, không phân biệt hoa thường).
+pub fn is_base_candidate(bases: &[tos_transport::net::BaseCandidate], id: &str) -> bool {
+    bases.iter().any(|b| b.package_id.eq_ignore_ascii_case(id))
+}
+
+/// Câu cố định khi máy mới đang giữ gói cùng mã làm gói nền: gửi đè sẽ hỏng lần chuyển tăng dần dựa trên nó.
+pub fn base_in_use_line(id: &str) -> String {
+    format!(
+        "máy mới đang giữ gói {id} (gói gửi trước) để làm nền cho lần chuyển tăng dần; tos-cli không gửi đè gói này. \
+         Muốn gửi một gói mới thì chạy lại lệnh không kèm --resume"
+    )
 }
 
 /// Máy mới từ chối theo trạng thái gói trên máy đó (`open`: đang áp, đã áp, đang làm nền; `prune`, ADR 0015 mục 7,
