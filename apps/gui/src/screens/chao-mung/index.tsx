@@ -5,9 +5,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../../i18n";
 import { call, expect, IpcFailure, PROTOCOL } from "../../ipc";
 import { go, step } from "../../nav";
-import { failureText as agentText } from "../../ui/failure";
+import { failureText as agentText, type FailureWhere } from "../../ui/failure";
 import { Panel } from "../../ui/Panel";
-import { setDriveDir, setMachineLink, setMachineRole } from "./role";
+import { importCall, importNext, importReady, type BaseAsk } from "./importForm";
+import { clearReopen, reopenRequested, setDriveDir, setMachineLink, setMachineRole } from "./role";
 import "./style.css";
 
 const ROLES = [
@@ -17,14 +18,16 @@ const ROLES = [
 ] as const;
 
 /** Text for a failed call: our own wording for a version mismatch, the agent's Vietnamese message otherwise. */
-function failureText(e: unknown) {
+function failureText(e: unknown, where?: FailureWhere) {
   if (e instanceof IpcFailure && e.code === "protocol_mismatch") return t("welcome.protocolMismatch");
-  return agentText(e, t("welcome.agentError"));
+  return agentText(e, t("welcome.agentError"), where);
 }
 
 export function Welcome() {
-  const [role, setRole] = useState<(typeof ROLES)[number]["id"]>("new");
-  const [job, setJob] = useState<"export" | "import">("export");
+  // Back from "Mở lại gói" (Kiểm tra trước): the new machine reads from the drive again, so that is picked already.
+  const [role, setRole] = useState<(typeof ROLES)[number]["id"]>(() => (reopenRequested() ? "drive" : "new"));
+  const [job, setJob] = useState<"export" | "import">(() => (reopenRequested() ? "import" : "export"));
+  useEffect(clearReopen, []);
   const [dir, setDir] = useState("");
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -35,7 +38,14 @@ export function Welcome() {
   const [askPassword, setAskPassword] = useState(false);
   const [password, setPassword] = useState("");
   const [locked, setLocked] = useState(false);
+  // Hand-over on the drive (ADR 0016 mục 7, P6-3 (a2)): the agent looks for its pre-sync beside it; when there is
+  // none (`base_missing`) or it does not fit (`base_mismatch`), the user picks the pre-sync folder (`base_dir`).
+  const [askBase, setAskBase] = useState<BaseAsk | null>(null);
+  const [baseDir, setBaseDir] = useState("");
+  // A password was typed and the call that used it failed: the field is empty again and says why.
+  const [retyping, setRetyping] = useState(false);
   const importing = role === "drive" && job === "import";
+  const form = { dir, baseDir, askPassword, password };
 
   useEffect(() => {
     let live = true;
@@ -67,17 +77,19 @@ export function Welcome() {
       return;
     }
     setBusy(true);
-    const typed = password;
-    setPassword("");
+    const c = importCall(form, askBase);
+    setPassword(""); // one call (ADR 0015 mục 7): a retry asks for it again
     try {
-      const params = { dir: dir.trim(), ...(askPassword && { password: typed }) };
-      expect(await call({ method: "import_from", params }), "ok");
+      expect(await call(c), "ok");
       setMachineRole("target");
       go("dang-nhan"); // opens the package, then `package_ready`
     } catch (e) {
-      if (e instanceof IpcFailure && e.code === "password_required") setAskPassword(true);
-      else if (e instanceof IpcFailure && e.code === "invalid_state" && askPassword) setLocked(true);
-      setError(e instanceof IpcFailure && e.code === "password_required" ? null : failureText(e));
+      const asked = importNext(e, askPassword);
+      setAskPassword(asked.askPassword);
+      if (asked.askBase) setAskBase(asked.askBase);
+      if (asked.locked) setLocked(true);
+      setRetyping(askPassword);
+      setError(e instanceof IpcFailure && e.code === "password_required" ? null : failureText(e, "drive-import"));
       setBusy(false);
     }
   }
@@ -88,6 +100,9 @@ export function Welcome() {
     setAskPassword(false);
     setPassword("");
     setLocked(false);
+    setAskBase(null);
+    setBaseDir("");
+    setRetyping(false);
     setError(null);
   }
 
@@ -113,11 +128,11 @@ export function Welcome() {
           <button
             className="btn btn--primary"
             disabled={
-              !ready || busy || (role === "drive" && !dir.trim()) || (importing && askPassword && (locked || !password))
+              !ready || busy || (role === "drive" && !dir.trim()) || (importing && !importReady(form, askBase, locked))
             }
             onClick={next}
           >
-            {importing && askPassword ? t("import.open") : t("common.continue")}
+            {importing && (askPassword || askBase) ? t("import.open") : t("common.continue")}
           </button>
         </>
       }
@@ -160,6 +175,8 @@ export function Welcome() {
               id="drive-dir"
               className="input mono"
               value={dir}
+              // Not while a call runs: its answer would set the asks of this folder on the next one.
+              readOnly={busy}
               onChange={(e) => changeDir(e.target.value)}
               placeholder={t("welcome.driveDirPlaceholder")}
             />
@@ -167,6 +184,7 @@ export function Welcome() {
               <button
                 className="btn"
                 type="button"
+                disabled={busy}
                 onClick={async () => {
                   const picked = await open({ directory: true, title: t("welcome.driveDir") });
                   if (typeof picked === "string") changeDir(picked);
@@ -191,14 +209,54 @@ export function Welcome() {
                 disabled={locked}
                 onChange={(e) => setPassword(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && password && !busy && !locked) void next();
+                  // The same rule as the button: no call without a pre-sync folder the agent said it needs.
+                  if (e.key === "Enter" && !busy && importReady(form, askBase, locked)) void next();
                 }}
                 aria-describedby="import-password-hint"
               />
               <p id="import-password-hint" className="faint">
-                {t("import.passwordPrompt")}
+                {t(retyping && !locked ? "import.base.passwordAgain" : "import.passwordPrompt")}
               </p>
             </>
+          )}
+          {importing && askBase && (
+            <div className="welcome__base" role="group" aria-labelledby="import-base-title">
+              <p id="import-base-title" className="welcome__base-title">
+                {t(askBase === "missing" ? "import.base.missingTitle" : "import.base.mismatchTitle")}
+              </p>
+              <label htmlFor="import-base" className="welcome__drive-label">
+                {t("import.base.dir")}
+              </label>
+              <div className="welcome__drive-row">
+                <input
+                  id="import-base"
+                  className="input mono"
+                  value={baseDir}
+                  readOnly={busy}
+                  onChange={(e) => setBaseDir(e.target.value)}
+                  aria-describedby={askBase === "missing" && !baseDir.trim() ? "import-base-hint" : undefined}
+                />
+                {isTauri() && (
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      const picked = await open({ directory: true, title: t("import.base.dir") });
+                      if (typeof picked === "string") setBaseDir(picked);
+                    }}
+                  >
+                    <FolderOpen size={16} aria-hidden="true" />
+                    {t("welcome.drivePick")}
+                  </button>
+                )}
+              </div>
+              {askBase === "missing" && !baseDir.trim() && (
+                <p id="import-base-hint" className="faint">
+                  {t("import.base.dirRequired")}
+                </p>
+              )}
+            </div>
           )}
         </fieldset>
       )}

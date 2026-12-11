@@ -114,6 +114,18 @@ export interface NextPackage {
   presync?: boolean;
   /** Base package id: a hand-over package (ADR 0016). */
   base?: string;
+  /**
+   * A hand-over imported from a drive (P6-3 (a2)): whether its pre-sync folder (named `base`) sits beside it, and the
+   * password the pre-sync was written with when it is not the package's own (the agent then says `base_mismatch`).
+   */
+  drive?: { beside: boolean; basePassword?: string };
+}
+
+/** An `import_from` the mock was sent. Only whether a password came: the mock keeps none. */
+export interface ImportSeen {
+  dir: string;
+  base_dir: string | null;
+  encrypted: boolean;
 }
 
 /** A `start` of the old machine the mock accepted. Only whether a password came: the mock keeps none. */
@@ -150,6 +162,8 @@ export interface MockBackend extends Backend {
   failNext(method: "export_to" | "import_from" | "unlock" | "start", code: ErrorCode, message?: string): void;
   /** Tests: every `export_to` accepted so far. */
   exports(): ExportSeen[];
+  /** Tests: every `import_from` sent so far, accepted or not. */
+  imports(): ImportSeen[];
   /** Tests: every `start` of the old machine accepted so far. */
   starts(): StartSeen[];
   /** New machine, network: the connection drops mid-receive (the old machine runs Argon2); progress stops. */
@@ -257,6 +271,9 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   let unlockFailures = 0;
   let candidates: BaseCandidate[] = [];
   const exportsSeen: ExportSeen[] = [];
+  const importsSeen: ImportSeen[] = [];
+  /** Wrong passwords per pre-sync id (lower case), counted apart from the package's own like the agent's. */
+  const baseWrong = new Map<string, number>();
   const startsSeen: StartSeen[] = [];
   let received: Received[] = JSON.parse(storage()?.getItem(RECEIVED) ?? "[]");
   /** Password of each encrypted package received over the network: page memory only (see `relock`). */
@@ -511,7 +528,8 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
       }
       case "import_from": {
         if (state === "applying") return busy();
-        const { password } = c.params;
+        const { dir, base_dir, password } = c.params;
+        importsSeen.push({ dir, base_dir: base_dir ?? null, encrypted: password != null });
         const encrypted = next.password !== undefined;
         // Same order as the agent: the count of wrong passwords first, then whether one is needed.
         if (encrypted && password != null && unlockFailures >= MAX_UNLOCK_FAILURES)
@@ -520,6 +538,23 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
         if (encrypted && password !== next.password) {
           unlockFailures = Math.min(unlockFailures + 1, MAX_UNLOCK_FAILURES);
           return fail("wrong_password", AGENT_TEXT.wrongPassword);
+        }
+        // A hand-over on the drive, after the package's own password (`import_from` of the agent): the pre-sync's
+        // count, then the folder (beside, or `base_dir` named after it), then the pre-sync's password.
+        if (next.base !== undefined && next.drive) {
+          const p = next.base.toLowerCase();
+          if (encrypted && (baseWrong.get(p) ?? 0) >= MAX_UNLOCK_FAILURES)
+            return fail("invalid_state", AGENT_TEXT.tooManyWrong);
+          const named = base_dir?.split(/[\\/]/).filter(Boolean).pop()?.toLowerCase();
+          if (named === undefined && !next.drive.beside)
+            return fail("base_missing", "Không thấy gói nền cạnh gói ở E:\\TransferOS.");
+          if (named !== undefined && named !== p)
+            return fail("base_mismatch", "Gói nền ở thư mục đã chọn không khớp.");
+          if (encrypted && next.drive.basePassword !== undefined && next.drive.basePassword !== password) {
+            baseWrong.set(p, Math.min((baseWrong.get(p) ?? 0) + 1, MAX_UNLOCK_FAILURES));
+            return fail("base_mismatch", "Gói nền không mở được bằng mật khẩu này.");
+          }
+          baseWrong.delete(p);
         }
         const failed = failure("import_from");
         if (failed) return failed;
@@ -559,6 +594,10 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           return fail("invalid_state", "Chưa chọn mục nào để chuyển.");
         if (preflight(plan, free).checks.some((k) => k.severity === "error"))
           return fail("invalid_state", "Kiểm tra trước còn lỗi. Xử lý rồi bắt đầu lại.");
+        // New machine: what the agent finds when it reads the package again by its `Pin` (a changed drive,
+        // `base_mismatch`), a base already used (`base_already_applied`) or `state.json` busy (`failed`).
+        const refused = failure("start");
+        if (refused) return refused;
         const id = plan.package_id;
         state = "applying";
         // One state per app that moves (ADR 0013 mục 3): installing or copying now, its outcome at the end. The
@@ -651,6 +690,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     },
     failNext: (method, code, message = code) => void failures.set(method, { code, message }),
     exports: () => exportsSeen.map((e) => ({ ...e })),
+    imports: () => importsSeen.map((e) => ({ ...e })),
     starts: () => startsSeen.map((e) => ({ ...e })),
     interrupt: (why = "máy cũ đóng kết nối") => {
       if (job && !job.paused) {

@@ -12,6 +12,15 @@ export const setMachineRole = (role: Role) => setUiState({ role });
 export const machineLink = (): Link => (uiState().link === "drive" ? "drive" : "network");
 export const setMachineLink = (link: Link) => setUiState({ link });
 
+/**
+ * "Mở lại gói" on Kiểm tra trước (P6-3 (a2)): the package on the drive changed since it was opened, so Chào mừng
+ * opens with "Ổ rời → Nhận" picked. Page memory, and only this button sets it: any other visit asks as usual.
+ */
+let reopenDrive = false;
+export const requestReopen = () => void (reopenDrive = true);
+export const reopenRequested = () => reopenDrive;
+export const clearReopen = () => void (reopenDrive = false);
+
 /** Folder on the drive the old machine writes the package to, after choosing (ADR 0011 mục 3). */
 export const driveDir = () => uiState().drive_dir ?? "";
 export const setDriveDir = (dir: string) => setUiState({ drive_dir: dir });

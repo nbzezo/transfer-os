@@ -237,6 +237,12 @@
       "warning": "Cảnh báo",
       "info": "Thông tin",
       "ok": "Đạt"
+    },
+    "startError": {
+      "baseApplied": "Bản gửi trước của gói này đã được áp vào máy này, áp thêm sẽ trộn lẫn. Hoàn tác lần áp đó rồi áp lại, hoặc ghi gói đầy đủ trên máy cũ.",
+      "consumedAsBase": "Gói này đã làm bản gửi trước cho một gói bàn giao đã áp trên máy này, áp thêm sẽ trộn lẫn. Hoàn tác gói bàn giao đó trước.",
+      "changed": "Gói hoặc bản gửi trước trên ổ đã thay đổi sau khi mở. Mở lại gói rồi chọn lại.",
+      "reopen": "Mở lại gói"
     }
   },
   "transfer": {
@@ -380,7 +386,7 @@
       "handover": "Chỉ ghi phần thay đổi so với bản gửi trước đã có trên ổ."
     },
     "baseDir": "Thư mục bản gửi trước",
-    "baseDirHint": "Thư mục chứa bản gửi trước, nằm trong thư mục ghi gói trên ổ rời.",
+    "baseDirHint": "Thư mục chứa bản gửi trước đã ghi trên ổ. Bản gửi trước phải được ghi bằng đúng mật khẩu bạn nhập dưới đây, và nên nằm ngay trong thư mục ghi gói: máy mới tìm nó cạnh gói bàn giao (ở chỗ khác thì phải chọn tay).",
     "handoverPassword": "Dùng đúng mật khẩu đã đặt cho bản gửi trước.",
     "handoverLimit": "Tệp đã sửa mà vẫn giữ nguyên dung lượng và ngày sửa sẽ bị coi là chưa đổi, nên máy mới nhận bản cũ của tệp đó.",
     "password": "Mật khẩu gói",
@@ -392,12 +398,27 @@
       "baseRequired": "Chọn thư mục bản gửi trước.",
       "passwordShort": "Mật khẩu cần ít nhất 8 ký tự.",
       "passwordMismatch": "Hai mật khẩu không giống nhau."
+    },
+    "baseError": {
+      "password_required": "Bản gửi trước đã mã hóa, nên gói bàn giao phải mã hóa bằng đúng mật khẩu đó. Bỏ chọn «Không mã hóa gói» rồi nhập mật khẩu của bản gửi trước.",
+      "wrong_password": "Mật khẩu không mở được bản gửi trước. Nhập đúng mật khẩu đã đặt khi ghi bản gửi trước.",
+      "base_missing": "Thư mục bản gửi trước thiếu tệp hoặc chưa ghi xong. Chọn đúng thư mục bản gửi trước, hoặc ghi gói đầy đủ.",
+      "base_mismatch": "Thư mục đã chọn không phải bản gửi trước dùng được (bị sửa, hoặc là gói bàn giao). Chọn đúng thư mục bản gửi trước, hoặc ghi gói đầy đủ."
     }
   },
   "import": {
     "password": "Mật khẩu gói",
     "passwordPrompt": "Gói này đã mã hóa. Nhập mật khẩu đã đặt khi ghi gói trên máy cũ.",
-    "open": "Mở gói"
+    "open": "Mở gói",
+    "base": {
+      "missingTitle": "Chưa thấy bản gửi trước",
+      "mismatchTitle": "Bản gửi trước không khớp",
+      "missing": "Gói này là bản bàn giao, cần bản gửi trước đi cùng. Chép thư mục bản gửi trước vào cùng thư mục với gói này, hoặc chọn thư mục bản gửi trước.",
+      "mismatch": "Bản gửi trước không dùng được cho gói này: có thể đã đặt mật khẩu khác cho bản gửi trước, hoặc bản gửi trước đã bị sửa hay thay. Dùng đúng bản gửi trước đi cùng gói (chọn thư mục khác), hoặc ghi lại gói đầy đủ trên máy cũ.",
+      "dir": "Thư mục bản gửi trước",
+      "dirRequired": "Chọn thư mục bản gửi trước.",
+      "passwordAgain": "Nhập lại mật khẩu gói. Mật khẩu không được giữ lại giữa hai lần mở, nên ô này đã được xóa."
+    }
   },
   "presync": {
     "title": "Đã nhận bản gửi trước",

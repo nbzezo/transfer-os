@@ -200,16 +200,18 @@ test("6. hand-over sends base_dir; base errors are our own words, never a folder
   await s.getByLabel(vi.export.baseDir).fill(base);
   await mock(page, 'failNext("export_to", "base_missing", "Gói nền thiếu ở E:\\\\TransferOS\\\\0123456789abcdef")');
   await exportEncrypted(page);
-  await expect(s.getByRole("alert")).toHaveText(vi.package.error.base_missing);
+  // The drive's own words for the pre-sync folder (P6-3 (a2)); over the network they stay `package.error.*`.
+  await expect(s.getByRole("alert")).toHaveText(vi.export.baseError.base_missing);
   await expect(s.getByRole("alert")).not.toContainText("E:\\");
 
   await exportEncrypted(page); // the password is asked again: not kept after a call
   await screen(page, vi.send.drive.title);
   expect(await exports(page)).toEqual([{ dir: "E:\\TransferOS", presync: false, base_dir: base, encrypted: true }]);
 
+  const words = { base_mismatch: vi.import.base.mismatch, base_already_applied: vi.package.error.base_already_applied };
   for (const code of ["base_mismatch", "base_already_applied"] as const) {
     await importFromDrive(page, `failNext("import_from", "${code}", "Gói ở E:\\\\TransferOS: lỗi")`);
-    await expect(page.getByRole("alert")).toHaveText(vi.package.error[code]);
+    await expect(page.getByRole("alert")).toHaveText(words[code]);
   }
 });
 
