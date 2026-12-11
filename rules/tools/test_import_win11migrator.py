@@ -72,6 +72,36 @@ class ImportRun(unittest.TestCase):
             browser = json.loads((out / "apps" / "some-browser.json").read_text(encoding="utf-8"))
             self.assertEqual(browser["files"], ["%LOCALAPPDATA%\\SB\\User Data\\Default\\Bookmarks"])
 
+    def test_retired_entries_are_not_regenerated(self):
+        catalog = [
+            {"Name": "qBittorrent Settings", "Category": "Utilities", "DisplayMatch": ["*qBittorrent*"],
+             "Files": ["%APPDATA%\\qBittorrent\\qBittorrent.ini"]},
+            {"Name": "Windows Task Scheduler Custom Tasks", "Category": "System", "DisplayMatch": ["__always__"],
+             "Registry": ["HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\TaskManager"]},
+            {"Name": "Other App", "Category": "Other", "DisplayMatch": ["*Other App*"],
+             "Files": ["%APPDATA%\\OtherApp\\"]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "src", Path(tmp) / "rules"
+            src.mkdir()
+            out.mkdir()
+            (src / "AppProfileCatalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+            (src / "WingetIdMap.json").write_text("{}", encoding="utf-8")
+            (src / "ExcludedApps.json").write_text("[]", encoding="utf-8")
+            saved = import_win11migrator.RULES
+            import_win11migrator.RULES = out
+            try:
+                import_win11migrator.main(src, "test")
+            finally:
+                import_win11migrator.RULES = saved
+            names = sorted(p.name for p in (out / "apps").glob("*.json"))
+            self.assertEqual(names, ["other-app.json"])
+
+    def test_retired_slugs_have_no_rule_file(self):
+        apps = import_win11migrator.RULES / "apps"
+        for s in import_win11migrator.RETIRED:
+            self.assertFalse((apps / f"{s}.json").exists(), s)
+
 
 if __name__ == "__main__":
     unittest.main()

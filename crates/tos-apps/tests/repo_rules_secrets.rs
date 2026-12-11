@@ -121,6 +121,9 @@ enum Group {
     Session,
     /// C: bí mật gắn máy (DPAPI) hoặc kho mật khẩu của app: không chép, hướng dẫn trong `post`.
     Bound,
+    /// Mã tự chạy trên máy mới (lối tắt Startup, khóa Run, hồ sơ PowerShell; lead chính, #128): không phải bí mật
+    /// nhưng chép sang là chạy mã của máy cũ. `sensitive: true` (mặc định không tích) và `notes` cảnh báo.
+    Autorun,
 }
 use Group::*;
 
@@ -229,11 +232,10 @@ const GROUPS: &[(&str, Group)] = &[
     ("pnpm-configuration", Portable),
     ("postman", Session),
     ("powerbi-desktop", Session),
-    ("powershell-profiles", Plain),
+    ("powershell-profiles", Autorun),
     ("process-hacker", Plain),
     ("putty-sessions", Portable),
     ("qbittorrent", Portable),
-    ("qbittorrent-settings", Portable),
     ("razer-synapse", Session),
     ("rdp-connection-history", Plain),
     ("remote-desktop-manager", Portable),
@@ -253,7 +255,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("spotify-preferences", Session),
     ("sql-server-management-studio", Bound),
     ("ssh-keys", Portable),
-    ("startup-programs", Plain),
+    ("startup-programs", Autorun),
     ("steam", Session),
     ("sticky-notes", Plain),
     ("sublime-text-settings", Plain),
@@ -280,7 +282,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("vs-code", Plain),
     ("whatsapp", Session),
     ("windows-quick-access-pins", Plain),
-    ("windows-task-scheduler-custom-tasks", Plain),
+    ("windows-task-manager-settings", Plain),
     ("windows-terminal", Plain),
     ("windsurf-ide", Plain),
     ("winmerge", Plain),
@@ -544,7 +546,7 @@ const PORTABLE_DIRS: &[(&str, &str)] = &[
     ("libreoffice", r"%APPDATA%\LibreOffice\4\user\"),
     // Cài đặt, torrent đang tải (BT_backup có tracker kèm passkey).
     ("qbittorrent", r"%APPDATA%\qBittorrent\"),
-    ("qbittorrent-settings", r"%LOCALAPPDATA%\qBittorrent\"),
+    ("qbittorrent", r"%LOCALAPPDATA%\qBittorrent\"),
     // Hồ sơ Wireshark (bảng khóa giải mã).
     ("wireshark", r"%APPDATA%\Wireshark\"),
     // Cấu hình Beyond Compare, hồ sơ kết nối FTP/đám mây.
@@ -587,7 +589,7 @@ fn listed(list: &[(&str, &str)], slug: &str, item: &str) -> bool {
 /// Vi phạm của một quy tắc thuộc nhóm `g`.
 fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
     let mut bad = Vec::new();
-    if (g == Portable) != r.sensitive {
+    if matches!(g, Portable | Autorun) != r.sensitive {
         bad.push(format!("{slug}: nhóm {g:?} mà sensitive = {}", r.sensitive));
     }
     for f in &r.files {
@@ -635,6 +637,9 @@ fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
         if matches!(g, Session | Bound) && !listed(SAFE_KEYS, slug, k) {
             bad.push(format!("{slug}: nhóm {g:?} chép khóa {k} chưa được duyệt"));
         }
+    }
+    if g == Autorun && r.notes.iter().all(|n| n.trim().is_empty()) {
+        bad.push(format!("{slug}: nhóm {g:?} cần notes cảnh báo"));
     }
     if matches!(g, Session | Bound) && r.post.iter().all(|p| p.trim().is_empty()) {
         bad.push(format!("{slug}: nhóm {g:?} cần post hướng dẫn"));
@@ -790,6 +795,38 @@ fn violations_catch_each_case() {
         &fake(&[r"%APPDATA%\obsidian\obsidian.json"], &[], false, &post),
     );
     ok("zalo", Session, &fake(&[], &[], false, &post));
+    // Mã tự chạy: phải `sensitive` (mặc định không tích) và có `notes` cảnh báo; vẫn không được chạm bí mật nhóm A.
+    let startup = r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\";
+    let run = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    let warned = |mut r: tos_apps::AppRule| {
+        r.notes = vec!["Tự chạy khi đăng nhập; mặc định không tích.".into()];
+        r
+    };
+    bad(
+        "x",
+        Autorun,
+        &warned(fake(&[startup], &[run], false, &[])),
+        "sensitive",
+    );
+    bad(
+        "x",
+        Autorun,
+        &fake(&[startup], &[run], true, &[]),
+        "notes cảnh báo",
+    );
+    bad(
+        "x",
+        Autorun,
+        &warned(fake(&[r"%USERPROFILE%\.ssh\"], &[], true, &[])),
+        "không thuộc nhóm A",
+    );
+    bad(
+        "x",
+        Plain,
+        &warned(fake(&[startup], &[run], true, &[])),
+        "sensitive",
+    );
+    ok("x", Autorun, &warned(fake(&[startup], &[run], true, &[])));
     // Quy tắc thường không chạm gì cấm thì qua.
     ok(
         "x",
