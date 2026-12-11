@@ -222,7 +222,8 @@ jobs:
           exit $fail
 
   # cargo-deny (deny.toml): giấy phép, lỗ hổng RustSec, crate bị yank, nguồn crate, cho workspace gốc và GUI. Chỉ đọc
-  # Cargo.lock, không build. Đẩy vào main luôn chạy: advisory mới làm main đỏ để xử lý ngay.
+  # Cargo.lock, không build. Đẩy vào main luôn chạy; advisory công bố sau chỉ bị phát hiện ở lần chạy kế (chưa có lịch
+  # chạy định kỳ). Action ghim theo SHA commit của tag.
   deny:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.deny == 'true'
@@ -230,10 +231,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: cargo deny check (workspace gốc)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
       # Cấu hình: deny.toml ở gốc (cargo-deny tìm ngược lên từ thư mục manifest).
       - name: cargo deny check (apps/gui/src-tauri)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: apps/gui/src-tauri/Cargo.toml
 

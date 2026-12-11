@@ -42,10 +42,6 @@ exceptions = [
     { crate = "selectors", allow = ["MPL-2.0"] },
 ]
 
-[licenses.private]
-# Crate của dự án (`publish = false`, MIT) không xét.
-ignore = true
-
 [bans]
 # Nhiều phiên bản cùng crate là chuyện thường trong cây Tauri/windows-rs; không chặn.
 multiple-versions = "allow"
