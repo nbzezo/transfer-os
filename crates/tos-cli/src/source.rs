@@ -15,7 +15,10 @@ pub use tos_core::source::{DATA_FOLDERS, Prepared, Sources};
 use tos_core::win::WinSleep;
 use tos_core::{AwakeGuard, fmt_bytes};
 use tos_model::{ItemId, ItemKind, Manifest, RunContext, UserProfile};
-use tos_package::{PackageIndex, PackageKey, PackageSink, Password};
+use tos_package::{
+    BaseInput, INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, PackageKey, PackageSink,
+    PackageSource, Password,
+};
 use tos_transport::net::DEFAULT_PORT;
 use tos_transport::{FileSink, NetSender};
 use tos_win::profile;
@@ -139,9 +142,10 @@ fn pack(
     prep: &Prepared,
     sink: &mut (impl PackageSink + Send),
     key: Option<&PackageKey>,
+    base: Option<&BaseInput>,
 ) -> std::result::Result<PackageIndex, PackError> {
     let mut last = Instant::now();
-    source::pack(prep, sink, key, None, &mut |_, n, total| {
+    source::pack(prep, sink, key, base, &mut |_, n, total| {
         if last.elapsed() >= Duration::from_secs(2) {
             last = Instant::now();
             println!("  đã đọc {n}/{total} file");
@@ -320,7 +324,7 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
     );
     let index = loop {
         let mut sink = FileSink::create(to, &id).context("mở thư mục gói")?;
-        match pack(&prep, &mut sink, key.as_ref()) {
+        match pack(&prep, &mut sink, key.as_ref(), None) {
             Ok(i) => break i,
             Err(PackError::Unreadable(item, e)) => {
                 drop_unreadable(&mut prep, item, &e.into(), &mut env.warn)
@@ -405,23 +409,37 @@ fn judge_export_drive(
 /// máy này không phải mất kết nối: bỏ file đó, cảnh báo, gửi tiếp ngay.
 /// `resume`: mã gói của lần gửi trước bị dừng hẳn; máy nhận chỉ nhận phần còn thiếu.
 /// Không ghi gì lên máy này: nhật ký chỉ ra màn hình.
-/// `send --base`: chưa có ở CLI (P6-2c).
-pub const SEND_BASE_NOT_YET: &str = "tos-cli send chưa hỗ trợ --base (gửi tăng dần qua mạng); bỏ --base để gửi bản đầy đủ, hoặc dùng giao diện Transfer OS";
-/// `send --presync`: chưa có ở CLI (P6-2c).
-pub const SEND_PRESYNC_NOT_YET: &str = "tos-cli send chưa hỗ trợ --presync (gửi trước qua mạng); bỏ --presync để gửi bản đầy đủ, hoặc dùng giao diện Transfer OS";
-
-/// Tùy chọn `send` chưa làm (gửi trước, tăng dần qua mạng): lỗi `EXIT_USAGE` câu cố định, không âm thầm bỏ qua.
-pub fn refuse_send_options(base: bool, presync: bool) -> Result<()> {
-    let why = if base {
-        SEND_BASE_NOT_YET
-    } else if presync {
-        SEND_PRESYNC_NOT_YET
-    } else {
-        return Ok(());
-    };
-    Err(fail(crate::EXIT_USAGE, why))
+/// Cách gửi qua mạng (ADR 0016 mục 5–6, ADR 0017): bản đầy đủ (mặc định), bản gửi trước (`presync`: máy mới giữ, chưa
+/// áp), hoặc gói tăng dần trên một bản gửi trước đang nằm trên máy mới (`base`). Cả hai đều phải mã hóa.
+#[derive(Clone, Debug, Default)]
+pub struct SendMode {
+    pub base: Option<String>,
+    pub presync: bool,
 }
 
+/// `--presync` cùng `--base`.
+pub const PRESYNC_WITH_BASE: &str = "--presync và --base không dùng cùng nhau: bản gửi trước luôn là bản đầy đủ. Bỏ một \
+     trong hai rồi chạy lại";
+/// `--presync`/`--base` khi tắt mã hóa (ADR 0016 mục 6: chỉ bản gửi trước đã mã hóa làm nền qua mạng được).
+pub const INCREMENTAL_NEEDS_ENCRYPTION: &str = "--presync và --base chỉ dùng được với gói mã hóa; bỏ --no-encrypt (hoặc \
+     `encrypt = false`) rồi chạy lại";
+/// `--base` trùng mã gói của chính lần gửi này (`--resume`).
+pub const BASE_IS_SELF: &str =
+    "--base phải là mã của bản gửi trước, không được trùng mã gói đang gửi (--resume)";
+/// Bản gửi trước có trên máy mới nhưng không mở được bằng mật khẩu lần này, hoặc không phải bản gửi trước. Một câu
+/// cho mọi lý do, như agent (ADR 0016 mục 6): không cho biết sai mật khẩu hay sai loại gói.
+pub const BASE_UNUSABLE: &str = "không dùng được bản gửi trước trên máy mới (mật khẩu khác, hoặc gói đó không phải \
+     bản gửi trước); sẽ gửi bản đầy đủ";
+
+/// `--base <mã>` không có trong danh sách gói nền máy mới cho dùng ở lần ghép bằng mã (mã 9, ADR 0016 mục 7).
+pub fn base_not_listed_line(base: &str) -> String {
+    format!(
+        "máy mới không có bản gửi trước {base} để làm nền (có thể chưa nhận đủ, đã được áp, hoặc không mã hóa). Bỏ \
+         --base để gửi bản đầy đủ"
+    )
+}
+
+/// Gửi bản đầy đủ (xem [`send_with`]).
 pub fn send(
     env: &mut Env,
     to: &str,
@@ -429,8 +447,38 @@ pub fn send(
     retry: Duration,
     resume: Option<&str>,
 ) -> Result<()> {
+    send_with(env, to, users, retry, resume, &SendMode::default())
+}
+
+/// Gửi qua mạng tới `to`. Mật khẩu: Argon2 cho gói mới chạy **trước** khi nối (ADR 0016 mục 6). Gửi tăng dần
+/// (`mode.base`): ghép bằng mã, `fetch` `index.json`/`manifest.json` của gói nền, **bỏ kết nối**, mở gói nền bằng
+/// chính mật khẩu này (Argon2 theo mã gói nền, không giữ kết nối), rồi nối lại máy đã ghim và `open` gói tăng dần.
+/// Gói nền không dùng được → cảnh báo một câu cố định và gửi bản đầy đủ.
+pub fn send_with(
+    env: &mut Env,
+    to: &str,
+    users: &[String],
+    retry: Duration,
+    resume: Option<&str>,
+    mode: &SendMode,
+) -> Result<()> {
     (env.log)(None);
     let addr = resolve(to)?;
+    if mode.presync && mode.base.is_some() {
+        return Err(fail(crate::EXIT_USAGE, PRESYNC_WITH_BASE));
+    }
+    let incremental = mode.presync || mode.base.is_some();
+    if incremental && env.secrets.no_encrypt {
+        return Err(fail(crate::EXIT_USAGE, INCREMENTAL_NEEDS_ENCRYPTION));
+    }
+    let chosen = match &mode.base {
+        Some(b) => {
+            tos_transport::file::check_package_id(b)
+                .map_err(|e| fail(crate::EXIT_USAGE, format!("--base: {e:#}")))?;
+            Some(b.to_ascii_lowercase())
+        }
+        None => None,
+    };
     // `--no-encrypt`: cảnh báo ADR 0008 ở cả máy gửi (người chọn tắt mã hóa) và máy nhận (nơi gói nằm trên đĩa).
     let password = write_password(env)?;
     let encrypted = password.is_some();
@@ -441,10 +489,25 @@ pub fn send(
         }
         None => new_package_id()?,
     };
+    if chosen.as_deref() == Some(id.as_str()) {
+        return Err(fail(crate::EXIT_USAGE, BASE_IS_SELF));
+    }
     println!("Mã gói: {id} (bị dừng hẳn thì chạy lại lệnh này kèm --resume {id}).");
-    // Argon2 một lần; khóa giữ qua các lần nối lại, mật khẩu xóa ngay (như `send_order` của agent).
-    let key = package_key(password, &id)?;
+    // Argon2 một lần, khi chưa nối; khóa giữ qua các lần nối lại. Mật khẩu chỉ còn giữ khi phải mở gói nền (sau
+    // `fetch`), rồi xóa ngay (như `SendJob::prepare` của agent).
+    let key = password
+        .as_ref()
+        .map(|p| PackageKey::derive(p, &id))
+        .transpose()
+        .context("tạo khóa mã hóa gói")?;
+    // Không gửi tăng dần: mật khẩu bị xóa ngay ở đây, không sống qua lúc quét và truyền.
+    let mut inc = Incremental {
+        unlock: password.filter(|_| chosen.is_some()),
+        chosen,
+        base: None,
+    };
     let mut prep = prepare(env, find_sources(env, users)?, true, id.clone())?;
+    prep.manifest.presync = mode.presync;
     let _awake = AwakeGuard::new(&WinSleep)?;
     let mut sender = NetSender::new()?;
     // Máy nhận kiểm chỗ trống theo cỡ gói trước khi đồng ý (R-P1-9).
@@ -454,13 +517,18 @@ pub fn send(
     let mut declined = false;
     let mut deadline: Option<Instant> = None;
     println!(
-        "Gửi {} mục ({}{}) tới {addr}...",
+        "Gửi {} mục ({}{}{}) tới {addr}...",
         prep.manifest.items.len(),
         fmt_bytes(prep.total_bytes),
-        if encrypted { ", mã hóa" } else { "" }
+        if encrypted { ", mã hóa" } else { "" },
+        if mode.presync {
+            ", bản gửi trước"
+        } else {
+            ""
+        }
     );
-    // Máy mới đang giữ gói cùng mã làm gói nền (ADR 0016 mục 5–6): không gửi đè, dừng hẳn.
-    let mut base_conflict = false;
+    // Kết nối đầu tiên là kết nối ghép bằng mã: chỉ ở đó danh sách gói nền là danh sách người dùng vừa xác nhận.
+    let mut by_code = true;
     loop {
         let ask = &mut env.ask;
         let mut confirm = |code: &str| {
@@ -470,27 +538,28 @@ pub fn send(
             declined |= !ok;
             ok
         };
+        let opened = match sender.pair(addr, &mut confirm) {
+            Ok(link) => use_link(link, &id, &mut prep, &mut inc, by_code, &mut env.warn),
+            Err(e) => Err(Step::Io(e)),
+        };
+        by_code &= !sender.is_paired();
         // (mục đọc lỗi, lỗi): mục `None` = lỗi nơi ghi/mạng.
-        let attempt: std::result::Result<(), (Option<ItemId>, anyhow::Error)> =
-            match sender.pair(addr, &mut confirm).and_then(|link| {
-                if is_base_candidate(link.base_candidates(), &id) {
-                    base_conflict = true;
-                    return Err(std::io::Error::other(base_in_use_line(&id)));
-                }
-                link.open(&id, prep.total_bytes)
-            }) {
-                Ok(mut sink) => {
-                    // P6-1b: máy nhận (agent, CLI) kiểm `state.json` trước khi dọn khối thừa (ADR 0015 mục 7).
-                    sink.enable_prune();
-                    pack(&prep, &mut sink, key.as_ref())
-                        .map(|_| ())
-                        .map_err(|e| match e {
-                            PackError::Unreadable(item, e) => (Some(item), e.into()),
-                            PackError::Other(e) => (None, e.into()),
-                        })
-                }
-                Err(e) => Err((None, e.into())),
-            };
+        let attempt: std::result::Result<(), (Option<ItemId>, anyhow::Error)> = match opened {
+            Ok(Opened::Again) => continue,
+            Ok(Opened::Sink(mut sink)) => {
+                // P6-1b: máy nhận (agent, CLI) kiểm `state.json` trước khi dọn khối thừa (ADR 0015 mục 7).
+                sink.enable_prune();
+                let base = inc.base.as_ref().map(|(_, b)| b);
+                pack(&prep, &mut *sink, key.as_ref(), base)
+                    .map(|_| ())
+                    .map_err(|e| match e {
+                        PackError::Unreadable(item, e) => (Some(item), e.into()),
+                        PackError::Other(e) => (None, e.into()),
+                    })
+            }
+            Err(Step::Stop(e)) => return Err(e),
+            Err(Step::Io(e)) => Err((None, e.into())),
+        };
         let e = match attempt {
             Ok(()) => break,
             Err((Some(item), e)) if sender.is_paired() => {
@@ -501,9 +570,6 @@ pub fn send(
         };
         if declined {
             return Err(fail(EXIT_DECLINED, "bạn chưa đồng ý mã ghép đôi; đã dừng"));
-        }
-        if base_conflict {
-            return Err(fail(crate::EXIT_BLOCKED, base_in_use_line(&id)));
         }
         if let Some(why) = refused_by_target(&e) {
             return Err(fail(crate::EXIT_BLOCKED, why));
@@ -520,8 +586,193 @@ pub fn send(
     }
     let partial = unreadable_result(&prep);
     prep.finish(&mut Screen);
-    println!("Đã gửi xong gói {id}. Máy mới sẽ tự kiểm tra và chép.");
+    if mode.presync {
+        println!(
+            "Đã gửi xong bản gửi trước {id}. Máy mới giữ gói này và chưa chép gì. Đến ngày bàn giao, chạy \
+             `tos-cli send --to {to} --base {id}` để chỉ gửi phần đã thay đổi."
+        );
+    } else if let Some((base, _)) = &inc.base {
+        println!(
+            "Đã gửi xong gói {id}, chỉ gồm phần thay đổi so với bản gửi trước {base}. Máy mới sẽ tự kiểm tra rồi chép."
+        );
+    } else {
+        println!("Đã gửi xong gói {id}. Máy mới sẽ tự kiểm tra và chép.");
+    }
     partial
+}
+
+/// Gói nền của một lần gửi tăng dần. Không có mật khẩu nào ngoài `unlock` (chỉ còn tới khi gói nền được mở hoặc bỏ).
+struct Incremental {
+    /// Gói nền người dùng chọn, chưa `fetch`/kiểm.
+    chosen: Option<String>,
+    /// Mật khẩu chỉ để mở gói nền đã chọn; drop ngay khi mở xong hoặc bỏ gói nền.
+    unlock: Option<Password>,
+    /// Gói nền đã mở và kiểm: gửi tăng dần trên gói này.
+    base: Option<(String, BaseInput)>,
+}
+
+impl Incremental {
+    /// Bỏ gói nền, gửi bản đầy đủ từ đây (cùng mã gói, cùng khóa; khối thừa máy mới dọn bằng `prune`).
+    fn drop_base(&mut self, prep: &mut Prepared, why: &str, warn: &mut Warn) {
+        self.chosen = None;
+        self.unlock = None;
+        self.base = None;
+        prep.manifest.base = None;
+        warn(&format!("Cảnh báo: {why}"));
+    }
+
+    /// Hai blob của gói nền vừa `fetch` (đã bỏ kết nối): mở bằng mật khẩu lần này, kiểm là bản gửi trước đúng mã.
+    fn take_base(
+        &mut self,
+        prep: &mut Prepared,
+        index: Vec<u8>,
+        manifest: Vec<u8>,
+        warn: &mut Warn,
+    ) {
+        let (Some(chosen), Some(pw)) = (self.chosen.take(), self.unlock.take()) else {
+            return self.drop_base(prep, BASE_UNUSABLE, warn);
+        };
+        match open_base(&chosen, index, manifest, &pw) {
+            Some(base) => {
+                drop(pw);
+                let reused = tos_package::reused_bytes(&prep.manifest, &base);
+                println!(
+                    "Dùng bản gửi trước {chosen} làm nền: chỉ cần gửi {} trong tổng số {}.",
+                    fmt_bytes(prep.total_bytes.saturating_sub(reused)),
+                    fmt_bytes(prep.total_bytes)
+                );
+                prep.manifest.base = Some(base.base_ref());
+                self.base = Some((chosen, base));
+            }
+            None => self.drop_base(prep, BASE_UNUSABLE, warn),
+        }
+    }
+}
+
+/// Gói nền dùng được (như `open_base` của agent, ADR 0016 mục 6): hai blob trong trần `MAX_METADATA_BLOB`, manifest
+/// giải mã và xác thực bằng `pw`, là bản gửi trước (`presync`, không tăng dần), đúng mã đã chọn.
+fn open_base(chosen: &str, index: Vec<u8>, manifest: Vec<u8>, pw: &Password) -> Option<BaseInput> {
+    if index.len() > MAX_METADATA_BLOB || manifest.len() > MAX_METADATA_BLOB {
+        return None;
+    }
+    let base = BaseInput::open_encrypted(&mut MemBase { index, manifest }, pw).ok()?;
+    let m = base.manifest();
+    (m.presync && m.base.is_none() && base.package_id().eq_ignore_ascii_case(chosen))
+        .then_some(base)
+}
+
+/// `index.json`, `manifest.json` của gói nền lấy bằng `fetch`, đúng byte như máy mới lưu.
+struct MemBase {
+    index: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+impl PackageSource for MemBase {
+    fn list(&mut self) -> std::io::Result<Vec<String>> {
+        Ok(vec![INDEX.into(), MANIFEST.into()])
+    }
+    fn get(&mut self, name: &str) -> std::io::Result<Vec<u8>> {
+        match name {
+            INDEX => Ok(self.index.clone()),
+            MANIFEST => Ok(self.manifest.clone()),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        }
+    }
+}
+
+/// Kết quả một lần dùng kết nối đã ghép.
+enum Opened {
+    Sink(Box<tos_transport::net::NetSink>),
+    /// Đã lấy hai blob gói nền và bỏ kết nối (hoặc máy mới từ chối gói nền và cắt kết nối): nối lại ngay.
+    Again,
+}
+
+enum Step {
+    /// Dừng hẳn với mã thoát riêng, không thử nối lại.
+    Stop(anyhow::Error),
+    /// Lỗi mạng hoặc máy mới từ chối: vòng gửi xử lý như cũ (nối lại tới hết hạn, hoặc dừng theo lý do).
+    Io(std::io::Error),
+}
+
+/// Gói nền đã được áp trên máy mới (ADR 0016 mục 7: mã 2): dừng hẳn, không gửi bản đầy đủ thay, vì người dùng đã
+/// chọn gửi tăng dần trên một gói không còn làm nền được. Agent thì gửi bản đầy đủ (GUI có người xem cảnh báo).
+fn base_applied(r: tos_transport::net::FetchRefusal) -> Step {
+    Step::Stop(fail(crate::EXIT_USAGE, r.to_string()))
+}
+
+/// Một lần dùng kết nối `l`, theo đúng trình tự `use_link` của agent nguồn (ADR 0016 mục 6).
+fn use_link(
+    mut l: tos_transport::net::PairedLink,
+    id: &str,
+    prep: &mut Prepared,
+    inc: &mut Incremental,
+    by_code: bool,
+    warn: &mut Warn,
+) -> std::result::Result<Opened, Step> {
+    use tos_transport::net::{EventKind, FetchRefusal};
+    // Máy mới đang giữ gói cùng mã làm gói nền (ADR 0016 mục 5–6): không gửi đè, dừng hẳn.
+    if is_base_candidate(l.base_candidates(), id) {
+        return Err(Step::Stop(fail(crate::EXIT_BLOCKED, base_in_use_line(id))));
+    }
+    if let Some(chosen) = inc.chosen.clone() {
+        if !is_base_candidate(l.base_candidates(), &chosen) {
+            if by_code {
+                // Như `start` của agent (`BASE_NOT_LISTED`): người dùng chọn gói nền máy mới không cho dùng.
+                let _ = l.cancel();
+                return Err(Step::Stop(fail(
+                    crate::EXIT_BAD_PACKAGE,
+                    base_not_listed_line(&chosen),
+                )));
+            }
+            inc.drop_base(prep, &FetchRefusal::NotListed.to_string(), warn);
+        } else {
+            match l
+                .fetch(&chosen, INDEX)
+                .and_then(|index| Ok((index, l.fetch(&chosen, MANIFEST)?)))
+            {
+                Ok((index, manifest)) => {
+                    drop(l); // không giữ kết nối trong lúc chạy Argon2 của gói nền
+                    inc.take_base(prep, index, manifest, warn);
+                    return Ok(Opened::Again);
+                }
+                Err(e) => match EventKind::of(&e) {
+                    EventKind::BaseRefused(r) if r == FetchRefusal::Applied => {
+                        return Err(base_applied(r));
+                    }
+                    // Máy mới từ chối (kết nối vẫn dùng được): gửi bản đầy đủ trên chính kết nối này.
+                    EventKind::BaseRefused(r) => inc.drop_base(prep, &r.to_string(), warn),
+                    _ => return Err(Step::Io(e)),
+                },
+            }
+        }
+    }
+    let total = prep.total_bytes;
+    let opened = match inc.base.as_ref().map(|(b, _)| b.clone()) {
+        Some(b) if !is_base_candidate(l.base_candidates(), &b) => {
+            inc.drop_base(prep, &FetchRefusal::NotListed.to_string(), warn);
+            l.open(id, total)
+        }
+        Some(b) => {
+            let reused = inc.base.as_ref().map_or(0, |(_, base)| {
+                tos_package::reused_bytes(&prep.manifest, base)
+            });
+            match l.open_incremental(id, &b, total.saturating_sub(reused), total) {
+                Err(e) => match EventKind::of(&e) {
+                    EventKind::BaseRefused(r) if r == FetchRefusal::Applied => {
+                        return Err(base_applied(r));
+                    }
+                    EventKind::BaseRefused(r) => {
+                        inc.drop_base(prep, &r.to_string(), warn);
+                        return Ok(Opened::Again);
+                    }
+                    _ => Err(e),
+                },
+                ok => ok,
+            }
+        }
+        None => l.open(id, total),
+    };
+    opened.map(|s| Opened::Sink(Box::new(s))).map_err(Step::Io)
 }
 
 /// Mã gói `id` có trong danh sách gói nền máy mới gửi (`PairedLink::base_candidates`, không phân biệt hoa thường).
