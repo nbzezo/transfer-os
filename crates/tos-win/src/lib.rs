@@ -9,6 +9,7 @@
 //! - [`pipe`]: named pipe GUI ↔ agent, khởi động agent qua UAC (ADR 0003, R-P3-3).
 //! - [`nofollow`]: mở file/thư mục từng cấp từ một gốc, không đi qua liên kết (R-P1-14).
 //! - [`locks`]: tiến trình đang giữ file (Restart Manager, ADR 0009).
+//! - [`launch`]: chạy thử exe chính của app chép nguyên khối trong Job Object (P5-6, ADR 0014 mục 9).
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 //! - [`access`]: token user ở đầu kia pipe, kiểm quyền đọc thay user (ADR 0010 mục 4).
 //! - [`regkey`]: thu/áp/hoàn tác khóa registry của ứng dụng (P4-3 phần W).
@@ -33,6 +34,7 @@ pub mod data_root;
 pub mod disk;
 pub mod firewall;
 mod hive_copy;
+pub mod launch;
 pub mod locks;
 pub mod logfile;
 pub mod net;
