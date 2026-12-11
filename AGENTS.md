@@ -29,7 +29,8 @@ Kế hoạch đầy đủ: `docs/KE-HOACH.md`. Đọc mục "Phase & task" để
    cargo build
    ```
 3. "Xong" = CI xanh + tiêu chí trong `docs/KE-HOACH.md` đạt bằng kiểm tra tự động. Báo cáo tự khai không được tính.
-4. Chỉ lead (phiên Claude chính) gộp vào `main`.
+4. Chỉ phiên lead được giao gộp vào `main`: điều phối gộp P4, làn C/T và việc làn M/A chung; Lead-P5 gộp P5;
+   Lead-P6 gộp P6. Phiên làn, Codex và phiên cloud không tự gộp. PR chạm hợp đồng hay bảo mật cần lead chính đọc trước.
 5. Xóa worktree (`git worktree remove`, xóa thư mục trong `.claude/worktrees/`, công cụ dọn worktree của app):
    - Trước khi xóa, tra danh sách phiên (`list_sessions`) để tìm phiên đang dùng worktree đó (thư mục làm việc
      hoặc nhánh trùng). Có phiên còn sống thì nhắn phiên ấy và chờ trả lời đồng ý; không xóa khi chưa có trả lời.
@@ -50,8 +51,9 @@ Tiến độ dự án và các phiên nằm ở `docs/TIEN-DO.md`, chỉ agent *
 ## Phiên cloud
 
 Phiên chạy trên cloud (container Linux) theo `docs/DONG-BO-CLOUD.md`: báo cáo qua phiên **Lead cloud**, không
-gọi `pm`, **không commit `docs/TIEN-DO.md`**, nhận việc qua kênh đồng bộ trước khi làm, mỗi PR có mục
-"Bàn giao", không sửa `AGENTS.md`, `CLAUDE.md`, `.github/`, cấu hình lint/CI trừ khi được giao rõ.
+gọi `pm`, **không commit `docs/TIEN-DO.md`**, nhận việc qua kênh đồng bộ trước khi làm, mỗi PR có mục "Bàn giao".
+Không sửa `AGENTS.md`, `CLAUDE.md`, `.github/`, cấu hình lint/CI trừ khi được giao rõ. PR chạm ADR, schema, phụ thuộc
+mới, hay mã mật khẩu/khóa/registry/ACL phải được lead chính đọc trước khi gộp.
 
 ## Cấm
 

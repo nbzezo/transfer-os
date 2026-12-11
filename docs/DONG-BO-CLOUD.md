@@ -3,7 +3,7 @@
 Dự án chạy song song trên hai môi trường:
 
 - **Local** (máy Windows của người dùng, phiên `bridge`): lead chính, Lead-P4/P5/P6, các phiên làn, agent `pm`
-  ghi `docs/TIEN-DO.md` ở checkout chính (không commit cho tới khi lead gộp).
+  ghi `docs/TIEN-DO.md` ở checkout chính (không commit cho tới khi phiên lead gộp PR).
 - **Cloud** (container Linux, phiên `anthropic_cloud`): mỗi phiên một container tạm, clone mới từ GitHub,
   **không thấy** file chưa commit hay worktree của máy local.
 
@@ -114,8 +114,9 @@ Một task hoặc một thư mục làn chỉ một phiên giữ tại một th�
 
 ## Gộp và thứ tự
 
-- Người gộp (cả PR cloud): **phiên điều phối** gộp P4, làn C, T và làn M/A chung; **Lead-P5** gộp P5;
-  **Lead-P6** gộp P6. **Lead chính** không gộp, chỉ đọc phần hợp đồng và bảo mật (quy tắc 8 ở trên).
+- Người gộp (cả PR cloud), khớp `AGENTS.md` bước 4: **phiên điều phối** gộp P4, làn C/T và việc làn M/A chung;
+  **Lead-P5** gộp P5; **Lead-P6** gộp P6. Phiên làn, Codex và phiên cloud không tự gộp. **Lead chính** không gộp,
+  chỉ đọc PR chạm hợp đồng hay bảo mật trước khi gộp (quy tắc 8 ở trên).
 - Lead cloud không gộp, chỉ bàn giao cho PM: mỗi PR cloud có trạng thái CI, phần chưa kiểm trên Windows,
   phụ thuộc, sửa ngoài làn, đề xuất thứ tự (hợp đồng làn M trước). PM thống nhất với lead chính và người gộp,
   rồi báo lại bằng `trang-thai` (PR nào cần sửa/rebase); Lead cloud giao phiên con làm.
