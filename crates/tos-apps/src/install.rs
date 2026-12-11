@@ -476,7 +476,12 @@ const MAX_MANIFEST_FLOW_OPENERS: usize = 1024;
 ///   trong `?:,]}%@` và dấu backtick; sai mẫu ở đầu token là lỗi cú pháp (đã ra `None`). Ở đây cờ **mọi** chỗ khớp
 ///   đủ mẫu mà không đứng ngay sau chữ/số ASCII (token không thể bắt đầu ngay sau chữ/số), kể cả khi thật ra là chữ
 ///   trong chuỗi hay khối văn bản (ví dụ dòng ghi chú `*Added support`): từ chối thừa chỉ làm (f) không đạt, không
-///   bao giờ để lọt alias. Nhận dạng đúng theo ngữ cảnh cần luồng sự kiện của parser (PR #142, mục "Bàn giao").
+///   bao giờ để lọt alias.
+///
+/// **Giới hạn còn lại (đã chấp nhận, ADR 0013 mục 4.5):** văn bản có đúng mẫu token anchor/alias (ví dụ dòng ghi chú
+/// `*Added support`) bị từ chối thừa: app đó chỉ mất bằng chứng (f) (về cài lại/làm tay), không bao giờ có bằng chứng
+/// sai. Nhận dạng đúng theo ngữ cảnh YAML cần luồng sự kiện của parser (không viết `unsafe` ngoài `tos-win`): nếu cần
+/// thì làm ADR để thay parser.
 fn prescan_ok(yaml: &[u8]) -> bool {
     let mut openers = 0usize;
     for (i, &b) in yaml.iter().enumerate() {

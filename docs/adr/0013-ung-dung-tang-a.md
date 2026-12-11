@@ -283,7 +283,11 @@ pub enum AppState {
        128 bit, không theo reparse point (cả khi đọc file bên trong), dọn ngay sau khi đọc xong, dọn sót lúc khởi động lần
        chạy sau.
      - **Đọc có giới hạn**: chỉ đọc file manifest `.yaml` ≤ 1 MiB, ≤ 64 mục installer; vượt, nhiều file manifest, hay YAML
-       lỗi ⇒ `reversible = false` (như trên). Không log nội dung YAML, tên file hay mã đọc được (mục 9).
+       lỗi ⇒ `reversible = false` (như trên). Không log nội dung YAML, tên file hay mã đọc được (mục 9). Bộ đọc
+       (`tos-apps/src/install.rs::read_manifest_codes`, `serde_norway`, #142) quét thô trước khi parse, từ chối anchor/
+       alias và > 1 024 ngoặc `[`/`{`; văn bản có đúng mẫu token anchor/alias (ví dụ `*Added support`) bị **từ chối thừa**
+       — đã chấp nhận: chỉ mất bằng chứng (f), không bao giờ tạo bằng chứng sai. Cần nhận dạng đúng theo ngữ cảnh YAML
+       (luồng sự kiện của parser) thì làm ADR mới để thay parser.
      - **Không dùng file installer tải về**: không chạy, không chép, không truyền cho lệnh nào; lệnh cài vẫn là `winget
        install` như mục 4.3. Có cờ chỉ lấy manifest thì dùng cờ đó (P4-6 kiểm phiên bản winget); không có thì `download`
        tải cả installer — tốn băng thông thêm một lần tải mỗi app `Machine` cần tự hoàn tác — và installer bị xóa cùng thư
