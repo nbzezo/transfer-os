@@ -495,7 +495,8 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
             // R-P2-11: không gọi applier, không ghi journal.
             manual_items.push(item);
             settings::manual_result(item)
-        } else if let ItemKind::Setting(_) = &item.kind {
+        } else if matches!(item.kind, ItemKind::Setting(_) | ItemKind::RegistryKey(_)) {
+            // Khóa registry của app (P4-3): `tos_win::regkey::RegistryApplier` trong cùng bảng.
             match setting_appliers.iter().find(|a| a.can_apply(&item.kind)) {
                 // Mục có luồng (font, hình nền, VPN): dữ liệu đọc từ gói (ADR 0010 mục 5).
                 Some(a) => match reader.item_data(item.id) {

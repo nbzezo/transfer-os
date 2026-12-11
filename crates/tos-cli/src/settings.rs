@@ -37,7 +37,8 @@ pub(crate) fn collectors(env: &Env) -> Vec<Box<dyn Collector>> {
     }
 }
 
-/// Bộ áp dụng cài đặt (ngoài `FileApplier`); tra theo `Applier::can_apply`, hoàn tác theo `name()`.
+/// Bộ áp dụng cài đặt và khóa registry của app (ngoài `FileApplier`); tra theo
+/// `Applier::can_apply`, hoàn tác theo `name()`.
 pub(crate) fn appliers(env: &Env) -> Vec<Box<dyn Applier>> {
     match &env.test {
         Some(t) => t
@@ -49,9 +50,11 @@ pub(crate) fn appliers(env: &Env) -> Vec<Box<dyn Applier>> {
     }
 }
 
-/// Bảng applier của máy thật, chung với agent.
+/// Bảng applier của máy thật: cài đặt (chung với agent) và thành phần app tầng A (P4-3).
 fn real_appliers() -> Vec<Box<dyn Applier>> {
-    tos_core::win::setting_appliers()
+    let mut all = tos_core::win::setting_appliers();
+    all.extend(tos_core::win::app_appliers());
+    all
 }
 
 /// R-P2-11: mục `RunContext::User` mà một tiến trình admin vẫn áp đúng cho user đích. Chỉ những
@@ -66,6 +69,8 @@ pub(crate) fn admin_applies_user_item(item: &Item) -> bool {
         // Applier cài đặt của user ghi HKCU của phiên đang chạy (ở tos-cli là phiên admin, không
         // phải user đích). Hoàn tác đã theo hive của SID đích (R-P2-2), nhưng áp thì chưa: biến
         // môi trường, vùng, proxy của user vẫn làm tay tới khi applier áp được theo SID đích.
+        // Khóa registry của app: `RegistryApplier` đã ghi vào hive của SID đích, nhưng tos-cli chưa
+        // bật cho mục của user (chờ quyết định, P4-3); vẫn là việc làm tay.
         ItemKind::Setting(_) | ItemKind::RegistryKey(_) => false,
     }
 }

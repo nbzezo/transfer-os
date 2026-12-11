@@ -1012,6 +1012,217 @@ fn user_settings_become_manual_tasks() {
     assert_eq!(tree(&lab.dst), before);
 }
 
+/// Collector khóa registry giả (thay `tos_win::regkey::collect_key_tree`): `owner = None` thu
+/// khóa HKLM (khóa cha trước khóa con), có `owner` thì thu khóa HKCU của user đó.
+struct FakeRegCollector {
+    owner: Option<Sid>,
+}
+
+impl tos_model::Collector for FakeRegCollector {
+    fn name(&self) -> &'static str {
+        "registry"
+    }
+
+    fn context(&self) -> tos_model::RunContext {
+        match self.owner {
+            Some(_) => tos_model::RunContext::User,
+            None => tos_model::RunContext::Admin,
+        }
+    }
+
+    fn collect(
+        &self,
+        _users: &[UserProfile],
+    ) -> Result<Vec<tos_model::Collected>, tos_model::ModelError> {
+        use tos_model::{RegHive, RegView, RegistryItem};
+        let key = |hive: RegHive, key: &str| tos_model::Collected {
+            owner: match &hive {
+                RegHive::User(sid) => Some(sid.clone()),
+                RegHive::LocalMachine => None,
+            },
+            kind: tos_model::ItemKind::RegistryKey(RegistryItem {
+                hive,
+                key: key.into(),
+                view: RegView::Native,
+                sddl: None,
+                values: vec![],
+            }),
+        };
+        Ok(match &self.owner {
+            Some(sid) => vec![key(RegHive::User(sid.clone()), r"Software\Acme")],
+            None => vec![
+                key(RegHive::LocalMachine, r"Software\Acme"),
+                key(RegHive::LocalMachine, r"Software\Acme\Sub"),
+            ],
+        })
+    }
+}
+
+/// Applier khóa registry giả: ghi `JournalAction::RegistryKey` trước khi "sửa máy". Khóa
+/// `blocked` bị từ chối như khóa trong danh sách chặn của applier thật: `Failed`, không journal.
+#[derive(Default)]
+struct FakeRegApplier {
+    blocked: Option<&'static str>,
+    applied: Mutex<Vec<String>>,
+    undone: Mutex<Vec<String>>,
+}
+
+impl tos_model::Applier for FakeRegApplier {
+    fn name(&self) -> &'static str {
+        "registry"
+    }
+
+    fn can_apply(&self, kind: &tos_model::ItemKind) -> bool {
+        matches!(kind, tos_model::ItemKind::RegistryKey(_))
+    }
+
+    fn apply(
+        &self,
+        item: &tos_model::Item,
+        _data: Option<&mut dyn tos_model::ItemData>,
+        _ctx: &tos_model::ApplyContext,
+        journal: &mut dyn tos_model::Journal,
+    ) -> tos_model::ItemResult {
+        let tos_model::ItemKind::RegistryKey(r) = &item.kind else {
+            unreachable!()
+        };
+        if self.blocked == Some(r.key.as_str()) {
+            return tos_model::ItemResult {
+                id: item.id,
+                status: tos_model::ItemStatus::Failed,
+                message: Some("khóa nằm trong danh sách chặn".into()),
+            };
+        }
+        journal
+            .record(tos_model::JournalEntry {
+                owner: "registry".into(),
+                user: None,
+                action: tos_model::JournalAction::RegistryKey {
+                    hive: r.hive.clone(),
+                    key: r.key.clone(),
+                    view: r.view,
+                    backup: None,
+                },
+            })
+            .unwrap();
+        self.applied.lock().unwrap().push(r.key.clone());
+        tos_model::ItemResult {
+            id: item.id,
+            status: tos_model::ItemStatus::Done,
+            message: None,
+        }
+    }
+
+    fn undo(&self, entry: &tos_model::JournalEntry) -> Result<(), tos_model::ModelError> {
+        let tos_model::JournalAction::RegistryKey { key, .. } = &entry.action else {
+            unreachable!()
+        };
+        self.undone.lock().unwrap().push(key.clone());
+        Ok(())
+    }
+}
+
+/// P4-3: mục `RegistryKey` của máy đi qua applier khóa registry (không qua `FileApplier`), cha
+/// trước con, ghi journal; hoàn tác ngược (con trước cha). Khóa của user là việc làm tay.
+#[test]
+fn registry_keys_apply_and_roll_back() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let sid = lab.machine.source_users[0].sid.clone();
+    let fake = Arc::new(FakeRegApplier::default());
+    lab.machine.collectors = vec![
+        Arc::new(FakeRegCollector { owner: None }),
+        Arc::new(FakeRegCollector { owner: Some(sid) }),
+    ];
+    lab.machine.appliers = vec![fake.clone()];
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    check_transferred(&lab);
+    assert_eq!(
+        *fake.applied.lock().unwrap(),
+        [r"Software\Acme", r"Software\Acme\Sub"],
+        "chỉ khóa của máy được áp, cha trước con"
+    );
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.status != ItemStatus::Failed),
+        "{json}"
+    );
+    assert_eq!(report.manual_tasks.len(), 1, "{json}");
+    assert_eq!(report.manual_tasks[0].title, "Đặt lại cài đặt ứng dụng");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(
+        *fake.undone.lock().unwrap(),
+        [r"Software\Acme\Sub", r"Software\Acme"]
+    );
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// Một khóa bị applier từ chối (`Failed`) không dừng lượt áp: khóa sau vẫn áp, báo cáo ghi
+/// đúng mục lỗi, lệnh trả `EXIT_PARTIAL`; hoàn tác chỉ chạy các bước đã ghi.
+#[test]
+fn blocked_registry_key_fails_but_run_continues() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let fake = Arc::new(FakeRegApplier {
+        blocked: Some(r"Software\Acme"),
+        ..Default::default()
+    });
+    lab.machine.collectors = vec![Arc::new(FakeRegCollector { owner: None })];
+    lab.machine.appliers = vec![fake.clone()];
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    let err = target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_PARTIAL, "{err:#}");
+    check_transferred(&lab);
+    assert_eq!(*fake.applied.lock().unwrap(), [r"Software\Acme\Sub"]);
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    let failed: Vec<_> = report
+        .results
+        .iter()
+        .filter(|r| r.status == ItemStatus::Failed)
+        .map(|r| r.message.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(failed, ["khóa nằm trong danh sách chặn"], "{json}");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(*fake.undone.lock().unwrap(), [r"Software\Acme\Sub"]);
+    assert_eq!(tree(&lab.dst), before);
+}
+
 /// ADR 0009 mục 4: bước `ProfileCreated` trong journal (do bản agent ghi) không làm `rollback` của
 /// tos-cli kẹt: hồ sơ được giữ nguyên, báo việc làm tay, journal đóng lại. Xóa thật thuộc C-2.
 #[test]

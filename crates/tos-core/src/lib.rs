@@ -7,6 +7,8 @@ mod journal;
 mod planner;
 mod profile;
 pub mod received;
+#[cfg(test)]
+mod regkey_tests;
 mod report;
 mod rewrite;
 mod run;

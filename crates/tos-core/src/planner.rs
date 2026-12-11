@@ -106,7 +106,7 @@ pub trait DestProbe {
 
 #[derive(Clone, Debug)]
 pub struct Job {
-    /// Thư mục trước (nông → sâu), rồi file, registry, cài đặt.
+    /// Thư mục trước (nông → sâu), rồi file, registry (theo thứ tự manifest), cài đặt.
     pub items: Vec<Item>,
     pub ctx: ApplyContext,
     /// Sắp theo mức rồi theo thứ tự khai báo của `CheckCode` (ADR 0009 mục 1).
@@ -761,10 +761,18 @@ pub fn plan_with(
         );
     }
 
+    // Khóa registry theo vị trí trong manifest, không theo thứ tự chọn: collector xếp khóa cha
+    // trước khóa con (`tos_win::regkey`, ADR 0013), applier áp đúng thứ tự đó.
+    let position: BTreeMap<ItemId, usize> = manifest
+        .items
+        .iter()
+        .enumerate()
+        .map(|(n, i)| (i.id, n))
+        .collect();
     items.sort_by_key(|i| match &i.kind {
         ItemKind::Directory(d) => (0, d.path.rel.split('\\').count()),
         ItemKind::File(_) => (1, 0),
-        ItemKind::RegistryKey(_) => (2, 0),
+        ItemKind::RegistryKey(_) => (2, position.get(&i.id).copied().unwrap_or(usize::MAX)),
         ItemKind::Setting(_) => (3, 0),
     });
     let mut checks = checks.0;
@@ -903,7 +911,7 @@ pub fn fmt_bytes(n: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tos_model::{
         AppId, ConflictPolicy, DirItem, FileItem, ItemId, LogicalPath, RunContext, SCHEMA_VERSION,
         UserMapping,
@@ -911,8 +919,8 @@ mod tests {
 
     use super::*;
 
-    const OLD: &str = "S-1-5-21-1-2-3-1001";
-    const NEW: &str = "S-1-5-21-9-8-7-1002";
+    pub(crate) const OLD: &str = "S-1-5-21-1-2-3-1001";
+    pub(crate) const NEW: &str = "S-1-5-21-9-8-7-1002";
 
     fn machine(build: u32, arch: Arch) -> MachineInfo {
         MachineInfo {
@@ -956,7 +964,7 @@ mod tests {
         })
     }
 
-    fn fixture() -> (Manifest, Plan, TargetMachine) {
+    pub(crate) fn fixture() -> (Manifest, Plan, TargetMachine) {
         let p = || PathRoot::Profile(Sid(OLD.into()));
         let manifest = Manifest {
             schema_version: SCHEMA_VERSION,
