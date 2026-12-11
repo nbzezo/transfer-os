@@ -521,6 +521,10 @@ có mã chặn ở trên → `CheckCode::PlanInvalid` (`Error`). Mục `Setting`
 `install_dir`, gọi chung là **thành phần thực thi**, chỉ được áp khi app sở hữu nó có `strategy = CopyWhole` không bị chặn;
 có trong `selected` mà app không như thế → `Skipped` ("ứng dụng không chép nguyên khối"). Mỗi thành phần thực thi thuộc
 đúng một app (`validate`, mục 10). Thành phần khác (dữ liệu AppData/ProgramData, khóa cài đặt) theo `selected` như ADR 0011.
+**Gắn thành phần `Setting` 4 loại vào app (P5-1, `tos-apps/src/tier_b.rs`).** Thành phần trỏ vào thư mục cài của
+nhiều app thì thuộc app có thư mục cài **sâu nhất**, khi các thư mục đó lồng nhau. Nếu nó trỏ vào hai thư mục cài không lồng nhau,
+nó không thuộc app nào (không vào manifest, nên không được tạo lại trên máy đích), và **mọi** app liên quan có ghi chú
+`NOTE_SHARED_COMPONENT` ("có thành phần dùng chung với ứng dụng khác") trong `notes`.
 
 **Quan hệ với quy tắc ghép mục của ADR 0013 (mục 2, 4).** Quy tắc "mục của app chỉ áp khi app `Installed*`/
 `AlreadyInstalled`; app `Manual`/`Failed` thì mọi `components` thành `Skipped`" chỉ áp cho app `strategy = Reinstall`.
