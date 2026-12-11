@@ -340,7 +340,7 @@ fn manifest_codes_refuse_ambiguous_or_empty() {
 }
 
 #[test]
-fn no_yaml_reader_yet_means_not_reversible() {
+fn manifest_yaml_without_installers_or_bad_size_is_rejected() {
     assert_eq!(
         read_manifest_codes(b"PackageIdentifier: Acme.Writer\n"),
         None
@@ -970,4 +970,270 @@ fn required_control_case_is_reversible() {
         (AppOutcome::Installed, true, None)
     );
     assert_eq!(kinds(&j), ["started", "installed"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Đọc manifest YAML của V (`winget download`), điều kiện (f)
+
+/// Manifest gộp (dạng `winget download` ghi ra) với hai installer: x64 machine (MSI) và x64 user (exe, kế thừa mã ở
+/// gốc), thêm arm64 và neutral.
+const MANIFEST: &str = r#"# Manifest mẫu tự viết cho test.
+PackageIdentifier: Acme.Writer
+PackageVersion: "2.4.1"
+PackageLocale: en-US
+Publisher: Acme
+PackageName: Acme Writer
+License: Proprietary
+ShortDescription: Trình soạn thảo mẫu.
+Scope: user
+ProductCode: "{11111111-1111-1111-1111-111111111111}"
+Installers:
+  - Architecture: x64
+    InstallerType: msi
+    Scope: machine
+    InstallerUrl: https://example.invalid/acme-x64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    ProductCode: "{AAAAAAAA-0000-0000-0000-000000000001}"
+    AppsAndFeaturesEntries:
+      - DisplayName: Acme Writer
+        ProductCode: "{AAAAAAAA-0000-0000-0000-000000000001}"
+        UpgradeCode: "{BBBBBBBB-0000-0000-0000-000000000001}"
+      - DisplayName: Acme Writer Helper
+        ProductCode: "{AAAAAAAA-0000-0000-0000-000000000002}"
+  - Architecture: x64
+    InstallerType: exe
+    InstallerUrl: https://example.invalid/acme-x64-user.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerType: msi
+    Scope: machine
+    ProductCode: "{CCCCCCCC-0000-0000-0000-000000000001}"
+  - Architecture: neutral
+    InstallerType: zip
+    Scope: machine
+ManifestType: singleton
+ManifestVersion: 1.6.0
+"#;
+
+fn read_ok(yaml: &str) -> ManifestCodes {
+    read_manifest_codes(yaml.as_bytes()).expect("manifest hợp lệ")
+}
+
+#[test]
+fn manifest_yaml_valid_reads_every_installer_with_inheritance() {
+    let m = read_ok(MANIFEST);
+    assert_eq!(
+        m.installers,
+        vec![
+            inst(
+                Some(ManifestScope::Machine),
+                Some(Arch::X64),
+                &[
+                    "{AAAAAAAA-0000-0000-0000-000000000001}",
+                    "{AAAAAAAA-0000-0000-0000-000000000002}",
+                ],
+            ),
+            // Không khai Scope/ProductCode: lấy của gốc.
+            inst(
+                Some(ManifestScope::User),
+                Some(Arch::X64),
+                &["{11111111-1111-1111-1111-111111111111}"],
+            ),
+            inst(
+                Some(ManifestScope::Machine),
+                Some(Arch::Arm64),
+                &["{CCCCCCCC-0000-0000-0000-000000000001}"],
+            ),
+            // `neutral` không bao giờ khớp kiến trúc đã cài; mã kế thừa từ gốc.
+            inst(
+                Some(ManifestScope::Machine),
+                None,
+                &["{11111111-1111-1111-1111-111111111111}"],
+            ),
+        ]
+    );
+    assert_eq!(
+        read_manifest_codes_for(MANIFEST.as_bytes(), "Acme.Writer", "2.4.1"),
+        Some(m)
+    );
+}
+
+#[test]
+fn manifest_yaml_installers_by_scope_and_arch_feed_machine_codes() {
+    let m = read_ok(MANIFEST);
+    assert_eq!(
+        machine_codes(&m, Some(Arch::X64)),
+        codes(&[
+            "{aaaaaaaa-0000-0000-0000-000000000001}",
+            "{aaaaaaaa-0000-0000-0000-000000000002}",
+        ])
+    );
+    assert_eq!(
+        machine_codes(&m, Some(Arch::Arm64)),
+        codes(&["{cccccccc-0000-0000-0000-000000000001}"])
+    );
+    assert_eq!(machine_codes(&m, Some(Arch::X86)), None);
+    // Hai installer x64 machine khai mã khác nhau ⇒ mơ hồ.
+    let two = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+Installers:
+  - Architecture: x64
+    Scope: machine
+    ProductCode: "{A}"
+  - Architecture: x64
+    Scope: machine
+    ProductCode: "{B}"
+"#;
+    assert_eq!(machine_codes(&read_ok(two), Some(Arch::X64)), None);
+    // AppsAndFeaturesEntries ở gốc được áp cho installer không khai.
+    let root_arp = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+AppsAndFeaturesEntries:
+  - ProductCode: "{ROOT}"
+Installers:
+  - Architecture: x86
+    Scope: machine
+"#;
+    assert_eq!(
+        machine_codes(&read_ok(root_arp), Some(Arch::X86)),
+        codes(&["{root}"])
+    );
+}
+
+#[test]
+fn manifest_yaml_over_size_limit_is_rejected() {
+    let mut big = MANIFEST.to_string();
+    big.push('#');
+    big.push_str(&"x".repeat(MAX_MANIFEST_BYTES));
+    big.push('\n');
+    assert!(big.len() > MAX_MANIFEST_BYTES);
+    assert_eq!(read_manifest_codes(big.as_bytes()), None);
+    assert_eq!(
+        read_manifest_codes_for(big.as_bytes(), "Acme.Writer", "2.4.1"),
+        None
+    );
+    // Vừa đúng giới hạn vẫn đọc.
+    let mut fit = MANIFEST.to_string();
+    fit.push('#');
+    fit.push_str(&"x".repeat(MAX_MANIFEST_BYTES - fit.len() - 1));
+    fit.push('\n');
+    assert_eq!(fit.len(), MAX_MANIFEST_BYTES);
+    assert!(read_manifest_codes(fit.as_bytes()).is_some());
+}
+
+fn with_installers(n: usize) -> String {
+    let mut y =
+        String::from("PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n");
+    for _ in 0..n {
+        y.push_str("  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n");
+    }
+    y
+}
+
+#[test]
+fn manifest_yaml_over_installer_limit_is_rejected() {
+    let at = read_ok(&with_installers(MAX_MANIFEST_INSTALLERS));
+    assert_eq!(at.installers.len(), MAX_MANIFEST_INSTALLERS);
+    assert_eq!(
+        read_manifest_codes(with_installers(MAX_MANIFEST_INSTALLERS + 1).as_bytes()),
+        None
+    );
+    // Không installer nào: không chứng minh được gì.
+    assert_eq!(read_manifest_codes(with_installers(0).as_bytes()), None);
+}
+
+#[test]
+fn manifest_yaml_broken_or_wrong_types_are_rejected() {
+    let bad: &[&str] = &[
+        // Cú pháp hỏng.
+        "PackageIdentifier: [Acme.Writer\n",
+        "Installers:\n  - Architecture: x64\n   Scope: machine\n",
+        "\u{0}\u{1}\u{2}",
+        // Không phải ánh xạ.
+        "- a\n- b\n",
+        "just text\n",
+        // Thiếu trường bắt buộc.
+        "PackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Scope: machine\n",
+        // Kiểu sai.
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    ProductCode: [a, b]\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    AppsAndFeaturesEntries: \"{A}\"\n",
+        "PackageIdentifier: [a]\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        // Giá trị lạ.
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x65\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    Scope: system\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nScope: Machine\nInstallers:\n  - Architecture: x64\n",
+        // Mơ hồ: khai trùng trường, nhiều tài liệu, mã rỗng.
+        "PackageIdentifier: Acme.Writer\nPackageIdentifier: Evil.Other\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    Scope: machine\n    Scope: user\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n---\nPackageIdentifier: Acme.Writer\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    ProductCode: \"  \"\n",
+        // Rỗng.
+        "PackageIdentifier: \"\"\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"\"\nInstallers:\n  - Architecture: x64\n",
+    ];
+    for y in bad {
+        assert_eq!(read_manifest_codes(y.as_bytes()), None, "{y:?}");
+    }
+    // Không phải UTF-8.
+    assert_eq!(
+        read_manifest_codes(&[0xff, 0xfe, b'a', b':', b' ', 0xc3]),
+        None
+    );
+}
+
+#[test]
+fn manifest_yaml_installer_without_codes_fails_f() {
+    let y = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+Installers:
+  - Architecture: x64
+    Scope: machine
+    InstallerType: exe
+  - Architecture: x64
+    Scope: machine
+    AppsAndFeaturesEntries:
+      - DisplayName: Acme Writer
+"#;
+    let m = read_ok(y);
+    assert_eq!(
+        m.installers,
+        vec![
+            inst(Some(ManifestScope::Machine), Some(Arch::X64), &[]),
+            inst(Some(ManifestScope::Machine), Some(Arch::X64), &[]),
+        ]
+    );
+    assert_eq!(machine_codes(&m, Some(Arch::X64)), None);
+}
+
+#[test]
+fn manifest_yaml_id_or_version_mismatch_is_rejected() {
+    let y = MANIFEST.as_bytes();
+    // Mã gói không phân biệt hoa thường.
+    assert!(read_manifest_codes_for(y, "acme.WRITER", "2.4.1").is_some());
+    assert_eq!(read_manifest_codes_for(y, "Acme.Writer2", "2.4.1"), None);
+    assert_eq!(read_manifest_codes_for(y, "Acme", "2.4.1"), None);
+    assert_eq!(read_manifest_codes_for(y, "", "2.4.1"), None);
+    // Phiên bản phải đúng nguyên văn.
+    assert_eq!(read_manifest_codes_for(y, "Acme.Writer", "2.4.10"), None);
+    assert_eq!(read_manifest_codes_for(y, "Acme.Writer", "2.4"), None);
+    assert_eq!(read_manifest_codes_for(y, "Acme.Writer", " 2.4.1"), None);
+    assert_eq!(read_manifest_codes_for(y, "Acme.Writer", ""), None);
+}
+
+#[test]
+fn manifest_yaml_plain_version_keeps_its_text() {
+    // `1.10` không ngoặc là số với YAML: không được thành `1.1`.
+    let y = "PackageIdentifier: Acme.Writer\nPackageVersion: 1.10\nInstallers:\n  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n";
+    let got = read_manifest_codes_for(y.as_bytes(), "Acme.Writer", "1.10");
+    assert!(got.is_some());
+    assert_eq!(
+        read_manifest_codes_for(y.as_bytes(), "Acme.Writer", "1.1"),
+        None
+    );
 }

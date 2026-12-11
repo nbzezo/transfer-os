@@ -4,8 +4,8 @@
 //!
 //! Chưa có ở đây (việc sau): phân giải `winget.exe` theo danh tính gói App Installer và kiểm nguồn (làn W), chạy
 //! tiến trình thật có thời gian chờ và dừng cây tiến trình, đọc ảnh chụp khóa Uninstall, nối vào planner/agent (làn C),
-//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f) cần một bộ đọc YAML (phụ
-//! thuộc mới, chờ duyệt): tới khi có, [`read_manifest_codes`] trả `None` nên mọi bản cài là `reversible = false`.
+//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes_for`]
+//! (bộ đọc `serde_norway`, chỉ các trường cần, có giới hạn kích thước và số installer).
 //!
 //! Quyết định chỉ bằng mã thoát và dữ liệu cấu trúc, không đọc chữ in ra của winget. Không log tên app, mã winget,
 //! khóa hay đường dẫn (ADR 0013 mục 9).
@@ -450,13 +450,148 @@ pub struct ManifestCodes {
     pub installers: Vec<ManifestInstaller>,
 }
 
-/// Đọc manifest YAML của V. Kiểm kích thước trước. **Chưa có bộ đọc YAML** (phụ thuộc mới chờ duyệt): luôn `None`,
-/// nên (f) không đạt và mọi bản cài là `reversible = false`.
-pub fn read_manifest_codes(yaml: &[u8]) -> Option<ManifestCodes> {
+/// Phần của manifest YAML mà (f) cần. Các trường khác của winget bị bỏ qua; khai trùng một trường ⇒ lỗi (mơ hồ).
+#[derive(serde::Deserialize)]
+struct RawManifest {
+    #[serde(rename = "PackageIdentifier")]
+    package_identifier: String,
+    /// Chuỗi YAML thường như `1.10` vẫn được đọc nguyên chữ (không qua số), có test.
+    #[serde(rename = "PackageVersion")]
+    package_version: String,
+    #[serde(rename = "Scope")]
+    scope: Option<String>,
+    #[serde(rename = "ProductCode")]
+    product_code: Option<String>,
+    #[serde(rename = "AppsAndFeaturesEntries")]
+    apps_and_features_entries: Option<Vec<RawArpEntry>>,
+    #[serde(rename = "Installers")]
+    installers: Vec<RawInstaller>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawInstaller {
+    #[serde(rename = "Architecture")]
+    architecture: String,
+    #[serde(rename = "Scope")]
+    scope: Option<String>,
+    #[serde(rename = "ProductCode")]
+    product_code: Option<String>,
+    #[serde(rename = "AppsAndFeaturesEntries")]
+    apps_and_features_entries: Option<Vec<RawArpEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawArpEntry {
+    #[serde(rename = "ProductCode")]
+    product_code: Option<String>,
+}
+
+fn parse_scope(s: &str) -> Option<Option<ManifestScope>> {
+    match s {
+        "machine" => Some(Some(ManifestScope::Machine)),
+        "user" => Some(Some(ManifestScope::User)),
+        _ => None,
+    }
+}
+
+/// Kiến trúc winget → [`Arch`]. `arm`, `neutral` hợp lệ nhưng không bao giờ khớp kiến trúc đã cài (`Some(None)`);
+/// giá trị lạ ⇒ `None` (manifest bị từ chối).
+fn parse_arch(s: &str) -> Option<Option<Arch>> {
+    match s {
+        "x64" => Some(Some(Arch::X64)),
+        "x86" => Some(Some(Arch::X86)),
+        "arm64" => Some(Some(Arch::Arm64)),
+        "arm" | "neutral" => Some(None),
+        _ => None,
+    }
+}
+
+fn arp_codes(entries: &[RawArpEntry]) -> impl Iterator<Item = &String> {
+    entries.iter().filter_map(|e| e.product_code.as_ref())
+}
+
+/// Manifest V đã đọc: mã winget, phiên bản và mã theo từng installer.
+struct ParsedManifest {
+    id: String,
+    version: String,
+    codes: ManifestCodes,
+}
+
+fn parse_manifest(yaml: &[u8]) -> Option<ParsedManifest> {
     if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES {
         return None;
     }
-    None
+    // Lỗi cú pháp, kiểu sai, trường trùng, nhiều tài liệu ⇒ `None`. Không log lỗi: nó có thể chứa nội dung (mục 9).
+    let raw: RawManifest = serde_norway::from_slice(yaml).ok()?;
+    if raw.installers.is_empty() || raw.installers.len() > MAX_MANIFEST_INSTALLERS {
+        return None;
+    }
+    if raw.package_identifier.is_empty() || raw.package_version.is_empty() {
+        return None;
+    }
+    let root_scope = match raw.scope.as_deref() {
+        Some(s) => parse_scope(s)?,
+        None => None,
+    };
+    let mut installers = Vec::with_capacity(raw.installers.len());
+    for i in &raw.installers {
+        let scope = match i.scope.as_deref() {
+            Some(s) => parse_scope(s)?,
+            None => root_scope,
+        };
+        let arch = parse_arch(&i.architecture)?;
+        // Khai ở installer thì thay giá trị ở gốc (luật kế thừa của winget), từng trường riêng.
+        let code = i.product_code.as_ref().or(raw.product_code.as_ref());
+        let arp = i
+            .apps_and_features_entries
+            .as_deref()
+            .or(raw.apps_and_features_entries.as_deref())
+            .unwrap_or_default();
+        let mut product_codes: Vec<String> = Vec::new();
+        for c in code.into_iter().chain(arp_codes(arp)) {
+            if c.trim().is_empty() {
+                return None;
+            }
+            if !product_codes.contains(c) {
+                product_codes.push(c.clone());
+            }
+        }
+        installers.push(ManifestInstaller {
+            scope,
+            arch,
+            product_codes,
+        });
+    }
+    Some(ParsedManifest {
+        id: raw.package_identifier,
+        version: raw.package_version,
+        codes: ManifestCodes { installers },
+    })
+}
+
+/// Đọc manifest YAML của V (do `winget download` ghi ra), không kiểm mã gói hay phiên bản. Dùng
+/// [`read_manifest_codes_for`] khi biết gói và V (luôn đúng ở (f)).
+///
+/// `None` (⇒ (f) không đạt) khi: rỗng hay quá [`MAX_MANIFEST_BYTES`]; YAML lỗi, nhiều tài liệu, kiểu sai hay khai trùng
+/// trường; thiếu `PackageIdentifier`, `PackageVersion` hay `Installers`; không có hoặc quá
+/// [`MAX_MANIFEST_INSTALLERS`] installer; `Scope` hay `Architecture` có giá trị lạ; một `ProductCode` rỗng. `Scope`,
+/// `ProductCode`, `AppsAndFeaturesEntries` ở gốc được áp vào installer không tự khai trường đó.
+pub fn read_manifest_codes(yaml: &[u8]) -> Option<ManifestCodes> {
+    parse_manifest(yaml).map(|m| m.codes)
+}
+
+/// Như [`read_manifest_codes`], thêm: `PackageIdentifier` phải bằng `winget_id` (không phân biệt hoa thường ASCII, như
+/// winget) và `PackageVersion` phải bằng đúng `version`; lệch ⇒ `None`.
+pub fn read_manifest_codes_for(
+    yaml: &[u8],
+    winget_id: &str,
+    version: &str,
+) -> Option<ManifestCodes> {
+    let m = parse_manifest(yaml)?;
+    if !m.id.eq_ignore_ascii_case(winget_id) || m.version != version {
+        return None;
+    }
+    Some(m.codes)
 }
 
 /// Mã của các installer khớp scope `Machine` và kiến trúc `arch` đã cài. Khớp nghĩa là **đã khai và bằng**: installer
