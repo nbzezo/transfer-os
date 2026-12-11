@@ -298,7 +298,7 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
                 ("đã mã hóa", "không mã hóa")
             };
             eprintln!(
-                "Gói dở {old} trong {} {was} nên không dùng lại được cho lần xuất {now} này; tos-cli tạo gói mới. \
+                "Gói dở {old} trong {} là gói {was}, không dùng tiếp được cho lần xuất {now}; tos-cli tạo gói mới. \
                  Có thể xóa thư mục {old}.",
                 to.display()
             );
