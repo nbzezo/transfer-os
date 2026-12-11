@@ -4,8 +4,8 @@
 //!
 //! Chưa có ở đây (việc sau): phân giải `winget.exe` theo danh tính gói App Installer và kiểm nguồn (làn W), chạy
 //! tiến trình thật có thời gian chờ và dừng cây tiến trình, đọc ảnh chụp khóa Uninstall, nối vào planner/agent (làn C),
-//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f) cần một bộ đọc YAML (phụ
-//! thuộc mới, chờ duyệt): tới khi có, [`read_manifest_codes`] trả `None` nên mọi bản cài là `reversible = false`.
+//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes`]
+//! (bộ đọc `serde_norway`, chỉ các trường cần, có giới hạn kích thước và số installer).
 //!
 //! Quyết định chỉ bằng mã thoát và dữ liệu cấu trúc, không đọc chữ in ra của winget. Không log tên app, mã winget,
 //! khóa hay đường dẫn (ADR 0013 mục 9).
@@ -450,13 +450,271 @@ pub struct ManifestCodes {
     pub installers: Vec<ManifestInstaller>,
 }
 
-/// Đọc manifest YAML của V. Kiểm kích thước trước. **Chưa có bộ đọc YAML** (phụ thuộc mới chờ duyệt): luôn `None`,
-/// nên (f) không đạt và mọi bản cài là `reversible = false`.
-pub fn read_manifest_codes(yaml: &[u8]) -> Option<ManifestCodes> {
-    if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES {
+/// Số mục `AppsAndFeaturesEntries` tối đa ở gốc hay ở một installer; vượt ⇒ (f) không đạt.
+const MAX_MANIFEST_ARP_ENTRIES: usize = 16;
+/// Tổng số mã của mọi installer (đếm trước khử trùng, kể cả mã kế thừa từ gốc); vượt ⇒ (f) không đạt.
+const MAX_MANIFEST_PRODUCT_CODES: usize = 256;
+/// Độ dài tối đa (ký tự) một `ProductCode` (schema winget: 255); kiểm trước khi cấp phát.
+const MAX_PRODUCT_CODE_CHARS: usize = 255;
+/// Độ dài tối đa (ký tự) `PackageIdentifier`, `PackageVersion` (schema winget: 128); kiểm trước khi cấp phát.
+const MAX_ID_VERSION_CHARS: usize = 128;
+/// Độ dài tối đa (ký tự) giá trị `Scope`, `Architecture` (`machine`, `neutral`…); kiểm trước khi cấp phát.
+const MAX_ENUM_CHARS: usize = 16;
+/// Tổng số ký tự `[` và `{` tối đa trong cả tệp, đếm thô trước khi parse. libyaml tốn thời gian theo **bình phương độ
+/// lồng flow** (đo: 16 000 tầng 0,55–1,1 s; 500 000 tầng > 30 s), và loader của `serde_norway` chạy hết bộ parse trước
+/// khi deserialize. Độ lồng flow ≤ tổng số ngoặc mở, kể cả ngoặc trong chuỗi trích dẫn hay khối văn bản, nên giới hạn
+/// này không lách được (1 024 tầng: ~5 ms). Độ lồng dạng block không cần giới hạn riêng: libyaml tuyến tính với nó (đo:
+/// 16 000 tầng 3,6 ms), `serde_norway` bỏ qua trường không dùng bằng vòng lặp (không đệ quy), trường được đọc có giới
+/// hạn đệ quy 128 của nó.
+const MAX_MANIFEST_FLOW_OPENERS: usize = 1024;
+
+/// Quét thô trước khi parse, O(n), không cấp phát. Từ chối (`false`):
+/// - quá [`MAX_MANIFEST_FLOW_OPENERS`] ký tự `[`/`{`;
+/// - **anchor/alias**: alias có thể bắt bộ đọc duyệt lại một nút lớn ở mọi chỗ được đọc (bộ nhớ, thời gian vượt xa cỡ
+///   tệp) hay "billion laughs"; manifest winget không dùng. Bộ quét của libyaml (mà `serde_norway` dùng) đọc một token
+///   anchor/alias là `&` hay `*`, rồi ≥ 1 ký tự `[0-9A-Za-z_-]`, rồi bắt buộc khoảng trắng, xuống dòng, hết tệp hay một
+///   trong `?:,]}%@` và dấu backtick; sai mẫu ở đầu token là lỗi cú pháp (đã ra `None`). Ở đây cờ **mọi** chỗ khớp
+///   đủ mẫu mà không đứng ngay sau chữ/số ASCII (token không thể bắt đầu ngay sau chữ/số), kể cả khi thật ra là chữ
+///   trong chuỗi hay khối văn bản (ví dụ dòng ghi chú `*Added support`): từ chối thừa chỉ làm (f) không đạt, không
+///   bao giờ để lọt alias.
+///
+/// **Giới hạn còn lại (đã chấp nhận, ADR 0013 mục 4.5):** văn bản có đúng mẫu token anchor/alias (ví dụ dòng ghi chú
+/// `*Added support`) bị từ chối thừa: app đó chỉ mất bằng chứng (f) (về cài lại/làm tay), không bao giờ có bằng chứng
+/// sai. Nhận dạng đúng theo ngữ cảnh YAML cần luồng sự kiện của parser (không viết `unsafe` ngoài `tos-win`): nếu cần
+/// thì làm ADR để thay parser.
+fn prescan_ok(yaml: &[u8]) -> bool {
+    let mut openers = 0usize;
+    for (i, &b) in yaml.iter().enumerate() {
+        match b {
+            b'[' | b'{' => {
+                openers += 1;
+                if openers > MAX_MANIFEST_FLOW_OPENERS {
+                    return false;
+                }
+            }
+            b'&' | b'*' => {
+                let after_word = i
+                    .checked_sub(1)
+                    .and_then(|p| yaml.get(p))
+                    .is_some_and(u8::is_ascii_alphanumeric);
+                if !after_word && is_anchor_token(&yaml[i + 1..]) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `rest` (sau `&`/`*`) có bắt đầu bằng tên anchor hợp lệ với libyaml không: ≥ 1 ký tự `[0-9A-Za-z_-]`, rồi hết tệp hay
+/// một ký tự kết thúc. Byte ≥ 0x80 tính là kết thúc (libyaml nhận NEL, LS, PS là xuống dòng): chỉ có thể cờ thừa.
+fn is_anchor_token(rest: &[u8]) -> bool {
+    let name = rest
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        .count();
+    name > 0
+        && rest.get(name).is_none_or(|&c| {
+            c >= 0x80
+                || matches!(
+                    c,
+                    b' ' | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | 0
+                        | b'?'
+                        | b':'
+                        | b','
+                        | b']'
+                        | b'}'
+                        | b'%'
+                        | b'@'
+                        | b'`'
+                )
+        })
+}
+
+/// Dãy YAML có tối đa `N` phần tử. Khi đã có `N`, phần tử kế tiếp chỉ được dò có hay không (bỏ qua, không dựng, không
+/// cấp phát) rồi lỗi ngay; không đọc tiếp.
+struct Bounded<T, const N: usize>(Vec<T>);
+
+impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::Deserialize<'de> for Bounded<T, N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T, const N: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for V<T, N> {
+            type Value = Bounded<T, N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a sequence of at most {N} items")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while items.len() < N {
+                    match seq.next_element()? {
+                        Some(item) => items.push(item),
+                        None => return Ok(Bounded(items)),
+                    }
+                }
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(N + 1, &self));
+                }
+                Ok(Bounded(items))
+            }
+        }
+        d.deserialize_seq(V(std::marker::PhantomData))
+    }
+}
+
+/// Chuỗi YAML dài tối đa `N` ký tự: kiểm trên chuỗi mượn từ bộ đọc, trước khi chép.
+struct Text<const N: usize>(String);
+
+impl<'de, const N: usize> serde::Deserialize<'de> for Text<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const N: usize>;
+        impl<const N: usize> serde::de::Visitor<'_> for V<N> {
+            type Value = Text<N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a string of at most {N} characters")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Text<N>, E> {
+                if v.chars().nth(N).is_some() {
+                    return Err(E::invalid_length(N + 1, &self));
+                }
+                Ok(Text(v.to_owned()))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+type ArpEntries = Bounded<RawArpEntry, MAX_MANIFEST_ARP_ENTRIES>;
+type Code = Text<MAX_PRODUCT_CODE_CHARS>;
+type EnumText = Text<MAX_ENUM_CHARS>;
+
+/// Phần của manifest YAML mà (f) cần. Các trường khác của winget bị bỏ qua (không cấp phát); khai trùng một trường ⇒
+/// lỗi (mơ hồ).
+#[derive(serde::Deserialize)]
+struct RawManifest {
+    #[serde(rename = "PackageIdentifier")]
+    package_identifier: Text<MAX_ID_VERSION_CHARS>,
+    /// Chuỗi YAML thường như `1.10` vẫn được đọc nguyên chữ (không qua số), có test.
+    #[serde(rename = "PackageVersion")]
+    package_version: Text<MAX_ID_VERSION_CHARS>,
+    #[serde(rename = "Scope")]
+    scope: Option<EnumText>,
+    #[serde(rename = "ProductCode")]
+    product_code: Option<Code>,
+    #[serde(rename = "AppsAndFeaturesEntries")]
+    apps_and_features_entries: Option<ArpEntries>,
+    #[serde(rename = "Installers")]
+    installers: Bounded<RawInstaller, MAX_MANIFEST_INSTALLERS>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawInstaller {
+    #[serde(rename = "Architecture")]
+    architecture: EnumText,
+    #[serde(rename = "Scope")]
+    scope: Option<EnumText>,
+    #[serde(rename = "ProductCode")]
+    product_code: Option<Code>,
+    #[serde(rename = "AppsAndFeaturesEntries")]
+    apps_and_features_entries: Option<ArpEntries>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawArpEntry {
+    #[serde(rename = "ProductCode")]
+    product_code: Option<Code>,
+}
+
+fn parse_scope(s: &str) -> Option<Option<ManifestScope>> {
+    match s {
+        "machine" => Some(Some(ManifestScope::Machine)),
+        "user" => Some(Some(ManifestScope::User)),
+        _ => None,
+    }
+}
+
+/// Kiến trúc winget → [`Arch`]. `arm`, `neutral` hợp lệ nhưng không bao giờ khớp kiến trúc đã cài (`Some(None)`);
+/// giá trị lạ ⇒ `None` (manifest bị từ chối).
+fn parse_arch(s: &str) -> Option<Option<Arch>> {
+    match s {
+        "x64" => Some(Some(Arch::X64)),
+        "x86" => Some(Some(Arch::X86)),
+        "arm64" => Some(Some(Arch::Arm64)),
+        "arm" | "neutral" => Some(None),
+        _ => None,
+    }
+}
+
+/// Đọc manifest YAML của đúng gói `winget_id`, phiên bản `version` (do `winget download` ghi ra) cho điều kiện (f).
+///
+/// `None` (⇒ (f) không đạt) khi: rỗng hay quá [`MAX_MANIFEST_BYTES`]; có anchor/alias hay quá 1 024 ngoặc `[`/`{`
+/// (quét trước khi parse, có thể từ chối thừa); YAML lỗi, nhiều tài liệu, kiểu sai, khai trùng trường hay lồng quá giới
+/// hạn của `serde_norway`; thiếu `PackageIdentifier`, `PackageVersion` hay `Installers`; `PackageIdentifier` khác
+/// `winget_id` (không phân biệt hoa thường ASCII, như winget) hay `PackageVersion` khác đúng nguyên văn `version`; không
+/// có hoặc quá [`MAX_MANIFEST_INSTALLERS`] installer, quá 16 mục `AppsAndFeaturesEntries` một chỗ, chuỗi quá dài
+/// (`ProductCode` 255, mã gói/phiên bản 128, `Scope`/`Architecture` 16 ký tự) — các giới hạn này kiểm ngay lúc đọc;
+/// tổng quá 256 mã; `Scope` hay `Architecture` có giá trị lạ; một `ProductCode` rỗng.
+///
+/// `Scope`, `ProductCode`, `AppsAndFeaturesEntries` ở gốc được áp vào installer không tự khai trường đó (khai ở installer
+/// thì thay gốc, từng trường riêng). `product_codes` của mỗi installer đã sắp xếp, không trùng.
+pub fn read_manifest_codes(yaml: &[u8], winget_id: &str, version: &str) -> Option<ManifestCodes> {
+    if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES || !prescan_ok(yaml) {
         return None;
     }
-    None
+    // Lỗi cú pháp, kiểu sai, trường trùng, nhiều tài liệu ⇒ `None`. Không log lỗi: nó có thể chứa nội dung (mục 9).
+    let raw: RawManifest = serde_norway::from_slice(yaml).ok()?;
+    let (id, ver) = (raw.package_identifier.0, raw.package_version.0);
+    if id.is_empty() || ver.is_empty() || !id.eq_ignore_ascii_case(winget_id) || ver != version {
+        return None;
+    }
+    let raw_installers = raw.installers.0;
+    if raw_installers.is_empty() {
+        return None;
+    }
+    let root_scope = match &raw.scope {
+        Some(s) => parse_scope(&s.0)?,
+        None => None,
+    };
+    let root_arp = raw.apps_and_features_entries.as_ref().map(|a| &a.0[..]);
+    let mut total_codes = 0usize;
+    let mut installers = Vec::with_capacity(raw_installers.len());
+    for i in &raw_installers {
+        let scope = match &i.scope {
+            Some(s) => parse_scope(&s.0)?,
+            None => root_scope,
+        };
+        let arch = parse_arch(&i.architecture.0)?;
+        let code = i.product_code.as_ref().or(raw.product_code.as_ref());
+        let arp = i
+            .apps_and_features_entries
+            .as_ref()
+            .map(|a| &a.0[..])
+            .or(root_arp)
+            .unwrap_or_default();
+        let mut codes = std::collections::BTreeSet::new();
+        for c in code
+            .into_iter()
+            .chain(arp.iter().filter_map(|e| e.product_code.as_ref()))
+        {
+            total_codes += 1;
+            if total_codes > MAX_MANIFEST_PRODUCT_CODES || c.0.trim().is_empty() {
+                return None;
+            }
+            codes.insert(c.0.as_str());
+        }
+        installers.push(ManifestInstaller {
+            scope,
+            arch,
+            product_codes: codes.into_iter().map(str::to_owned).collect(),
+        });
+    }
+    Some(ManifestCodes { installers })
 }
 
 /// Mã của các installer khớp scope `Machine` và kiến trúc `arch` đã cài. Khớp nghĩa là **đã khai và bằng**: installer

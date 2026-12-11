@@ -340,16 +340,16 @@ fn manifest_codes_refuse_ambiguous_or_empty() {
 }
 
 #[test]
-fn no_yaml_reader_yet_means_not_reversible() {
+fn manifest_yaml_without_installers_or_bad_size_is_rejected() {
     assert_eq!(
-        read_manifest_codes(b"PackageIdentifier: Acme.Writer\n"),
+        read_manifest_codes(b"PackageIdentifier: Acme.Writer\n", "Acme.Writer", "1.0"),
         None
     );
     assert_eq!(
-        read_manifest_codes(&vec![b'a'; MAX_MANIFEST_BYTES + 1]),
+        read_manifest_codes(&vec![b'a'; MAX_MANIFEST_BYTES + 1], "Acme.Writer", "1.0"),
         None
     );
-    assert_eq!(read_manifest_codes(b""), None);
+    assert_eq!(read_manifest_codes(b"", "Acme.Writer", "1.0"), None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -970,4 +970,554 @@ fn required_control_case_is_reversible() {
         (AppOutcome::Installed, true, None)
     );
     assert_eq!(kinds(&j), ["started", "installed"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Đọc manifest YAML của V (`winget download`), điều kiện (f)
+
+/// Manifest gộp (dạng `winget download` ghi ra) với hai installer: x64 machine (MSI) và x64 user (exe, kế thừa mã ở
+/// gốc), thêm arm64 và neutral.
+const ID: &str = "Acme.Writer";
+const V: &str = "1.0";
+
+const MANIFEST: &str = r#"# Manifest mẫu tự viết cho test.
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+PackageLocale: en-US
+Publisher: Acme
+PackageName: Acme Writer
+License: Proprietary
+ShortDescription: Trình soạn thảo mẫu.
+Scope: user
+ProductCode: "{11111111-1111-1111-1111-111111111111}"
+Installers:
+  - Architecture: x64
+    InstallerType: msi
+    Scope: machine
+    InstallerUrl: https://example.invalid/acme-x64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    ProductCode: "{AAAAAAAA-0000-0000-0000-000000000001}"
+    AppsAndFeaturesEntries:
+      - DisplayName: Acme Writer
+        ProductCode: "{AAAAAAAA-0000-0000-0000-000000000001}"
+        UpgradeCode: "{BBBBBBBB-0000-0000-0000-000000000001}"
+      - DisplayName: Acme Writer Helper
+        ProductCode: "{AAAAAAAA-0000-0000-0000-000000000002}"
+  - Architecture: x64
+    InstallerType: exe
+    InstallerUrl: https://example.invalid/acme-x64-user.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerType: msi
+    Scope: machine
+    ProductCode: "{CCCCCCCC-0000-0000-0000-000000000001}"
+  - Architecture: neutral
+    InstallerType: zip
+    Scope: machine
+ManifestType: singleton
+ManifestVersion: 1.6.0
+"#;
+
+fn read_ok(yaml: &str) -> ManifestCodes {
+    read_manifest_codes(yaml.as_bytes(), ID, V).expect("manifest hợp lệ")
+}
+
+#[test]
+fn manifest_yaml_valid_reads_every_installer_with_inheritance() {
+    let m = read_ok(MANIFEST);
+    assert_eq!(
+        m.installers,
+        vec![
+            inst(
+                Some(ManifestScope::Machine),
+                Some(Arch::X64),
+                &[
+                    "{AAAAAAAA-0000-0000-0000-000000000001}",
+                    "{AAAAAAAA-0000-0000-0000-000000000002}",
+                ],
+            ),
+            // Không khai Scope/ProductCode: lấy của gốc.
+            inst(
+                Some(ManifestScope::User),
+                Some(Arch::X64),
+                &["{11111111-1111-1111-1111-111111111111}"],
+            ),
+            inst(
+                Some(ManifestScope::Machine),
+                Some(Arch::Arm64),
+                &["{CCCCCCCC-0000-0000-0000-000000000001}"],
+            ),
+            // `neutral` không bao giờ khớp kiến trúc đã cài; mã kế thừa từ gốc.
+            inst(
+                Some(ManifestScope::Machine),
+                None,
+                &["{11111111-1111-1111-1111-111111111111}"],
+            ),
+        ]
+    );
+    assert_eq!(
+        read_manifest_codes(MANIFEST.as_bytes(), "Acme.Writer", "1.0"),
+        Some(m)
+    );
+}
+
+#[test]
+fn manifest_yaml_installers_by_scope_and_arch_feed_machine_codes() {
+    let m = read_ok(MANIFEST);
+    assert_eq!(
+        machine_codes(&m, Some(Arch::X64)),
+        codes(&[
+            "{aaaaaaaa-0000-0000-0000-000000000001}",
+            "{aaaaaaaa-0000-0000-0000-000000000002}",
+        ])
+    );
+    assert_eq!(
+        machine_codes(&m, Some(Arch::Arm64)),
+        codes(&["{cccccccc-0000-0000-0000-000000000001}"])
+    );
+    assert_eq!(machine_codes(&m, Some(Arch::X86)), None);
+    // Hai installer x64 machine khai mã khác nhau ⇒ mơ hồ.
+    let two = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+Installers:
+  - Architecture: x64
+    Scope: machine
+    ProductCode: "{A}"
+  - Architecture: x64
+    Scope: machine
+    ProductCode: "{B}"
+"#;
+    assert_eq!(machine_codes(&read_ok(two), Some(Arch::X64)), None);
+    // AppsAndFeaturesEntries ở gốc được áp cho installer không khai.
+    let root_arp = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+AppsAndFeaturesEntries:
+  - ProductCode: "{ROOT}"
+Installers:
+  - Architecture: x86
+    Scope: machine
+"#;
+    assert_eq!(
+        machine_codes(&read_ok(root_arp), Some(Arch::X86)),
+        codes(&["{root}"])
+    );
+}
+
+#[test]
+fn manifest_yaml_over_size_limit_is_rejected() {
+    let mut big = MANIFEST.to_string();
+    big.push('#');
+    big.push_str(&"x".repeat(MAX_MANIFEST_BYTES));
+    big.push('\n');
+    assert!(big.len() > MAX_MANIFEST_BYTES);
+    assert_eq!(read_manifest_codes(big.as_bytes(), ID, V), None);
+    assert_eq!(
+        read_manifest_codes(big.as_bytes(), "Acme.Writer", "1.0"),
+        None
+    );
+    // Vừa đúng giới hạn vẫn đọc.
+    let mut fit = MANIFEST.to_string();
+    fit.push('#');
+    fit.push_str(&"x".repeat(MAX_MANIFEST_BYTES - fit.len() - 1));
+    fit.push('\n');
+    assert_eq!(fit.len(), MAX_MANIFEST_BYTES);
+    assert!(read_manifest_codes(fit.as_bytes(), ID, V).is_some());
+}
+
+fn with_installers(n: usize) -> String {
+    let mut y =
+        String::from("PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n");
+    for _ in 0..n {
+        y.push_str("  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n");
+    }
+    y
+}
+
+#[test]
+fn manifest_yaml_over_installer_limit_is_rejected() {
+    let at = read_ok(&with_installers(MAX_MANIFEST_INSTALLERS));
+    assert_eq!(at.installers.len(), MAX_MANIFEST_INSTALLERS);
+    assert_eq!(
+        read_manifest_codes(
+            with_installers(MAX_MANIFEST_INSTALLERS + 1).as_bytes(),
+            ID,
+            V
+        ),
+        None
+    );
+    // Không installer nào: không chứng minh được gì.
+    assert_eq!(
+        read_manifest_codes(with_installers(0).as_bytes(), ID, V),
+        None
+    );
+}
+
+#[test]
+fn manifest_yaml_broken_or_wrong_types_are_rejected() {
+    let bad: &[&str] = &[
+        // Cú pháp hỏng.
+        "PackageIdentifier: [Acme.Writer\n",
+        "Installers:\n  - Architecture: x64\n   Scope: machine\n",
+        "\u{0}\u{1}\u{2}",
+        // Không phải ánh xạ.
+        "- a\n- b\n",
+        "just text\n",
+        // Thiếu trường bắt buộc.
+        "PackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Scope: machine\n",
+        // Kiểu sai.
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    ProductCode: [a, b]\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    AppsAndFeaturesEntries: \"{A}\"\n",
+        "PackageIdentifier: [a]\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        // Giá trị lạ.
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x65\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    Scope: system\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nScope: Machine\nInstallers:\n  - Architecture: x64\n",
+        // Mơ hồ: khai trùng trường, nhiều tài liệu, mã rỗng.
+        "PackageIdentifier: Acme.Writer\nPackageIdentifier: Evil.Other\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    Scope: machine\n    Scope: user\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n---\nPackageIdentifier: Acme.Writer\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n    ProductCode: \"  \"\n",
+        // Rỗng.
+        "PackageIdentifier: \"\"\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n",
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"\"\nInstallers:\n  - Architecture: x64\n",
+    ];
+    for y in bad {
+        assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None, "{y:?}");
+    }
+    // Không phải UTF-8.
+    assert_eq!(
+        read_manifest_codes(&[0xff, 0xfe, b'a', b':', b' ', 0xc3], ID, V),
+        None
+    );
+}
+
+#[test]
+fn manifest_yaml_installer_without_codes_fails_f() {
+    let y = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "1.0"
+Installers:
+  - Architecture: x64
+    Scope: machine
+    InstallerType: exe
+  - Architecture: x64
+    Scope: machine
+    AppsAndFeaturesEntries:
+      - DisplayName: Acme Writer
+"#;
+    let m = read_ok(y);
+    assert_eq!(
+        m.installers,
+        vec![
+            inst(Some(ManifestScope::Machine), Some(Arch::X64), &[]),
+            inst(Some(ManifestScope::Machine), Some(Arch::X64), &[]),
+        ]
+    );
+    assert_eq!(machine_codes(&m, Some(Arch::X64)), None);
+}
+
+#[test]
+fn manifest_yaml_id_or_version_mismatch_is_rejected() {
+    let y = MANIFEST.as_bytes();
+    // Mã gói không phân biệt hoa thường.
+    assert!(read_manifest_codes(y, "acme.WRITER", "1.0").is_some());
+    assert_eq!(read_manifest_codes(y, "Acme.Writer2", "1.0"), None);
+    assert_eq!(read_manifest_codes(y, "Acme", "1.0"), None);
+    assert_eq!(read_manifest_codes(y, "", "1.0"), None);
+    // Phiên bản phải đúng nguyên văn.
+    assert_eq!(read_manifest_codes(y, "Acme.Writer", "1.00"), None);
+    assert_eq!(read_manifest_codes(y, "Acme.Writer", "1"), None);
+    assert_eq!(read_manifest_codes(y, "Acme.Writer", " 1.0"), None);
+    assert_eq!(read_manifest_codes(y, "Acme.Writer", ""), None);
+}
+
+#[test]
+fn manifest_yaml_plain_version_keeps_its_text() {
+    // `1.10` không ngoặc là số với YAML: không được thành `1.1`.
+    let y = "PackageIdentifier: Acme.Writer\nPackageVersion: 1.10\nInstallers:\n  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n";
+    let got = read_manifest_codes(y.as_bytes(), "Acme.Writer", "1.10");
+    assert!(got.is_some());
+    assert_eq!(
+        read_manifest_codes(y.as_bytes(), "Acme.Writer", "1.1"),
+        None
+    );
+}
+
+fn manifest_with(root_extra: &str, installers: &str) -> String {
+    format!(
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\n{root_extra}Installers:\n{installers}"
+    )
+}
+
+#[test]
+fn manifest_yaml_anchors_and_aliases_are_rejected() {
+    let big = "x".repeat(900_000);
+    let mut bomb = format!(
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"1.0\"\nX: &s \"{big}\"\nInstallers:\n"
+    );
+    for _ in 0..MAX_MANIFEST_INSTALLERS {
+        bomb.push_str("  - Architecture: x64\n    Scope: machine\n    ProductCode: *s\n");
+    }
+    assert!(bomb.len() <= MAX_MANIFEST_BYTES);
+    let mut laughs = String::from("a: &a [x, x, x, x, x, x, x, x, x]\n");
+    for c in b'b'..=b'i' {
+        let p = (c - 1) as char;
+        laughs.push_str(&format!(
+            "{c}: &{c} [*{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}]\n",
+            c = c as char
+        ));
+    }
+    let laughs = manifest_with(
+        &laughs,
+        "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n",
+    );
+    let cases = [
+        bomb,
+        laughs,
+        // Anchor không có alias, alias trong flow, alias làm khóa, anchor ở gốc tài liệu.
+        manifest_with("", "  - &i Architecture: x64\n"),
+        manifest_with(
+            "",
+            "  - {Architecture: x64, ProductCode: &c \"{A}\"}\n  - {Architecture: x86, ProductCode: *c}\n",
+        ),
+        manifest_with("X: &k Scope\n", "  - Architecture: x64\n    *k : machine\n"),
+        format!("&root\n{}", manifest_with("", "  - Architecture: x64\n")),
+        // Merge key `<<` cần alias.
+        manifest_with(
+            "Base: &b {Scope: machine}\n",
+            "  - <<: *b\n    Architecture: x64\n",
+        ),
+    ];
+    for y in &cases {
+        assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None, "{:.80}", y);
+    }
+    // `&`, `*` trong chữ thường gặp không phải anchor/alias: vẫn đọc được.
+    let ok = manifest_with(
+        "ShortDescription: Save & share, 5 * 3\nPackageUrl: https://example.invalid/a?x=1&y=2*z\n",
+        "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n",
+    );
+    assert!(read_manifest_codes(ok.as_bytes(), ID, V).is_some());
+}
+
+#[test]
+fn manifest_yaml_deep_nesting_is_bounded() {
+    let inst = "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n";
+    let deep = |root_extra: String| manifest_with(&root_extra, inst);
+    let expected = read_ok(&deep(String::new()));
+    let start = std::time::Instant::now();
+    // Lồng flow (libyaml tốn thời gian theo bình phương độ lồng): bị chặn trước khi parse, kể cả khi ngoặc đóng nằm
+    // trong chuỗi trích dẫn (bộ đếm theo độ lồng thô chỉ thấy sâu 1).
+    let n = 100_000;
+    let flow = [
+        deep(format!("X: {}{}\n", "[".repeat(n), "]".repeat(n))),
+        deep(format!("X: {}x{}\n", "{a: ".repeat(n), "}".repeat(n))),
+        deep(format!("X: {}x{}\n", "['[\"]\", ".repeat(n), "]".repeat(n))),
+        deep(format!("X: {}x{}\n", "[\"]\", ".repeat(n), "]".repeat(n))),
+    ];
+    for y in &flow {
+        assert!(y.len() <= MAX_MANIFEST_BYTES);
+        assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None, "{:.60}", y);
+    }
+    // Lồng block ở trường bỏ qua (LF, CR đơn, CRLF; dãy, ánh xạ, dãy gọn `- - -`, khóa phức `? ? ?`): libyaml và
+    // `serde_norway` xử lý tuyến tính, không giới hạn riêng: đọc đúng mã, nhanh.
+    for eol in ["\n", "\r", "\r\n"] {
+        let mut block_seq = format!("X:{eol}");
+        let mut block_map = format!("X:{eol}");
+        for i in 1..1_400 {
+            block_seq.push_str(&format!("{}-{eol}", " ".repeat(i)));
+            block_map.push_str(&format!("{}a:{eol}", " ".repeat(i)));
+        }
+        let cases = [
+            deep(block_seq),
+            deep(block_map),
+            deep(format!("X:{eol}{}a{eol}", "- ".repeat(200_000))),
+            deep(format!("X:{eol}  {}a{eol}", "? ".repeat(200_000))),
+        ];
+        for y in &cases {
+            assert!(y.len() <= MAX_MANIFEST_BYTES);
+            assert_eq!(
+                read_manifest_codes(y.as_bytes(), ID, V).as_ref(),
+                Some(&expected),
+                "{eol:?} {:.40}",
+                y
+            );
+        }
+    }
+    // Lồng sâu ở trường được đọc: sai kiểu hay quá giới hạn đệ quy ⇒ `None`.
+    let kept = manifest_with(
+        "",
+        &format!(
+            "  - Architecture: x64\n    ProductCode:\n{}a\n",
+            (1..1_000)
+                .map(|i| format!("{}- \n", " ".repeat(i + 4)))
+                .collect::<String>()
+        ),
+    );
+    assert_eq!(read_manifest_codes(kept.as_bytes(), ID, V), None);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    // Giới hạn tổng số ngoặc mở: 1 024 (rải hay lồng, tính cả `{` của mã) vẫn đọc, 1 025 thì không.
+    let base = deep(String::new())
+        .bytes()
+        .filter(|b| matches!(b, b'[' | b'{'))
+        .count();
+    let limit = 1_024 - base;
+    let spread = |k: usize| deep(format!("ReleaseNotes: \"{}\"\n", "[x] ".repeat(k)));
+    assert_eq!(
+        read_manifest_codes(spread(limit).as_bytes(), ID, V),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        read_manifest_codes(spread(limit + 1).as_bytes(), ID, V),
+        None
+    );
+    let nested = |k: usize| deep(format!("Tags: {}x{}\n", "[".repeat(k), "]".repeat(k)));
+    assert_eq!(
+        read_manifest_codes(nested(limit).as_bytes(), ID, V),
+        Some(expected)
+    );
+    assert_eq!(
+        read_manifest_codes(nested(limit + 1).as_bytes(), ID, V),
+        None
+    );
+}
+
+#[test]
+fn manifest_yaml_text_that_only_looks_like_yaml_syntax_is_read() {
+    let inst = "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{A}\"\n";
+    let expected = read_ok(&manifest_with("", inst));
+    let root = concat!(
+        "PackageUrl: \"https://host.invalid/?&x=1\"\n",
+        "ReleaseNotesUrl: https://host.invalid/notes?a=1&b=2*c\n",
+        "Copyright: \"&copy; Acme\"\n",
+        "ShortDescription: Save & share, 5 * 3, 2*x\n",
+        "ReleaseNotes: |-\n",
+        "  **New** [beta] [[docs]] {x} {{y}} [link](https://host.invalid/a?b&c)\n",
+        "  - *Added* support for *.yaml and *.yml, a*b, &&, **\n",
+        "  * item [1]\n",
+        "                                                                                  deeply indented text\n",
+        "Tags:\n",
+        "  - c++\n",
+        "  - \"[x]\"\n",
+        "Description: >\n",
+        "  [ { unbalanced\n",
+    );
+    let y = manifest_with(root, inst);
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), Some(expected));
+}
+
+fn arp(n: usize, tag: &str) -> String {
+    (0..n)
+        .map(|k| format!("      - ProductCode: \"{{{tag}-{k}}}\"\n"))
+        .collect()
+}
+
+#[test]
+fn manifest_yaml_entry_and_code_limits() {
+    let installer = |n: usize, tag: &str| {
+        format!(
+            "  - Architecture: x64\n    Scope: machine\n    AppsAndFeaturesEntries:\n{}",
+            arp(n, tag)
+        )
+    };
+    // Mỗi chỗ tối đa 16 mục AppsAndFeaturesEntries.
+    let sixteen = manifest_with("", &installer(16, "A"));
+    assert_eq!(
+        read_manifest_codes(sixteen.as_bytes(), ID, V).map(|m| m.installers[0].product_codes.len()),
+        Some(16)
+    );
+    assert_eq!(
+        read_manifest_codes(manifest_with("", &installer(17, "A")).as_bytes(), ID, V),
+        None
+    );
+    let root17 = manifest_with(
+        &format!(
+            "AppsAndFeaturesEntries:\n{}",
+            arp(17, "R").replace("      -", "  -")
+        ),
+        "  - Architecture: x64\n",
+    );
+    assert_eq!(read_manifest_codes(root17.as_bytes(), ID, V), None);
+    // Tổng mã tối đa 256 (kể cả mã kế thừa từ gốc).
+    let inherit = |installers: usize| {
+        manifest_with(
+            &format!(
+                "AppsAndFeaturesEntries:\n{}",
+                arp(16, "R").replace("      -", "  -")
+            ),
+            &"  - Architecture: x64\n    Scope: machine\n".repeat(installers),
+        )
+    };
+    assert!(read_manifest_codes(inherit(16).as_bytes(), ID, V).is_some());
+    assert_eq!(read_manifest_codes(inherit(17).as_bytes(), ID, V), None);
+    // ProductCode tối đa 255 ký tự.
+    let code = |n: usize| {
+        manifest_with(
+            "",
+            &format!(
+                "  - Architecture: x64\n    ProductCode: \"{}\"\n",
+                "é".repeat(n)
+            ),
+        )
+    };
+    assert!(read_manifest_codes(code(255).as_bytes(), ID, V).is_some());
+    assert_eq!(read_manifest_codes(code(256).as_bytes(), ID, V), None);
+    assert_eq!(read_manifest_codes(code(900_000).as_bytes(), ID, V), None);
+    // Tổng đếm trước khi khử trùng: 16 installer × 17 mã giống nhau = 272 > 256.
+    let same = |installers: usize| {
+        manifest_with(
+            "",
+            &format!(
+                "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{{S}}\"\n    AppsAndFeaturesEntries:\n{}",
+                "      - ProductCode: \"{S}\"\n".repeat(16)
+            )
+            .repeat(installers),
+        )
+    };
+    assert_eq!(
+        read_manifest_codes(same(15).as_bytes(), ID, V)
+            .map(|m| m.installers[0].product_codes.clone()),
+        Some(vec!["{S}".to_string()])
+    );
+    assert_eq!(read_manifest_codes(same(16).as_bytes(), ID, V), None);
+    // Mã gói, phiên bản tối đa 128 ký tự; Scope, Architecture tối đa 16.
+    let long_id = "A".repeat(129);
+    let y = format!(
+        "PackageIdentifier: {long_id}\nPackageVersion: \"1.0\"\nInstallers:\n  - Architecture: x64\n"
+    );
+    assert_eq!(read_manifest_codes(y.as_bytes(), &long_id, V), None);
+    let long_v = "1".repeat(129);
+    let y = format!(
+        "PackageIdentifier: Acme.Writer\nPackageVersion: \"{long_v}\"\nInstallers:\n  - Architecture: x64\n"
+    );
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, &long_v), None);
+    let y = manifest_with("", &format!("  - Architecture: x64{}\n", " x".repeat(10)));
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None);
+    // Phần tử thứ 65 sai kiểu vẫn bị chặn vì vượt giới hạn (không được dựng).
+    let y = format!("{}  - 42\n", with_installers(MAX_MANIFEST_INSTALLERS));
+    assert_eq!(read_manifest_codes(y.as_bytes(), ID, V), None);
+}
+
+#[test]
+fn manifest_yaml_codes_are_sorted_and_deduplicated() {
+    let y = manifest_with(
+        "",
+        "  - Architecture: x64\n    Scope: machine\n    ProductCode: \"{B}\"\n    AppsAndFeaturesEntries:\n      - ProductCode: \"{B}\"\n      - ProductCode: \"{A}\"\n      - ProductCode: \"{B}\"\n      - DisplayName: no code\n",
+    );
+    assert_eq!(
+        read_manifest_codes(y.as_bytes(), ID, V).map(|m| m.installers),
+        Some(vec![inst(
+            Some(ManifestScope::Machine),
+            Some(Arch::X64),
+            &["{A}", "{B}"]
+        )])
+    );
 }
