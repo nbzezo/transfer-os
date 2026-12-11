@@ -1641,6 +1641,7 @@ dependencies = [
  "windows",
  "windows-core",
  "winreg",
+ "zeroize",
 ]
 
 [[package]]

@@ -773,7 +773,7 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &Path, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
-        let mut cmd = std::process::Command::new(program);
+        let mut cmd = tos_win::child_command(program);
         cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
