@@ -222,8 +222,8 @@ jobs:
           exit $fail
 
   # cargo-deny (deny.toml): giấy phép, lỗ hổng RustSec, crate bị yank, nguồn crate, cho workspace gốc và GUI. Chỉ đọc
-  # Cargo.lock, không build. Đẩy vào main luôn chạy; advisory công bố sau chỉ bị phát hiện ở lần chạy kế (chưa có lịch
-  # chạy định kỳ). Action ghim theo SHA commit của tag.
+  # Cargo.lock, không build. Đẩy vào main luôn chạy; advisory công bố sau do deny-weekly.yml (hằng tuần) bắt. Action
+  # ghim theo SHA commit của tag.
   deny:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.deny == 'true'

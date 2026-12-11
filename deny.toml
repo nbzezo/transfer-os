@@ -3,8 +3,9 @@
 # của .github/workflows/ci.yml.
 
 [graph]
-# Sản phẩm chỉ chạy Windows 11 x64: không xét phụ thuộc chỉ dành cho nền tảng khác (ví dụ gtk-rs của Tauri trên Linux).
-targets = ["x86_64-pc-windows-msvc"]
+# Sản phẩm chỉ chạy Windows 11 (x64, và ARM64 theo KE-HOACH): không xét phụ thuộc chỉ dành cho nền tảng khác (ví dụ
+# gtk-rs của Tauri trên Linux).
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 all-features = true
 
 [advisories]
