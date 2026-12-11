@@ -254,7 +254,7 @@ impl Agent {
                 let bs = store.read(&b).found().ok_or_else(missing)?;
                 // Gói nền đã bị gói tăng dần khác dùng làm nền (áp chồng sẽ trộn lẫn, ADR 0016 mục 5): hoàn tác không
                 // giúp gì.
-                if store.consumed_as_base_by_other(&b, Some(&id)) {
+                if store.consumed_as_base_by_other(&b, Some(id)) {
                     return Err(err(
                         ErrorCode::BaseAlreadyApplied,
                         format!(

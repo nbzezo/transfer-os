@@ -910,8 +910,7 @@ fn two_incrementals_never_both_use_the_base() {
             std::thread::spawn(move || {
                 g.wait();
                 s.set_apply(me, Apply::Applying, &WinFs).unwrap();
-                let ok = tos_core::received::net::use_base(&s, &i, me, BASE).is_ok();
-                ok
+                tos_core::received::net::use_base(&s, &i, me, BASE).is_ok()
             })
         };
         let (q, r) = (side(PKG), side(TANG_2));
