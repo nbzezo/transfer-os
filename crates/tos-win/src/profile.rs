@@ -472,6 +472,15 @@ impl UserHive {
         }
     }
 
+    /// Như [`UserHive::subkeys`] nhưng báo lỗi: khóa không có → rỗng; không mở được hay lỗi khi liệt kê → `Err`.
+    pub fn try_subkeys(&self, subkey: &str) -> io::Result<Vec<String>> {
+        match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(k) => k.enum_keys().collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Tên các khóa con trực tiếp của `subkey`; khóa không có hoặc lỗi đọc → rỗng.
     pub fn subkeys(&self, subkey: &str) -> Vec<String> {
         self.key

@@ -59,7 +59,7 @@ pub const EXTRA_FILES: &[(&str, &str, &str)] = &[
 ];
 
 /// Đuôi không bao giờ chép: bộ đệm hộp thư Exchange/Microsoft 365/IMAP.
-pub const NEVER_EXT: &[&str] = &[".ost", ".nst"];
+pub use crate::never::NEVER_EXT;
 
 /// Value duy nhất module được đọc trong hồ sơ Outlook. Không có value mật khẩu: muốn đọc thêm phải sửa enum này
 /// (và test `outlook.rs` khẳng định không tên nào chứa `Password`).
@@ -131,7 +131,7 @@ pub trait ProfileReader {
 #[cfg(windows)]
 impl ProfileReader for tos_win::profile::UserHive {
     fn subkeys(&self, key: &str) -> std::io::Result<Vec<String>> {
-        Ok(tos_win::profile::UserHive::subkeys(self, key))
+        tos_win::profile::UserHive::try_subkeys(self, key)
     }
 
     fn value(&self, key: &str, value: ProfileValue) -> std::io::Result<Option<RegData>> {
@@ -186,6 +186,8 @@ pub enum PstSkip {
     Unreadable,
     /// Không có file.
     Missing,
+    /// Trong hồ sơ nhưng dưới thư mục không bao giờ chép ([`crate::never::NEVER_DIRS`]: Credential Manager, token...).
+    Protected,
 }
 
 /// Điều người dùng cần biết, thành [`ManualTask`]. Không chứa đường dẫn đầy đủ.
@@ -197,8 +199,8 @@ pub enum Warning {
     Unreadable { what: String },
 }
 
-/// Dữ liệu Outlook của một user.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Dữ liệu Outlook của một user. `Debug` chỉ in số lượng, không in đường dẫn hay email.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Found {
     /// `.pst` chép được, người dùng chọn từng file.
     pub psts: Vec<Pst>,
@@ -206,6 +208,19 @@ pub struct Found {
     pub files: Vec<FileTarget>,
     pub accounts: Vec<Account>,
     pub warnings: Vec<Warning>,
+}
+
+impl std::fmt::Debug for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Found({} pst, {} file, {} tài khoản, {:?})",
+            self.psts.len(),
+            self.files.len(),
+            self.accounts.len(),
+            self.warnings
+        )
+    }
 }
 
 impl Found {
@@ -224,13 +239,27 @@ impl Found {
 pub fn scan_user(user: &UserProfile, root: &Path, reg: &dyn ProfileReader) -> Found {
     let mut found = Found::default();
     let mut seen = BTreeSet::new();
-    for dir in PST_DIRS {
+    // Chính gốc hồ sơ phải là thư mục thật (không junction/liên kết ra ngoài): không thì không chép file nào, chỉ đọc
+    // tài khoản; `.pst` hồ sơ Outlook trỏ tới thành việc tự chép.
+    let root_ok = matches!(probe(root, true), Probe::Found(_));
+    if !root_ok {
+        found.warnings.push(Warning::Unreadable {
+            what: "thư mục người dùng".into(),
+        });
+    }
+    for dir in PST_DIRS.iter().filter(|_| root_ok) {
         for (rel, file_name, bytes) in list_files(root, dir, "", ".pst", &mut found) {
             push_pst(user, &mut found, &mut seen, rel, file_name, bytes);
         }
     }
-    for (dir, prefix, ext) in EXTRA_FILES {
-        for (rel, _, _) in list_files(root, dir, prefix, ext, &mut found) {
+    for (dir, prefix, ext) in EXTRA_FILES.iter().filter(|_| root_ok) {
+        for (rel, name, _) in list_files(root, dir, prefix, ext, &mut found) {
+            if !allowed(&rel) {
+                found.warnings.push(Warning::Unreadable {
+                    what: format!("{name} (thư mục không được chép)"),
+                });
+                continue;
+            }
             if let Ok(path) = LogicalPath::new(PathRoot::Profile(user.sid.clone()), rel) {
                 found.files.push(FileTarget {
                     path,
@@ -254,9 +283,17 @@ pub fn scan_user(user: &UserProfile, root: &Path, reg: &dyn ProfileReader) -> Fo
         for name in names {
             let profile = format!(r"{profiles}\{name}");
             read_accounts(reg, &profile, &mut found);
-            read_pst_paths(user, root, reg, &profile, &mut found, &mut seen);
+            read_pst_paths(user, root, root_ok, reg, &profile, &mut found, &mut seen);
         }
     }
+    // Một cảnh báo giống hệt (lỗi đọc lặp lại ở nhiều khóa) chỉ thành một việc làm tay.
+    let mut unique = Vec::with_capacity(found.warnings.len());
+    for w in found.warnings.drain(..) {
+        if !unique.contains(&w) {
+            unique.push(w);
+        }
+    }
+    found.warnings = unique;
     found
 }
 
@@ -298,10 +335,13 @@ pub fn manual_tasks(found: &Found) -> Vec<ManualTask> {
     if found.has_autocomplete() {
         tasks.push(ManualTask {
             title: "Khôi phục danh sách tự điền của Outlook".into(),
-            detail: "Danh sách tự điền đã được chép nhưng Outlook chỉ dùng tệp gắn với hồ sơ mới. Sau khi thêm tài \
-                     khoản và mở Outlook một lần, đóng Outlook. Trong %LOCALAPPDATA%\\Microsoft\\Outlook\\RoamCache, \
-                     đổi tên tệp Stream_Autocomplete cũ thành tên tệp mới Outlook vừa tạo (xóa tệp mới trước). Nếu có \
-                     tệp .nk2, chạy outlook.exe /importnk2."
+            detail: "Tệp tự điền cũ đã được chép, giữ nguyên tên. Tài khoản Exchange hoặc Microsoft 365 lưu danh sách \
+                     tự điền trên máy chủ, thường không cần làm gì. Tài khoản khác: thêm tài khoản, mở Outlook một \
+                     lần rồi đóng; trong %LOCALAPPDATA%\\Microsoft\\Outlook\\RoamCache, chép dự phòng tệp \
+                     Stream_Autocomplete mới Outlook vừa tạo, rồi đổi tên tệp cũ của đúng tài khoản đó thành tên tệp \
+                     mới. Tệp .nk2 (Outlook 2010 trở về trước): đổi tên thành <tên hồ sơ Outlook mới>.nk2 trong \
+                     %APPDATA%\\Microsoft\\Outlook rồi chạy outlook.exe /importnk2. Cách này không bảo đảm khôi phục \
+                     được mọi trường hợp."
                 .into(),
             app: None,
         });
@@ -315,6 +355,13 @@ pub fn manual_tasks(found: &Found) -> Vec<ManualTask> {
                         "Tệp {file_name} nằm ngoài thư mục người dùng (ổ khác, ổ mạng) hoặc là liên kết, tệp chưa tải \
                          về từ OneDrive, nên không được chép tự động. Đóng Outlook, tự chép tệp sang máy mới rồi mở \
                          bằng Tệp → Mở và Xuất → Mở tệp dữ liệu Outlook."
+                    ),
+                ),
+                PstSkip::Protected => (
+                    format!("Tệp dữ liệu Outlook {file_name} không được chép"),
+                    format!(
+                        "Tệp {file_name} nằm trong thư mục hệ thống chứa dữ liệu đăng nhập nên không được chép tự \
+                         động. Nếu cần, hãy chuyển tệp sang thư mục Tài liệu trên máy cũ rồi tự chép."
                     ),
                 ),
                 PstSkip::Missing => (
@@ -407,6 +454,13 @@ fn push_pst(
     if !seen.insert(rel.to_lowercase()) {
         return;
     }
+    if !allowed(&rel) {
+        found.warnings.push(Warning::Pst {
+            file_name,
+            why: PstSkip::Protected,
+        });
+        return;
+    }
     match LogicalPath::new(PathRoot::Profile(user.sid.clone()), rel) {
         Ok(path) => found.psts.push(Pst {
             target: FileTarget {
@@ -433,13 +487,15 @@ fn read_accounts(reg: &dyn ProfileReader, profile: &str, found: &mut Found) {
         });
         return;
     };
+    let failed = std::cell::Cell::new(false);
     for sub in accounts {
         let k = format!(r"{key}\{sub}");
-        let text = |v| {
-            reg.value(&k, v)
-                .ok()
-                .flatten()
-                .and_then(|d| decode(&d, false))
+        let text = |v| match reg.value(&k, v) {
+            Ok(d) => d.and_then(|d| decode(&d, false)),
+            Err(_) => {
+                failed.set(true);
+                None
+            }
         };
         let Some(email) = text(ProfileValue::Email).or_else(|| text(ProfileValue::AccountName))
         else {
@@ -466,12 +522,18 @@ fn read_accounts(reg: &dyn ProfileReader, profile: &str, found: &mut Found) {
         }
         found.accounts.push(Account { email, servers });
     }
+    if failed.get() {
+        found.warnings.push(Warning::Unreadable {
+            what: "một phần danh sách tài khoản Outlook".into(),
+        });
+    }
 }
 
 /// Đường dẫn `.pst` ở các khóa con trực tiếp của hồ sơ (mỗi dịch vụ MAPI một khóa).
 fn read_pst_paths(
     user: &UserProfile,
     root: &Path,
+    root_ok: bool,
     reg: &dyn ProfileReader,
     profile: &str,
     found: &mut Found,
@@ -485,18 +547,29 @@ fn read_pst_paths(
     };
     for sub in subs {
         let k = format!(r"{profile}\{sub}");
-        let path = reg
-            .value(&k, ProfileValue::PstPathW)
-            .ok()
-            .flatten()
-            .and_then(|d| decode(&d, false))
-            .or_else(|| {
-                reg.value(&k, ProfileValue::PstPathA)
-                    .ok()
-                    .flatten()
-                    .and_then(|d| decode(&d, true))
-            });
-        let Some(path) = path else { continue };
+        // Có value mà đọc hay giải mã không được (lỗi registry, ANSI ngoài ASCII): báo, không bỏ im lặng.
+        let mut unreadable = false;
+        let mut read = |v, ansi| match reg.value(&k, v) {
+            Ok(None) => None,
+            Ok(Some(d)) => decode_strict(&d, ansi).unwrap_or_else(|()| {
+                unreadable = true;
+                None
+            }),
+            Err(_) => {
+                unreadable = true;
+                None
+            }
+        };
+        let path =
+            read(ProfileValue::PstPathW, false).or_else(|| read(ProfileValue::PstPathA, true));
+        let Some(path) = path else {
+            if unreadable {
+                found.warnings.push(Warning::Unreadable {
+                    what: "đường dẫn một tệp .pst trong hồ sơ Outlook".into(),
+                });
+            }
+            continue;
+        };
         let name = file_name(&path).to_string();
         let low = name.to_lowercase();
         if NEVER_EXT.iter().any(|e| low.ends_with(e)) || !low.ends_with(".pst") {
@@ -513,8 +586,10 @@ fn read_pst_paths(
             continue;
         }
         let (dir, _) = rel.rsplit_once('\\').unwrap_or(("", &rel));
-        let dir_ok = if dir.is_empty() {
-            Probe::Found(root.to_path_buf())
+        let dir_ok = if !root_ok {
+            Probe::Bad
+        } else if dir.is_empty() {
+            probe(root, true)
         } else {
             probe_dir_under(root, dir)
         };
@@ -537,6 +612,30 @@ fn read_pst_paths(
             }),
         }
     }
+}
+
+/// Thư mục Outlook cục bộ: cấm với quy tắc, module chỉ chọn `*.pst` ở gốc và `RoamCache\Stream_Autocomplete*.dat`.
+const OUTLOOK_LOCAL: &str = r"%USERPROFILE%\AppData\Local\Microsoft\Outlook";
+
+/// `rel` (tương đối với hồ sơ user, một file) được chép: không đuôi [`NEVER_EXT`], không chạm
+/// [`crate::never::NEVER_DIRS`], trừ đúng các file trên trong [`OUTLOOK_LOCAL`].
+fn allowed(rel: &str) -> bool {
+    let full = format!(r"%USERPROFILE%\{rel}");
+    let low = full.to_lowercase();
+    if NEVER_EXT.iter().any(|e| low.ends_with(e)) {
+        return false;
+    }
+    crate::never::hits(&full, crate::never::NEVER_DIRS)
+        .iter()
+        .all(|hit| {
+            hit == OUTLOOK_LOCAL && {
+                let rest = &low[OUTLOOK_LOCAL.len() + 1..];
+                (rest.ends_with(".pst") && !rest.contains('\\'))
+                    || (rest.starts_with(r"roamcache\stream_autocomplete")
+                        && rest.ends_with(".dat")
+                        && rest.matches('\\').count() == 1)
+            }
+        })
 }
 
 /// Đường dẫn tương đối với hồ sơ user nếu `path` nằm hẳn trong `profile_dir`: tuyệt đối có ổ đĩa (không UNC, không
@@ -564,21 +663,27 @@ pub fn pst_rel(path: &str, profile_dir: &str) -> Option<String> {
 }
 
 /// Chuỗi của một value: `Str` nguyên văn; `Binary` UTF-16LE (hoặc ANSI khi `ansi`, chỉ nhận ASCII), cắt ở NUL đầu
-/// tiên. Rỗng sau khi cắt khoảng trắng → `None`.
+/// tiên. Rỗng sau khi cắt khoảng trắng hay kiểu khác → `None`; không giải mã được → `None`.
 fn decode(d: &RegData, ansi: bool) -> Option<String> {
+    decode_strict(d, ansi).ok().flatten()
+}
+
+/// Như [`decode`] nhưng phân biệt rỗng (`Ok(None)`) với không giải mã được (`Err`: UTF-16 lẻ byte hay hỏng, ANSI có
+/// byte ngoài ASCII không biết bảng mã).
+fn decode_strict(d: &RegData, ansi: bool) -> Result<Option<String>, ()> {
     let s = match d {
         RegData::Str(s) => s.clone(),
         RegData::Binary(b) if ansi => {
             let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
             let b = &b[..end];
             if !b.is_ascii() {
-                return None;
+                return Err(());
             }
-            String::from_utf8(b.to_vec()).ok()?
+            String::from_utf8(b.to_vec()).map_err(|_| ())?
         }
         RegData::Binary(b) => {
             if b.len() % 2 != 0 {
-                return None;
+                return Err(());
             }
             let units: Vec<u16> = b
                 .as_chunks::<2>()
@@ -587,12 +692,12 @@ fn decode(d: &RegData, ansi: bool) -> Option<String> {
                 .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&u| u != 0)
                 .collect();
-            String::from_utf16(&units).ok()?
+            String::from_utf16(&units).map_err(|_| ())?
         }
-        RegData::Other => return None,
+        RegData::Other => return Ok(None),
     };
     let s = s.trim_end_matches('\0').trim();
-    (!s.is_empty()).then(|| s.to_string())
+    Ok((!s.is_empty()).then(|| s.to_string()))
 }
 
 fn file_name(path: &str) -> &str {
@@ -643,6 +748,31 @@ mod tests {
     }
 
     #[test]
+    fn protected_dirs_are_refused() {
+        for rel in [
+            r"Documents\Outlook Files\a.pst",
+            r"AppData\Local\Microsoft\Outlook\a.pst",
+            r"AppData\Local\Microsoft\Outlook\RoamCache\Stream_Autocomplete_0_AB.dat",
+            r"AppData\Roaming\Microsoft\Templates\x.oft",
+        ] {
+            assert!(allowed(rel), "{rel}");
+        }
+        for rel in [
+            r"AppData\Local\Microsoft\Credentials\a.pst",
+            r"AppData\Roaming\Microsoft\Protect\a.pst",
+            r"AppData\Local\Microsoft\TokenBroker\a.pst",
+            r"AppData\Local\Microsoft\Outlook\cu\a.pst",
+            r"AppData\Local\Microsoft\Outlook\a.ost",
+            r"AppData\Local\Microsoft\Outlook\RoamCache\Stream_Calendar_0.dat",
+            r"AppData\Local\Microsoft\Outlook\RoamCache\x\Stream_Autocomplete_0.dat",
+            r"AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\a.pst",
+            r"Documents\a.nst",
+        ] {
+            assert!(!allowed(rel), "{rel}");
+        }
+    }
+
+    #[test]
     fn strings_are_decoded() {
         let utf16 = |s: &str| {
             let mut b: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -664,6 +794,15 @@ mod tests {
             Some(r"C:\a.pst")
         );
         assert_eq!(decode(&RegData::Binary(vec![0xE1, 0]), true), None);
+        assert_eq!(
+            decode_strict(&RegData::Binary(vec![0xE1, 0]), true),
+            Err(())
+        );
+        assert_eq!(
+            decode_strict(&RegData::Binary(vec![1, 2, 3]), false),
+            Err(())
+        );
+        assert_eq!(decode_strict(&utf16(""), false), Ok(None));
         assert_eq!(
             decode(&RegData::Str(" x ".into()), false).as_deref(),
             Some("x")

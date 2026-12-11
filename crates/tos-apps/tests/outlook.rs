@@ -70,6 +70,8 @@ struct Hkcu {
     values: BTreeMap<(String, String), RegData>,
     asked: RefCell<Vec<String>>,
     broken: bool,
+    /// Mọi lần đọc value đều lỗi (như lỗi registry thật).
+    values_broken: bool,
 }
 
 impl Hkcu {
@@ -93,6 +95,9 @@ impl ProfileReader for Hkcu {
 
     fn value(&self, key: &str, value: ProfileValue) -> io::Result<Option<RegData>> {
         self.asked.borrow_mut().push(value.name().to_string());
+        if self.values_broken {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         Ok(self
             .values
             .get(&(key.to_string(), value.name().to_string()))
@@ -376,4 +381,94 @@ fn junctions_are_not_followed() {
             .iter()
             .any(|t| t.title.contains("ngoai.pst") && t.title.starts_with("Tự chép"))
     );
+}
+
+#[test]
+fn protected_folders_are_never_copied() {
+    let t = Tmp::new("protected");
+    for rel in [
+        r"AppData\Local\Microsoft\Credentials\a.pst",
+        r"AppData\Roaming\Microsoft\Protect\b.pst",
+        r"AppData\Local\Microsoft\TokenBroker\c.pst",
+        r"AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\d.pst",
+        r"AppData\Local\Microsoft\Outlook\cu\e.pst",
+    ] {
+        write(&t.0, rel, 3);
+    }
+    let reg = hkcu(&[
+        r"C:\Users\an\AppData\Local\Microsoft\Credentials\a.pst",
+        r"C:\Users\an\AppData\Roaming\Microsoft\Protect\b.pst",
+        r"C:\Users\an\AppData\Local\Microsoft\TokenBroker\c.pst",
+        r"C:\Users\an\AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\d.pst",
+        r"C:\Users\an\AppData\Local\Microsoft\Outlook\cu\e.pst",
+    ]);
+    let f = scan_user(&user(), &t.0, &reg);
+    assert!(f.psts.is_empty(), "{:?}", f.psts);
+    assert_eq!(
+        f.warnings,
+        ["a.pst", "b.pst", "c.pst", "d.pst", "e.pst"].map(|n| pst(n, PstSkip::Protected))
+    );
+    assert_never_copied(&f);
+}
+
+#[test]
+fn registry_errors_are_reported_not_swallowed() {
+    let t = Tmp::new("value-errors");
+    let mut reg = hkcu(&[r"C:\Users\an\Documents\x.pst"]);
+    reg.values_broken = true;
+    let f = scan_user(&user(), &t.0, &reg);
+    assert!(f.accounts.is_empty() && f.psts.is_empty());
+    assert_eq!(
+        f.warnings,
+        [
+            Warning::Unreadable {
+                what: "một phần danh sách tài khoản Outlook".into()
+            },
+            Warning::Unreadable {
+                what: "đường dẫn một tệp .pst trong hồ sơ Outlook".into()
+            },
+        ]
+    );
+    // Đường dẫn ANSI có byte ngoài ASCII (bảng mã không biết): báo, không bỏ im lặng.
+    let mut reg = hkcu(&[]);
+    let svc = format!(r"{PROFILES}\Outlook\ansi");
+    reg.key(&format!(r"{PROFILES}\Outlook"), &[ACCOUNTS, "ansi"]);
+    reg.set(
+        &svc,
+        "001e6700",
+        RegData::Binary(b"C:\\Users\\an\\Th\xF4ng.pst\0".to_vec()),
+    );
+    let f = scan_user(&user(), &t.0, &reg);
+    assert_eq!(
+        f.warnings,
+        [Warning::Unreadable {
+            what: "đường dẫn một tệp .pst trong hồ sơ Outlook".into()
+        }]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_at_profile_root_copies_nothing() {
+    let t = Tmp::new("root-junction");
+    let outside = Tmp::new("root-outside");
+    write(&outside.0, r"Documents\Outlook Files\a.pst", 5);
+    write(&outside.0, r"AppData\Roaming\Microsoft\Templates\x.oft", 5);
+    write(&outside.0, r"b.pst", 5);
+    let root = t.0.join("an");
+    junction(&root, &outside.0);
+    let reg = hkcu(&[r"C:\Users\an\b.pst"]);
+    let f = scan_user(&user(), &root, &reg);
+    assert!(f.psts.is_empty() && f.files.is_empty(), "{f:?}");
+    assert_eq!(
+        f.warnings,
+        [
+            Warning::Unreadable {
+                what: "thư mục người dùng".into()
+            },
+            pst("b.pst", PstSkip::Unreadable),
+        ]
+    );
+    // Tài khoản vẫn đọc từ registry.
+    assert_eq!(f.accounts.len(), 2);
 }
