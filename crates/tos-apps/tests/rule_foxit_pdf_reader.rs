@@ -1,12 +1,13 @@
-//! Kiểm tra quy tắc rules/apps/foxit-pdf-reader.json (P4-7). Chỉ chép tùy chọn trong `HKCU\SOFTWARE\Foxit Software`;
-//! không chép `%APPDATA%\Foxit Software` (dữ liệu tài khoản Foxit, bộ nhớ đệm, chữ ký tay).
+//! Kiểm tra quy tắc rules/apps/foxit-pdf-reader.json (P4-7). Chưa chép gì, chỉ cài lại và hướng dẫn (`post`): không chép
+//! `%APPDATA%\Foxit Software` (dữ liệu tài khoản Foxit, bộ nhớ đệm, chữ ký tay), không chép `HKCU\SOFTWARE\Foxit Software`
+//! (khóa chung mọi sản phẩm Foxit, chưa xác minh không có thông tin đăng nhập; chờ lượt VM).
 
 use std::path::{Path, PathBuf};
 
 use tos_apps::never::overlaps;
-use tos_apps::rules::{RegTarget, RuleSet};
+use tos_apps::rules::RuleSet;
 use tos_apps::{AppRule, slug};
-use tos_model::{RegHive, RegView, Sid, UserProfile};
+use tos_model::{Sid, UserProfile};
 
 const SLUG: &str = "foxit-pdf-reader";
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -77,18 +78,10 @@ fn matches_real_display_names_only() {
 #[test]
 fn resolves_for_one_user() {
     let t = this_rule().resolve(&[user()], None).unwrap();
-    let sid = Sid(USER.into());
     assert!(t.files.is_empty());
     assert!(t.excludes.is_empty());
-    assert_eq!(
-        t.registry,
-        [RegTarget {
-            hive: RegHive::User(sid.clone()),
-            key: r"SOFTWARE\Foxit Software".into(),
-            view: RegView::Native,
-            owner: Some(sid),
-        }]
-    );
+    assert!(t.registry.is_empty());
+    assert!(!this_rule().post.is_empty(), "hướng dẫn làm tay");
     assert!(!t.sensitive);
     assert!(t.stop_processes.is_empty());
 }
@@ -102,6 +95,14 @@ fn never_copies_account_data() {
     ] {
         for f in &rule.files {
             assert!(!overlaps(never, f), "{f} chạm {never}");
+        }
+    }
+    for never in [
+        r"HKCU\SOFTWARE\Foxit Software",
+        r"HKCU\SOFTWARE\Foxit Software\Foxit PDF Reader",
+    ] {
+        for k in &rule.registry {
+            assert!(!overlaps(never, k), "{k} chạm {never}");
         }
     }
 }

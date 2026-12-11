@@ -88,7 +88,6 @@ fn resolves_for_one_user() {
         [
             target(r"AppData\Roaming\Code\User\settings.json", false),
             target(r"AppData\Roaming\Code\User\keybindings.json", false),
-            target(r"AppData\Roaming\Code\User\tasks.json", false),
             target(r"AppData\Roaming\Code\User\snippets", true),
         ]
     );
@@ -109,6 +108,8 @@ fn never_copies_sign_in_state_or_caches() {
         // Hồ sơ khác hồ sơ mặc định có globalStorage riêng.
         r"%APPDATA%\Code\User\profiles",
         r"%APPDATA%\Code\User\sync",
+        // Tác vụ: `command`, `args`, `options.env` có thể chứa token/mật khẩu (Codex, #183).
+        r"%APPDATA%\Code\User\tasks.json",
         r"%APPDATA%\Code\Cache",
         r"%APPDATA%\Code\CachedData",
         r"%APPDATA%\Code\Cookies",

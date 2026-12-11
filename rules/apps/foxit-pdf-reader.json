@@ -8,15 +8,14 @@
   "always": false,
   "winget_id": "Foxit.FoxitReader",
   "files": [],
-  "registry": [
-    "HKCU\\SOFTWARE\\Foxit Software"
-  ],
+  "registry": [],
   "sensitive": false,
   "notes": [
-    "Chỉ chép tùy chọn trong registry. Không chép %APPDATA%\\Foxit Software: có dữ liệu tài khoản Foxit, bộ nhớ đệm và chữ ký tay của người dùng."
+    "Chưa chép gì, chỉ cài lại. Không chép %APPDATA%\\Foxit Software: có dữ liệu tài khoản Foxit, bộ nhớ đệm và chữ ký tay của người dùng. Không chép HKCU\\SOFTWARE\\Foxit Software: khóa chung của mọi sản phẩm Foxit (cả Foxit PDF Editor/PhantomPDF), chưa xác minh trên máy thật là không có thông tin đăng nhập."
   ],
   "post": [
-    "Đăng nhập lại tài khoản Foxit nếu có dùng. Chữ ký tay và con dấu tự tạo cần tạo lại hoặc xuất từ máy cũ."
+    "Đăng nhập lại tài khoản Foxit nếu có dùng. Chữ ký tay và con dấu tự tạo cần tạo lại hoặc xuất từ máy cũ.",
+    "Đặt lại tùy chọn của Foxit PDF Reader (Tệp → Tùy chọn) theo máy cũ."
   ],
   "source": "tos"
 }

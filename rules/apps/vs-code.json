@@ -10,17 +10,17 @@
   "files": [
     "%APPDATA%\\Code\\User\\settings.json",
     "%APPDATA%\\Code\\User\\keybindings.json",
-    "%APPDATA%\\Code\\User\\tasks.json",
     "%APPDATA%\\Code\\User\\snippets\\"
   ],
   "registry": [],
   "sensitive": false,
   "notes": [
-    "Chỉ chép cài đặt, phím tắt, tác vụ và đoạn mã mẫu của hồ sơ mặc định. Không chép globalStorage, workspaceStorage và bộ nhớ đệm: chứa phiên đăng nhập, token của tiện ích và dữ liệu gắn với máy cũ."
+    "Chỉ chép cài đặt, phím tắt và đoạn mã mẫu của hồ sơ mặc định. Không chép globalStorage, workspaceStorage và bộ nhớ đệm: chứa phiên đăng nhập, token của tiện ích và dữ liệu gắn với máy cũ. Không chép tasks.json: lệnh, tham số và biến môi trường của tác vụ có thể chứa token hoặc mật khẩu."
   ],
   "post": [
     "Mở VS Code, đăng nhập lại tài khoản GitHub hoặc Microsoft nếu có dùng, rồi cài lại tiện ích (hoặc bật Settings Sync để tự cài).",
-    "Hồ sơ (profile) khác hồ sơ mặc định không được chép: dùng Profiles → Export trên máy cũ và Import trên máy mới."
+    "Hồ sơ (profile) khác hồ sơ mặc định không được chép: dùng Profiles → Export trên máy cũ và Import trên máy mới.",
+    "Tác vụ cấp người dùng (tasks.json trong %APPDATA%\\Code\\User) không được chép: nếu cần, kiểm tra file không có token hay mật khẩu rồi tự chép sang máy mới."
   ],
   "source": "tos"
 }

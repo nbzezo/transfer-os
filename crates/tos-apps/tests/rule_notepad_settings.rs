@@ -117,6 +117,8 @@ fn never_copies_documents_or_plugin_secrets() {
     for never in [
         r"%APPDATA%\Notepad++\backup",
         r"%APPDATA%\Notepad++\session.xml",
+        // Bản dự phòng của session.xml, có trên máy thật (P6-5 kiểm 2026-12-12).
+        r"%APPDATA%\Notepad++\session.xml.inCaseOfCorruption.bak",
         r"%APPDATA%\Notepad++\plugins",
         r"%APPDATA%\Notepad++\plugins\config\NppFTP",
     ] {
