@@ -10,12 +10,15 @@
   3. Build lại giao diện vào <OutDir>\gui-dist với sourcemap ẩn (không đụng apps/gui/dist, nên file .map không vào
      gói phát hành), đọc `sources` để biết gói npm nào thực sự nằm trong bundle; nguồn lạ là lỗi.
   4. Thêm thành phần native từ scripts/notices/native.json (CRT, thư viện chuẩn Rust, WebView2 loader, Vite).
-  Kết quả: <OutDir>\THIRD-PARTY-NOTICES.txt (UTF-8 có BOM, CRLF), <OutDir>\RUST-STD-COPYRIGHT.html (giấy phép thư
-  viện chuẩn Rust, chép nguyên văn từ toolchain) và <OutDir>\third-party-notices.json (tóm tắt để
-  scripts/Test-ThirdPartyNotices.ps1 kiểm). Mọi lỗi dừng script với mã thoát khác 0.
+  Kết quả trong <OutDir>: THIRD-PARTY-NOTICES.txt (UTF-8 có BOM, CRLF), RUST-STD-COPYRIGHT.html (giấy phép thư viện
+  chuẩn Rust, chép nguyên văn từ toolchain), third-party-notices.json (tóm tắt để scripts/Test-ThirdPartyNotices.ps1
+  kiểm) và SHA256SUMS.txt của ba file đó. Phiên bản MSVC và WebView2 SDK là bản thật của máy sinh (chạy trên
+  windows-latest như bản phát hành; trên máy không phải Windows phiên bản MSVC ghi "chưa xác định").
+  Mọi lỗi dừng script với mã thoát khác 0.
 
-  Cần: component rust-docs của rustup, cargo-about đúng phiên bản ghim (`cargo install cargo-about --version =0.9.3 --locked --features cli`), Node 24 +
-  `npm ci` trong apps/gui. Không cần secret, chạy được trên Linux.
+  Cần: component rust-docs của rustup, cargo-about đúng phiên bản ghim
+  (`cargo install cargo-about --version =0.9.3 --locked --features cli`), Node 24 + `npm ci` trong apps/gui.
+  Không cần secret.
 
 .EXAMPLE
   pwsh -File .\scripts\New-ThirdPartyNotices.ps1
@@ -72,7 +75,7 @@ $rust = ConvertFrom-CargoAbout $aboutJson $mplCrates
 
 # 3. Gói npm trong bundle giao diện.
 if (-not (Test-Path -LiteralPath (Join-Path $Gui 'node_modules'))) { throw 'Chưa có apps/gui/node_modules: chạy npm ci trong apps/gui.' }
-$native = Read-NativeComponents (Join-Path $PSScriptRoot 'notices/native.json') $Repo
+$native = Resolve-NativeComponents (Read-NativeComponents (Join-Path $PSScriptRoot 'notices/native.json')) $Repo $rust.Crates
 # Mục có `sysroot_file`: chép nguyên văn file đó của toolchain đang dùng ra <OutDir>\<copy_as> (đi kèm notices).
 $sysroot = @(& rustc --print sysroot)[0]
 if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'Không chạy được rustc --print sysroot.' }
@@ -142,7 +145,7 @@ Add-Line
 Add-Line "1.3. Thành phần native ($($native.Count))"
 foreach ($n in $native) {
     Add-Line "  $($n.name)"
-    Add-Line "    Phiên bản: $($n.version)"
+    Add-Line "    Phiên bản: $($n.ShownVersion)"
     Add-Line "    Nguồn: $($n.source)"
     Add-Line "    Giấy phép: $($n.license)"
     if ($n.PSObject.Properties['url']) { Add-Line "    Điều khoản: $($n.url)" }
@@ -176,10 +179,14 @@ $txt = Join-Path $OutDir 'THIRD-PARTY-NOTICES.txt'
 $summary = [ordered]@{
     crates = @($crates | ForEach-Object { [ordered]@{ name = $_.Name; version = $_.Version; license = $_.License; ids = @($_.Ids) } })
     npm    = @($npm | ForEach-Object { [ordered]@{ name = $_.Name; version = $_.Version; license = $_.License } })
-    native = @($native | ForEach-Object { $_.name })
+    native = @($native | ForEach-Object {
+            [ordered]@{ name = $_.name; version = $_.ResolvedVersion; from = if ($_.PSObject.Properties['version_from']) { $_.version_from } else { $null } }
+        })
     files  = @('THIRD-PARTY-NOTICES.txt') + @($native | Where-Object { $_.PSObject.Properties['copy_as'] } | ForEach-Object { $_.copy_as })
     mpl    = @($mpl | ForEach-Object { "$($_.Name) $($_.Version)" })
     blocks = @($blocks.Values | ForEach-Object { [ordered]@{ title = $_.Title; users = @($_.Users) } })
 }
 [IO.File]::WriteAllText((Join-Path $OutDir 'third-party-notices.json'), ($summary | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+# SHA-256 của mọi file đi kèm (cả bản tóm tắt), để job đóng gói kiểm lại sau khi nhận artifact.
+Write-Sha256Sums $OutDir (@($summary.files) + 'third-party-notices.json')
 Write-Host "Đã ghi $txt ($($crates.Count) crate, $($npm.Count) gói npm, $($native.Count) thành phần native, $($blocks.Count) văn bản)."

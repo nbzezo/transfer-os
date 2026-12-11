@@ -220,26 +220,109 @@ function Get-NpmNotices([string[]]$Packages, [string]$NodeModules, [string[]]$Al
     }
 }
 
-# scripts/notices/native.json: mỗi mục đủ name, version, source, license, reason. Mục có `license_file` (đường dẫn
-# tính từ gốc repo) thì kèm văn bản đó, cắt trước dòng `license_section_end` nếu có.
-function Read-NativeComponents([string]$Path, [string]$Repo) {
+# scripts/notices/native.json: mỗi mục đủ name, version, source, license, reason. Chỉ đọc và kiểm trường, không chạy
+# công cụ nào (dùng được ở job ký số); phiên bản thật và văn bản do Resolve-NativeComponents điền.
+function Read-NativeComponents([string]$Path) {
     $data = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     foreach ($c in $data.components) {
         foreach ($f in 'name', 'version', 'source', 'license', 'reason') {
             if (-not $c.PSObject.Properties[$f] -or -not [string]$c.$f) { throw "native.json: mục '$($c.name)' thiếu '$f'." }
         }
-        # `version_from`: "npm:<gói>" đọc phiên bản đã cài trong apps/gui/node_modules; "rustc" đọc `rustc --version`.
+    }
+    @($data.components)
+}
+
+# Phiên bản WebView2 SDK mà crate webview2-com-sys mang theo (WebView2LoaderStatic.lib được link vào tos.exe):
+# hằng CORE_WEBVIEW_TARGET_PRODUCT_VERSION "<edge>.0.<build>.<patch>" trong src/bindings.rs ứng với SDK
+# 1.0.<build>.<patch>. Trên Windows đối chiếu thêm FileVersion của WebView2Loader.dll cùng gói; lệch là lỗi.
+function Get-WebView2SdkVersion([string]$CrateDir) {
+    $bindings = Join-Path $CrateDir 'src/bindings.rs'
+    if (-not (Test-Path -LiteralPath $bindings)) { throw "Không thấy $bindings." }
+    $m = [regex]::Match([IO.File]::ReadAllText($bindings), 'CORE_WEBVIEW_TARGET_PRODUCT_VERSION[^"]*"\d+\.0\.(\d+\.\d+)"')
+    if (-not $m.Success) { throw "Không đọc được CORE_WEBVIEW_TARGET_PRODUCT_VERSION trong $bindings." }
+    $ver = "1.0.$($m.Groups[1].Value)"
+    if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        foreach ($arch in 'x64', 'arm64') {
+            $dll = Join-Path $CrateDir "$arch/WebView2Loader.dll"
+            if (-not (Test-Path -LiteralPath $dll)) { throw "Không thấy $dll." }
+            $fv = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $dll).Path).FileVersion
+            if ($fv -ne $ver) { throw "WebView2Loader.dll ($arch) có FileVersion $fv, bindings.rs nói $ver." }
+        }
+    }
+    $ver
+}
+
+# Phiên bản bộ công cụ MSVC mà rustc/cc dùng để link (bản VS mới nhất có VC.Tools, giống find-msvc-tools):
+# VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt. Không phải Windows hoặc không có VS: $null.
+function Get-MsvcToolsVersion {
+    if (-not ($IsWindows -or $env:OS -eq 'Windows_NT')) { return $null }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere)) { return $null }
+    $vs = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)[0]
+    if (-not $vs) { return $null }
+    $f = Join-Path $vs 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    ([IO.File]::ReadAllText($f)).Trim()
+}
+
+# Phiên bản linker ghi trong optional header của một file PE ("14.51"): dùng để đối chiếu phiên bản MSVC ghi trong
+# notices với exe thật được đóng gói (Test-ThirdPartyNotices.ps1 -Exe). Chỉ đọc 4 KB đầu file.
+function Get-PeLinkerVersion([string]$Path) {
+    $fs = [IO.File]::OpenRead($Path)
+    try {
+        $b = [byte[]]::new(4096)
+        $n = $fs.Read($b, 0, $b.Length)
+    } finally { $fs.Dispose() }
+    if ($n -lt 0x40 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw "$Path không phải file PE." }
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ($pe -lt 0 -or $pe + 28 -gt $n -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$Path không phải file PE." }
+    $opt = $pe + 24
+    '{0}.{1}' -f $b[$opt + 2], $b[$opt + 3]
+}
+
+# Linker của exe (major.minor trong header PE) phải trùng major.minor của phiên bản MSVC ghi trong notices.
+function Assert-ExeLinkerMatchesMsvc([string]$Exe, [string]$MsvcVersion) {
+    if ($MsvcVersion -notmatch '^(\d+\.\d+)\.\d+$') { throw "Phiên bản MSVC '$MsvcVersion' sai dạng." }
+    $got = Get-PeLinkerVersion $Exe
+    if ($got -ne $Matches[1]) { throw "$(Split-Path -Leaf $Exe): linker $got, notices ghi MSVC $MsvcVersion." }
+}
+
+# Điền phiên bản thật (`Version`) và văn bản (`Text`) cho từng mục native. `version_from`:
+#   "npm:<gói>"   phiên bản đã cài trong apps/gui/node_modules;
+#   "rustc"       `rustc --version`;
+#   "webview2-sdk" Get-WebView2SdkVersion của crate webview2-com-sys trong cây crate (`Crates` của ConvertFrom-CargoAbout);
+#   "msvc"        Get-MsvcToolsVersion; không xác định được (máy không phải Windows) thì ghi rõ "chưa xác định".
+# `url` có thể chứa {version}. Mục có `license_file` (tính từ gốc repo) kèm văn bản đó, cắt trước
+# `license_section_end` nếu có.
+function Resolve-NativeComponents([object[]]$Native, [string]$Repo, [hashtable]$Crates) {
+    foreach ($c in $Native) {
+        $ver = [string]$c.version
+        $resolved = $null
         if ($c.PSObject.Properties['version_from']) {
             $from = [string]$c.version_from
-            $ver = if ($from -like 'npm:*') {
-                $pj = Join-Path $Repo "apps/gui/node_modules/$($from.Substring(4))/package.json"
-                if (-not (Test-Path -LiteralPath $pj)) { throw "native.json: không thấy $pj (chạy npm ci trong apps/gui)." }
-                [string](Get-Content -LiteralPath $pj -Raw | ConvertFrom-Json).version
-            } elseif ($from -eq 'rustc') {
-                @(& rustc --version)[0]
-            } else { throw "native.json: version_from '$from' không hỗ trợ." }
-            if (-not $ver) { throw "native.json: không đọc được phiên bản cho '$($c.name)'." }
-            $c.version = "$ver ($($c.version))"
+            $resolved = switch -Regex ($from) {
+                '^npm:' {
+                    $pj = Join-Path $Repo "apps/gui/node_modules/$($from.Substring(4))/package.json"
+                    if (-not (Test-Path -LiteralPath $pj)) { throw "native.json: không thấy $pj (chạy npm ci trong apps/gui)." }
+                    [string](Get-Content -LiteralPath $pj -Raw | ConvertFrom-Json).version
+                }
+                '^rustc$' { @(& rustc --version)[0] }
+                '^webview2-sdk$' {
+                    $k = @($Crates.Values | Where-Object { $_.Name -eq 'webview2-com-sys' })
+                    if ($k.Count -ne 1) { throw "Cần đúng một bản webview2-com-sys trong cây crate (có $($k.Count))." }
+                    $ver = "$ver, crate webview2-com-sys $($k[0].Version)"
+                    Get-WebView2SdkVersion $k[0].Dir
+                }
+                '^msvc$' { Get-MsvcToolsVersion }
+                default { throw "native.json: version_from '$from' không hỗ trợ." }
+            }
+            if (-not $resolved -and $from -ne 'msvc') { throw "native.json: không đọc được phiên bản cho '$($c.name)'." }
+        }
+        $c | Add-Member -NotePropertyName ResolvedVersion -NotePropertyValue $resolved -Force
+        $shown = if ($resolved) { "$resolved ($ver)" } elseif ($c.PSObject.Properties['version_from']) { "chưa xác định ($ver)" } else { $ver }
+        $c | Add-Member -NotePropertyName ShownVersion -NotePropertyValue $shown -Force
+        if ($c.PSObject.Properties['url']) {
+            $c.url = ([string]$c.url).Replace('{version}', [string]$resolved)
         }
         $text = $null
         if ($c.PSObject.Properties['license_file']) {
@@ -254,5 +337,30 @@ function Read-NativeComponents([string]$Path, [string]$Repo) {
         }
         $c | Add-Member -NotePropertyName Text -NotePropertyValue $text -Force
     }
-    @($data.components)
+    $Native
+}
+
+# SHA256SUMS.txt trong `Dir`: mỗi dòng "<sha256 chữ thường>  <tên file>", như sha256sum.
+function Write-Sha256Sums([string]$Dir, [string[]]$Files) {
+    $lines = foreach ($f in $Files) { "{0}  {1}" -f (Get-FileHash -LiteralPath (Join-Path $Dir $f) -Algorithm SHA256).Hash.ToLowerInvariant(), $f }
+    [IO.File]::WriteAllText((Join-Path $Dir 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+}
+
+# Kiểm SHA256SUMS.txt: đúng tập file `Expected`, hash khớp. Chỉ đọc.
+function Assert-Sha256Sums([string]$Dir, [string[]]$Expected) {
+    $sums = Join-Path $Dir 'SHA256SUMS.txt'
+    if (-not (Test-Path -LiteralPath $sums)) { throw "Thiếu $sums." }
+    $seen = @()
+    foreach ($line in [IO.File]::ReadAllLines($sums) | Where-Object { $_ }) {
+        $m = [regex]::Match($line, '^([0-9a-f]{64})  (.+)$')
+        if (-not $m.Success) { throw "Dòng SHA256SUMS sai dạng: $line" }
+        $f = $m.Groups[2].Value
+        $path = Join-Path $Dir $f
+        if (-not (Test-Path -LiteralPath $path)) { throw "SHA256SUMS nêu $f nhưng không có file." }
+        $h = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($h -ne $m.Groups[1].Value) { throw "SHA-256 của $f không khớp." }
+        $seen += $f
+    }
+    $a = @($seen | Sort-Object) -join '|'; $b = @($Expected | Sort-Object) -join '|'
+    if ($a -ne $b) { throw "SHA256SUMS liệt kê [$a], cần [$b]." }
 }

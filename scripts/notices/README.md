@@ -1,6 +1,10 @@
 # THIRD-PARTY-NOTICES
 
-`scripts/New-ThirdPartyNotices.ps1` sinh `target/notices/THIRD-PARTY-NOTICES.txt` và `RUST-STD-COPYRIGHT.html` đi kèm. File này kê giấy phép của mọi thành
+`scripts/New-ThirdPartyNotices.ps1` sinh vào `target/notices/`:
+- `THIRD-PARTY-NOTICES.txt`;
+- `RUST-STD-COPYRIGHT.html` đi kèm;
+- bản tóm tắt `third-party-notices.json`;
+- `SHA256SUMS.txt` của ba file trên. File này kê giấy phép của mọi thành
 phần bên thứ ba nằm trong `tos.exe`, `tos-agent.exe` và `tos-cli.exe`. `scripts/Test-ThirdPartyNotices.ps1` tự kiểm.
 Job `notices` trong `.github/workflows/ci.yml` chạy cả hai và đính file vào artifact `third-party-notices`. Việc đưa
 file vào gói USB (release.yml, `New-Portable.ps1 -Step Package`) làm ở PR sau.
@@ -10,8 +14,17 @@ rustup component add rust-docs
 cargo install cargo-about --version =0.9.3 --locked --features cli
 cd apps/gui; npm ci; cd ../..
 pwsh -File scripts/New-ThirdPartyNotices.ps1
-pwsh -File scripts/Test-ThirdPartyNotices.ps1 -NoticesDir target/notices
+pwsh -File scripts/Test-ThirdPartyNotices.ps1 -NoticesDir target/notices -AgainstToolchain
 ```
+
+Ba chế độ của `Test-ThirdPartyNotices.ps1`:
+- **Không tham số.** Tự kiểm các hàm bằng dữ liệu giả, có ghi file tạm.
+- **`-NoticesDir`.** Chỉ kiểm thư mục kết quả. Chỉ đọc, không ghi file, không chạy công cụ ngoài: kiểm SHA-256, nội
+  dung, phiên bản thật đã ghi, kể cả MSVC (notices phải sinh trên Windows). Đây là chế độ cho job đóng gói/ký số sau
+  khi nhận artifact. Thêm `-Exe a.exe,b.exe` thì phiên bản linker trong header PE của từng exe thật phải trùng
+  major.minor của MSVC ghi trong notices.
+- **`-AgainstToolchain`.** Đối chiếu thêm với máy đang chạy: sysroot Rust, crate webview2-com-sys trong registry,
+  `WebView2Loader.dll`. Chỉ chạy ở job sinh.
 
 ## Nguồn của danh sách
 
@@ -43,10 +56,16 @@ Người đổi toolchain cập nhật mục tương ứng trong cùng PR:
 
 - **Thư viện chuẩn Rust.** Không cần sửa tay khi lên phiên bản: phiên bản và file `COPYRIGHT-library.html` được lấy
   từ toolchain lúc sinh. Chỉ sửa mục này khi đổi cách lấy toolchain (không còn rustup hoặc `rust-docs`).
+- **Phiên bản MSVC và WebView2 SDK.** Không sửa tay: script đọc lúc sinh. MSVC lấy từ
+  `Microsoft.VCToolsVersion.default.txt` của bản Visual Studio mới nhất có VC.Tools (vswhere). Đây là bộ công cụ
+  rustc chọn khi không có môi trường VS riêng. Ràng buộc với exe thật: `-Exe` so major.minor của linker (header PE);
+  header PE không ghi số build nên chỉ so được đến đó. WebView2 SDK lấy từ
+  `CORE_WEBVIEW_TARGET_PRODUCT_VERSION` trong `src/bindings.rs` của webview2-com-sys và đối chiếu `FileVersion` của
+  `WebView2Loader.dll` cùng gói. Job CI chạy `windows-latest` như bản phát hành.
 - **MSVC CRT.** Khi đổi cách link CRT (`+crt-static` trong `New-Portable.ps1`, `staticVCRuntime` của Tauri) hoặc
   chuyển sang toolchain khác MSVC.
-- **WebView2 loader.** Khi `webview2-com-sys` lên phiên bản mang WebView2 SDK khác: sửa `version` và `url` theo
-  `CHANGELOG.md` của crate. Lead-P6 rà mục này mỗi lần phát hành.
+- **WebView2 loader.** Khi đổi cách link loader (ví dụ chuyển sang `WebView2Loader.dll` động) hoặc khi crate đổi
+  chỗ ghi phiên bản (script báo không đọc được). Lead-P6 rà mục này mỗi lần phát hành.
 - **Vite.** Khi lên major của Vite, hoặc khi script báo "nguồn lạ" trong bundle (Vite/Rolldown chèn module ảo mới):
   thêm mục hoặc sửa `match`, kèm giấy phép của mã đó.
 

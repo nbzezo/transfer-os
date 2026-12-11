@@ -251,11 +251,12 @@ jobs:
 
   # THIRD-PARTY-NOTICES.txt (scripts/notices/README.md): sinh bằng cargo-about (phiên bản ghim, chỉ là công cụ build,
   # không vào binary) và sourcemap của bản build giao diện riêng, rồi tự kiểm. Job không cầm secret, chỉ đọc repo.
-  # cargo-about cache theo phiên bản; đổi phiên bản thì sửa cả Notices.psm1 (Test-ThirdPartyNotices.ps1 đối chiếu).
+  # Chạy windows-latest như bản phát hành để ghi phiên bản MSVC và WebView2 thật. cargo-about cache theo phiên bản;
+  # đổi phiên bản thì sửa cả Notices.psm1 (Test-ThirdPartyNotices.ps1 đối chiếu).
   notices:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.notices == 'true'
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     permissions:
       contents: read
     steps:
@@ -270,7 +271,7 @@ jobs:
       - uses: actions/cache@v4
         id: cargo-about
         with:
-          path: ~/.cargo/bin/cargo-about
+          path: ~/.cargo/bin/cargo-about.exe
           key: cargo-about-0.9.3-${{ runner.os }}
       - name: Cài cargo-about
         if: steps.cargo-about.outputs.cache-hit != 'true'
@@ -285,13 +286,15 @@ jobs:
         run: ./scripts/New-ThirdPartyNotices.ps1
       - name: Kiểm kết quả
         shell: pwsh
-        run: ./scripts/Test-ThirdPartyNotices.ps1 -NoticesDir target/notices
+        run: ./scripts/Test-ThirdPartyNotices.ps1 -NoticesDir target/notices -AgainstToolchain
       - uses: actions/upload-artifact@v4
         with:
           name: third-party-notices
           path: |
             target/notices/THIRD-PARTY-NOTICES.txt
             target/notices/RUST-STD-COPYRIGHT.html
+            target/notices/third-party-notices.json
+            target/notices/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
 
