@@ -45,7 +45,7 @@ Không làm:
 
 ### 1. Hộp thư bền: một issue GitHub ghim
 
-Issue **"Kênh đồng bộ Lead cloud ↔ PM local"** (nhãn `dong-bo`). Mỗi tin là một bình luận, dòng đầu là
+Issue **"Kênh đồng bộ Lead cloud ↔ PM local"** (nhãn `dong-bo`) — https://github.com/nbzezo/transfer-os/issues/149. Mỗi tin là một bình luận, dòng đầu là
 đầu tin máy đọc được:
 
 ```
