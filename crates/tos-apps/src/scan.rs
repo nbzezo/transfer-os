@@ -773,7 +773,15 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &Path, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
+        #[cfg(windows)]
         let mut cmd = tos_win::child_command(program);
+        // `tos-win` chỉ có trên Windows; ngoài Windows (test trên Linux) bỏ biến mật khẩu gói giống `child_command`.
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new(program);
+            c.env_remove("TOS_PACKAGE_PASSWORD");
+            c
+        };
         cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

@@ -28,6 +28,11 @@ DPAPI_NOTE = ("Không chép mật khẩu/cookie: mã hóa gắn với máy cũ. 
               "Hướng dẫn người dùng bật đồng bộ tài khoản trình duyệt (xem P4-8).")
 DPAPI_DIRS_NOTE = ("Không chép Credential Manager/khóa DPAPI: gắn với máy cũ; "
                    "mục Generic của Credential Manager do collector riêng chuyển.")
+# Mục danh mục gốc không sinh quy tắc nữa (slug -> lý do): đã gộp hoặc đổi tên thành quy tắc tự viết.
+RETIRED = {
+    "qbittorrent-settings": "gộp vào qbittorrent",
+    "windows-task-scheduler-custom-tasks": "đổi tên thành windows-task-manager-settings (chép cài đặt Task Manager)",
+}
 WINGET_ID = re.compile(r"^[A-Za-z0-9_+\-]+(\.[A-Za-z0-9_+\-]+)+$")
 
 
@@ -83,6 +88,9 @@ def main(src: Path, commit: str) -> None:
         files = [f for f in files if f not in dropped and f not in dropped_dirs]
         registry = [r.replace("HKCU:\\", "HKCU\\").replace("HKLM:\\", "HKLM\\").rstrip("\\")
                     for r in e.get("Registry", [])]
+        if slug(name) in RETIRED:
+            skipped.append(name)
+            continue
         if not files and not registry:
             skipped.append(name)  # làm bằng collector cài đặt riêng (Phase 2) hoặc chưa đủ thông tin
             continue
