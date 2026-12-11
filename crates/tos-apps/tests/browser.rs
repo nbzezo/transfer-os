@@ -1,5 +1,8 @@
 //! P4-8: trình duyệt. Chính sách "không bao giờ chép bí mật" cho cả quy tắc lẫn module, đọc hồ sơ và tiện ích.
 
+// File test tích hợp: được gọi `Command::new` (clippy.toml `disallowed-methods`).
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 
 use tos_apps::browser::{

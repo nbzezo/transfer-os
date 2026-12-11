@@ -1,6 +1,9 @@
 //! P4-9: Outlook. Chỉ `.pst` trong hồ sơ user (không UNC, không qua reparse point), mẫu thư, tự điền từng file;
 //! không đường dẫn hay khóa cấm nào vào danh sách chép; không đọc value mật khẩu của hồ sơ Outlook.
 
+// File test tích hợp: được gọi `Command::new` (clippy.toml `disallowed-methods`).
+#![allow(clippy::disallowed_methods)]
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;

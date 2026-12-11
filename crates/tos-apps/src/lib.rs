@@ -20,6 +20,9 @@
 //!
 //! Quy tắc từng app (P4-7) là file `rules/apps/<slug>.json` và test `tests/rule_<slug>.rs`, không sửa mã ở đây.
 
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod browser;
 pub mod classify;
 pub mod heuristic;

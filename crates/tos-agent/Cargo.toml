@@ -23,3 +23,5 @@ tos-win = { path = "../tos-win" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# Bắt log `tracing` trong test (log thời gian Argon2 không chứa mật khẩu); đã có trong cây phụ thuộc qua tos-core.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

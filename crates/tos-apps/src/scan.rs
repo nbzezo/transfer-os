@@ -784,6 +784,8 @@ impl CommandRunner for SystemRunner {
         // `tos-win` chỉ có trên Windows; ngoài Windows (test trên Linux) bỏ biến mật khẩu gói giống `child_command`.
         #[cfg(not(windows))]
         let mut cmd = {
+            // Thay `child_command` ngoài Windows (clippy.toml `disallowed-methods`): bỏ biến mật khẩu gói ngay sau đó.
+            #[allow(clippy::disallowed_methods)]
             let mut c = std::process::Command::new(program);
             c.env_remove("TOS_PACKAGE_PASSWORD");
             c

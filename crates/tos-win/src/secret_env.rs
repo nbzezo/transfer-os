@@ -85,6 +85,9 @@ pub fn take_env_var_at_startup(name: &str) -> Result<Option<Zeroizing<String>>> 
 /// `Command` cho mọi tiến trình con ngoài test: luôn bỏ [`PACKAGE_PASSWORD_ENV`] khỏi môi trường của
 /// tiến trình con, kể cả khi tiến trình này chưa gọi [`take_env_var_at_startup`].
 pub fn child_command(program: impl AsRef<OsStr>) -> Command {
+    // Chỗ duy nhất trong mã sản phẩm được gọi `Command::new` (clippy.toml `disallowed-methods`): ngay sau đó bỏ biến
+    // mật khẩu gói.
+    #[allow(clippy::disallowed_methods)]
     let mut cmd = Command::new(program);
     cmd.env_remove(PACKAGE_PASSWORD_ENV);
     cmd

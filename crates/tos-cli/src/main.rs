@@ -13,6 +13,9 @@
 //! Nhật ký: máy mới ghi `%ProgramData%\TransferOS\logs\tos.log`; máy cũ chỉ được đọc nên `scan`,
 //! `send` chỉ in ra màn hình, `export` ghi `tos-export.log` trong thư mục gói trên ổ rời.
 
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;

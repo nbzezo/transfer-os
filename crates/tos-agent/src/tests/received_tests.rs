@@ -256,6 +256,40 @@ fn receiving_over_applying_or_applied_keeps_state() {
 
 /// ADR 0016 Kiểm tra: gói gửi trước mã hóa **chưa từng mở** → gói tăng dần → `Unlock` **một lần** → áp được; xong thì
 /// `applied`, dọn cả hai thư mục gói. `state.json` không chứa mật khẩu (UTF-8, UTF-16).
+/// Log thời gian Argon2 cho lượt VM (Lead-P6): `Unlock` máy đích và mở gói nền máy nguồn (`source::open_base`), mật
+/// khẩu UTF-8. Dòng log có mã gói, mã gói nền, số ms; không có mật khẩu.
+#[test]
+fn argon2_timing_logs_ids_and_ms_only() {
+    let pw = format!("mật-khẩu-thử-{}", test_password());
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    // Sai mật khẩu: vẫn log thời gian (chỉ mã gói, ms), không lộ mật khẩu đã gõ.
+    let wrong = format!("sai-mật-khẩu-{}", test_password());
+    let (r, logs) = capture_logs(|| unlock(&mut l, PKG, Some(&wrong)));
+    assert!(
+        matches!(&r, Response::Err { error, .. } if error.code == ErrorCode::WrongPassword),
+        "{r:?}"
+    );
+    assert_argon2_line(&logs, "package unlocked", PKG, Some(BASE), &wrong);
+    assert!(!logs.contains(&pw));
+    let (r, logs) = capture_logs(|| unlock(&mut l, PKG, Some(&pw)));
+    assert!(matches!(r, Response::Ok { .. }), "{r:?}");
+    assert_argon2_line(&logs, "package unlocked", PKG, Some(BASE), &pw);
+
+    let blob = |f: &str| fs::read(incoming(&l).join(BASE).join(f)).unwrap();
+    let (base, logs) = capture_logs(|| {
+        crate::source::open_base(
+            "goi-gui-moi",
+            BASE,
+            blob("index.json"),
+            blob("manifest.json"),
+            BaseUnlock(Password::for_unlock(pw.clone())),
+        )
+    });
+    assert!(base.is_some(), "gói nền dùng được");
+    assert_argon2_line(&logs, "base opened", "goi-gui-moi", Some(BASE), &pw);
+}
+
 #[test]
 fn unopened_presync_then_incremental_unlock_once_and_apply() {
     let pw = test_password();
