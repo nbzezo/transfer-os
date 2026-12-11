@@ -18,6 +18,9 @@
 //!   khởi động, không truyền sang tiến trình con (ADR 0015 mục 7).
 //! - [`read_console_password`]: hỏi mật khẩu gói trên cửa sổ lệnh, không hiện chữ (ADR 0017 mục 5).
 
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
 compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối tiến trình 32-bit.");

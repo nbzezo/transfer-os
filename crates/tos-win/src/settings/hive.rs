@@ -271,15 +271,6 @@ fn unsafe_hive(sid: &Sid) -> WinError {
 /// SID được làm chủ `NTUSER.DAT` của `sid`: chính user đó, SYSTEM, Administrators.
 const HIVE_OWNERS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
 
-/// Trước `RegLoadKeyW` bằng quyền admin + `SeBackup`/`SeRestore` (lead chính, P4-3b): thư mục hồ sơ do user đích kiểm
-/// soát, nên user đó có thể trỏ `NTUSER.DAT` sang hive khác. Đòi:
-/// 1. thư mục hồ sơ và `NTUSER.DAT` không phải reparse point (junction, symlink);
-/// 2. `NTUSER.DAT` có đúng một liên kết cứng;
-/// 3. chủ sở hữu `NTUSER.DAT` là SID đích, SYSTEM hoặc Administrators.
-///
-/// Không đạt → [`unsafe_hive`], không nạp. File mở bằng `FILE_FLAG_OPEN_REPARSE_POINT` (không đi theo liên kết) để đọc số
-/// liên kết và chủ sở hữu. Còn khe giữa lần kiểm và lần `RegLoadKeyW` mở lại theo đường dẫn (hive cần mở độc quyền,
-/// không giữ handle qua được).
 /// Kiểm (1) của [`check_hive_file`]: thư mục hồ sơ và `NTUSER.DAT` không phải reparse point. Chỉ `symlink_metadata`
 /// (không mở handle), nên chạy lại được ngay sau `RegLoadKeyW` khi hive đang giữ file độc quyền.
 fn check_no_reparse(sid: &Sid, file: &std::path::Path) -> Result<()> {
@@ -299,6 +290,15 @@ fn check_no_reparse(sid: &Sid, file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Trước `RegLoadKeyW` bằng quyền admin + `SeBackup`/`SeRestore` (lead chính, P4-3b): thư mục hồ sơ do user đích kiểm
+/// soát, nên user đó có thể trỏ `NTUSER.DAT` sang hive khác. Đòi:
+/// 1. thư mục hồ sơ và `NTUSER.DAT` không phải reparse point (junction, symlink);
+/// 2. `NTUSER.DAT` có đúng một liên kết cứng;
+/// 3. chủ sở hữu `NTUSER.DAT` là SID đích, SYSTEM hoặc Administrators.
+///
+/// Không đạt → [`unsafe_hive`], không nạp. File mở bằng `FILE_FLAG_OPEN_REPARSE_POINT` (không đi theo liên kết) để đọc số
+/// liên kết và chủ sở hữu. Còn khe giữa lần kiểm và lần `RegLoadKeyW` mở lại theo đường dẫn (hive cần mở độc quyền,
+/// không giữ handle qua được); `load_into_users` thu hẹp khe bằng cách kiểm lại (1) ngay sau khi nạp.
 pub(crate) fn check_hive_file(sid: &Sid, file: &std::path::Path) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;

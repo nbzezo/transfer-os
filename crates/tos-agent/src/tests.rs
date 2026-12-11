@@ -3440,6 +3440,66 @@ fn staging_reopens_for_each_apply() {
 // ---- Mật khẩu gói qua IPC (ADR 0015 mục 7, P6-2b) --------------------------------------------
 
 /// Mật khẩu thử sinh lúc chạy: không có mật khẩu hằng số trong mã (ADR 0015).
+/// Chạy `f` và trả kết quả cùng chữ `tracing` đã log trên luồng hiện tại trong lúc chạy. Subscriber toàn cục, đặt một
+/// lần cho cả tệp test, ghi vào bộ đệm theo luồng: `with_default` theo luồng đua với bộ nhớ đệm interest của callsite
+/// khi test chạy song song (callsite gặp lần đầu ở luồng không có subscriber bị nhớ là tắt).
+fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+    use std::cell::RefCell;
+    thread_local! {
+        static BUF: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+    struct ThreadBuf;
+    impl std::io::Write for ThreadBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            BUF.with(|buf| {
+                if let Some(v) = buf.borrow_mut().as_mut() {
+                    v.extend_from_slice(b);
+                }
+            });
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let sub = tracing_subscriber::fmt()
+            .with_writer(|| ThreadBuf)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::set_global_default(sub).expect("chưa có subscriber toàn cục");
+    });
+    BUF.with(|b| *b.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let bytes = BUF.with(|b| b.borrow_mut().take()).unwrap_or_default();
+    (r, String::from_utf8(bytes).unwrap())
+}
+
+/// Dòng log thời gian Argon2 (`source::argon2_timed`) của `package`: có mã gói, mã gói nền (nếu có), số ms; không
+/// chứa mật khẩu.
+fn assert_argon2_line(logs: &str, what: &str, package: &str, base: Option<&str>, pw: &str) {
+    let line = logs
+        .lines()
+        .find(|l| l.contains(&format!("argon2: {what}")))
+        .unwrap_or_else(|| panic!("thiếu dòng argon2 {what}: {logs}"));
+    assert!(line.contains(&format!("package={package}")), "{line}");
+    if let Some(b) = base {
+        assert!(line.contains(&format!("base={b}")), "{line}");
+    }
+    let ms = line
+        .split("ms=")
+        .nth(1)
+        .expect("có ms")
+        .split_whitespace()
+        .next()
+        .unwrap();
+    ms.parse::<u64>()
+        .unwrap_or_else(|_| panic!("ms không phải số: {line}"));
+    assert!(!logs.contains(pw), "lộ mật khẩu: {logs}");
+}
+
 fn test_password() -> String {
     use std::hash::{BuildHasher, RandomState};
     let a = RandomState::new().hash_one(std::time::SystemTime::now());
@@ -3788,9 +3848,10 @@ fn source_network_send_with_password_encrypts() {
         r => panic!("{:?}", r.is_ok()),
     }
     assert_eq!(puts.load(Ordering::SeqCst), 0);
-    // Không có gói nền: mật khẩu bị drop trong `prepare`, không trả lại.
-    let unlock = order.job.prepare(order.password.take()).unwrap();
+    // Không có gói nền: mật khẩu bị drop trong `prepare`, không trả lại. Thời gian suy khóa được log, chỉ kèm mã gói.
+    let (unlock, logs) = capture_logs(|| order.job.prepare(order.password.take()).unwrap());
     assert!(unlock.is_none());
+    assert_argon2_line(&logs, "package key derived", &m.package_id, None, &pw);
     match order.job.pack(&mut CountSink(puts.clone())) {
         Err(SendError::Fatal(m)) => {
             assert!(m.contains("mã hóa qua mạng") && !m.contains(&pw), "{m}")

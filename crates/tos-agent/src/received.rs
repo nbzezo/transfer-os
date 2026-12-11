@@ -371,11 +371,15 @@ impl Agent {
         let open =
             |id: &str| FileSource::open(&incoming, id).map_err(|e| failed(format!("Mở gói: {e}")));
         let mut src = open(id)?;
-        let keys = match &base {
+        let mut base_src = base.as_deref().map(open).transpose()?;
+        // Chỉ đo phép mở khóa (Argon2 + giải mã blob nhỏ), không gồm mở file gói; log cả khi sai mật khẩu.
+        let started = std::time::Instant::now();
+        let keys = match &mut base_src {
             None => tos_package::unlock(&mut src, &password).map(|k| (k, None)),
-            Some(b) => tos_package::unlock_with_base(&mut src, &mut open(b)?, &password)
+            Some(bs) => tos_package::unlock_with_base(&mut src, bs, &password)
                 .map(|u| (u.key, Some(u.base_key))),
         };
+        crate::source::argon2_timed(id, base.as_deref(), started, "package unlocked");
         let (key, base_key) = match keys {
             Ok(k) => k,
             Err(UnlockError::WrongPassword) => {

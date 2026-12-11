@@ -581,12 +581,23 @@ impl Outgoing {
     }
 }
 
+/// Ghi thời gian một phép Argon2 (suy khóa gói hoặc mở khóa) để đo hạn chờ của GUI trên máy thật (Lead-P6, lượt VM):
+/// chỉ mã gói, mã gói nền (nếu có) và số ms. Không bao giờ ghi mật khẩu, độ dài hay tham số Argon2.
+pub(crate) fn argon2_timed(package: &str, base: Option<&str>, started: Instant, what: &str) {
+    let ms = started.elapsed().as_millis() as u64;
+    match base {
+        Some(base) => tracing::info!(package = %package, base = %base, ms, "argon2: {what}"),
+        None => tracing::info!(package = %package, ms, "argon2: {what}"),
+    }
+}
+
 /// Gói nền dùng được: hai blob trong trần `MAX_METADATA_BLOB` (transport đã chặn trước khi đọc; kiểm lại ở đây),
 /// manifest giải mã và xác thực (AEAD, gắn băm `index.json`) bằng mật khẩu của `start` (Argon2 theo mã gói nền), là
 /// bản gửi trước (`presync`, không tăng dần) và đúng mã đã chọn. Không phân biệt lý do khi không dùng được. Từ gói nền
 /// chỉ lấy băm hai blob (`BaseRef`) và đoạn khối của file không đổi (`Segment`: tên khối, vị trí, độ dài); đường dẫn,
 /// cỡ, ngày sửa trong manifest gói nền chỉ dùng để so với lần quét mới, không chép sang gói mới.
 pub(crate) fn open_base(
+    package: &str,
     chosen: &str,
     index: Vec<u8>,
     manifest: Vec<u8>,
@@ -597,8 +608,11 @@ pub(crate) fn open_base(
         return None;
     }
     let mut src = MemBase { index, manifest };
-    let base = BaseInput::open_encrypted(&mut src, &pw).ok()?;
+    let t = Instant::now();
+    let base = BaseInput::open_encrypted(&mut src, &pw);
     drop(pw);
+    argon2_timed(package, Some(chosen), t, "base opened");
+    let base = base.ok()?;
     let m = base.manifest();
     // `BaseInput` đã kiểm `base == None` và mã trong manifest trùng index.
     (m.presync && m.base.is_none() && base.package_id().eq_ignore_ascii_case(chosen))
@@ -612,8 +626,11 @@ impl SendJob for Outgoing {
         };
         if self.key.is_none() {
             let id = &self.prep.manifest.package_id;
+            let t = Instant::now();
+            let key = PackageKey::derive(&pw, id);
+            argon2_timed(id, None, t, "package key derived");
             self.key =
-                Some(PackageKey::derive(&pw, id).map_err(|e| {
+                Some(key.map_err(|e| {
                     SendError::Fatal(format!("Không tạo được khóa mã hóa gói: {e}"))
                 })?);
         }
@@ -628,7 +645,7 @@ impl SendJob for Outgoing {
     fn take_base(&mut self, index: Vec<u8>, manifest: Vec<u8>, unlock: Option<BaseUnlock>) -> bool {
         let chosen = self.chosen.take();
         let opened = match (&chosen, unlock) {
-            (Some(c), Some(u)) => open_base(c, index, manifest, u),
+            (Some(c), Some(u)) => open_base(&self.prep.manifest.package_id, c, index, manifest, u),
             _ => None,
         };
         match (chosen, opened) {

@@ -1,5 +1,8 @@
 //! Scanner → Planner → Packager → Applier → Verifier, journal hoàn tác, ánh xạ user/đường dẫn. Làn C.
 
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod applier;
 #[cfg(test)]
 mod applier_tests;
