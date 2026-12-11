@@ -1,5 +1,7 @@
 //! Kiểm tra quy tắc rules/apps/vs-code.json (P4-7). Chép cài đặt của hồ sơ mặc định trong
-//! `%APPDATA%\Code\User`; không chép `globalStorage` (phiên đăng nhập, token tiện ích), bộ nhớ đệm, tiện ích.
+//! `%APPDATA%\Code\User`; không chép `globalStorage` (phiên đăng nhập, token tiện ích), `tasks.json`, bộ nhớ đệm, tiện
+//! ích. `settings.json` có thể chứa thông tin đăng nhập proxy của chính user; chép nguyên vì cùng user và gói mã hóa
+//! mặc định (lead chính, #183).
 
 use std::path::{Path, PathBuf};
 
