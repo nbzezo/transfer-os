@@ -31,6 +31,11 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   mã hóa)", chỉ hỏi mật khẩu khi bấm "Mở gói" → `unlock` đúng/sai/sai 3 lần; mọi `invalid_state` (sai 3 lần, agent bận)
   chỉ hiện nguyên câu agent, GUI không tự khóa nút (bộ đếm nằm ở agent); tải lại trang thì `list_received` liệt kê lại;
   câu "Kết nối với máy cũ bị gián đoạn…" chỉ hiện khi 15 giây sau lần gián đoạn gần nhất chưa nối lại (đồng hồ giả).
+- `e2e/drive-incremental.spec.ts` (P6-3 (a2)): gói bàn giao trên ổ rời. Xuất: gợi ý cùng mật khẩu, cùng thư mục; lỗi
+  bản gửi trước là câu riêng, không đường dẫn. Nhập: bản gửi trước cạnh gói thì mở ngay, không có thì chọn thư mục
+  (`base_dir`), mỗi lần thử lại phải nhập lại mật khẩu; sai mật khẩu bản gửi trước → `base_mismatch`, sai 3 lần thì khóa.
+  Kiểm tra trước: ổ đổi sau khi mở → "Mở lại gói" (đi lại từ đầu); `base_already_applied` theo loại gói; bận thì thử lại
+  bằng tay. Logic thuần ở `tests/drive-incremental.test.ts`.
 - `e2e/a11y.spec.ts`: axe (`@axe-core/playwright`) không có lỗi mức serious/critical trên mọi màn và sheet, sáng và
   tối; Tab đi tới mọi điều khiển và thấy vòng focus; mã ghép đôi có bản đọc từng số; High Contrast
   (`forcedColors: "active"`). `SCREENSHOTS=1 npm run test:e2e -- a11y` ghi ảnh High Contrast vào

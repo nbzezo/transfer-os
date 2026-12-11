@@ -75,7 +75,12 @@ export type Request = {
       method: "export_to";
       params: {
         /**
-         * Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.
+         * Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ. Tên thư mục phải
+         * là mã gói nền; thư mục cha tùy ý (khác `dir` thì máy mới cần `ImportFrom.base_dir`). Gói nền mở bằng chính
+         * `password` trước khi lấy bản quét: trộn mã hóa hay tên sai → `BadRequest`; gói nền mã hóa mà `None` →
+         * `PasswordRequired`; sai → `WrongPassword`, đếm theo mã gói nền chung với `Unlock`/`ImportFrom` (đủ số lần →
+         * `InvalidState`, chặn trước khi suy khóa); thiếu gói hay khối nền (chỉ kiểm có mặt, đúng cỡ) →
+         * `BaseMissing`; gói nền hỏng hay khác mã → `BaseMismatch`.
          */
         base_dir?: string | null;
         dir: string;
@@ -95,7 +100,9 @@ export type Request = {
       params: {
         /**
          * Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong
-         * `manifest.base` cạnh `dir` (cùng thư mục cha).
+         * `manifest.base` cạnh `dir` (cùng thư mục cha). Tên thư mục phải là mã gói nền (không phân biệt hoa thường),
+         * khác → `BaseMismatch`; không có → `BaseMissing`. Mật khẩu đúng với gói tăng dần mà không mở được gói nền →
+         * `BaseMismatch`, đếm theo mã gói nền (chung với `Unlock`/`ExportTo`). Gói đầy đủ: bỏ qua.
          */
         base_dir?: string | null;
         dir: string;

@@ -443,7 +443,9 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       return null;
     } catch (e) {
       if (!(e instanceof IpcFailure)) throw e;
-      return failureText(e, e.message);
+      // A hand-over to the drive: the agent's password and base errors are about the pre-sync folder.
+      const handover = c.method === "export_to" && c.params.base_dir != null;
+      return failureText(e, e.message, handover ? "drive-export" : "network");
     }
   }
 

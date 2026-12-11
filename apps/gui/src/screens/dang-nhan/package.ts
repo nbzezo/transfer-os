@@ -55,6 +55,16 @@ export function onLocked(l: () => void) {
   return () => void lockListeners.delete(l);
 }
 
+/**
+ * "Mở lại gói" (Kiểm tra trước, P6-3 (a2)): the open package is not the one on the drive any more. Forget it, so
+ * Đang nhận waits for the new `package_ready` and nothing of the earlier opening (summary, manifest) is reused.
+ */
+export function forgetPackage() {
+  ready = null;
+  manifest = null;
+  setUiState({ package: undefined });
+}
+
 /** Package `id` was opened on this machine in this session (also the open package after a reload). */
 export const openedInSession = (id: string) => openedHere.has(id) || packageId() === id;
 
