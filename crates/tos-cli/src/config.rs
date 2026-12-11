@@ -523,7 +523,7 @@ fn resolve(
         let t = m.transfer.unwrap_or_default();
         (
             t.presync.unwrap_or(false),
-            t.base.filter(|b| !b.trim().is_empty()),
+            t.base,
             ["transfer.presync", "transfer.base"],
         )
     };

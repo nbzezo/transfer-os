@@ -577,6 +577,13 @@ fn transfer_errors_are_config_errors() {
             "`transfer.base` chỉ dùng với `mode = \"send\"`",
         ),
         (format!("{SEND}[transfer]\npresyn = true\n"), "transfer.presyn"),
+        // Chuỗi rỗng hay toàn khoảng trắng không được lặng lẽ thành gửi đầy đủ (Codex).
+        (format!("{SEND}[transfer]\nbase = \"\"\n"), "không phải mã gói hợp lệ"),
+        (format!("{SEND}[transfer]\nbase = \"   \"\n"), "không phải mã gói hợp lệ"),
+        (
+            format!("{SEND}[transfer]\npresync = true\nbase = \"\"\n"),
+            "không dùng cùng nhau",
+        ),
     ] {
         let e = load_one(&body, None, false).expect_err(&body);
         let s = e.to_string();
