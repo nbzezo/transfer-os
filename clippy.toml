@@ -1,7 +1,12 @@
-# Mọi tiến trình con đi qua `tos_win::child_command`: hàm này xóa TOS_PACKAGE_PASSWORD khỏi môi trường của tiến trình
+# Mọi tiến trình con đi qua `tos_win::child_command` (hay khối môi trường `tos_win::secret_env::child_environment_block` với
+# CreateProcessW): hàm này xóa TOS_PACKAGE_PASSWORD khỏi môi trường của tiến trình
 # con (ADR 0015 mục 7, ghi chú lead chính ở #137). Cho phép duy nhất trong `tos_win::secret_env::child_command`; mã test
 # cho phép bằng `#![cfg_attr(test, allow(...))]` ở gốc crate và `#![allow(...)]` ở đầu file test tích hợp. Clippy tìm
 # file này từ thư mục crate đi lên, nên cũng áp cho workspace riêng `apps/gui/src-tauri`.
 disallowed-methods = [
     { path = "std::process::Command::new", reason = "dùng tos_win::child_command: xóa TOS_PACKAGE_PASSWORD khỏi môi trường tiến trình con (ADR 0015 mục 7)" },
+    # Tạo tiến trình trực tiếp qua Win32 cũng bỏ qua child_command: chỉ cho phép tại chỗ gọi trong tos_win::launch, nơi
+    # khối môi trường dựng tường minh bằng tos_win::secret_env::child_environment_block (không có biến bí mật).
+    { path = "windows::Win32::System::Threading::CreateProcessW", reason = "môi trường tiến trình con phải bỏ biến bí mật: dùng tos_win::child_command, hoặc khối secret_env::child_environment_block kèm #[allow] có lý do" },
+    { path = "windows::Win32::System::Threading::CreateProcessAsUserW", reason = "môi trường tiến trình con phải bỏ biến bí mật: dùng khối secret_env::child_environment_block kèm #[allow] có lý do" },
 ]

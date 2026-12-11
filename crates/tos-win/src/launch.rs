@@ -1,12 +1,14 @@
 //! Chạy thử exe chính của app chép nguyên khối (P5-6; ADR 0014 mục 9 "Chạy thử").
 //!
 //! [`launch_check`] là **hàm thư viện**: chạy trong tiến trình của bên gọi (GUI, phiên user đích),
-//! không tự nâng quyền và từ chối khi token của bên gọi đang elevated. Chọn phiên user theo SID,
+//! không tự nâng quyền và từ chối khi token của bên gọi có quyền cao. Chọn phiên user theo SID,
 //! kiểm `main_exe ∈ app_files`, cổng mục 8 và công tắc `launch_check` là việc của PR C/U.
 //!
 //! Trình tự:
-//! 1. Token của tiến trình gọi elevated (`TokenElevation`, lỗi đọc token cũng tính) → từ chối,
-//!    `StartFailed { win32: ERROR_ACCESS_DENIED }`.
+//! 1. Token của tiến trình gọi có quyền cao → từ chối, `StartFailed { win32: ERROR_ACCESS_DENIED }`
+//!    ([`deny_launch`]): `TokenElevation` bật, **hoặc** `TokenIntegrityLevel` ≥ High (`0x3000`; bắt
+//!    admin trên máy tắt UAC), **hoặc** SID user là `S-1-5-18`/`19`/`20` (SYSTEM, LocalService,
+//!    NetworkService). Không đọc được một trong ba cũng tính là từ chối.
 //! 2. Kiểm đường dẫn: chuỗi Unicode, không `%`/`"`, ở dạng thường của guard W0 (`X:\…`, không
 //!    UNC, không tiền tố thiết bị, không `~`), ổ cục bộ (`GetDriveTypeW` không phải ổ mạng), đuôi
 //!    `.exe`.
@@ -15,23 +17,32 @@
 //!    không ai ghi, đổi tên hay xóa được) suốt lúc tạo tiến trình.
 //! 4. Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; `CreateProcessW` (`lpApplicationName` =
 //!    exe, dòng lệnh chỉ có exe trong ngoặc kép, không kế thừa handle, `CREATE_SUSPENDED`, thư mục
-//!    làm việc = thư mục của exe, môi trường kế thừa).
+//!    làm việc = thư mục của exe). Môi trường là khối tường minh
+//!    [`crate::secret_env::child_environment_block`] (môi trường hiện tại trừ
+//!    `secret_env::SECRET_ENV_VARS`, `CREATE_UNICODE_ENVIRONMENT`): không kế thừa mật khẩu gói.
 //! 5. Còn treo: so định danh file ảnh của tiến trình (`QueryFullProcessImageNameW` → mở → volume
-//!    serial + FileId) với handle exe đang giữ; lệch → `TerminateProcess`, `StartFailed`.
-//! 6. `AssignProcessToJobObject` thành công mới `ResumeThread`; gán lỗi → `TerminateProcess`,
-//!    `StartFailed`.
+//!    serial + FileId) với handle exe đang giữ; lệch → giết, `StartFailed`.
+//! 6. `AssignProcessToJobObject` thành công mới `ResumeThread`; gán lỗi → giết, `StartFailed`.
 //! 7. Chờ: thoát trước hạn → `Exited { code }`; hết giờ → `Running`, gửi `WM_CLOSE` tới cửa sổ cấp
-//!    cao của các tiến trình trong Job, chờ tối đa 5 giây, rồi `TerminateJobObject`.
+//!    cao của các tiến trình trong Job, chờ tối đa 5 giây.
+//! 8. **Trước khi trả (mọi nhánh sau khi đã tạo tiến trình)**: giết và chờ chết hẳn.
+//!    `TerminateProcess`/`TerminateJobObject` là bất đồng bộ, nên hàm chờ handle tiến trình chính,
+//!    handle mọi tiến trình đang trong Job (mở trước khi giết, kiểm `IsProcessInJob`), rồi bộ đếm
+//!    `ActiveProcesses` của Job về 0; trần chung [`KILL_WAIT`] (10 giây). Quá trần mà còn tiến trình
+//!    sống: vẫn trả kết quả của bước trước (`Running`/`Exited`/`StartFailed`), không treo, và ghi log
+//!    `warn` "still alive after kill" (không đường dẫn); Job đóng khi hàm trả nên tiến trình sót vẫn
+//!    bị hệ thống giết.
 //!
-//! Mọi handle đóng bằng RAII (`OwnedHandle`, `File`); Job đóng thì tiến trình còn sót bị giết. Không
-//! `Command::new`, không shell, không `ShellExecute`. Log không có đường dẫn (ADR 0008).
+//! Mọi handle đóng bằng RAII (`OwnedHandle`, `File`). Không `Command::new`, không shell, không
+//! `ShellExecute`. `CreateProcessW` cấm ở clippy.toml, chỉ cho phép tại chỗ gọi ở đây. Log không
+//! có đường dẫn (ADR 0008).
 //!
 //! **Bảng mã `StartFailed`** (trước khi tạo tiến trình mã do hàm này chọn; sau đó là mã Win32 của
 //! API lỗi):
 //!
 //! | Trường hợp | `win32` |
 //! |---|---|
-//! | token bên gọi elevated, hoặc không đọc được token | 5 `ERROR_ACCESS_DENIED` |
+//! | token bên gọi có quyền cao (elevated, integrity ≥ High, SYSTEM/LocalService/NetworkService), hoặc không đọc được token | 5 `ERROR_ACCESS_DENIED` |
 //! | không phải Unicode, có `%`/`"`, không ở dạng thường (tương đối, UNC, `\\?\`, `~`...), không đuôi `.exe`, ổ mạng | 87 `ERROR_INVALID_PARAMETER` |
 //! | gốc ổ không có | 3 `ERROR_PATH_NOT_FOUND` |
 //! | một cấp (thư mục cha hay exe) là liên kết/reparse point | 4395 `ERROR_REPARSE_POINT_ENCOUNTERED` |
@@ -54,25 +65,30 @@ use std::time::{Duration, Instant};
 
 use tos_model::{LAUNCH_TIMEOUT_SECS, LaunchOutcome};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_INVALID, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
-    ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    ERROR_ACCESS_DENIED, ERROR_FILE_INVALID, ERROR_INVALID_PARAMETER, ERROR_INVALID_SID,
+    ERROR_PATH_NOT_FOUND, ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
 };
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
     FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, OpenProcess,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
     ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -95,6 +111,12 @@ const DRIVE_NO_ROOT_DIR: u32 = 1;
 const DRIVE_REMOTE: u32 = 4;
 /// Mã thoát đặt cho tiến trình bị giết (hết giờ, sai file ảnh, gán Job lỗi).
 const KILLED_EXIT_CODE: u32 = 1;
+/// Trần chờ mọi tiến trình chết hẳn sau khi yêu cầu giết (bước 8).
+pub const KILL_WAIT: Duration = Duration::from_secs(10);
+/// `SECURITY_MANDATORY_HIGH_RID` (`winnt.h`): integrity High, mức của token admin.
+const HIGH_INTEGRITY_RID: u32 = 0x3000;
+/// SYSTEM, LocalService, NetworkService.
+const SERVICE_SIDS: [&str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
 
 /// Thời gian chờ thật: `0 → 15`, `1..=120` giữ nguyên, `> 120 → 120`.
 pub fn effective_timeout(timeout_secs: u32) -> u32 {
@@ -107,7 +129,7 @@ pub fn effective_timeout(timeout_secs: u32) -> u32 {
 /// Chạy thử `exe` trong phiên của bên gọi rồi tắt nó (ADR 0014 mục 9). Xem tài liệu module cho
 /// trình tự và bảng mã `StartFailed`.
 pub fn launch_check(exe: &Path, timeout_secs: u32) -> LaunchOutcome {
-    let outcome = launch(exe, timeout_secs, &process_elevated, Extra::default()).outcome;
+    let outcome = launch(exe, timeout_secs, &caller_denied, Extra::default()).outcome;
     match outcome {
         LaunchOutcome::Running => tracing::info!("launch check: still running at timeout"),
         LaunchOutcome::Exited { code } => tracing::info!(code, "launch check: exited"),
@@ -116,14 +138,37 @@ pub fn launch_check(exe: &Path, timeout_secs: u32) -> LaunchOutcome {
     outcome
 }
 
-/// Token của tiến trình hiện tại đang elevated. Lỗi → `Err` (bên gọi coi như elevated).
-pub fn process_elevated() -> crate::Result<bool> {
-    let mut raw = HANDLE::default();
-    // SAFETY: the pseudo-handle of the current process is always valid; `raw` is an out-param.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }
-        .map_err(|source| api("OpenProcessToken", source))?;
-    // SAFETY: OpenProcessToken succeeded, so `raw` is an open handle we now own.
-    let token = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+/// Quyết định thuần của bước 1: từ chối chạy thử khi token elevated, integrity ≥ High, hay SID user
+/// là SYSTEM/LocalService/NetworkService. Thiếu một thông tin (`None`: lỗi đọc token) → từ chối.
+pub fn deny_launch(elevated: Option<bool>, integrity_rid: Option<u32>, sid: Option<&str>) -> bool {
+    let (Some(elevated), Some(rid), Some(sid)) = (elevated, integrity_rid, sid) else {
+        return true;
+    };
+    elevated
+        || rid >= HIGH_INTEGRITY_RID
+        || SERVICE_SIDS.iter().any(|s| sid.eq_ignore_ascii_case(s))
+}
+
+/// Ba thông tin của token tiến trình hiện tại cho [`deny_launch`]; `None` khi đọc lỗi.
+fn caller_token() -> (Option<bool>, Option<u32>, Option<String>) {
+    let Ok(token) = crate::privilege::process_token(TOKEN_QUERY) else {
+        return (None, None, None);
+    };
+    (
+        token_elevated(&token).ok(),
+        token_integrity_rid(&token).ok(),
+        crate::profile::token_user_sid(&token).ok(),
+    )
+}
+
+/// Token của tiến trình hiện tại bị [`deny_launch`] từ chối.
+pub fn caller_denied() -> bool {
+    let (elevated, rid, sid) = caller_token();
+    deny_launch(elevated, rid, sid.as_deref())
+}
+
+/// `TokenElevation` của một token mở với `TOKEN_QUERY`.
+fn token_elevated(token: &OwnedHandle) -> crate::Result<bool> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut len = 0u32;
     // SAFETY: `elevation` is a writable TOKEN_ELEVATION of the size passed; the token is open.
@@ -136,8 +181,38 @@ pub fn process_elevated() -> crate::Result<bool> {
             &mut len,
         )
     }
-    .map_err(|source| api("GetTokenInformation", source))?;
+    .map_err(|source| api("GetTokenInformation(TokenElevation)", source))?;
     Ok(elevation.TokenIsElevated != 0)
+}
+
+/// RID integrity (sub-authority cuối của SID nhãn) của một token mở với `TOKEN_QUERY`.
+fn token_integrity_rid(token: &OwnedHandle) -> crate::Result<u32> {
+    // TOKEN_MANDATORY_LABEL + SID (≤ 68 byte): 256 byte căn 8 là đủ.
+    let mut buf = vec![0u64; 32];
+    let mut len = 0u32;
+    // SAFETY: 8-byte aligned buffer of the size passed; the token is open with TOKEN_QUERY.
+    unsafe {
+        GetTokenInformation(
+            HANDLE(token.as_raw_handle()),
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 8) as u32,
+            &mut len,
+        )
+    }
+    .map_err(|source| api("GetTokenInformation(TokenIntegrityLevel)", source))?;
+    // SAFETY: on success the buffer starts with a TOKEN_MANDATORY_LABEL whose SID points inside it.
+    let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid };
+    // SAFETY: `sid` is the valid label SID read above; both calls only read inside it.
+    let rid = unsafe {
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            None
+        } else {
+            Some(*GetSidSubAuthority(sid, u32::from(count) - 1))
+        }
+    };
+    rid.ok_or_else(|| api("TokenIntegrityLevel", ERROR_INVALID_SID.to_hresult().into()))
 }
 
 fn api(what: &str, source: windows::core::Error) -> WinError {
@@ -349,20 +424,88 @@ fn wide_z(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// Giết tiến trình còn treo rồi trả `StartFailed { win32 }`.
-fn kill(process: &OwnedHandle, win32: u32) -> Launched {
+/// Giết tiến trình còn treo **chưa ở trong Job** (sai file ảnh, gán Job lỗi), chờ nó chết hẳn
+/// (trần [`KILL_WAIT`]) rồi trả `StartFailed { win32 }`. Tiến trình đang treo từ lúc tạo nên chưa
+/// sinh tiến trình con nào.
+fn kill(process: OwnedHandle, win32: u32) -> Launched {
+    let ph = HANDLE(process.as_raw_handle());
     // SAFETY: the process handle is open and has PROCESS_TERMINATE (we created the process).
-    let _ = unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), KILLED_EXIT_CODE) };
-    Launched::failed(win32)
+    let _ = unsafe { TerminateProcess(ph, KILLED_EXIT_CODE) };
+    if !wait_until(ph, Instant::now() + KILL_WAIT) {
+        tracing::warn!("launch check: process still alive after kill");
+    }
+    Launched {
+        outcome: LaunchOutcome::StartFailed { win32 },
+        process: Some(process),
+    }
 }
 
-fn launch(
-    exe: &Path,
-    timeout_secs: u32,
-    elevated: &dyn Fn() -> crate::Result<bool>,
-    extra: Extra,
-) -> Launched {
-    if !matches!(elevated(), Ok(false)) {
+/// Chờ một handle đồng bộ được báo hiệu trước `deadline`.
+fn wait_until(h: HANDLE, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: the caller passes an open handle with SYNCHRONIZE.
+    let w = unsafe { WaitForSingleObject(h, ms) };
+    w == WAIT_OBJECT_0
+}
+
+/// Handle (`SYNCHRONIZE`) các tiến trình **đang** trong Job: mở theo PID rồi kiểm `IsProcessInJob`
+/// (PID có thể đã thuộc tiến trình khác).
+fn job_members(job: HANDLE) -> Vec<OwnedHandle> {
+    let mut out = Vec::new();
+    for pid in job_pids(job) {
+        // SAFETY: plain open by PID; on success the handle is owned below.
+        let Ok(raw) = (unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }) else {
+            continue; // đã thoát (hay không mở được): bộ đếm của Job vẫn được chờ.
+        };
+        // SAFETY: OpenProcess succeeded, so `raw` is an open handle we now own.
+        let h = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let mut inside = BOOL(0);
+        // SAFETY: both handles are open; `inside` is an out-param.
+        let ok = unsafe { IsProcessInJob(HANDLE(h.as_raw_handle()), Some(job), &mut inside) };
+        if ok.is_ok() && inside.as_bool() {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Bước 8: giết cả Job và chờ chết hẳn — tiến trình chính, mọi tiến trình đang trong Job, rồi bộ
+/// đếm `ActiveProcesses` về 0 — trần chung [`KILL_WAIT`]. Trả `false` khi quá trần còn sống.
+fn end_job(job: HANDLE, main: HANDLE) -> bool {
+    let deadline = Instant::now() + KILL_WAIT;
+    // Mở trước khi giết: sau khi chết, PID có thể bị dùng lại.
+    let members = job_members(job);
+    // SAFETY: the job handle is open with JOB_OBJECT_TERMINATE (we created it).
+    if unsafe { TerminateJobObject(job, KILLED_EXIT_CODE) }.is_err() {
+        for h in std::iter::once(main).chain(members.iter().map(|m| HANDLE(m.as_raw_handle()))) {
+            // SAFETY: open process handles; failure (already dead, no access) is ignored.
+            let _ = unsafe { TerminateProcess(h, KILLED_EXIT_CODE) };
+        }
+    }
+    let mut dead = wait_until(main, deadline);
+    for m in &members {
+        dead &= wait_until(HANDLE(m.as_raw_handle()), deadline);
+    }
+    // Tiến trình vào Job sau lúc lấy danh sách: chờ bộ đếm của Job.
+    while dead && active_processes(job) != Some(0) {
+        if Instant::now() >= deadline {
+            dead = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    dead
+}
+
+fn launch(exe: &Path, timeout_secs: u32, denied: &dyn Fn() -> bool, extra: Extra) -> Launched {
+    if denied() {
         return Launched::failed(ERROR_ACCESS_DENIED.0);
     }
     let timeout = effective_timeout(timeout_secs);
@@ -390,14 +533,19 @@ fn launch(
         .parent()
         .map(|p| wide_z(&p.to_string_lossy()))
         .unwrap_or_else(|| wide_z(&checked.root.to_string_lossy()));
+    let env = crate::secret_env::child_environment_block();
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
     // SAFETY: `app`, `cmdline` (writable, as CreateProcessW requires) and `workdir` are
-    // NUL-terminated buffers alive for the call; `startup` and `pi` are valid structures. No
-    // handles are inherited and the environment block is the caller's.
+    // NUL-terminated buffers alive for the call; `env` is a UTF-16 block ending in two NULs (flagged
+    // CREATE_UNICODE_ENVIRONMENT) alive for the call; `startup` and `pi` are valid structures. No
+    // handles are inherited.
+    // Chỗ gọi duy nhất được phép (clippy.toml `disallowed-methods`): môi trường là khối tường minh
+    // không có biến bí mật (`secret_env::child_environment_block`), không kế thừa của bên gọi.
+    #[allow(clippy::disallowed_methods)]
     let created = unsafe {
         CreateProcessW(
             windows::core::PCWSTR(app.as_ptr()),
@@ -405,8 +553,8 @@ fn launch(
             None,
             None,
             false,
-            CREATE_SUSPENDED | extra.flags,
-            None,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | extra.flags,
+            Some(env.as_ptr().cast::<c_void>()),
             windows::core::PCWSTR(workdir.as_ptr()),
             &startup,
             &mut pi,
@@ -425,23 +573,28 @@ fn launch(
     let ph = HANDLE(process.as_raw_handle());
     match image_identity(ph) {
         Ok(id) if id == expected => {}
-        Ok(_) => return kill(&process, ERROR_FILE_INVALID.0),
-        Err(code) => return kill(&process, code),
+        Ok(_) => return kill(process, ERROR_FILE_INVALID.0),
+        Err(code) => return kill(process, code),
     }
+    let jh = HANDLE(job.as_raw_handle());
     // SAFETY: both handles are open; the process is still suspended.
-    if let Err(e) = unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), ph) } {
-        return kill(&process, win32_of(&e));
+    if let Err(e) = unsafe { AssignProcessToJobObject(jh, ph) } {
+        return kill(process, win32_of(&e));
     }
     // SAFETY: the primary-thread handle is open and the thread is suspended once.
-    if unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) } == u32::MAX {
-        let code = std::io::Error::last_os_error()
+    let outcome = if unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) } == u32::MAX {
+        let win32 = std::io::Error::last_os_error()
             .raw_os_error()
             .map_or(ERROR_INVALID_PARAMETER.0, |c| c as u32);
-        return kill(&process, code);
-    }
+        LaunchOutcome::StartFailed { win32 }
+    } else {
+        drop(held);
+        wait(&process, &job, timeout)
+    };
     drop(thread);
-    drop(held);
-    let outcome = wait(&process, &job, timeout);
+    if !end_job(jh, ph) {
+        tracing::warn!("launch check: processes still alive after kill");
+    }
     drop(job);
     Launched {
         outcome,
@@ -449,7 +602,8 @@ fn launch(
     }
 }
 
-/// Bước 7: chờ tiến trình chính; hết giờ thì đóng nhẹ rồi giết cả Job.
+/// Bước 7: chờ tiến trình chính; hết giờ thì đóng nhẹ (`WM_CLOSE`). Việc giết và chờ chết hẳn là
+/// [`end_job`] (bước 8), chạy sau hàm này trong mọi nhánh.
 fn wait(process: &OwnedHandle, job: &OwnedHandle, timeout_secs: u32) -> LaunchOutcome {
     let ph = HANDLE(process.as_raw_handle());
     let jh = HANDLE(job.as_raw_handle());
@@ -469,18 +623,14 @@ fn wait(process: &OwnedHandle, job: &OwnedHandle, timeout_secs: u32) -> LaunchOu
         let code = std::io::Error::last_os_error()
             .raw_os_error()
             .map_or(ERROR_INVALID_PARAMETER.0, |c| c as u32);
-        // SAFETY: the job handle is open.
-        let _ = unsafe { TerminateJobObject(jh, KILLED_EXIT_CODE) };
         return LaunchOutcome::StartFailed { win32: code };
     }
     if close_windows(jh) > 0 {
         let until = Instant::now() + CLOSE_GRACE;
-        while active_processes(jh) > 0 && Instant::now() < until {
+        while active_processes(jh).is_some_and(|n| n > 0) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    // SAFETY: the job handle is open.
-    let _ = unsafe { TerminateJobObject(jh, KILLED_EXIT_CODE) };
     LaunchOutcome::Running
 }
 
@@ -518,7 +668,8 @@ fn job_pids(job: HANDLE) -> BTreeSet<u32> {
     out
 }
 
-fn active_processes(job: HANDLE) -> u32 {
+/// Số tiến trình đang trong Job; `None` khi hỏi lỗi.
+fn active_processes(job: HANDLE) -> Option<u32> {
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     // SAFETY: `info` is a writable structure of the size passed; the job handle is open.
     let ok = unsafe {
@@ -530,7 +681,7 @@ fn active_processes(job: HANDLE) -> u32 {
             None,
         )
     };
-    if ok.is_err() { 0 } else { info.ActiveProcesses }
+    ok.ok().map(|()| info.ActiveProcesses)
 }
 
 /// Gửi `WM_CLOSE` tới mọi cửa sổ cấp cao (trên desktop của bên gọi) thuộc tiến trình trong Job.
@@ -577,8 +728,8 @@ mod tests {
     use super::*;
     use crate::settings::guard::normal_temp_dir;
 
-    fn not_elevated() -> crate::Result<bool> {
-        Ok(false)
+    fn not_elevated() -> bool {
+        false
     }
 
     /// Không elevated; exe console có console riêng ẩn (không in vào đầu ra của test).
@@ -602,11 +753,18 @@ mod tests {
         dst
     }
 
-    /// Tiến trình đã chết (chờ tối đa 10 giây: Job giết bất đồng bộ).
+    /// Tiến trình đã chết **ngay khi hàm trả** (không chờ thêm).
     fn assert_dead(process: &OwnedHandle) {
         // SAFETY: the handle is open with SYNCHRONIZE.
-        let w = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 10_000) };
-        assert_eq!(w, WAIT_OBJECT_0, "tiến trình còn sống sau khi hàm trả");
+        let w = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) };
+        assert_eq!(w, WAIT_OBJECT_0, "tiến trình còn sống khi hàm trả");
+    }
+
+    fn exit_code(process: &OwnedHandle) -> u32 {
+        let mut code = 0u32;
+        // SAFETY: the handle is open; `code` is an out-param.
+        unsafe { GetExitCodeProcess(HANDLE(process.as_raw_handle()), &mut code) }.unwrap();
+        code
     }
 
     #[test]
@@ -627,19 +785,61 @@ mod tests {
         assert_eq!(win32_of(&e), 2);
     }
 
-    /// Token elevated, hoặc không đọc được token → từ chối trước mọi việc khác (kể cả đường dẫn
-    /// hợp lệ).
+    /// Bảng quyết định của bước 1.
+    #[test]
+    fn deny_launch_table() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        const SYSTEM_RID: u32 = 0x4000;
+        let user = "S-1-5-21-1-2-3-1001";
+        // Cho chạy: user thường, integrity Medium, không elevated.
+        assert!(!deny_launch(Some(false), Some(MEDIUM), Some(user)));
+        assert!(!deny_launch(Some(false), Some(0x1000), Some(user))); // Low
+        assert!(!deny_launch(Some(false), Some(HIGH - 1), Some(user)));
+        // Elevated.
+        assert!(deny_launch(Some(true), Some(MEDIUM), Some(user)));
+        assert!(deny_launch(Some(true), Some(HIGH), Some(user)));
+        // Integrity High/System không elevated (admin khi tắt UAC, dịch vụ).
+        assert!(deny_launch(Some(false), Some(HIGH), Some(user)));
+        assert!(deny_launch(Some(false), Some(SYSTEM_RID), Some(user)));
+        // SYSTEM, LocalService, NetworkService (kể cả khi hai cờ kia trông "thường").
+        for sid in ["S-1-5-18", "S-1-5-19", "S-1-5-20", "s-1-5-18"] {
+            assert!(deny_launch(Some(false), Some(MEDIUM), Some(sid)), "{sid}");
+        }
+        // SID khác chỉ trùng tiền tố thì không phải tài khoản dịch vụ.
+        assert!(!deny_launch(Some(false), Some(MEDIUM), Some("S-1-5-180")));
+        // Lỗi đọc token (từng phần) → từ chối.
+        assert!(deny_launch(None, Some(MEDIUM), Some(user)));
+        assert!(deny_launch(Some(false), None, Some(user)));
+        assert!(deny_launch(Some(false), Some(MEDIUM), None));
+        assert!(deny_launch(None, None, None));
+    }
+
+    /// Token thật của tiến trình test đọc được đủ ba thông tin, và hàm công khai theo đúng bảng.
+    #[test]
+    fn caller_token_is_readable() {
+        let (elevated, rid, sid) = caller_token();
+        assert!(elevated.is_some());
+        assert!(rid.is_some_and(|r| r >= 0x1000), "{rid:?}");
+        assert!(
+            sid.as_deref().is_some_and(|s| s.starts_with("S-1-5-")),
+            "{sid:?}"
+        );
+        assert_eq!(caller_denied(), deny_launch(elevated, rid, sid.as_deref()));
+    }
+
+    /// Bên gọi bị từ chối → `StartFailed { 5 }` trước mọi việc khác (kể cả đường dẫn hợp lệ).
     #[test]
     fn elevated_caller_is_refused() {
         let tmp = normal_temp_dir("tos-launch-elev");
         let exe = copy_exe(&tmp.0, "whoami.exe", "app.exe");
         let denied = LaunchOutcome::StartFailed { win32: 5 };
-        let yes = || Ok(true);
-        assert_eq!(launch(&exe, 1, &yes, Extra::default()).outcome, denied);
-        let broken = || Err(WinError::Invalid("token".into()));
-        assert_eq!(launch(&exe, 1, &broken, Extra::default()).outcome, denied);
+        let yes = || true;
+        let r = launch(&exe, 1, &yes, Extra::default());
+        assert_eq!(r.outcome, denied);
+        assert!(r.process.is_none());
         // Hàm công khai dùng token thật của tiến trình test.
-        if process_elevated().unwrap() {
+        if caller_denied() {
             assert_eq!(launch_check(&exe, 1), denied);
         }
     }
@@ -675,18 +875,42 @@ mod tests {
             start.elapsed()
         );
         assert_dead(r.process.as_ref().unwrap());
+        assert_eq!(exit_code(r.process.as_ref().unwrap()), KILLED_EXIT_CODE);
         // Không còn ai giữ exe: xóa được ngay.
         fs::remove_file(&exe).unwrap();
     }
 
-    /// Exe GUI thật còn chạy khi hết giờ: nhận `WM_CLOSE` rồi bị giết; mở cửa sổ thật nên chỉ
-    /// chạy trên VM (chờ thử máy thật).
+    /// Exe thoát ngay: tiến trình đã chết và exe không còn bị giữ ngay khi hàm trả.
+    #[test]
+    fn exited_process_is_dead_on_return() {
+        let tmp = normal_temp_dir("tos-launch-exit-dead");
+        let exe = copy_exe(&tmp.0, "whoami.exe", "app.exe");
+        let r = run(&exe, 30);
+        assert!(
+            matches!(r.outcome, LaunchOutcome::Exited { .. }),
+            "{:?}",
+            r.outcome
+        );
+        assert_dead(r.process.as_ref().unwrap());
+        fs::remove_file(&exe).unwrap();
+    }
+
+    /// Exe GUI thật còn chạy khi hết giờ: nhận `WM_CLOSE` và **tự đóng** (mã thoát không phải
+    /// `KILLED_EXIT_CODE` của `TerminateJobObject`, và xong trước khi hết 5 giây ân hạn); mở cửa sổ
+    /// thật nên chỉ chạy trên VM (chờ thử máy thật).
     #[test]
     #[ignore = "chỉ chạy trên VM: mở cửa sổ winver thật trong phiên user"]
     fn gui_app_gets_wm_close() {
+        let start = Instant::now();
         let r = run(&system32("winver.exe"), 2);
         assert_eq!(r.outcome, LaunchOutcome::Running);
         assert_dead(r.process.as_ref().unwrap());
+        assert_ne!(
+            exit_code(r.process.as_ref().unwrap()),
+            KILLED_EXIT_CODE,
+            "bị giết, không tự đóng sau WM_CLOSE"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2) + CLOSE_GRACE);
     }
 
     /// Hàm công khai trong phiên user thật (không elevated): chờ thử máy thật.
@@ -695,7 +919,10 @@ mod tests {
     fn public_launch_in_user_session() {
         let tmp = normal_temp_dir("tos-launch-user");
         let exe = copy_exe(&tmp.0, "whoami.exe", "app.exe");
-        assert!(!process_elevated().unwrap(), "phải chạy không elevated");
+        assert!(
+            !caller_denied(),
+            "phải chạy không elevated, integrity Medium"
+        );
         assert!(matches!(
             launch_check(&exe, 5),
             LaunchOutcome::Exited { .. }
@@ -812,16 +1039,10 @@ mod tests {
         };
         let r = launch(&exe, 5, &not_elevated, extra);
         assert_eq!(r.outcome, LaunchOutcome::StartFailed { win32: 1006 });
-        assert!(r.process.is_none());
-        // Đã giết: exe không còn bị giữ.
-        let until = Instant::now() + Duration::from_secs(10);
-        while fs::remove_file(&exe).is_err() {
-            assert!(
-                Instant::now() < until,
-                "tiến trình sai file ảnh chưa bị giết"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        // Đã giết và đã chết khi hàm trả: exe không còn bị giữ, xóa được ngay.
+        assert_dead(r.process.as_ref().unwrap());
+        assert_eq!(exit_code(r.process.as_ref().unwrap()), KILLED_EXIT_CODE);
+        fs::remove_file(&exe).unwrap();
     }
 
     #[test]
