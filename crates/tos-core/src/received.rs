@@ -343,6 +343,8 @@ impl ReceivedStore {
     }
 
     /// Có gói tăng dần nào khác `except` đã dùng hẳn gói `id` làm nền (`applied` hay `rolled_back`).
+    /// Như [`Self::consumed_as_base_by_other`], chỉ xét `Load::Found`: `state.json` hỏng của gói khác bị bỏ qua (nghiêng
+    /// về cho phép, xem ở đó).
     fn settled_base_of_other(&self, id: &str, except: &str) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
@@ -362,6 +364,9 @@ impl ReceivedStore {
     /// Có gói tăng dần nào khác `except` đã dùng gói `id` làm nền để áp: đang áp, đã áp **hay đã hoàn tác** (kể cả đã
     /// dọn). Gói tăng dần chỉ mang phần khác so với gói nền, không so với gói nền cộng một gói tăng dần khác đã áp, nên
     /// áp chồng sẽ trộn lẫn (ADR 0016 mục 5, sửa 2026-12-12); hoàn tác cũng chặn cho đơn giản (máy nguồn gửi bản đầy đủ).
+    /// Chỉ xét `Load::Found`: `state.json` hỏng (`Corrupt`) của gói khác bị bỏ qua, tức nghiêng về **cho phép**. Chấp
+    /// nhận vì `state.json` ghi thay nguyên tử, chỉ admin ghi được, và không biết `base` của gói hỏng thì không chặn đúng
+    /// chỗ được. Ca này **chưa** được xử lý; đừng hiểu nhầm là đã xử lý.
     pub fn consumed_as_base_by_other(&self, id: &str, except: Option<&str>) -> bool {
         self.list().into_iter().any(|(other, load)| {
             !other.eq_ignore_ascii_case(id)
