@@ -145,13 +145,13 @@ fn decode_line(units: &[u16]) -> Result<Zeroizing<String>> {
         [rest @ .., 0x0D, 0x0A] | [rest @ .., 0x0A] => rest,
         _ if units.len() >= MAX_UNITS => {
             return Err(WinError::Invalid(format!(
-                "mật khẩu gõ vào dài quá {} ký tự",
+                "mật khẩu dài quá {} ký tự",
                 MAX_UNITS - 2
             )));
         }
         _ => {
             return Err(WinError::Invalid(
-                "dòng gõ vào không kết thúc bằng Enter".into(),
+                "mật khẩu chưa kết thúc bằng Enter".into(),
             ));
         }
     };
@@ -161,7 +161,7 @@ fn decode_line(units: &[u16]) -> Result<Zeroizing<String>> {
             Ok(ch) => out.push(ch), // ≤ 3 byte UTF-8 cho mỗi đơn vị UTF-16: không cấp lại
             Err(_) => {
                 return Err(WinError::Invalid(
-                    "chữ gõ vào không phải Unicode hợp lệ".into(),
+                    "mật khẩu có ký tự không hợp lệ (không phải Unicode)".into(),
                 ));
             }
         }

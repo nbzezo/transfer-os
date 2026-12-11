@@ -36,7 +36,7 @@ const EMPTY_ENV: &str = "biến môi trường TOS_PACKAGE_PASSWORD để trốn
 pub const NO_RECOVERY: &str = "Không có cách lấy lại mật khẩu. Quên mật khẩu = không mở được gói.";
 const ASK_NEW: &str = "Mật khẩu gói (ít nhất 8 ký tự, không hiện khi gõ): ";
 const ASK_AGAIN: &str = "Nhập lại mật khẩu: ";
-const NO_INPUT: &str = "không đọc được mật khẩu từ bàn phím; khi chạy không có cửa sổ lệnh, hãy dùng --password-file \
+const NO_INPUT: &str = "không đọc được mật khẩu từ bàn phím. Khi chạy không có cửa sổ lệnh, hãy dùng --password-file \
      hoặc biến TOS_PACKAGE_PASSWORD. Đã dừng, chưa ghi gì";
 
 /// Hỏi mật khẩu không hiện chữ. `None` = không có bàn phím (hết dữ liệu vào, không có console).
