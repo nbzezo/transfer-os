@@ -24,7 +24,9 @@ tos-cli run --config <file.toml> [--role source|target] [--non-interactive] [--d
 - `--role` ghi đè `role` trong file, để một mẫu phòng ban có cả `[source]` lẫn `[target]` dùng cho cả hai máy.
 - `--non-interactive` ghi đè `unattended = false` trong file (chỉ bật, không tắt được bằng cờ).
 - `--presync` / `--base <mã gói>` (sửa 2026-12-12, P6-3 (b)): ghi đè **cả** bảng `[transfer]` (mục 5); cặp này là một
-  lựa chọn, nên `--base` trên dòng lệnh bỏ cả `presync = true` của file. Chỉ với máy cũ `mode = "send"`.
+  lựa chọn, nên `--base` trên dòng lệnh bỏ cả `presync = true` của file. Chỉ với máy cũ `mode = "send"`. Quy tắc "cờ
+  thắng cấu hình" chỉ có nghĩa với `run` **khi có cờ**: không cờ thì dùng bảng `[transfer]`; lệnh con `send` không đọc
+  file cấu hình nên chỉ có cờ.
 - `--dry-run` (chạy thử, không ghi gì):
   - máy cũ, `export`: kiểm ổ ghi gói như `export` (không ổ hệ thống, không ổ chứa dữ liệu chuyển) rồi quét như
     `scan`; `send`: như `scan`;
@@ -139,12 +141,14 @@ Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5
   Bảng dùng chung như `[package]`: mỗi khóa lấy giá trị cuối (file chính thắng file nền); máy mới bỏ qua.
   Máy cũ: chỉ với `mode = "send"` (`mode = "export"` → mã 2, tới khi `export --presync`/`--base` có). Cùng các kiểm
   như cờ `send`, khi **đọc cấu hình**, trước khi nối mạng, mã 2, không trích giá trị: cả hai cùng bật; đi cùng
-  `encrypt = false`; `base` không phải mã gói; `base` trùng `source.resume`. Cờ `run --presync`/`--base` thắng cả
-  bảng (mục 1); cờ đó ở máy mới hay với `export` → mã 2.
+  `encrypt = false`; `base` không phải mã gói (kể cả chuỗi rỗng hay toàn khoảng trắng: không lặng lẽ gửi bản đầy
+  đủ); `base` trùng `source.resume`. Cờ `run --presync`/`--base` thắng cả bảng khi có cờ (mục 1); cờ đó ở máy mới
+  hay với `export` → mã 2.
 - `tos-cli receive` cho gói nền như agent (sửa 2026-12-12, P6-3 (a1), #164): danh sách gói nền, `Fetch`, giữ gói nền
   bằng khóa dùng `held.lock`; áp gói tăng dần đã nhận cùng gói nền (`receive` và `import --from "<incoming>\<mã>"`),
-  rồi dọn cả hai qua `ReceivedStore::remove_received`. `tos-cli receive` nhận bản gửi trước (`presync` trong manifest đã xác thực): giữ gói trong `incoming\`, không áp,
-  không xóa, mã 0 (ADR 0016 mục 5); `import --from` gói đó vẫn áp như gói thường (máy cũ hỏng).
+  rồi dọn cả hai qua `ReceivedStore::remove_received`. `tos-cli receive` nhận bản gửi trước (`presync` trong manifest
+  đã xác thực): giữ gói trong `incoming\`, không áp, không xóa, mã 0 (ADR 0016 mục 5); `import --from` gói đó vẫn áp
+  như gói thường (máy cũ hỏng).
 
 Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua):
 
