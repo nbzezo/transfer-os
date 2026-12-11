@@ -42,9 +42,10 @@ fn department_templates_parse_for_both_roles() {
     assert!(src.unattended);
     assert!(src.report_dir.is_none(), "máy cũ không ghi báo cáo");
     match src.job {
-        Job::Export { to, users } => {
+        Job::Export { to, users, mode } => {
             assert_eq!(to, PathBuf::from(r"E:\TransferOS"));
             assert!(users.is_empty());
+            assert_eq!(mode, ExportMode::default());
         }
         other => panic!("{other:?}"),
     }
@@ -503,6 +504,97 @@ fn send_mode_of(c: RunConfig) -> SendMode {
     }
 }
 
+const EXPORT: &str = "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n";
+
+fn export_mode_of(c: RunConfig) -> ExportMode {
+    match c.job {
+        Job::Export { mode, .. } => mode,
+        j => panic!("{}", j.mode()),
+    }
+}
+
+/// `[transfer]` với `mode = "export"` (P6-3 (a2)): `presync` dùng được; `base_dir` là thư mục gói nền (chỉ export);
+/// bảng là một lựa chọn khi gộp file nền, `base_dir` cũng tính.
+#[test]
+fn transfer_keys_for_export() {
+    assert_eq!(
+        export_mode_of(load_one(EXPORT, None, false).unwrap()),
+        ExportMode::default()
+    );
+    let m = export_mode_of(
+        load_one(
+            &format!("{EXPORT}[transfer]\npresync = true\n"),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        m,
+        ExportMode {
+            base_dir: None,
+            presync: true
+        }
+    );
+    let m = export_mode_of(
+        load_one(
+            &format!("{EXPORT}[transfer]\nbase_dir = 'E:\\{GOI}'\n"),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        m,
+        ExportMode {
+            base_dir: Some(PathBuf::from(format!(r"E:\{GOI}"))),
+            presync: false
+        }
+    );
+    // Rỗng = không có (như bỏ khóa).
+    let m = export_mode_of(
+        load_one(
+            &format!("{EXPORT}[transfer]\nbase_dir = '  '\n"),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(m, ExportMode::default());
+    // File nền `base_dir`, file chính `presync = true`: một lựa chọn, thành gửi trước (không phải cả hai).
+    let d = files(&[
+        (
+            "chung.toml",
+            &format!("version = 1\n[transfer]\nbase_dir = 'E:\\{GOI}'\n"),
+        ),
+        (
+            "c.toml",
+            &format!("base = \"chung.toml\"\n{EXPORT}[transfer]\npresync = true\n"),
+        ),
+    ]);
+    let m = export_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
+    assert_eq!(
+        m,
+        ExportMode {
+            base_dir: None,
+            presync: true
+        }
+    );
+    // File chính chỉ có `[transfer]` rỗng: giữ bảng của file nền.
+    let d = files(&[
+        (
+            "chung.toml",
+            &format!("version = 1\n[transfer]\nbase_dir = 'E:\\{GOI}'\n"),
+        ),
+        (
+            "c.toml",
+            &format!("base = \"chung.toml\"\n{EXPORT}[transfer]\n"),
+        ),
+    ]);
+    let m = export_mode_of(load(&d.path().join("c.toml"), None, false).unwrap());
+    assert_eq!(m.base_dir, Some(PathBuf::from(format!(r"E:\{GOI}"))));
+}
+
 fn load_send(body: &str, cli: &SendMode) -> Result<RunConfig, ConfigError> {
     let d = files(&[("c.toml", body)]);
     load_with(&d.path().join("c.toml"), None, false, cli)
@@ -596,13 +688,19 @@ fn transfer_errors_are_config_errors() {
             "không phải mã gói hợp lệ",
         ),
         (
-            format!("{SEND}resume = \"{GOI}\"\n[transfer]\nbase = \"{}\"\n", GOI.to_uppercase()),
+            format!(
+                "{SEND}resume = \"{GOI}\"\n[transfer]\nbase = \"{}\"\n",
+                GOI.to_uppercase()
+            ),
             "không được trùng `source.resume`",
         ),
         (
-            "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n[transfer]\npresync = true\n"
-                .to_string(),
-            "`transfer.presync` chỉ dùng với `mode = \"send\"`",
+            format!("{EXPORT}[transfer]\npresync = true\nbase_dir = 'E:\\{GOI}'\n"),
+            "không dùng cùng nhau",
+        ),
+        (
+            format!("{SEND}[transfer]\nbase_dir = 'E:\\{GOI}'\n"),
+            "`transfer.base_dir` chỉ dùng với `mode = \"export\"`",
         ),
         (
             format!(
@@ -610,10 +708,19 @@ fn transfer_errors_are_config_errors() {
             ),
             "`transfer.base` chỉ dùng với `mode = \"send\"`",
         ),
-        (format!("{SEND}[transfer]\npresyn = true\n"), "transfer.presyn"),
+        (
+            format!("{SEND}[transfer]\npresyn = true\n"),
+            "transfer.presyn",
+        ),
         // Chuỗi rỗng hay toàn khoảng trắng không được lặng lẽ thành gửi đầy đủ (Codex).
-        (format!("{SEND}[transfer]\nbase = \"\"\n"), "không phải mã gói hợp lệ"),
-        (format!("{SEND}[transfer]\nbase = \"   \"\n"), "không phải mã gói hợp lệ"),
+        (
+            format!("{SEND}[transfer]\nbase = \"\"\n"),
+            "không phải mã gói hợp lệ",
+        ),
+        (
+            format!("{SEND}[transfer]\nbase = \"   \"\n"),
+            "không phải mã gói hợp lệ",
+        ),
         (
             format!("{SEND}[transfer]\npresync = true\nbase = \"\"\n"),
             "không dùng cùng nhau",
@@ -654,12 +761,29 @@ fn run_flags_override_transfer_table() {
             .contains("`--presync` và `--base` chỉ dùng được với gói mã hóa"),
         "{e}"
     );
-    let export = "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n";
-    let e = load_send(export, &flag).unwrap_err();
+    // `run --presync` dùng được với export (ADR 0017 mục 5); `--base` là mã gói nền trên máy mới, chỉ cho send.
+    let base_flag = SendMode {
+        base: Some(GOI.into()),
+        presync: false,
+    };
+    let e = load_send(EXPORT, &base_flag).unwrap_err();
     assert!(
         e.to_string()
-            .contains("`--presync` chỉ dùng với `mode = \"send\"`"),
+            .contains("`--base` chỉ dùng với `mode = \"send\"`"),
         "{e}"
+    );
+    let presync = SendMode {
+        base: None,
+        presync: true,
+    };
+    let file = format!("{EXPORT}[transfer]\nbase_dir = 'E:\\{GOI}'\n");
+    assert_eq!(
+        export_mode_of(load_send(&file, &presync).unwrap()),
+        ExportMode {
+            base_dir: None,
+            presync: true
+        },
+        "cờ thay cả bảng, kể cả base_dir"
     );
     let target = "version = 1\nrole = \"target\"\n[target]\nmode = \"import\"\nfrom = 'E:\\'\n";
     let e = load_send(target, &flag).unwrap_err();

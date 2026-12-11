@@ -6,10 +6,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use tos_core::export_base::{ExportBaseError, export_base_id, open_export_base};
 use tos_core::source::{self, Gathered, Notes, PackError, drive_letter};
 pub use tos_core::source::{DATA_FOLDERS, Prepared, Sources};
 use tos_core::win::WinSleep;
@@ -23,7 +24,10 @@ use tos_transport::net::DEFAULT_PORT;
 use tos_transport::{FileSink, NetSender};
 use tos_win::profile;
 
-use crate::{EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, Warn, fail, new_package_id, same_name};
+use crate::{
+    EXIT_BAD_PACKAGE, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, EXIT_PASSWORD, EXIT_USAGE, Env,
+    Warn, fail, fail_logged, new_package_id, same_name,
+};
 
 /// Lời nhắn của phần quét/đóng gói: thông tin ra stdout, cảnh báo ra stderr.
 struct Screen;
@@ -145,11 +149,22 @@ fn pack(
     base: Option<&BaseInput>,
 ) -> std::result::Result<PackageIndex, PackError> {
     let mut last = Instant::now();
-    source::pack(prep, sink, key, base, &mut |_, n, total| {
+    // Tiến độ theo byte **phải ghi** (ADR 0016 mục 7): file mượn gói nền không được mở nên không cộng vào. Tính lại
+    // mỗi lần gọi vì mục đọc lỗi bị bỏ khỏi `prep` giữa hai lần.
+    let total = source::data_bytes(&prep.manifest)
+        .saturating_sub(base.map_or(0, |b| tos_package::reused_bytes(&prep.manifest, b)));
+    let mut done = 0u64;
+    source::pack(prep, sink, key, base, &mut |item, n, all| {
         if last.elapsed() >= Duration::from_secs(2) {
             last = Instant::now();
-            println!("  đã đọc {n}/{total} file");
+            println!(
+                "  đã đọc {} / {} ({}/{all} mục)",
+                fmt_bytes(done.min(total)),
+                fmt_bytes(total),
+                n.saturating_sub(1)
+            );
         }
+        done = done.saturating_add(source::item_bytes(item));
     })
 }
 
@@ -278,12 +293,98 @@ fn unfinished_package(to: &Path) -> Option<String> {
     }
 }
 
+/// Cách xuất ra ổ rời (ADR 0016 mục 6, ADR 0017 mục 5): bản đầy đủ (mặc định), bản gửi trước (`presync`: máy mới
+/// giữ, chưa áp khi nhập bằng giao diện), hoặc gói tăng dần trên một gói đã xuất trước nằm cùng thư mục `--to`
+/// (`base_dir`). Khác gửi qua mạng: gói rõ cũng được (ổ rời không cần mã hóa để làm nền).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportMode {
+    pub base_dir: Option<PathBuf>,
+    pub presync: bool,
+}
+
+/// `export --presync` cùng `--base`.
+pub const EXPORT_PRESYNC_WITH_BASE: &str = "--presync và --base không dùng cùng nhau: bản gửi trước luôn là bản đầy \
+     đủ. Bỏ một trong hai rồi chạy lại";
+
+/// Kiểm đường dẫn gói nền của `export --base` **trước** khi hỏi mật khẩu hay quét, không mở gói (hợp đồng P6-3 (a2)
+/// mục 2): tên là một mã gói, và nằm ngay trong `to`, vì `import --from` tìm gói nền cạnh gói tăng dần theo mã, không
+/// có `--base`. Trả mã gói nền viết thường.
+pub fn check_export_base(to: &Path, base_dir: &Path) -> Result<String> {
+    let (id, parent) = export_base_id(base_dir).map_err(|e| base_error(e, None))?;
+    let abs_to = std::path::absolute(to).with_context(|| format!("đường dẫn {}", to.display()))?;
+    let key = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    if key(&parent) != key(&abs_to) {
+        return Err(fail_logged(
+            EXIT_USAGE,
+            format!(
+                "gói nền {} phải nằm ngay trong thư mục --to {} (máy mới tìm gói nền cạnh gói tăng dần): chép gói nền \
+                 vào cùng thư mục đích rồi chạy lại",
+                base_dir.display(),
+                to.display()
+            ),
+            format!("gói nền {id}: không nằm ngay trong --to"),
+        ));
+    }
+    Ok(id)
+}
+
+/// Mã thoát của lỗi gói nền (hợp đồng P6-3 (a2) mục 2). Câu lỗi (có đường dẫn) ra màn hình; nhật ký chỉ mã gói nền
+/// `p` và loại lỗi (Lead-P6, #180).
+fn base_error(e: ExportBaseError, p: Option<&str>) -> anyhow::Error {
+    let code = match &e {
+        ExportBaseError::BadDir(_) | ExportBaseError::Mixed(_) => EXIT_USAGE,
+        ExportBaseError::PasswordRequired(_) | ExportBaseError::WrongPassword(_) => EXIT_PASSWORD,
+        ExportBaseError::Missing(_) | ExportBaseError::Bad(_) => EXIT_BAD_PACKAGE,
+    };
+    let hint = match &e {
+        ExportBaseError::PasswordRequired(_) => {
+            " (bỏ --no-encrypt / `encrypt = false`, dùng mật khẩu của gói nền)"
+        }
+        ExportBaseError::WrongPassword(_) => "; chưa ghi gì",
+        _ => "",
+    };
+    fail_logged(
+        code,
+        format!("{e}{hint}"),
+        format!("gói nền {}: {}", p.unwrap_or("-"), e.kind()),
+    )
+}
+
+/// `export --to`: đóng gói vào thư mục trên ổ rời (bản đầy đủ, xem [`export_with`]).
+pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
+    export_with(env, to, users, &ExportMode::default())
+}
+
 /// `export --to`: đóng gói vào thư mục trên ổ rời. Chạy lại sau khi đứt (rút ổ, tắt máy) thì
 /// tiếp tục gói dở: khối đã ghi đúng băm không ghi lại. Nhật ký nằm trong thư mục gói
 /// (`tos-export.log`): không ghi gì lên ổ của máy cũ.
-pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
+///
+/// `mode.base_dir`: gói tăng dần (ADR 0016 mục 4): file không đổi (cùng cỡ, cùng ngày sửa) mượn khối của gói nền,
+/// chỉ ghi phần đổi. Gói nền kiểm trước khi quét ([`check_export_base`], [`open_export_base`]); thư mục gói nền
+/// không bao giờ bị ghi hay dọn.
+pub fn export_with(env: &mut Env, to: &Path, users: &[String], mode: &ExportMode) -> Result<()> {
+    if mode.presync && mode.base_dir.is_some() {
+        return Err(fail(EXIT_USAGE, EXPORT_PRESYNC_WITH_BASE));
+    }
+    let base_id = mode
+        .base_dir
+        .as_deref()
+        .map(|d| check_export_base(to, d))
+        .transpose()?;
     let password = write_password(env)?;
     let encrypted = password.is_some();
+    let base = match &mode.base_dir {
+        Some(d) => Some(
+            open_export_base(d, password.as_ref())
+                .map_err(|e| base_error(e, base_id.as_deref()))?
+                .1,
+        ),
+        None => None,
+    };
     let src = find_sources(env, users)?;
     // Kiểm tra trước khi tạo thư mục: không được ghi gì lên ổ của máy cũ.
     if env.test.is_none() {
@@ -310,21 +411,45 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
         }
         None => new_package_id()?,
     };
+    // Không bao giờ ghi vào thư mục gói nền (mã gói mới ngẫu nhiên; gói dở không có manifest nên không là gói nền).
+    if base_id
+        .as_deref()
+        .is_some_and(|b| b.eq_ignore_ascii_case(&id))
+    {
+        return Err(fail(EXIT_USAGE, "mã gói mới trùng mã gói nền; chạy lại"));
+    }
     let key = package_key(password, &id)?;
     let dir = tos_transport::file::package_dir(to, &id)?;
     fs::create_dir_all(&dir).with_context(|| format!("tạo {}", dir.display()))?;
     (env.log)(Some(&dir.join("tos-export.log")));
     let mut prep = prepare(env, src, true, id.clone())?;
+    prep.manifest.presync = mode.presync;
+    if let Some(b) = &base {
+        prep.manifest.base = Some(b.base_ref());
+    }
     let _awake = AwakeGuard::new(&WinSleep)?;
-    println!(
-        "Đóng gói {} mục ({}) vào {}...",
-        prep.manifest.items.len(),
-        fmt_bytes(prep.total_bytes),
-        dir.display()
-    );
+    // Hai tổng byte (ADR 0016 mục 7): tiến độ theo byte **phải ghi**; phần mượn gói nền không ghi lại.
+    let reused = base
+        .as_ref()
+        .map_or(0, |b| tos_package::reused_bytes(&prep.manifest, b));
+    match &base_id {
+        Some(b) => println!(
+            "Đóng gói tăng dần {} mục trên gói nền {b}: ghi {} (mượn {} của gói nền) vào {}...",
+            prep.manifest.items.len(),
+            fmt_bytes(prep.total_bytes.saturating_sub(reused)),
+            fmt_bytes(reused),
+            dir.display()
+        ),
+        None => println!(
+            "Đóng gói {} mục ({}) vào {}...",
+            prep.manifest.items.len(),
+            fmt_bytes(prep.total_bytes),
+            dir.display()
+        ),
+    }
     let index = loop {
         let mut sink = FileSink::create(to, &id).context("mở thư mục gói")?;
-        match pack(&prep, &mut sink, key.as_ref(), None) {
+        match pack(&prep, &mut sink, key.as_ref(), base.as_ref()) {
             Ok(i) => break i,
             Err(PackError::Unreadable(item, e)) => {
                 drop_unreadable(&mut prep, item, &e.into(), &mut env.warn)
@@ -334,19 +459,52 @@ pub fn export(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
     };
     let partial = unreadable_result(&prep);
     prep.finish(&mut Screen);
+    let own = index.chunks.len();
     println!(
-        "Xong: gói {id} ({} khối{}) ở {}.\nTrên máy mới chạy: tos-cli import --from \"{}\"",
-        index.chunks.len(),
+        "Xong: gói {id} ({own} khối{}) ở {}.",
         if encrypted { ", đã mã hóa" } else { "" },
         dir.display(),
-        to.display()
     );
+    if mode.presync {
+        println!(
+            "Đây là bản gửi trước: máy mới giữ gói, chưa chép khi nhập bằng giao diện. Ngày bàn giao chạy: tos-cli \
+             export --to \"{}\" --base \"{}\" để chỉ ghi phần đã thay đổi.",
+            to.display(),
+            dir.display()
+        );
+    } else {
+        if let Some(b) = &base_id {
+            println!(
+                "Gói tăng dần trên gói nền {b}: mang cả hai thư mục ({b} và {id}) trong cùng một thư mục sang máy mới."
+            );
+        }
+        match &base_id {
+            Some(_) => println!(
+                "Trên máy mới chạy: tos-cli import --from \"{}\" --package {id}",
+                to.display()
+            ),
+            None => println!(
+                "Trên máy mới chạy: tos-cli import --from \"{}\"",
+                to.display()
+            ),
+        }
+    }
     partial
 }
 
 /// Chạy thử `export` (`run --dry-run`): kiểm ổ ghi gói như [`export`] rồi quét như [`scan`].
 /// Không tạo thư mục, không ghi gì.
-pub fn export_check(env: &mut Env, to: &Path, users: &[String]) -> Result<()> {
+pub fn export_check(env: &mut Env, to: &Path, users: &[String], mode: &ExportMode) -> Result<()> {
+    if mode.presync && mode.base_dir.is_some() {
+        return Err(fail(EXIT_USAGE, EXPORT_PRESYNC_WITH_BASE));
+    }
+    // Đường dẫn gói nền kiểm được không cần mật khẩu; mở gói nền (mật khẩu, khối) để lần chạy thật.
+    if let Some(d) = &mode.base_dir {
+        let b = check_export_base(to, d)?;
+        println!(
+            "Gói nền {b}: đúng chỗ; lần chạy thật mở bằng mật khẩu và kiểm khối trước khi quét."
+        );
+    }
     if env.test.is_none() {
         let src = find_sources(env, users)?;
         check_export_target(to, &src.drives())?;

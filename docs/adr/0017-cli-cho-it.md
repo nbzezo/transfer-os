@@ -24,7 +24,9 @@ tos-cli run --config <file.toml> [--role source|target] [--non-interactive] [--d
 - `--role` ghi đè `role` trong file, để một mẫu phòng ban có cả `[source]` lẫn `[target]` dùng cho cả hai máy.
 - `--non-interactive` ghi đè `unattended = false` trong file (chỉ bật, không tắt được bằng cờ).
 - `--presync` / `--base <mã gói>` (sửa 2026-12-12, P6-3 (b)): ghi đè **cả** bảng `[transfer]` (mục 5); cặp này là một
-  lựa chọn, nên `--base` trên dòng lệnh bỏ cả `presync = true` của file. Chỉ với máy cũ `mode = "send"`. Quy tắc "cờ
+  lựa chọn, nên `--base` trên dòng lệnh bỏ cả `presync = true` của file (kể cả `base_dir`). Chỉ với máy cũ;
+  `--base` (mã gói trên máy mới) chỉ với `mode = "send"`, `--presync` với cả `send` lẫn `export` (sửa 2026-12-12,
+  P6-3 (a2)). Quy tắc "cờ
   thắng cấu hình" chỉ có nghĩa với `run` **khi có cờ**: không cờ thì dùng bảng `[transfer]`; lệnh con `send` không đọc
   file cấu hình nên chỉ có cờ.
 - `--dry-run` (chạy thử, không ghi gì):
@@ -61,9 +63,10 @@ an = "an.nguyen"
 [package]
 encrypt = false            # true: chưa hỗ trợ (mục 5)
 
-# [transfer]               # máy cũ `mode = "send"`, gói mã hóa (mục 5); máy mới bỏ qua
-# presync = true           # gửi trước
-# base = "<mã gói>"        # gửi tăng dần trên bản gửi trước
+# [transfer]               # máy cũ (mục 5); máy mới bỏ qua
+# presync = true           # gửi trước (send: phải mã hóa; export: không bắt buộc)
+# base = "<mã gói>"        # chỉ send: gửi tăng dần trên bản gửi trước đang nằm trên máy mới
+# base_dir = 'E:\<mã gói>' # chỉ export: gói tăng dần trên gói nền nằm ngay trong `source.to`
 
 # [cloud]                  # chưa hỗ trợ ở máy mới (mục 5); máy cũ bỏ qua
 [report]
@@ -142,11 +145,29 @@ Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5
   khóa như `[package]`: file chính có bất kỳ khóa nào của `[transfer]` thì thay cả bảng của file nền (file nền
   `presync = true`, file chính `base = "X"` → gửi tăng dần trên X, không thành "cả hai cùng bật"); file chính không
   có khóa nào thì dùng bảng của file nền.
-  Máy cũ: chỉ với `mode = "send"` (`mode = "export"` → mã 2, tới khi `export --presync`/`--base` có). Cùng các kiểm
+  Máy cũ, `mode = "send"`: `presync`, `base` (`base_dir` → mã 2). Cùng các kiểm
   như cờ `send`, khi **đọc cấu hình**, trước khi nối mạng, mã 2, không trích giá trị: cả hai cùng bật; đi cùng
   `encrypt = false`; `base` không phải mã gói (kể cả chuỗi rỗng hay toàn khoảng trắng: không lặng lẽ gửi bản đầy
   đủ); `base` trùng `source.resume`. Cờ `run --presync`/`--base` thắng cả bảng khi có cờ (mục 1); cờ đó ở máy mới
-  hay với `export` → mã 2.
+  → mã 2, `--base` với `export` → mã 2.
+- Xuất tăng dần ra ổ rời (sửa 2026-12-12, P6-3 (a2), hợp đồng mục 2; ADR 0016 mục 4, 6): `export --presync` ghi gói
+  đầy đủ có `presync = true` (không bắt buộc mã hóa ở ổ rời). `export --base <thư mục>` ghi gói tăng dần trên gói nền
+  ở thư mục đó: file không đổi (cùng cỡ, cùng ngày sửa) mượn khối của gói nền, chỉ ghi phần đổi; màn hình in số byte
+  phải ghi và số byte mượn; dòng tiến độ (cả `send`) tính theo byte phải ghi, tính lại sau khi bỏ mục đọc lỗi. Cấu hình: `[transfer] presync` và `base_dir` (chỉ với `mode = "export"`; `base` chỉ với
+  `send`, không đổi nghĩa theo mode; chuỗi rỗng = không có). Kiểm, theo thứ tự, trước khi quét hay ghi gì:
+  - `--presync` cùng `--base` (hay `presync` cùng `base_dir`) → mã 2;
+  - tên thư mục gói nền không phải mã gói, hay thư mục không nằm **ngay trong** `--to` (`import --from` tìm gói nền
+    cạnh gói tăng dần theo mã, không có `--base`) → mã 2, câu lỗi bảo chép gói nền vào cùng thư mục đích;
+  - thư mục gói nền hay thư mục cha là liên kết → mã 2 (chỉ kiểm lúc mở; toàn vẹn dựa vào băm `BaseRef` trong gói
+    mới và lần băm lại khi nhập);
+  - chưa có `manifest.json` (gói dở hay không có gói) → mã 9; `index.json` mang mã khác tên thư mục → mã 9, trước
+    Argon2;
+  - mã hóa của gói mới theo **gói nền thật** (`BaseInput::open_encrypted` bằng mật khẩu lần này, hay `BaseInput::open`):
+    gói nền rõ mà lần này mã hóa → mã 2; gói nền mã hóa mà lần này `--no-encrypt` → mã 7 (thiếu mật khẩu); sai mật
+    khẩu → mã 7; gói nền hỏng hay là gói tăng dần → mã 9;
+  - khối nền chỉ kiểm **có mặt và đúng cỡ** theo index nền (không phải kiểm toàn vẹn; máy mới băm lại) → thiếu mã 9.
+  Thư mục gói nền không bao giờ bị ghi hay dọn. Kiểm chung với agent `ExportTo { base_dir }`
+  (`tos_core::export_base`). `run --dry-run` với `base_dir`: chỉ kiểm tên và vị trí, không mở gói nền.
 - `tos-cli receive` cho gói nền như agent (sửa 2026-12-12, P6-3 (a1), #164): danh sách gói nền, `Fetch`, giữ gói nền
   bằng khóa dùng `held.lock`; áp gói tăng dần đã nhận cùng gói nền (`receive` và `import --from "<incoming>\<mã>"`),
   rồi dọn cả hai qua `ReceivedStore::remove_received`. `tos-cli receive` nhận bản gửi trước (`presync` trong manifest

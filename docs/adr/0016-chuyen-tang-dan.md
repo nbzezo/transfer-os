@@ -318,6 +318,17 @@ Dò "đổi" trên máy nguồn chạy trong bước ghi gói (mục 4), không 
 - `tos-cli` (ADR 0017): `export --base <thư mục>` / `--presync`, `send --base <mã>` / `--presync`, `receive` nhận
   gói tăng dần khi có gói nền; cấu hình TOML thêm `[transfer] presync`, `base` (ADR 0017 cập nhật mục cấu hình khi
   cài). Mã thoát: thiếu/không khớp gói nền → 9 (gói hỏng/thiếu), gói nền đã áp → 2.
+  Đã cài phía máy nguồn ổ rời (sửa 2026-12-12, P6-3 (a2) PR 3a): `export --presync` / `--base <thư mục>`,
+  `[transfer] presync` và khóa riêng `[transfer] base_dir` (chỉ export; ADR 0017 mục 5); agent `ExportTo { base_dir,
+  presync }`. Một hàm kiểm chung `tos_core::export_base::open_export_base`: tên thư mục là mã gói nền, không liên
+  kết, mã hóa theo gói nền thật, khối nền có mặt và đúng cỡ; lỗi trước khi lấy bản quét (agent: `BadRequest`,
+  `PasswordRequired`, `WrongPassword`, `BaseMismatch`, `BaseMissing`). Agent `ExportTo` **đếm** lần sai mật khẩu gói
+  nền (lead chính chốt ở #180: agent chạy quyền admin, `base_dir` do bên gọi IPC đưa, không để agent thành chỗ thử
+  mật khẩu gói ở nơi bên gọi không đọc được): chung `unlock_failures` theo mã P với `Unlock`/`ImportFrom`, đủ
+  `MAX_UNLOCK_FAILURES` → `TOO_MANY_WRONG` trước Argon2, mở được thì xóa bộ đếm, thiếu mật khẩu không tính. CLI không
+  đếm (người chạy CLI đọc được ổ, dò mật khẩu ngay trên ổ được). Câu lỗi có đường dẫn chỉ ở lời đáp IPC và màn hình
+  CLI; nhật ký chỉ mã P và loại lỗi. Câu lỗi không chép giá trị trong file gói nền (mã gói chỉ in khi hợp lệ, lỗi
+  của tos-package thay bằng câu cố định theo loại). Tiến độ xuất tính theo byte phải ghi (bỏ phần mượn).
 - **Hai tổng byte tách nhau**: `Open.total_bytes` hôm nay vừa là tổng tiến độ vừa là đầu vào kiểm chỗ trống. Từ bản
   4: `Open { total_bytes, apply_bytes, .. }` với `total_bytes` = byte gốc **phải truyền** (tiến độ; đoạn mượn không
   tính), `apply_bytes` = byte gốc **sẽ ghi khi áp** (mọi luồng, gồm phần mượn; kiểm chỗ trống). Gói thường: hai số

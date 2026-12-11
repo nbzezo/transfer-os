@@ -75,7 +75,12 @@ pub enum Call {
     /// Máy nguồn: ghi gói ra thư mục (ổ rời) thay vì gửi qua mạng.
     ExportTo {
         dir: String,
-        /// Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.
+        /// Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ. Tên thư mục phải
+        /// là mã gói nền; thư mục cha tùy ý (khác `dir` thì máy mới cần `ImportFrom.base_dir`). Gói nền mở bằng chính
+        /// `password` trước khi lấy bản quét: trộn mã hóa hay tên sai → `BadRequest`; gói nền mã hóa mà `None` →
+        /// `PasswordRequired`; sai → `WrongPassword`, đếm theo mã gói nền chung với `Unlock`/`ImportFrom` (đủ số lần →
+        /// `InvalidState`, chặn trước khi suy khóa); thiếu gói hay khối nền (chỉ kiểm có mặt, đúng cỡ) →
+        /// `BaseMissing`; gói nền hỏng hay khác mã → `BaseMismatch`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_dir: Option<String>,
         /// Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.
