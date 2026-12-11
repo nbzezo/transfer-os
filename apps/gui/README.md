@@ -28,8 +28,9 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
 - `e2e/network-package.spec.ts` (P6-1b): máy cũ gửi qua mạng mặc định mã hóa (`start` mang `password`), bỏ mã hóa thì
   cảnh báo và `params: null`; gửi trước/bàn giao không bỏ mã hóa được; bàn giao chọn bản gửi trước theo ngày (tên máy
   chỉ khi agent có); lỗi `start` và `SendFailed` hiện nguyên lời agent. Máy mới: `package_locked` → "Đã nhận gói (đã
-  mã hóa)", chỉ hỏi mật khẩu khi bấm "Mở gói" → `unlock` đúng/sai/sai 3 lần (khóa nút của gói đó); tải lại trang thì
-  `list_received` liệt kê lại; câu "Kết nối với máy cũ bị gián đoạn…" chỉ hiện khi 15 giây chưa nối lại (đồng hồ giả).
+  mã hóa)", chỉ hỏi mật khẩu khi bấm "Mở gói" → `unlock` đúng/sai/sai 3 lần; mọi `invalid_state` (sai 3 lần, agent bận)
+  chỉ hiện nguyên câu agent, GUI không tự khóa nút (bộ đếm nằm ở agent); tải lại trang thì `list_received` liệt kê lại;
+  câu "Kết nối với máy cũ bị gián đoạn…" chỉ hiện khi 15 giây sau lần gián đoạn gần nhất chưa nối lại (đồng hồ giả).
 - `e2e/a11y.spec.ts`: axe (`@axe-core/playwright`) không có lỗi mức serious/critical trên mọi màn và sheet, sáng và
   tối; Tab đi tới mọi điều khiển và thấy vòng focus; mã ghép đôi có bản đọc từng số; High Contrast
   (`forcedColors: "active"`). `SCREENSHOTS=1 npm run test:e2e -- a11y` ghi ảnh High Contrast vào
