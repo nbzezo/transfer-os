@@ -125,7 +125,7 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 | 1 | lỗi khác |
 | 2 | sai tham số hoặc file cấu hình, hoặc lựa chọn chưa hỗ trợ |
 | 3 | thiếu quyền admin |
-| 4 | kiểm tra trước không đạt / còn lần chuyển dở (chưa đổi gì) |
+| 4 | kiểm tra trước không đạt / còn lần chuyển dở (chưa đổi gì) / máy mới từ chối nhận gói (`send`) |
 | 5 | người dùng từ chối |
 | 6 | xong nhưng có mục lỗi |
 | 7 | cần mật khẩu / sai mật khẩu (dành cho P6-2c) |
@@ -138,6 +138,9 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 `io::ErrorKind::TimedOut` → 8; `ModelError::InvalidPackage` hoặc `tos_transport::Error::HashMismatch` → 9; còn lại 1.
 Mã 7 do P6-2c gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu: `tos-package` (#88) trả sai mật khẩu dưới dạng
 `ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Mã gói trong manifest khác tên thư mục (`target.rs`) → 9.
+`send`: máy mới từ chối theo trạng thái gói trên máy đó (`OpenRefused`: đang áp, đã áp, đang làm nền; `PruneRefused`;
+ADR 0015 mục 7, ADR 0016 mục 5) → `Fail(4)` với lý do cố định của làn T, dừng ngay, không thử nối lại tới hết
+`--retry-minutes`.
 
 ### 8. Mã gói
 

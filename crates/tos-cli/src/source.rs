@@ -436,6 +436,9 @@ pub fn send(
         if declined {
             return Err(fail(EXIT_DECLINED, "bạn chưa đồng ý mã ghép đôi; đã dừng"));
         }
+        if let Some(why) = refused_by_target(&e) {
+            return Err(fail(crate::EXIT_BLOCKED, why));
+        }
         if !sender.is_paired() {
             return Err(e.context(format!("không ghép đôi được với {addr}")));
         }
@@ -450,6 +453,18 @@ pub fn send(
     prep.finish(&mut Screen);
     println!("Đã gửi xong gói {id}. Máy mới sẽ tự kiểm tra và chép.");
     partial
+}
+
+/// Máy mới từ chối theo trạng thái gói trên máy đó (`open`: đang áp, đã áp, đang làm nền; `prune`, ADR 0015 mục 7,
+/// ADR 0016 mục 5): lần sau vẫn vậy nên dừng hẳn, không thử nối lại tới hết hạn. Lý do cố định của làn T.
+pub fn refused_by_target(e: &anyhow::Error) -> Option<String> {
+    use tos_transport::net::EventKind;
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>())?;
+    match EventKind::of(io) {
+        EventKind::OpenRefused(r) => Some(r.to_string()),
+        EventKind::PruneRefused(r) => Some(format!("máy mới từ chối dọn khối cũ của gói này: {r}")),
+        _ => None,
+    }
 }
 
 /// `máy`, `máy:cổng`, IPv4/IPv6 trần (`fe80::1`, cổng mặc định) hoặc `[IPv6]:cổng`.
@@ -486,6 +501,26 @@ fn resolve(to: &str) -> Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Từ chối `open`/`prune` theo trạng thái gói ở máy mới → dừng hẳn (kể cả khi bọc qua `ModelError`, như đường
+    /// `pack`); mất kết nối → thử lại.
+    #[test]
+    fn target_refusals_stop_sending() {
+        use tos_transport::net::{OpenRefusal, PruneRefusal};
+        let open: anyhow::Error =
+            std::io::Error::from(tos_transport::Error::OpenRefused(OpenRefusal::Applied)).into();
+        assert_eq!(
+            refused_by_target(&open),
+            Some(OpenRefusal::Applied.to_string())
+        );
+        let prune = tos_model::ModelError::Io(
+            tos_transport::Error::PruneRefused(PruneRefusal::InUseAsBase).into(),
+        );
+        let prune = anyhow::Error::from(prune).context("gửi gói");
+        assert!(refused_by_target(&prune).is_some_and(|m| m.contains("gói nền")));
+        let lost: anyhow::Error = std::io::Error::from(std::io::ErrorKind::ConnectionReset).into();
+        assert_eq!(refused_by_target(&lost), None);
+    }
 
     #[test]
     fn resolve_accepts_ipv6() {

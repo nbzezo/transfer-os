@@ -228,7 +228,8 @@ fn serve_failed(e: &std::io::Error) -> PairingEvent {
 
 /// Máy đích (P6-1b): `info` kèm gói nền, `Fetch`, kiểm `Open { base }`, `prune` theo `state.json`, cùng một hàm điều
 /// kiện (`received::base_candidate`) ở mọi bước, kiểm lại ở từng lần (ADR 0016 mục 6). Gói nền qua được `Open` thì
-/// giữ trong `held` tới khi lần nhận kết thúc.
+/// giữ trong `held` tới khi lần nhận kết thúc. `open` (nhận đè gói đang/đã áp, gói đang làm nền) bị chặn trước khi
+/// ghi byte nào (`received::open_verdict`, ADR 0016 mục 5).
 fn wire_received(
     rx: &mut NetReceiver,
     store: ReceivedStore,
@@ -255,6 +256,8 @@ fn wire_received(
     rx.set_base_check(move |base| {
         received::hold_base(&hold, &st, &inc, base).map_err(received::fetch_refusal)
     });
+    let st = store.clone();
+    rx.set_open_check(move |id| received::open_verdict(&st, id));
     rx.set_prune_check(move |id| received::prune_verdict(&store, id));
 }
 
@@ -688,6 +691,8 @@ fn send_stopped(e: &std::io::Error) -> Option<String> {
             Some(format!("Máy mới dừng nhận gói: {e}"))
         }
         EventKind::PruneRefused(r) => Some(prune_refused(r)),
+        // Máy mới từ chối nhận đè ngay ở `open` (ADR 0016 mục 5): lý do cố định của làn T, lần sau vẫn vậy.
+        EventKind::OpenRefused(r) => Some(r.to_string()),
         _ => None,
     }
 }
@@ -774,6 +779,20 @@ mod serve_failure_tests {
         }
         let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         assert_eq!(send_stopped(&lost), None);
+    }
+
+    /// Máy mới từ chối `open` (nhận đè gói đang/đã áp, gói đang làm nền) → dừng hẳn với lý do cố định của làn T.
+    #[test]
+    fn open_refusal_stops_sending() {
+        use tos_transport::net::OpenRefusal;
+        for r in [
+            OpenRefusal::Applying,
+            OpenRefusal::Applied,
+            OpenRefusal::InUseAsBase,
+        ] {
+            let e: std::io::Error = tos_transport::Error::OpenRefused(r).into();
+            assert_eq!(send_stopped(&e), Some(r.to_string()), "{r:?}");
+        }
     }
 
     #[test]
