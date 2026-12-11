@@ -678,7 +678,8 @@ fn pe_machine<R: Read + Seek>(f: &mut R) -> Result<Option<u16>, RoleError> {
     Ok(Some(u16::from_le_bytes(machine)))
 }
 
-/// Có header PE hợp lệ (xem [`pe_machine`]).
+/// Có header PE hợp lệ (xem [`pe_machine`]). Chỉ test dùng: đường áp đi qua [`check_role`].
+#[cfg(test)]
 pub(crate) fn is_pe<R: Read + Seek>(f: &mut R) -> bool {
     matches!(pe_machine(f), Ok(Some(_)))
 }
@@ -712,18 +713,16 @@ fn link_count(f: &File) -> Result<u32, RoleError> {
     Ok(info.nNumberOfLinks)
 }
 
-/// Kiểm một đường dẫn đã giải trên máy đích theo vai trò (ADR 0014 mục 2.2).
-///
-/// Thứ tự: chuẩn hóa ([`normalize_path`]) → dưới `install_dir` theo thành phần (trừ `ArgPath`;
-/// `Dir` tính cả chính nó) → thuộc `app_files` (`Code`, `TypeLib`, `Resource`) → mở từng cấp từ
-/// **gốc ổ** không qua liên kết (`nofollow`), nên junction ở thư mục cài hay tổ tiên bị bắt →
-/// `Code`/`TypeLib`: đúng một liên kết cứng, đọc header PE từ chính handle.
-pub fn check_role(
+/// Phần thuần (không đụng đĩa) của [`check_role`]: chuẩn hóa → dưới `install_dir` theo thành phần
+/// (trừ `ArgPath`; `Dir` tính cả chính nó) → thuộc `app_files` (`Code`, `TypeLib`, `Resource`).
+/// Trả các thành phần đã chuẩn hóa. Bản giả Task Scheduler trong test dùng chung phần này để chỉ
+/// giả phần đọc đĩa.
+pub(crate) fn role_scope(
     path: &Path,
     role: Role,
     app_files: &BTreeSet<String>,
     install_dir: &str,
-) -> Result<RoleOk, RoleError> {
+) -> Result<Vec<String>, RoleError> {
     let raw = path.to_str().ok_or(RoleError::OutsideInstall)?;
     let comps = normalize_path(raw).ok_or(RoleError::OutsideInstall)?;
     if role != Role::ArgPath {
@@ -739,6 +738,22 @@ pub fn check_role(
     {
         return Err(RoleError::NotCopied);
     }
+    Ok(comps)
+}
+
+/// Kiểm một đường dẫn đã giải trên máy đích theo vai trò (ADR 0014 mục 2.2).
+///
+/// Thứ tự: chuẩn hóa ([`normalize_path`]) → dưới `install_dir` theo thành phần (trừ `ArgPath`;
+/// `Dir` tính cả chính nó) → thuộc `app_files` (`Code`, `TypeLib`, `Resource`) → mở từng cấp từ
+/// **gốc ổ** không qua liên kết (`nofollow`), nên junction ở thư mục cài hay tổ tiên bị bắt →
+/// `Code`/`TypeLib`: đúng một liên kết cứng, đọc header PE từ chính handle.
+pub fn check_role(
+    path: &Path,
+    role: Role,
+    app_files: &BTreeSet<String>,
+    install_dir: &str,
+) -> Result<RoleOk, RoleError> {
+    let comps = role_scope(path, role, app_files, install_dir)?;
     let (root, rel) = volume_parts(&comps).ok_or(RoleError::OutsideInstall)?;
     let none = RoleOk { pe: None };
     match role {
@@ -856,7 +871,7 @@ const CREATOR_SIDS: [&str; 2] = ["S-1-3-0", "S-1-3-1"];
 /// `INHERIT_ONLY_ACE`.
 const INHERIT_ONLY: u8 = 0x08;
 /// Trần duyệt cây (tính cả thư mục cài).
-const MAX_TREE_ITEMS: usize = 100_000;
+pub(crate) const MAX_TREE_ITEMS: usize = 100_000;
 
 /// `FILE_WRITE_DATA`/`ADD_FILE`, `FILE_APPEND_DATA`/`ADD_SUBDIRECTORY`, `FILE_WRITE_EA`,
 /// `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`.
@@ -1270,7 +1285,7 @@ fn check_tree(comps: &[String], cap: usize, trusted: &[&str]) -> AclRule {
 }
 
 /// Lõi của [`program_tree_secure`] với gốc `ProgramFiles*`, tập tin cậy và trần tiêm vào.
-fn tree_verdict(
+pub(crate) fn tree_verdict(
     install_dir: &Path,
     pf_roots: &[PathBuf],
     trusted: &[&str],
@@ -1314,6 +1329,11 @@ fn known_folder(id: &GUID) -> crate::Result<PathBuf> {
     s.map(PathBuf::from)
         .map_err(|_| WinError::Invalid("đường dẫn Program Files không hợp lệ".into()))
 }
+
+/// Hàm kiểm ACL cây chương trình mà applier service/task nhận qua hàm dựng: bản thật là
+/// [`program_tree_secure`]; test tiêm bản chạy trên thư mục tạm ([`tree_verdict`] với gốc
+/// `ProgramFiles` giả). `Err` hay `secure = false` → phần chạy quyền cao thành `Manual`.
+pub type TreeCheck = dyn Fn(&Path) -> crate::Result<AclVerdict>;
 
 /// ACL của cây chương trình và tổ tiên (ADR 0014 mục 2.2a) trên máy đích; lõi gọi một lần cho
 /// cả app trước phần chạy quyền cao đầu tiên.
@@ -1390,6 +1410,28 @@ pub(crate) fn normal_temp_dir(prefix: &str) -> crate::TempDir {
         t.0.display()
     );
     t
+}
+
+/// Ảnh PE x64 tối thiểu nhưng đúng khuôn (không chỉ `MZ`) cho test của service/task: header DOS
+/// 64 byte (`e_lfanew = 0x40`), chữ ký `PE\0\0`, `IMAGE_FILE_HEADER` (Machine `0x8664`, 0 section,
+/// `SizeOfOptionalHeader = 0xF0`, `EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE`) và optional header
+/// PE32+ (`Magic = 0x20B`, subsystem console). Không chạy được (không có section), chỉ để kiểm
+/// header.
+#[cfg(test)]
+pub(crate) fn minimal_pe() -> Vec<u8> {
+    let mut v = vec![0u8; 0x40 + 4 + 20 + 0xF0];
+    v[..2].copy_from_slice(b"MZ");
+    v[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    v[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let coff = 0x44;
+    v[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    v[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+    v[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+    let opt = coff + 20;
+    v[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+    // Subsystem (offset 68 trong optional header PE32+) = IMAGE_SUBSYSTEM_WINDOWS_CUI.
+    v[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    v
 }
 
 #[cfg(test)]
