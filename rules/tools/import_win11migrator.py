@@ -63,6 +63,11 @@ def write(path: Path, data) -> None:
 
 
 def main(src: Path, commit: str) -> None:
+    # Console Windows (và runner CI) mặc định cp1252, in tiếng Việt sẽ lỗi. Đặt ở đây chứ không chỉ ở __main__
+    # vì test gọi thẳng main(). stdout bị thay bằng đối tượng không có reconfigure (StringIO) thì để nguyên.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8")
     source = f"win11migrator@{commit[:12]}"
     winget = {k: v for k, v in load(src / "WingetIdMap.json").items()
               if not k.startswith("_") and isinstance(v, str) and WINGET_ID.match(v)}
@@ -120,7 +125,6 @@ def main(src: Path, commit: str) -> None:
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")  # console Windows mặc định cp1252, in tiếng Việt sẽ lỗi
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     main(Path(sys.argv[1]), sys.argv[2])
