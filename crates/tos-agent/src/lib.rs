@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tos_core::received::{Apply, ReceivedStore};
+use tos_core::received::{Apply, BaseLock, ReceivedStore, Removal};
 use tos_core::{
     DestProbe, FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine,
 };
@@ -169,6 +169,9 @@ pub enum PairingEvent {
     Received {
         dir: PathBuf,
         base: Option<String>,
+        /// Khóa dùng gói nền của lần nhận này: agent nhả sau khi đã ghi `state.json` (`state.base` bền trên ổ), để bên
+        /// dọn của lần áp khác không xóa gói nền giữa lúc nhận xong và lúc ghi.
+        hold: HeldLock,
     },
     /// Tiến độ nhận (máy đích) hoặc gửi (máy nguồn) theo byte dữ liệu gốc (ADR 0011 mục 2); phía
     /// mạng đã giãn nhịp (≤ 4 lần/giây).
@@ -237,6 +240,23 @@ pub trait Pairing: Send {
     /// Gói đó không được áp trong lúc này (áp xong là dọn, gói tăng dần mất nền).
     fn held_base(&self) -> Option<String> {
         None
+    }
+}
+
+/// Khóa dùng gói nền ([`BaseLock`]) đi theo [`PairingEvent::Received`]. Bản sao dùng chung một khóa (nhả khi bản
+/// cuối bị bỏ). So sánh chỉ xét có khóa hay không.
+#[derive(Clone, Debug, Default)]
+pub struct HeldLock(Option<Arc<BaseLock>>);
+
+impl HeldLock {
+    pub fn new(lock: Option<BaseLock>) -> Self {
+        Self(lock.map(Arc::new))
+    }
+}
+
+impl PartialEq for HeldLock {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
     }
 }
 
@@ -1289,7 +1309,7 @@ impl Agent {
             // Gói đã nằm trên máy này (phía mạng đã kiểm trước khi trả `done`); GUI đi tiếp bằng
             // `get_manifest`/`set_plan`/`preflight`/`start`.
             // `state.json` trước; gói mã hóa → `PackageLocked` (mở bằng `Unlock`), gói rõ → `PackageReady`.
-            PairingEvent::Received { dir, base } => self.on_received(&dir, base),
+            PairingEvent::Received { dir, base, hold } => self.on_received(&dir, base, hold),
             PairingEvent::Progress {
                 done_bytes,
                 total_bytes,
@@ -1500,6 +1520,7 @@ impl Agent {
         let mut journal = self.open_journal(&id)?;
         // ADR 0016 mục 5: gói nhận qua mạng thành `applying` trước khi đụng máy (không làm gói nền được nữa).
         let received = (root == self.cfg.incoming_dir()).then(|| self.store());
+        let mut base_lock = None;
         if let Some(store) = &received {
             let before = store.read(&id).found().map(|s| s.apply);
             if let Err(e) = store.set_apply(&id, Apply::Applying, self.machine.fs()) {
@@ -1517,6 +1538,22 @@ impl Agent {
                 }
                 *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
                 return Err(invalid(HELD_AS_BASE));
+            }
+            // Gói nền: khóa dùng (`held.lock`, chia sẻ đọc) giữ suốt lần áp, rồi mới kiểm còn nguyên (chưa bị dọn).
+            // Bên dọn của chương trình khác đang giữ, hay gói nền đã dọn → trả `apply` về cũ, không đụng máy.
+            if let Some(b) = &base_id {
+                match received::use_base(store, &root, &id, b) {
+                    Ok(l) => base_lock = Some(l),
+                    Err(e) => {
+                        if let Some(prev) = before
+                            && let Err(e) = store.set_apply(&id, prev, self.machine.fs())
+                        {
+                            tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                        }
+                        *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                        return Err(e);
+                    }
+                }
             }
         }
         // 2. Tạo hồ sơ, đồng bộ; tạo trước, ghi journal sau (trong `create_profile_journaled`).
@@ -1572,7 +1609,9 @@ impl Agent {
         }
         self.accepted = true;
         self.stage = Stage::Applying;
-        self.spawn(move |ctrl| apply_job(ctx, &root, &id, (key, base), manifest, job, ctrl));
+        self.spawn(move |ctrl| {
+            apply_job(ctx, &root, &id, (key, base, base_lock), manifest, job, ctrl)
+        });
         Ok(Reply::Ok)
     }
 
@@ -1936,12 +1975,14 @@ struct Ctx {
 /// cùng index.
 ///
 /// Gói nhận qua mạng: áp hết (không dừng giữa chừng) → `state.json` thành `applied`; thêm không mục nào lỗi → dọn thư
-/// mục gói và gói nền trong `incoming` (hoàn tác dùng bản sao lưu của journal, không cần gói).
+/// mục gói và gói nền trong `incoming` (hoàn tác dùng bản sao lưu của journal, không cần gói), mỗi gói qua
+/// [`ReceivedStore::remove_received`]: chỉ khi không bên nào đang dùng (`held.lock`) và không gói tăng dần chưa áp nào
+/// khác còn dùng nó làm nền. Khóa dùng gói nền (`base_lock`) giữ tới ngay trước bước dọn.
 fn apply_job(
     ctx: Ctx,
     root: &Path,
     id: &str,
-    (key, base): (Option<Arc<PackageKey>>, Option<BaseOpen>),
+    (key, base, base_lock): (Option<Arc<PackageKey>>, Option<BaseOpen>, Option<BaseLock>),
     manifest: Manifest,
     job: Job,
     ctrl: &Control,
@@ -2070,15 +2111,34 @@ fn apply_job(
             tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
         }
         if all_ok {
+            drop(base_lock);
             let ids = std::iter::once(id).chain(base.as_ref().map(|b| b.id.as_str()));
-            for dir in ids.filter_map(|i| received::package_dir(root, i)) {
-                if let Err(e) = fs::remove_dir_all(&dir) {
-                    tracing::warn!(error = %e, "không dọn được gói đã áp");
+            for i in ids {
+                remove_received(store, root, i, ctx.machine.fs());
+            }
+            // Lần dọn trước xóa dở (đã có dấu, thư mục còn): xóa tiếp.
+            for (other, load) in store.list() {
+                if load.found().is_some_and(|s| s.removed_unix.is_some()) {
+                    remove_received(store, root, &other, ctx.machine.fs());
                 }
             }
         }
     }
     finish(&ctx.emit);
+}
+
+/// Dọn `root\<id>` nếu còn; giữ lại thì chỉ log mã gói và lý do (không phải lỗi của lần áp).
+fn remove_received(store: &ReceivedStore, root: &Path, id: &str, fs_ops: &dyn tos_core::FsOps) {
+    let Some(dir) = received::package_dir(root, id) else {
+        return;
+    };
+    match store.remove_received(id, &dir, fs_ops) {
+        Removal::Removed => tracing::info!(package = %id, "đã dọn gói đã nhận"),
+        Removal::Partial(e) => {
+            tracing::warn!(package = %id, error = %e, "dọn gói dở dang; lần dọn sau xóa tiếp")
+        }
+        Removal::Kept(why) => tracing::info!(package = %id, kept = ?why, "giữ lại gói đã nhận"),
+    }
 }
 
 fn apply_item<S: tos_package::PackageSource>(

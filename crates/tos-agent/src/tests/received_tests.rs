@@ -2,7 +2,8 @@
 //! mục 7, ADR 0016 mục 5–6). Gói thật trên đĩa trong `<data>\incoming`, ghép đôi giả; mật khẩu sinh lúc chạy.
 
 use tos_core::received::{
-    Apply, Load, NotBase, PackageState, ReceivedStore, Via, already_applied, opened_on_disk,
+    Apply, Load, LockMode, NotBase, PackageState, ReceivedStore, Via, already_applied,
+    opened_on_disk,
 };
 use tos_ipc::{ApplyState, ReceivedPackage};
 use tos_package::BaseInput;
@@ -38,6 +39,17 @@ fn presync_manifest(id: &str) -> Manifest {
 
 /// Ghi `m` vào `incoming` như transport rồi báo `Received` như luồng mạng; trả sự kiện agent phát.
 fn receive(l: &mut Lab, m: &Manifest, key: Option<&PackageKey>, base: Option<&BaseInput>) -> Event {
+    receive_holding(l, m, key, base, HeldLock::default())
+}
+
+/// Như [`receive`], `Received` mang khóa dùng gói nền `hold` của lần nhận.
+fn receive_holding(
+    l: &mut Lab,
+    m: &Manifest,
+    key: Option<&PackageKey>,
+    base: Option<&BaseInput>,
+    hold: HeldLock,
+) -> Event {
     let dir = write_manifest(&incoming(l), m, key, base);
     if l.agent.pair == PairState::Idle {
         ok(
@@ -52,7 +64,7 @@ fn receive(l: &mut Lab, m: &Manifest, key: Option<&PackageKey>, base: Option<&Ba
     let base = base.map(|b| b.package_id().to_string());
     assert!(
         l.agent
-            .pairing_event(g, PairingEvent::Received { dir, base })
+            .pairing_event(g, PairingEvent::Received { dir, base, hold })
     );
     l.events.try_recv().expect("một sự kiện")
 }
@@ -350,8 +362,8 @@ fn unopened_presync_then_incremental_unlock_once_and_apply() {
     assert_eq!(state_of(&l, PKG).apply, Apply::Applying);
     // `start` ghi `applying` trước → lần nhận sau bị từ chối và không để lại `held`.
     assert_eq!(
-        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE),
-        Err(NotBase::Applied)
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Applied)
     );
     assert_eq!(
         *l.pairing.2.lock().unwrap(),
@@ -571,6 +583,7 @@ fn list_received_from_state_files() {
                 base: None,
                 apply: Apply::None,
                 opened: None,
+                removed_unix: None,
             },
             &ops,
         )
@@ -699,6 +712,7 @@ fn base_candidates_follow_one_condition() {
                 base: None,
                 apply: Apply::None,
                 opened: None,
+                removed_unix: None,
             },
             &ops,
         )
@@ -749,4 +763,279 @@ fn prune_and_open_verdicts_follow_state() {
     assert_eq!(prune_verdict(&st, PKG), Err(PruneRefusal::Applied));
     assert_eq!(open_verdict(&st, PKG), Err(OpenRefusal::Applied));
     assert!(matches!(st.read(PKG), Load::Corrupt));
+}
+
+/// Gói tăng dần thứ hai `TANG_2` trên cùng gói nền, cùng mật khẩu.
+const TANG_2: &str = "goi-tang-2";
+
+fn incremental_on(l: &mut Lab, pw: &str, base: &BaseInput, id: &str) {
+    let m = Manifest {
+        base: Some(base.base_ref()),
+        ..test_manifest(id, vec![])
+    };
+    let ev = receive(l, &m, Some(&key_for(pw, id)), Some(base));
+    assert_eq!(
+        ev,
+        Event::PackageLocked {
+            package_id: id.into()
+        }
+    );
+}
+
+/// Mở khóa gói `id` và đặt lựa chọn, sẵn sàng `Start`.
+fn open_for_start(l: &mut Lab, id: &str, pw: &str) {
+    assert!(matches!(unlock(l, id, Some(pw)), Response::Ok { .. }));
+    assert!(matches!(
+        l.events.try_recv().unwrap(),
+        Event::PackageReady { .. }
+    ));
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: id.into(),
+                ..test_plan("an")
+            },
+        },
+    );
+}
+
+fn removed(l: &Lab, id: &str) -> bool {
+    state_of(l, id).removed_unix.is_some()
+}
+
+/// Hai gói tăng dần cùng gói nền: áp gói thứ nhất xong, gói nền còn (gói thứ hai chưa áp vẫn cần), gói thứ hai vẫn áp
+/// được; áp gói thứ hai xong mới dọn gói nền. Gói đã dọn có dấu trong `state.json` và không còn trong `ListReceived`.
+#[test]
+fn two_incrementals_keep_base_until_last_applied() {
+    let pw = test_password();
+    let mut l = lab();
+    let base = presync_then_incremental(&mut l, &pw);
+    incremental_on(&mut l, &pw, &base, TANG_2);
+
+    open_for_start(&mut l, PKG, &pw);
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    assert!(!incoming(&l).join(PKG).exists());
+    assert!(removed(&l, PKG));
+    assert!(
+        incoming(&l)
+            .join(BASE)
+            .join(tos_package::MANIFEST)
+            .is_file(),
+        "gói nền còn nguyên"
+    );
+    assert!(!removed(&l, BASE));
+
+    // Lần chuyển trước phải đóng (hoàn tác) mới áp gói khác. Gói đã dọn rồi hoàn tác không giữ gói nền nữa.
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    until_finished(&mut l);
+    open_for_start(&mut l, TANG_2, &pw);
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    assert_eq!(state_of(&l, TANG_2).apply, Apply::Applied);
+    assert!(!incoming(&l).join(TANG_2).exists());
+    assert!(!incoming(&l).join(BASE).exists());
+    assert!(removed(&l, BASE));
+    let Reply::Received(list) = ok(&mut l.agent, Call::ListReceived) else {
+        panic!()
+    };
+    assert!(list.iter().all(|p| p.package_id != BASE), "{list:?}");
+    // Gói nền đã dọn: `Unlock` báo rõ, không "không tìm thấy".
+    let e = match unlock(&mut l, BASE, Some(&pw)) {
+        Response::Err { error, .. } => error,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(e.message, crate::received::removed_line(BASE));
+}
+
+/// Chương trình khác đang dùng gói nền (giữ khóa dùng, như một lần nhận khác): áp vẫn chạy (khóa dùng chung được),
+/// nhưng bước dọn không xóa gói nền.
+#[test]
+fn base_in_use_elsewhere_is_not_removed() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    let other = store(&l)
+        .lock(BASE, LockMode::Use)
+        .unwrap()
+        .expect("khóa dùng");
+    open_for_start(&mut l, PKG, &pw);
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    assert_eq!(state_of(&l, PKG).apply, Apply::Applied);
+    assert!(!incoming(&l).join(PKG).exists());
+    assert!(
+        incoming(&l)
+            .join(BASE)
+            .join(tos_package::MANIFEST)
+            .is_file()
+    );
+    assert!(!removed(&l, BASE));
+    drop(other);
+}
+
+/// Bên dọn của chương trình khác đang giữ khóa gói nền: `Start` từ chối câu rõ ràng, trả `apply` về cũ, không đụng
+/// máy; lần nhận khác không giữ được gói nền đó (máy nguồn gửi bản đầy đủ). Nhả khóa thì áp được.
+#[test]
+fn cleaner_blocks_start_and_hold() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    open_for_start(&mut l, PKG, &pw);
+    let cleaner = store(&l)
+        .lock(BASE, LockMode::Clean)
+        .unwrap()
+        .expect("khóa dọn");
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::Failed);
+    assert!(e.message.contains("đang được dọn"), "{e:?}");
+    assert_eq!(state_of(&l, PKG).apply, Apply::None);
+    assert!(!l.profile.join(r"Documents\a.txt").exists());
+    assert_eq!(
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Unreadable)
+    );
+    assert_eq!(*l.pairing.2.lock().unwrap(), None);
+    drop(cleaner);
+    ok(&mut l.agent, Call::Start(None));
+    until_finished(&mut l);
+    assert!(!incoming(&l).join(BASE).exists());
+}
+
+/// Gói nền đã dọn (thiếu `manifest.json`, hay dấu trong `state.json`): không làm nền khi nhận, `Start` gói tăng dần
+/// Failed câu rõ ràng và không áp nửa chừng; `Unlock` báo `BaseMissing`.
+#[test]
+fn removed_base_is_refused() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    open_for_start(&mut l, PKG, &pw);
+    fs::remove_file(incoming(&l).join(BASE).join(tos_package::MANIFEST)).unwrap();
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::Failed);
+    assert!(e.message.contains("đã được dọn"), "{e:?}");
+    assert_eq!(state_of(&l, PKG).apply, Apply::None);
+    assert!(!l.profile.join(r"Documents\a.txt").exists());
+    assert_eq!(
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Unreadable)
+    );
+
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    let mut s = state_of(&l, BASE);
+    s.removed_unix = Some(1);
+    store(&l).write(BASE, &s, &WinFs).unwrap();
+    assert_eq!(
+        hold_base(&l.pairing.2, &store(&l), &incoming(&l), BASE).err(),
+        Some(NotBase::Unreadable)
+    );
+    let e = match unlock(&mut l, PKG, Some(&pw)) {
+        Response::Err { error, .. } => error,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(e.code, ErrorCode::BaseMissing);
+    assert!(e.message.contains("đã được dọn"), "{e:?}");
+}
+
+/// Khóa dùng gói nền của lần nhận đi theo `Received` và chỉ nhả khi `state.json` của gói vừa nhận (có `base`) đã ghi.
+#[test]
+fn receive_hold_is_released_after_state_is_written() {
+    let pw = test_password();
+    let mut l = lab();
+    let base = presync_then_incremental(&mut l, &pw);
+    let hold = store(&l).lock(BASE, LockMode::Use).unwrap();
+    assert!(hold.is_some());
+    assert!(store(&l).lock(BASE, LockMode::Clean).unwrap().is_none());
+    let m = Manifest {
+        base: Some(base.base_ref()),
+        ..test_manifest(TANG_2, vec![])
+    };
+    receive_holding(
+        &mut l,
+        &m,
+        Some(&key_for(&pw, TANG_2)),
+        Some(&base),
+        HeldLock::new(hold),
+    );
+    assert_eq!(state_of(&l, TANG_2).base.as_deref(), Some(BASE));
+    assert!(
+        store(&l).lock(BASE, LockMode::Clean).unwrap().is_some(),
+        "đã nhả sau khi ghi"
+    );
+}
+
+/// `FsOps` của `ReceivedStore::write`: trong lúc ghi (`protect_dir`), thử lấy khóa dọn gói nền để thấy khóa của lần
+/// nhận còn giữ; `fail` → ghi lỗi.
+struct ProbeOps {
+    store: ReceivedStore,
+    cleaner_got_lock: std::sync::Mutex<Vec<bool>>,
+    fail: bool,
+}
+
+impl tos_core::FsOps for ProbeOps {
+    fn copy_full(&self, _: &Path, _: &Path) -> Result<(), ModelError> {
+        unreachable!()
+    }
+    fn read_meta(&self, _: &Path) -> Result<tos_core::Meta, ModelError> {
+        unreachable!()
+    }
+    fn write_meta(&self, _: &Path, _: Option<&str>, _: u32) -> Result<(), ModelError> {
+        unreachable!()
+    }
+    fn rename_no_replace(&self, _: &Path, _: &Path) -> Result<(), ModelError> {
+        unreachable!()
+    }
+    fn protect_dir(&self, _: &Path) -> Result<(), ModelError> {
+        let got = self.store.lock(BASE, LockMode::Clean).unwrap().is_some();
+        self.cleaner_got_lock.lock().unwrap().push(got);
+        if self.fail {
+            return Err(ModelError::Other("ghi lỗi (test)".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Khóa của lần nhận nhả **sau** khi `state.json` (có `base`) đã ghi: trong lúc ghi, bên dọn không lấy được khóa.
+/// Ghi lỗi với gói tăng dần: thư mục gói vừa nhận bị xóa trước khi nhả khóa.
+#[test]
+fn receive_hold_outlives_the_state_write() {
+    let pw = test_password();
+    let mut l = lab();
+    presync_then_incremental(&mut l, &pw);
+    let state = PackageState {
+        via: Via::Network,
+        received_unix: 1,
+        encrypted: true,
+        base: Some(BASE.into()),
+        apply: Apply::None,
+        opened: None,
+        removed_unix: None,
+    };
+    for fail in [false, true] {
+        let dir = incoming(&l).join(TANG_2);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(tos_package::MANIFEST), b"x").unwrap();
+        let ops = ProbeOps {
+            store: store(&l),
+            cleaner_got_lock: Default::default(),
+            fail,
+        };
+        let hold = HeldLock::new(store(&l).lock(BASE, LockMode::Use).unwrap());
+        let r = crate::received::record_received(&store(&l), TANG_2, &state, &dir, &ops, hold);
+        assert_eq!(r.is_err(), fail);
+        let seen = ops.cleaner_got_lock.into_inner().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|got| !got), "{seen:?}");
+        assert!(
+            store(&l).lock(BASE, LockMode::Clean).unwrap().is_some(),
+            "đã nhả"
+        );
+        assert_eq!(dir.exists(), !fail, "ghi lỗi thì xóa gói tăng dần vừa nhận");
+    }
 }
