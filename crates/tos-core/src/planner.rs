@@ -903,7 +903,7 @@ pub fn fmt_bytes(n: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tos_model::{
         AppId, ConflictPolicy, DirItem, FileItem, ItemId, LogicalPath, RunContext, SCHEMA_VERSION,
         UserMapping,
@@ -911,8 +911,8 @@ mod tests {
 
     use super::*;
 
-    const OLD: &str = "S-1-5-21-1-2-3-1001";
-    const NEW: &str = "S-1-5-21-9-8-7-1002";
+    pub(crate) const OLD: &str = "S-1-5-21-1-2-3-1001";
+    pub(crate) const NEW: &str = "S-1-5-21-9-8-7-1002";
 
     fn machine(build: u32, arch: Arch) -> MachineInfo {
         MachineInfo {
@@ -956,7 +956,7 @@ mod tests {
         })
     }
 
-    fn fixture() -> (Manifest, Plan, TargetMachine) {
+    pub(crate) fn fixture() -> (Manifest, Plan, TargetMachine) {
         let p = || PathRoot::Profile(Sid(OLD.into()));
         let manifest = Manifest {
             schema_version: SCHEMA_VERSION,

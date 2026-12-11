@@ -270,6 +270,19 @@ pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
     ]
 }
 
+/// Applier thành phần ứng dụng tầng A của máy thật (P4-3, ADR 0013), tách khỏi
+/// [`setting_appliers`]: `tos_win::regkey::RegistryApplier` áp `ItemKind::RegistryKey`. Chạy với
+/// quyền admin (agent hoặc `tos-cli`), cả mục của user: applier tự ghi vào hive của SID đích
+/// (`ApplyContext::sid_map`), không qua phiên user, nên không có dòng `session:` nào.
+///
+/// Nơi gọi: áp mục theo `can_apply` theo đúng thứ tự `Job::items` (khóa cha trước khóa con, như
+/// manifest); hoàn tác bằng `FileJournal::rollback` với danh sách applier có các applier này
+/// (bước `JournalAction::RegistryKey` mang owner `tos_win::regkey::NAME`). Sao lưu/khôi phục khóa
+/// đã có cần `privilege::enable_backup_restore()` trước.
+pub fn app_appliers() -> Vec<Box<dyn tos_model::Applier>> {
+    vec![Box::new(tos_win::regkey::RegistryApplier::new())]
+}
+
 /// Điền `target.setting_space` cho các mục cài đặt có luồng đã chọn (ADR 0010 mục 5), trước
 /// khi lập kế hoạch. Mục chưa ánh xạ được user thì bỏ (planner báo thiếu ánh xạ và cảnh báo chỗ).
 pub fn fill_setting_space(
@@ -478,6 +491,49 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn reg_kind() -> ItemKind {
+        ItemKind::RegistryKey(tos_model::RegistryItem {
+            hive: tos_model::RegHive::LocalMachine,
+            key: r"Software\Acme".into(),
+            view: tos_model::RegView::Native,
+            sddl: None,
+            values: vec![],
+        })
+    }
+
+    /// Mục `RegistryKey` có đúng một applier nhận (applier khóa registry thật), tên không trùng
+    /// applier nào khác của nơi gọi (hoàn tác chọn applier theo tên), và applier cài đặt không
+    /// nhận nó (nên thêm `app_appliers()` vào danh sách không đổi cách áp mục `Setting`).
+    #[test]
+    fn app_appliers_take_registry_keys_only() {
+        let apps = app_appliers();
+        let settings = setting_appliers();
+        let reg = reg_kind();
+        let takers: Vec<_> = apps
+            .iter()
+            .chain(&settings)
+            .filter(|a| a.can_apply(&reg))
+            .map(|a| a.name())
+            .collect();
+        assert_eq!(takers, [tos_win::regkey::NAME]);
+        let mut names: Vec<_> = apps
+            .iter()
+            .chain(&settings)
+            .map(|a| a.name())
+            .chain([crate::FILE_APPLIER, crate::PROFILE_APPLIER])
+            .collect();
+        let n = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), n, "{names:?}");
+        let file = ItemKind::Directory(tos_model::DirItem {
+            path: tos_model::LogicalPath::new(tos_model::PathRoot::Drive('d'), "x").unwrap(),
+            attributes: 0x10,
+            sddl: None,
+        });
+        assert!(apps.iter().all(|a| !a.can_apply(&file)));
+    }
 
     /// Không cần admin: các thao tác `FsOps` thật trên thư mục tạm của chính user này.
     #[test]
