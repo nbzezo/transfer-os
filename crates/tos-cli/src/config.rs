@@ -15,6 +15,7 @@ use toml::Spanned;
 use tos_model::ConflictPolicy;
 use tos_transport::net::DEFAULT_PORT;
 
+use crate::source::SendMode;
 use crate::target::ApplyOpts;
 
 /// Phiên bản định dạng file cấu hình duy nhất hiện đọc được.
@@ -76,6 +77,7 @@ struct RawFile {
     source: Option<RawSource>,
     target: Option<RawTarget>,
     package: Option<RawPackage>,
+    transfer: Option<RawTransfer>,
     cloud: Option<Spanned<RawCloud>>,
     report: Option<RawReport>,
     apps: Option<Spanned<IgnoredAny>>,
@@ -114,6 +116,16 @@ struct RawPackage {
     password: Option<Spanned<IgnoredAny>>,
 }
 
+/// Gửi trước / gửi tăng dần qua mạng (ADR 0016 mục 5, ADR 0017 mục 5), máy cũ `mode = "send"`. Bảng dùng chung như
+/// `[package]`: máy mới bỏ qua.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTransfer {
+    presync: Option<bool>,
+    base: Option<String>,
+    password: Option<Spanned<IgnoredAny>>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReport {
@@ -142,6 +154,8 @@ pub enum Job {
         users: Vec<String>,
         retry: Duration,
         resume: Option<String>,
+        /// `[transfer]` hoặc cờ `run --presync`/`--base` (cờ thắng).
+        mode: SendMode,
     },
     Import {
         from: PathBuf,
@@ -215,6 +229,17 @@ pub fn load(
     cli_role: Option<Role>,
     cli_unattended: bool,
 ) -> Result<RunConfig, ConfigError> {
+    load_with(path, cli_role, cli_unattended, &SendMode::default())
+}
+
+/// Như [`load`], thêm cờ `run --presync`/`--base` (`cli_send`): có một trong hai thì thay cả bảng `[transfer]` (cờ dòng
+/// lệnh thắng, cặp `presync`/`base` là một lựa chọn).
+pub fn load_with(
+    path: &Path,
+    cli_role: Option<Role>,
+    cli_unattended: bool,
+    cli_send: &SendMode,
+) -> Result<RunConfig, ConfigError> {
     let top_src = read(path)?;
     let top = parse(path, &top_src)?;
     check_version(path, &top_src, &top)?;
@@ -262,7 +287,7 @@ pub fn load(
         Some((_, _, b)) => merge(b, top),
         None => top,
     };
-    resolve(path, merged, role, cli_unattended, package)
+    resolve(path, merged, role, cli_unattended, package, cli_send)
 }
 
 /// `[package]` theo giá trị cuối từng khóa (file chính thắng file nền); `password_file` tương đối tính từ thư mục
@@ -374,6 +399,7 @@ fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Resul
         raw.target.as_ref().and_then(|t| t.password.as_ref()),
         raw.package.as_ref().and_then(|p| p.password.as_ref()),
         raw.report.as_ref().and_then(|r| r.password.as_ref()),
+        raw.transfer.as_ref().and_then(|t| t.password.as_ref()),
         raw.cloud
             .as_ref()
             .and_then(|c| c.get_ref().password.as_ref()),
@@ -456,6 +482,14 @@ fn merge(base: RawFile, top: RawFile) -> RawFile {
             (b, t) => t.or(b),
         },
         package: None,
+        transfer: match (base.transfer, top.transfer) {
+            (Some(b), Some(t)) => Some(RawTransfer {
+                presync: t.presync.or(b.presync),
+                base: t.base.or(b.base),
+                password: None,
+            }),
+            (b, t) => t.or(b),
+        },
         cloud: top.cloud.or(base.cloud),
         report: match (base.report, top.report) {
             (Some(b), Some(t)) => Some(RawReport {
@@ -474,8 +508,25 @@ fn resolve(
     role: Role,
     cli_unattended: bool,
     package: PackageOpts,
+    cli_send: &SendMode,
 ) -> Result<RunConfig, ConfigError> {
     let unattended = cli_unattended || m.unattended.unwrap_or(false);
+    let from_cli = cli_send.presync || cli_send.base.is_some();
+    // `(presync, base, tên hiển thị của hai khóa)`: cờ dòng lệnh thắng cả bảng `[transfer]`.
+    let (presync, base, keys) = if from_cli {
+        (
+            cli_send.presync,
+            cli_send.base.clone(),
+            ["--presync", "--base"],
+        )
+    } else {
+        let t = m.transfer.unwrap_or_default();
+        (
+            t.presync.unwrap_or(false),
+            t.base.filter(|b| !b.trim().is_empty()),
+            ["transfer.presync", "transfer.base"],
+        )
+    };
     let network = |what: &str, instead: &str| {
         plain(
             path,
@@ -504,6 +555,12 @@ fn resolve(
             let to = required(path, s.to, "source.to")?;
             match mode {
                 SourceMode::Export => {
+                    if presync {
+                        return Err(unused(keys[0], "send"));
+                    }
+                    if base.is_some() {
+                        return Err(unused(keys[1], "send"));
+                    }
                     if s.retry_minutes.is_some() {
                         return Err(unused("source.retry_minutes", "send"));
                     }
@@ -526,16 +583,26 @@ fn resolve(
                             format!("`source.retry_minutes` tối đa {MAX_RETRY_MINUTES}"),
                         ));
                     }
+                    let resume = package_id(path, s.resume, "source.resume")?;
+                    let mode = send_mode(path, presync, base, keys, &package, resume.as_deref())?;
                     Job::Send {
                         to,
                         users,
                         retry: Duration::from_secs(minutes * 60),
-                        resume: package_id(path, s.resume, "source.resume")?,
+                        resume,
+                        mode,
                     }
                 }
             }
         }
         Role::Target => {
+            // `[transfer]` dùng chung như `[package]`: máy mới bỏ qua. Cờ dòng lệnh thì không: người gõ nhầm máy.
+            if from_cli {
+                return Err(plain(
+                    path,
+                    "--presync và --base chỉ dùng ở máy cũ (`role = \"source\"`, `mode = \"send\"`)",
+                ));
+            }
             let t = m
                 .target
                 .ok_or_else(|| plain(path, "thiếu bảng `[target]` cho máy mới"))?;
@@ -610,6 +677,49 @@ fn resolve(
         report_dir,
         package,
     })
+}
+
+/// Gửi trước / gửi tăng dần của `send` (ADR 0017 mục 5): kiểm như cờ `send --presync`/`--base`, khi đọc cấu hình,
+/// trước khi nối mạng. Mọi lỗi mã 2, không trích giá trị.
+fn send_mode(
+    path: &Path,
+    presync: bool,
+    base: Option<String>,
+    keys: [&str; 2],
+    package: &PackageOpts,
+    resume: Option<&str>,
+) -> Result<SendMode, ConfigError> {
+    let [p, b] = keys;
+    if presync && base.is_some() {
+        return Err(plain(
+            path,
+            format!(
+                "`{p}` và `{b}` không dùng cùng nhau: bản gửi trước luôn là bản đầy đủ. Bỏ một trong hai"
+            ),
+        ));
+    }
+    if (presync || base.is_some()) && !package.encrypt {
+        return Err(plain(
+            path,
+            format!("`{p}` và `{b}` chỉ dùng được với gói mã hóa; bỏ `package.encrypt = false`"),
+        ));
+    }
+    let base = match base {
+        None => None,
+        Some(id) => {
+            let id = id.trim().to_string();
+            tos_transport::file::check_package_id(&id)
+                .map_err(|_| plain(path, format!("`{b}` không phải mã gói hợp lệ")))?;
+            if resume.is_some_and(|r| r.eq_ignore_ascii_case(&id)) {
+                return Err(plain(
+                    path,
+                    format!("`{b}` phải là mã của bản gửi trước, không được trùng `source.resume`"),
+                ));
+            }
+            Some(id)
+        }
+    };
+    Ok(SendMode { base, presync })
 }
 
 fn required(path: &Path, v: Option<String>, key: &str) -> Result<String, ConfigError> {

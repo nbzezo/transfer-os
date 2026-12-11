@@ -138,6 +138,12 @@ enum Cmd {
         /// Ghi tóm tắt kết quả dạng JSON (máy cũ: chỉ tên file, ghi trong thư mục gói).
         #[arg(long)]
         summary_json: Option<PathBuf>,
+        /// Máy cũ `mode = "send"`: gửi tăng dần trên bản gửi trước có mã này; ghi đè bảng `[transfer]` của file.
+        #[arg(long, value_name = "MÃ_GÓI")]
+        base: Option<String>,
+        /// Máy cũ `mode = "send"`: gửi trước (máy mới giữ, chưa chép); ghi đè bảng `[transfer]` của file.
+        #[arg(long, conflicts_with = "base")]
+        presync: bool,
         #[command(flatten)]
         refused: PasswordArg,
     },
@@ -359,6 +365,8 @@ fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
             non_interactive,
             dry_run,
             summary_json,
+            base,
+            presync,
             ..
         } => tos_cli::run::run(
             &mut env,
@@ -368,6 +376,7 @@ fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
                 non_interactive,
                 dry_run,
                 summary_json,
+                send: source::SendMode { base, presync },
             },
             &mut print_addresses,
         ),
