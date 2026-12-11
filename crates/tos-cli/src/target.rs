@@ -372,7 +372,6 @@ pub fn open_check(
     })
 }
 
-/// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
 /// Kết cục của [`apply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -382,6 +381,7 @@ pub enum Outcome {
     Held,
 }
 
+/// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
 pub fn apply(
     env: &mut Env,
     id: &str,
