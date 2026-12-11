@@ -254,6 +254,7 @@ fn appx_is_packaged() {
         package_full_name: None,
         package_family: None,
         estimated_size_kb: None,
+        display_icon: None,
     };
     assert!(scan_blocks(&app).is_empty());
     app.sources.push(AppSource::Appx);

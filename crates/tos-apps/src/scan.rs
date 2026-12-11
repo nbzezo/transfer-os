@@ -146,6 +146,9 @@ pub struct ScannedApp {
     pub package_family: Option<String>,
     /// `EstimatedSize` (KB).
     pub estimated_size_kb: Option<u64>,
+    /// `DisplayIcon` của khóa Uninstall, chuỗi thô (có thể có ngoặc kép, hậu tố `,<số>`). P5-1 dùng để tìm exe chính
+    /// (`tier_b::parse_display_icon`); không bao giờ chạy. `None` với gói Appx.
+    pub display_icon: Option<String>,
 }
 
 /// Kết quả quét.
@@ -557,6 +560,7 @@ fn package_app(sid: &Sid, key: &RawKey, excluded: &Excluded) -> Option<ScannedAp
         package_full_name: Some(key.name.clone()),
         package_family: Some(id.family()),
         estimated_size_kb: None,
+        display_icon: None,
     })
 }
 
@@ -624,6 +628,7 @@ fn uninstall_app(
         package_full_name: None,
         package_family: None,
         estimated_size_kb: key.num("EstimatedSize").filter(|&n| n > 0),
+        display_icon: key.text("DisplayIcon"),
     })
 }
 
@@ -646,6 +651,7 @@ fn merge(app: &mut ScannedApp, other: ScannedApp) {
     app.msi_product_code = app.msi_product_code.take().or(other.msi_product_code);
     app.arch = app.arch.or(other.arch);
     app.estimated_size_kb = app.estimated_size_kb.or(other.estimated_size_kb);
+    app.display_icon = app.display_icon.take().or(other.display_icon);
 }
 
 /// Khóa so trùng: phạm vi, tên chuẩn hóa, hãng chuẩn hóa.
