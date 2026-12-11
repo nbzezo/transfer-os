@@ -1789,7 +1789,7 @@ impl Agent {
             let before = store.read(&id).found().map(|s| s.apply);
             if let Err(e) = store.set_apply(&id, Apply::Applying, fs_ops) {
                 put_back(journal);
-                tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
                 return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
             }
             before
@@ -1803,7 +1803,7 @@ impl Agent {
                 }
                 Err(DriveError::Store(e)) => {
                     put_back(journal);
-                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                    tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
                     return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
                 }
             }
@@ -1815,7 +1815,7 @@ impl Agent {
                 store.undo_drive_apply(&id, before, fs_ops)
             };
             if let Err(e) = undone {
-                tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
             }
         };
         // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held`, lấy khóa dùng rồi mới kiểm `state.json`):
@@ -2061,7 +2061,7 @@ impl Agent {
                 let _ = fs::remove_file(dir.join(PACKAGE_MARKER));
                 // ADR 0016 mục 5: gói nhận qua mạng làm gói nền được lại (không có `state.json` thì bỏ qua).
                 if let Err(e) = store.set_apply(&id, Apply::RolledBack, machine.fs()) {
-                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                    tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
                 }
             }
             // ADR 0007 mục 7 ý 4: từng bước lỗi kèm lý do, rồi một dòng tổng cuối cùng.
@@ -2481,7 +2481,7 @@ fn apply_job(
     if !cancelled {
         let store = &ctx.store;
         if let Err(e) = store.set_apply(id, Apply::Applied, ctx.machine.fs()) {
-            tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+            tracing::warn!(package = %id, os_code = ?tos_core::received::os_code(&e), "ghi state.json lỗi");
         }
         if ctx.received && all_ok {
             drop(base_lock);

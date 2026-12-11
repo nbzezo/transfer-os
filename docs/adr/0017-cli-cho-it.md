@@ -180,7 +180,8 @@ Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5
   với gói tăng dần mà sai với gói nền → mã 9 ("mật khẩu khác hoặc gói nền hỏng"), không đếm (như `export --base`);
   mọi khối của gói tăng dần và mọi khối nền được mượn được băm lại theo dấu của lần mở khóa → thiếu/hỏng mã 9. Gói
   trên ổ rời không bao giờ bị ghi hay dọn (cả gói nền). Mỗi lần áp từ ổ rời ghi `state.json` `via = drive` của gói đó
-  (ADR 0016 mục 5), sau khi đã cầm journal. Từ chối mã 2, chưa đổi gì trên máy:
+  (ADR 0016 mục 5), sau khi đã cầm journal. `import --from` một gói ổ rời đã áp (hay đã hoàn tác) **vẫn áp lại được**,
+  có chủ ý (người chạy lệnh chọn áp lại); khác đường mạng, nơi gói đã áp không được nhận đè hay mở lại. Từ chối mã 2, chưa đổi gì trên máy:
   - gói cùng mã đã nhận qua mạng trên máy này → câu chỉ lệnh `import --from "<incoming>\<mã>"`; gói nằm trong
     `incoming\` mà không có `state.json` nhận qua mạng đọc được → mã 9;
   - gói tăng dần trên gói nền đang áp / đã áp trên máy này (theo `state.json`, hay theo marker journal khi journal còn
