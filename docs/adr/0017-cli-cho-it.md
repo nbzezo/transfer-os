@@ -87,15 +87,35 @@ khóa, mạng khi không người...) không có dòng/cột. Mã thoát 2.
 - `send`/`receive` + không người → lỗi cấu hình mã 2: ghép đôi mạng cần người so mã 6 số (ADR 0004). Không thêm cách
   bỏ qua mã.
 
-### 5. Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua)
+### 5. Mật khẩu gói (P6-2c) và lựa chọn chưa hỗ trợ
 
-- `[package] encrypt = true` và mọi khóa mật khẩu: tới P6-2c (ADR 0015 mục 7). Khóa `password` ở bất kỳ đâu bị từ
-  chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong `[cloud]`, `[report]` và khi là tên
-  user trong `user_map`). P6-5 **không** đọc `TOS_PACKAGE_PASSWORD`; P6-2c
-  đọc qua hàm bọc `take_env_var_at_startup` của `tos-win` và thêm `password_file`.
-- **Điều kiện cho P6-2c (lead chính nhắc, theo ADR 0015 mục 7):** mật khẩu gói không bao giờ lấy từ tham số dòng lệnh;
-  biến môi trường `TOS_PACKAGE_PASSWORD` được lấy ra rồi xóa ngay lúc khởi động bằng hàm bọc của `tos-win` (làn W),
-  không `unsafe` ngoài `tos-win`; file cấu hình vẫn từ chối mọi khóa `password`, chỉ được trỏ tới file mật khẩu.
+Mật khẩu gói (sửa 2026-12-11, P6-2c; ADR 0015 mục 7):
+
+- Bảng `[package]`, dùng chung cho hai vai: `encrypt` (máy cũ, mặc định `true`), `password_file` (đường dẫn tới file
+  mật khẩu; tương đối thì tính từ thư mục của file cấu hình ghi khóa đó), `require_encrypted` (máy mới, mặc định
+  `false`: gói không mã hóa → mã 9, không hỏi). Mỗi khóa lấy giá trị cuối (file chính thắng file nền).
+  `encrypt = false` đi cùng `password_file` → mã 2.
+- Khóa `password` ở bất kỳ đâu vẫn bị từ chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong
+  `[cloud]`, `[report]` và khi là tên user trong `user_map`).
+- Nguồn mật khẩu theo thứ tự: `--password-file` (hoặc `password_file`) → biến `TOS_PACKAGE_PASSWORD` → hỏi bàn phím
+  không hiện chữ (`rpassword`; chạy không người thì không hỏi: thiếu mật khẩu → mã 7). Có cả file lẫn biến → mã 2.
+  File: UTF-8, bỏ BOM và **đúng một** `\n`/`\r\n` cuối, không cắt gì khác. File hay biến rỗng → mã 2. Không bao giờ
+  nhận mật khẩu từ đối số: `--password` (có giá trị hay không) → mã 2 với lý do cố định, không in giá trị.
+- `tos-cli` và `tos-agent` gọi `take_env_var_at_startup` của `tos-win` đầu tiên trong `main`, trước mọi luồng. Agent
+  không dùng biến này nhưng vẫn xóa: khi GUI mở agent bằng `ShellExecuteExW` "runas", agent thừa hưởng môi trường
+  của GUI.
+- Giới hạn đã biết: người (hay script) đặt biến bằng `SetEnvironmentVariable` trong tiến trình cha có thể để lại bản
+  cũ trong vùng heap của khối môi trường tiến trình đó; `tos-cli` chỉ xóa được bản trong tiến trình của mình. Ưu tiên
+  `password_file` có DACL chỉ cho người chạy (tài liệu IT, P6-7).
+- `export`/`send` mã hóa mặc định; `--no-encrypt` (hoặc `encrypt = false`) để tắt, in cảnh báo ADR 0008 mục 5, và
+  đi cùng file hay biến mật khẩu → mã 2. `import` gói mã hóa: mật khẩu từ file/biến sai → mã 7 ngay; hỏi bàn phím thì
+  tối đa 3 lần sai rồi mã 7. `import` gói không mã hóa: có người thì hỏi "Gói này KHÔNG mã hóa, vẫn nhập?"; chạy
+  không người hoặc `require_encrypted` → mã 9, không hỏi. `receive` gói mã hóa cần mật khẩu như `import`; thiếu hay
+  sai thì gói vẫn nằm trong `incoming\` để `import` sau.
+
+Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua):
+
+- `send --base`, `send --presync` (gửi tăng dần, gửi trước qua mạng): sau P6-5 b2.
 - `[cloud]` trên máy mới: tới khi P6-3 (`tos_transport::cloud`) gộp. Máy cũ: bỏ qua (Lead-P6, quyết định 5).
 - `[apps]`: tới khi ADR 0013 gộp; sau đó theo ghi chú Lead-P4 (`default = "suggested"`, `[apps.choose]`).
 
@@ -128,7 +148,7 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 | 4 | kiểm tra trước không đạt / còn lần chuyển dở (chưa đổi gì) / máy mới từ chối nhận gói (`send`) |
 | 5 | người dùng từ chối |
 | 6 | xong nhưng có mục lỗi |
-| 7 | cần mật khẩu / sai mật khẩu (dành cho P6-2c) |
+| 7 | cần mật khẩu (không có ai nhập) / sai mật khẩu / không đọc được file mật khẩu |
 | 8 | hết thời gian chờ (mạng; đồng bộ đám mây sau P6-3) |
 | 9 | gói hỏng hoặc không hợp lệ |
 | 10 | cần người trả lời nhưng đang chạy không người |
@@ -136,7 +156,7 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 
 Ánh xạ: lỗi mang mã riêng (`Fail`) giữ mã đó; nếu không, dò chuỗi nguyên nhân: `tos_transport::Error::Timeout` hoặc
 `io::ErrorKind::TimedOut` → 8; `ModelError::InvalidPackage` hoặc `tos_transport::Error::HashMismatch` → 9; còn lại 1.
-Mã 7 do P6-2c gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu: `tos-package` (#88) trả sai mật khẩu dưới dạng
+Mã 7 gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu (P6-2c): `tos-package` (#88) trả sai mật khẩu dưới dạng
 `ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Mã gói trong manifest khác tên thư mục (`target.rs`) → 9.
 `send`: máy mới từ chối theo trạng thái gói trên máy đó (`OpenRefused`: đang áp, đã áp, đang làm nền; `PruneRefused`;
 ADR 0015 mục 7, ADR 0016 mục 5) → `Fail(4)` với lý do cố định của làn T, dừng ngay, không thử nối lại tới hết

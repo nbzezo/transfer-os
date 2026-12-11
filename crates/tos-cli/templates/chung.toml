@@ -14,3 +14,12 @@ on_conflict = "keep-both"
 
 [report]
 dir = 'C:\IT\bao-cao-chuyen-may'
+
+# Gói mã hóa bằng mật khẩu (mặc định). Mật khẩu KHÔNG ghi ở đây: hoặc trỏ tới file mật khẩu (một dòng; đặt quyền
+# file chỉ cho tài khoản chạy tos-cli), hoặc đặt biến môi trường TOS_PACKAGE_PASSWORD trước khi chạy. Không dùng cả
+# hai cùng lúc. Đường dẫn tương đối tính từ thư mục của file này.
+[package]
+encrypt = true
+# password_file = 'C:\IT\mat-khau-goi.txt'
+# Máy mới: chỉ nhập gói đã mã hóa (gói không mã hóa → mã thoát 9).
+require_encrypted = true

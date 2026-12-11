@@ -15,3 +15,11 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Argon2 (64 MiB, ADR 0015) ở bản debug mất hàng chục giây mỗi lần suy khóa: test gói mã hóa chậm và dễ chạm hạn chờ
+# mạng. Chỉ tối ưu hai crate này trong bản dev/test; mã của dự án vẫn build debug như cũ.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

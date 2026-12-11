@@ -225,12 +225,6 @@ fn unsupported_options_are_refused_not_ignored() {
     let base = "version = 1\nrole = \"target\"\n[target]\nmode = \"import\"\nfrom = 'E:\\'\n";
     // Khóa: dòng của giá trị (7); bảng: dòng tên bảng (6).
     for (extra, want, line) in [
-        ("[package]\nencrypt = true\n", "chưa hỗ trợ mã hóa gói", 7),
-        (
-            "[package]\npassword_file = 'C:\\IT\\pw.txt'\n",
-            "chưa hỗ trợ `password_file`",
-            7,
-        ),
         (
             "[apps]\ndefault = \"suggested\"\n",
             "chưa hỗ trợ bảng `[apps]`",
@@ -385,27 +379,69 @@ fn password_as_user_map_key_is_refused() {
     assert_no_value(&e, "Bi-mat-123");
 }
 
-/// `encrypt` theo giá trị cuối: file chính ghi `false` thắng `true` của file nền, và ngược lại.
+/// `[package]` theo giá trị cuối từng khóa: file chính thắng file nền; mặc định mã hóa, không đòi gói mã hóa.
 #[test]
-fn encrypt_uses_merged_value() {
+fn package_keys_use_merged_values() {
     let job = "[target]\nmode = \"import\"\nfrom = 'E:\\'\n";
     let d = files(&[
-        ("b.toml", "version = 1\n[package]\nencrypt = true\n"),
+        (
+            "b.toml",
+            "version = 1\n[package]\nencrypt = false\nrequire_encrypted = true\n",
+        ),
         (
             "a.toml",
             &format!(
-                "version = 1\nbase = \"b.toml\"\nrole = \"target\"\n{job}[package]\nencrypt = false\n"
+                "version = 1\nbase = \"b.toml\"\nrole = \"target\"\n{job}[package]\nencrypt = true\n\
+                 password_file = 'mk.txt'\n"
             ),
         ),
         (
             "c.toml",
             &format!("version = 1\nbase = \"b.toml\"\nrole = \"target\"\n{job}"),
         ),
+        ("d.toml", &format!("version = 1\nrole = \"target\"\n{job}")),
     ]);
-    load(&d.path().join("a.toml"), None, false).unwrap();
-    let e = load(&d.path().join("c.toml"), None, false).err().unwrap();
-    assert!(e.file.ends_with("b.toml"), "báo đúng file nền");
-    assert_eq!(e.pos.map(|p| p.0), Some(3));
+    let a = load(&d.path().join("a.toml"), None, false).unwrap().package;
+    assert_eq!(
+        a,
+        PackageOpts {
+            encrypt: true,
+            password_file: Some(d.path().join("mk.txt")),
+            require_encrypted: true,
+        }
+    );
+    let c = load(&d.path().join("c.toml"), None, false).unwrap().package;
+    assert!(!c.encrypt && c.require_encrypted && c.password_file.is_none());
+    let none = load(&d.path().join("d.toml"), None, false).unwrap().package;
+    assert!(none.encrypt && !none.require_encrypted && none.password_file.is_none());
+}
+
+/// `password_file` tuyệt đối giữ nguyên; để trống hoặc đi cùng `encrypt = false` → lỗi có vị trí, không trích giá trị.
+#[test]
+fn password_file_rules() {
+    let base = "version = 1\nrole = \"source\"\n[source]\nmode = \"export\"\nto = 'E:\\'\n";
+    let ok = load_one(
+        &format!("{base}[package]\npassword_file = 'C:\\IT\\mk.txt'\n"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        ok.package.password_file,
+        Some(PathBuf::from(r"C:\IT\mk.txt"))
+    );
+    for (extra, want) in [
+        ("[package]\npassword_file = '  '\n", "để trống"),
+        (
+            "[package]\nencrypt = false\npassword_file = 'C:\\IT\\bi-mat.txt'\n",
+            "không đi cùng `password_file`",
+        ),
+    ] {
+        let e = err(&format!("{base}{extra}"));
+        assert!(e.to_string().contains(want), "{e}");
+        assert!(e.pos.is_some(), "{e}");
+        assert_no_value(&e, "bi-mat");
+    }
 }
 
 /// Khóa không thuộc chế độ đã chọn bị báo, không lặng lẽ bỏ qua.

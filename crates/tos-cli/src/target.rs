@@ -18,13 +18,13 @@ use tos_model::{
     Applier, ConflictPolicy, Item, ItemKind, ItemResult, ItemStatus, JournalAction, JournalEntry,
     ManualTask, Plan, Report, UserMapping,
 };
-use tos_package::{PackageReader, PackageSource};
+use tos_package::{Encryption, PackageReader, PackageSource};
 use tos_transport::net::{OpenRefusal, PruneRefusal};
 use tos_transport::{FileSource, NetReceiver};
 
 use crate::{
-    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, fail, same_name, settings,
-    short_name, unix_now,
+    EXIT_BAD_PACKAGE, EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, fail, same_name,
+    settings, short_name, unix_now,
 };
 
 /// Tốc độ ghi đĩa ước lượng khi áp (gói đã nằm trên máy mới hoặc ổ rời).
@@ -53,7 +53,69 @@ pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpt
     }
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
-    apply(env, &id, source, opts)
+    apply(env, &id, source, opts, Origin::Import)
+}
+
+/// Gói đến từ đâu: `import` hỏi rõ trước khi nhập gói không mã hóa (ADR 0015 mục 7); `receive` đã cảnh báo gói rõ
+/// sau khi nhận.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Import,
+    Receive,
+}
+
+/// Câu hỏi trước khi nhập gói không mã hóa (ADR 0015 mục 7).
+pub const ASK_PLAIN_PACKAGE: &str = "Gói này KHÔNG mã hóa, vẫn nhập?";
+
+/// Mở gói: gói mã hóa → hỏi/đọc mật khẩu ([`crate::secret::Secrets::unlock`]); gói rõ → `require_encrypted` hoặc
+/// chạy không người thì từ chối (mã 9, không hỏi), `import` có người thì hỏi. `encryption` chỉ để biết có phải hỏi
+/// mật khẩu: gói bị tráo sau lần đọc này thì `open`/`open_encrypted` từ chối.
+fn open_package<S: PackageSource>(
+    env: &mut Env,
+    id: &str,
+    mut source: S,
+    origin: Origin,
+    dry_run: bool,
+) -> Result<(tos_model::Manifest, PackageReader<S>)> {
+    match tos_package::encryption(&mut source).context("đọc gói")? {
+        Encryption::Encrypted { .. } => {
+            let key = env
+                .secrets
+                .unlock(&mut env.warn, id, |p| tos_package::unlock(&mut source, p))?;
+            println!("Gói {id} đã mã hóa; mật khẩu đúng.");
+            Ok(PackageReader::open_encrypted(source, &key).context("đọc gói")?)
+        }
+        Encryption::Plain => {
+            env.secrets.check_sources()?;
+            if env.secrets.require_encrypted {
+                return Err(fail(
+                    EXIT_BAD_PACKAGE,
+                    format!(
+                        "gói {id} KHÔNG mã hóa nhưng cấu hình đòi gói mã hóa (`require_encrypted = true`); không nhập"
+                    ),
+                ));
+            }
+            if env.secrets.unattended {
+                return Err(fail(
+                    EXIT_BAD_PACKAGE,
+                    format!(
+                        "gói {id} KHÔNG mã hóa. Khi chạy tự động, tos-cli chỉ nhập gói đã mã hóa; muốn nhập gói \
+                         này, hãy chạy lại bằng tay (bỏ --non-interactive và `unattended = true`)"
+                    ),
+                ));
+            }
+            // Chạy thử không ghi gì: không hỏi (ADR 0017 mục 1), chỉ in để người dùng biết lần chạy thật sẽ hỏi.
+            if dry_run {
+                println!("Gói {id} KHÔNG mã hóa; lần chạy thật sẽ hỏi trước khi nhập.");
+            } else if origin == Origin::Import && !env.ask(ASK_PLAIN_PACKAGE) {
+                return Err(fail(
+                    EXIT_DECLINED,
+                    "không nhập gói không mã hóa; chưa thay đổi gì trên máy này",
+                ));
+            }
+            Ok(PackageReader::open(source).context("đọc gói")?)
+        }
+    }
 }
 
 fn find_package(from: &Path, package: Option<&str>) -> Result<(PathBuf, String)> {
@@ -136,7 +198,6 @@ pub fn receive(
             ),
         ));
     }
-    env.warn_unencrypted_package();
     fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
     let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
     // R-P1-9: thiếu chỗ (dưới 2 × cỡ gói máy cũ báo) thì từ chối trước khi nhận khối nào.
@@ -223,8 +284,12 @@ pub fn receive(
     };
     let encrypted = matches!(
         tos_package::encryption(&mut FileSource::open(&incoming, &id)?),
-        Ok(tos_package::Encryption::Encrypted { .. })
+        Ok(Encryption::Encrypted { .. })
     );
+    if !encrypted {
+        // ADR 0015 mục 7 (b): gói rõ nhận qua mạng vẫn cảnh báo như cũ; gói mã hóa thì không.
+        env.warn_unencrypted_package();
+    }
     let state = PackageState {
         via: Via::Network,
         received_unix: unix_now(),
@@ -237,7 +302,22 @@ pub fn receive(
         .write(&id, &state, &WinFs)
         .with_context(|| format!("ghi trạng thái gói {id}"))?;
     // `apply` đổi `applying`/`applied` (chỉ khi đã có `state.json`), cả khi áp tiếp bằng `import`.
-    apply(env, &id, FileSource::open(&incoming, &id)?, opts)?;
+    apply(
+        env,
+        &id,
+        FileSource::open(&incoming, &id)?,
+        opts,
+        Origin::Receive,
+    )
+    .inspect_err(|e| {
+        if crate::exit_code(e) == crate::EXIT_PASSWORD {
+            eprintln!(
+                "Gói vẫn nằm ở {}; có mật khẩu thì chạy `tos-cli import --from \"{}\"`.",
+                dir.display(),
+                dir.display()
+            );
+        }
+    })?;
     match fs::remove_dir_all(&dir) {
         Ok(()) => println!("Đã xóa gói đã nhận ({}).", dir.display()),
         Err(e) => eprintln!(
@@ -284,8 +364,14 @@ pub fn open_check(
 }
 
 /// Áp một gói lên máy này. `id`: mã gói theo tên thư mục (đã kiểm), manifest phải khớp.
-pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOpts) -> Result<()> {
-    let (manifest, mut reader) = PackageReader::open(source).context("đọc gói")?;
+pub fn apply(
+    env: &mut Env,
+    id: &str,
+    source: impl PackageSource,
+    opts: &ApplyOpts,
+    origin: Origin,
+) -> Result<()> {
+    let (manifest, mut reader) = open_package(env, id, source, origin, opts.dry_run)?;
     // Manifest không tin cậy: mã gói được nối vào đường dẫn báo cáo và journal.
     tos_transport::file::check_package_id(&manifest.package_id)?;
     if manifest.package_id != id {

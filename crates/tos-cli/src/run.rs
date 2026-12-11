@@ -69,6 +69,14 @@ pub fn run(env: &mut Env, args: &RunArgs, ready: &mut dyn FnMut(SocketAddr)) -> 
              ghi lên máy này",
         ));
     }
+    // `[package]` (P6-2c): file mật khẩu, mã hóa, đòi gói mã hóa. Chạy không người: không hỏi mật khẩu bàn phím.
+    env.secrets.file = cfg.package.password_file.clone();
+    env.secrets.no_encrypt = !cfg.package.encrypt;
+    env.secrets.require_encrypted = cfg.package.require_encrypted;
+    env.secrets.unattended = cfg.unattended;
+    if cfg.unattended {
+        env.secrets.prompt = None;
+    }
     let asked = Arc::new(AtomicBool::new(false));
     if cfg.unattended {
         let flag = asked.clone();
