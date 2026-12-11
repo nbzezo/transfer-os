@@ -6,6 +6,7 @@ mod applier_tests;
 mod journal;
 mod planner;
 mod profile;
+pub mod received;
 mod report;
 mod rewrite;
 mod run;

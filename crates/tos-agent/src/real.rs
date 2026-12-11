@@ -13,15 +13,18 @@ use tos_core::{DestProbe, FsOps, ProfileOps, TargetMachine};
 use tos_ipc::DriveSpace;
 use tos_model::ModelError;
 
+use tos_core::received::ReceivedStore;
 use tos_ipc::{LinkKind, Role, UnpairReason};
 use tos_transport::net::{
-    CancelHandle, DEFAULT_PORT, EventKind, advertise, discover_with, space_check,
+    CancelHandle, DEFAULT_PORT, EventKind, PruneRefusal, TargetReply, advertise, discover_with,
+    space_check,
 };
 use tos_transport::{NetReceiver, NetSender};
 use tos_win::WinError;
 use tos_win::firewall::InboundRule;
 use tos_win::user_backup::{UserBackups, is_in_use};
 
+use crate::received;
 use crate::{
     BackupError, Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea,
     StagedFiles, UserBackupArea,
@@ -181,6 +184,11 @@ pub struct NetPairing {
     listening: Arc<Mutex<Option<SocketAddr>>>,
     run: Option<Run>,
     info: Option<Info>,
+    /// `state.json` của gói đã nhận (ADR 0016 mục 5): danh sách gói nền, `Fetch`, `Open { base }`, `prune`. Không
+    /// đặt: không gói nền nào, mọi `prune` bị transport từ chối.
+    store: Option<ReceivedStore>,
+    /// Gói nền của lần nhận đang chạy ([`Pairing::held_base`]).
+    held: Arc<Mutex<Option<String>>>,
 }
 
 /// Dựng `info` (JSON `TargetInfo`) cho máy nguồn mỗi lần ghép đôi/nối lại.
@@ -196,6 +204,58 @@ struct Run {
     /// Máy nguồn: việc gửi gói giao cho luồng giữ kết nối.
     orders: Option<mpsc::Sender<SendOrder>>,
     thread: JoinHandle<()>,
+}
+
+/// `serve` dừng vì chính agent máy này đưa transport thông tin sai (`InvalidInput`, ví dụ danh sách gói nền vượt
+/// `MAX_BASE_CANDIDATES`; `received::base_candidates` đã cắt ở 16 nên chỉ là lưới an toàn): câu cố định cho người dùng,
+/// chi tiết chỉ vào log.
+pub const BAD_TARGET_INFO: &str = "Ghép đôi dừng vì máy này gửi thông tin không hợp lệ cho máy cũ (lỗi của Transfer OS, đã ghi vào log). Ghép đôi lại; nếu vẫn lỗi, chuyển bằng ổ rời.";
+
+/// Sự kiện ghép đôi khi `serve` của máy đích lỗi (không phải chính máy này hủy).
+fn serve_failed(e: &std::io::Error) -> PairingEvent {
+    match EventKind::of(e) {
+        EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
+            PairingEvent::Lost(UnpairReason::PeerCancelled)
+        }
+        EventKind::ConnectionLost => PairingEvent::Lost(UnpairReason::ConnectionLost),
+        _ if e.kind() == std::io::ErrorKind::InvalidInput => {
+            tracing::error!(error = %e, "transport từ chối thông tin máy đích");
+            PairingEvent::Failed(BAD_TARGET_INFO.into())
+        }
+        _ => PairingEvent::Failed(format!("Ghép đôi dừng: {e}")),
+    }
+}
+
+/// Máy đích (P6-1b): `info` kèm gói nền, `Fetch`, kiểm `Open { base }`, `prune` theo `state.json`, cùng một hàm điều
+/// kiện (`received::base_candidate`) ở mọi bước, kiểm lại ở từng lần (ADR 0016 mục 6). Gói nền qua được `Open` thì
+/// giữ trong `held` tới khi lần nhận kết thúc.
+fn wire_received(
+    rx: &mut NetReceiver,
+    store: ReceivedStore,
+    incoming: &Path,
+    info: Option<Info>,
+    held: &Arc<Mutex<Option<String>>>,
+) {
+    let (st, inc) = (store.clone(), incoming.to_path_buf());
+    rx.set_target_info(move |_ctx| TargetReply {
+        target: info.as_ref().map_or_else(|| b"{}".to_vec(), |f| f()),
+        // Kết nối nối lại: transport chỉ giữ gói đã cho ở lần ghép bằng mã gần nhất.
+        bases: received::base_candidates(&st, &inc),
+    });
+    let (st, inc) = (store.clone(), incoming.to_path_buf());
+    rx.set_fetch(move |req| {
+        if !req.listed {
+            // Chỉ để có lý do; không đọc byte nào.
+            received::base_candidate(&st, &inc, req.package_id).map_err(received::fetch_refusal)?;
+            return Err(tos_transport::net::FetchRefusal::NotListed);
+        }
+        received::fetch(&st, &inc, req.package_id, req.name)
+    });
+    let (st, inc, hold) = (store.clone(), incoming.to_path_buf(), held.clone());
+    rx.set_base_check(move |base| {
+        received::hold_base(&hold, &st, &inc, base).map_err(received::fetch_refusal)
+    });
+    rx.set_prune_check(move |id| received::prune_verdict(&store, id));
 }
 
 /// Máy nguồn: thời gian tối đa cố nối lại sau khi đứt trong lúc gửi (như `tos-cli send --retry`).
@@ -215,7 +275,14 @@ impl NetPairing {
             listening: Arc::default(),
             run: None,
             info: None,
+            store: None,
+            held: Arc::default(),
         }
+    }
+
+    /// Kho `state.json` (`<data>\packages`) cho máy đích; cùng thư mục dữ liệu với agent.
+    pub fn set_store(&mut self, store: ReceivedStore) {
+        self.store = Some(store);
     }
 
     /// `info` gửi máy nguồn (ADR 0011 mục 3). Không đặt thì gửi `{}`.
@@ -370,6 +437,10 @@ impl Drop for NetPairing {
 }
 
 impl Pairing for NetPairing {
+    fn held_base(&self) -> Option<String> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     fn start(&mut self, generation: u64, role: Role, peer: Option<&str>) -> Result<(), String> {
         self.stop();
         if role == Role::Source {
@@ -403,7 +474,15 @@ impl Pairing for NetPairing {
             let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
             space_check(total, free)
         });
-        if let Some(info) = self.info.clone() {
+        if let Some(store) = self.store.clone() {
+            wire_received(
+                &mut rx,
+                store,
+                &self.incoming,
+                self.info.clone(),
+                &self.held,
+            );
+        } else if let Some(info) = self.info.clone() {
             rx.set_info(move || info());
         }
         // Tiến độ nhận theo byte gốc, giãn nhịp; lần cuối (đủ byte) luôn phát.
@@ -441,8 +520,12 @@ impl Pairing for NetPairing {
         });
         let cancel = rx.cancel_handle();
         let (decide, decided) = mpsc::channel();
-        let (deliver, incoming, stopped) =
-            (self.deliver.clone(), self.incoming.clone(), cancel.clone());
+        let (deliver, incoming, stopped, held) = (
+            self.deliver.clone(),
+            self.incoming.clone(),
+            cancel.clone(),
+            self.held.clone(),
+        );
         let thread = std::thread::spawn(move || {
             let mut confirm = |code: &str| {
                 deliver(generation, PairingEvent::Code(code.into()));
@@ -460,16 +543,12 @@ impl Pairing for NetPairing {
             };
             let r = rx.serve(&incoming, &mut confirm);
             drop((advert, rule)); // dừng mDNS, gỡ luật tường lửa
+            let base = rx.received_base().map(str::to_owned);
+            *held.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let ev = match r {
-                Ok(dir) => PairingEvent::Received { dir },
+                Ok(dir) => PairingEvent::Received { dir, base },
                 Err(_) if stopped.is_cancelled() => return, // chính máy này hủy
-                Err(e) => match EventKind::of(&e) {
-                    EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
-                        PairingEvent::Lost(UnpairReason::PeerCancelled)
-                    }
-                    EventKind::ConnectionLost => PairingEvent::Lost(UnpairReason::ConnectionLost),
-                    _ => PairingEvent::Failed(format!("Ghép đôi dừng: {e}")),
-                },
+                Err(e) => serve_failed(&e),
             };
             deliver(generation, ev);
         });
@@ -555,6 +634,8 @@ fn send_loop(
                         },
                     );
                 });
+                // P6-1b: máy nhận (agent, CLI) kiểm trạng thái gói trước khi dọn khối thừa (ADR 0015 mục 7).
+                sink.enable_prune();
                 (order.pack)(&mut sink)
             }
             Err(e) => Err(SendError::Sink(e)),
@@ -573,11 +654,8 @@ fn send_loop(
             Err(SendError::Fatal(m)) => return deliver(generation, PairingEvent::SendFailed(m)),
             Err(SendError::Sink(e)) => e,
         };
-        if let EventKind::PeerCancelled(_) | EventKind::Declined(_) = EventKind::of(&e) {
-            return deliver(
-                generation,
-                PairingEvent::SendFailed(format!("Máy mới dừng nhận gói: {e}")),
-            );
+        if let Some(why) = send_stopped(&e) {
+            return deliver(generation, PairingEvent::SendFailed(why));
         }
         if moved.load(Ordering::Acquire) {
             deadline = None;
@@ -599,6 +677,34 @@ fn send_loop(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// Lỗi gửi mà nối lại cũng không qua: máy mới hủy, hoặc từ chối dọn khối cũ (`prune`, ADR 0015 mục 7: từ chối theo
+/// trạng thái gói trên máy mới, lần sau vẫn vậy). `None`: lỗi mạng, thử nối lại.
+fn send_stopped(e: &std::io::Error) -> Option<String> {
+    match EventKind::of(e) {
+        EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
+            Some(format!("Máy mới dừng nhận gói: {e}"))
+        }
+        EventKind::PruneRefused(r) => Some(prune_refused(r)),
+        _ => None,
+    }
+}
+
+/// Câu cố định khi máy mới từ chối `prune` (chỉ theo lý do, không kèm gì khác).
+pub fn prune_refused(r: PruneRefusal) -> String {
+    match r {
+        PruneRefusal::Applied => {
+            "Gói này đang được áp hoặc đã áp trên máy mới nên không gửi đè được; quét lại để tạo gói mới.".into()
+        }
+        PruneRefusal::InUseAsBase => {
+            "Gói này đang là gói nền của một lần nhận khác trên máy mới; chờ lần nhận đó xong rồi gửi lại.".into()
+        }
+        PruneRefusal::NotReady => {
+            "Máy mới chưa nhận được gói mã hóa qua mạng; cập nhật Transfer OS ở máy mới, hoặc xuất gói ra ổ rời.".into()
+        }
+        other => format!("Máy mới từ chối dọn khối cũ ({other}); quét lại để gửi lại."),
     }
 }
 
@@ -642,6 +748,61 @@ mod resolve_tests {
         assert_eq!(resolve("::1").unwrap().port(), p);
         assert!(resolve("127.0.0.1:47821").unwrap().ip().is_loopback());
         assert!(resolve("khong-co-may-nay.invalid").is_err());
+    }
+}
+
+/// Lớp kiểm của transport vẫn giữ: đưa thẳng 17 gói nền vào `set_target_info` → transport từ chối, `serve` dừng; agent
+/// đổi lỗi đó thành câu cố định (không để người dùng thấy ghép đôi dừng mà không rõ lý do).
+#[cfg(test)]
+mod serve_failure_tests {
+    use super::*;
+    use tos_transport::net::{BaseCandidate, MAX_BASE_CANDIDATES};
+
+    /// Máy mới từ chối `prune` → dừng hẳn với câu cố định (không thử nối lại tới hết hạn); mất kết nối → thử lại.
+    #[test]
+    fn prune_refusal_stops_sending() {
+        for (r, want) in [
+            (PruneRefusal::Applied, "đã áp"),
+            (PruneRefusal::InUseAsBase, "gói nền"),
+            (PruneRefusal::NotReady, "ổ rời"),
+            (PruneRefusal::BadIndex, "dọn khối cũ"),
+        ] {
+            let e: std::io::Error = tos_transport::Error::PruneRefused(r).into();
+            let got = send_stopped(&e).expect("dừng hẳn");
+            assert_eq!(got, prune_refused(r));
+            assert!(got.contains(want), "{r:?}: {got}");
+        }
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(send_stopped(&lost), None);
+    }
+
+    #[test]
+    fn too_many_bases_from_agent_is_reported_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rx = NetReceiver::bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let bases: Vec<BaseCandidate> = (0..=MAX_BASE_CANDIDATES)
+            .map(|i| BaseCandidate {
+                package_id: format!("goi-nen-{i:02}"),
+                created_unix: 1_700_000_000,
+                source_hostname: "MAY".into(),
+            })
+            .collect();
+        assert_eq!(bases.len(), 17);
+        rx.set_target_info(move |_| TargetReply {
+            target: b"{}".to_vec(),
+            bases: bases.clone(),
+        });
+        let addr = rx.local_addr().unwrap();
+        let root = dir.path().to_path_buf();
+        let h = std::thread::spawn(move || rx.serve(&root, &mut |_| true));
+        let mut tx = NetSender::new().unwrap();
+        assert!(tx.pair(addr, &mut |_| true).is_err(), "máy gửi không ghép");
+        let e = h.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+        match serve_failed(&e) {
+            PairingEvent::Failed(m) => assert_eq!(m, BAD_TARGET_INFO),
+            ev => panic!("{ev:?}"),
+        }
     }
 }
 

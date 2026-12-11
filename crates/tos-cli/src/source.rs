@@ -350,6 +350,28 @@ fn judge_export_drive(
 /// máy này không phải mất kết nối: bỏ file đó, cảnh báo, gửi tiếp ngay.
 /// `resume`: mã gói của lần gửi trước bị dừng hẳn; máy nhận chỉ nhận phần còn thiếu.
 /// Không ghi gì lên máy này: nhật ký chỉ ra màn hình.
+/// `send --password`: chưa có ở CLI (P6-2c). Câu cố định, không kèm giá trị đã gõ.
+pub const SEND_PASSWORD_NOT_YET: &str = "tos-cli send chưa hỗ trợ --password (gửi gói mã hóa qua mạng); dùng giao diện Transfer OS để gửi gói mã hóa";
+/// `send --base`: chưa có ở CLI (P6-2c).
+pub const SEND_BASE_NOT_YET: &str = "tos-cli send chưa hỗ trợ --base (gửi tăng dần qua mạng); bỏ --base để gửi bản đầy đủ, hoặc dùng giao diện Transfer OS";
+/// `send --presync`: chưa có ở CLI (P6-2c).
+pub const SEND_PRESYNC_NOT_YET: &str = "tos-cli send chưa hỗ trợ --presync (gửi trước qua mạng); bỏ --presync để gửi bản đầy đủ, hoặc dùng giao diện Transfer OS";
+
+/// Tùy chọn `send` chưa làm (P6-2c: gửi mã hóa, gửi trước, tăng dần qua mạng đều cần mật khẩu): lỗi `EXIT_USAGE`
+/// câu cố định, không âm thầm bỏ qua.
+pub fn refuse_send_options(password: bool, base: bool, presync: bool) -> Result<()> {
+    let why = if password {
+        SEND_PASSWORD_NOT_YET
+    } else if base {
+        SEND_BASE_NOT_YET
+    } else if presync {
+        SEND_PRESYNC_NOT_YET
+    } else {
+        return Ok(());
+    };
+    Err(fail(crate::EXIT_USAGE, why))
+}
+
 pub fn send(
     env: &mut Env,
     to: &str,
@@ -393,10 +415,14 @@ pub fn send(
         // (mục đọc lỗi, lỗi): mục `None` = lỗi nơi ghi/mạng.
         let attempt: std::result::Result<(), (Option<ItemId>, anyhow::Error)> =
             match sender.connect(addr, &id, &mut confirm) {
-                Ok(mut sink) => pack(&prep, &mut sink).map(|_| ()).map_err(|e| match e {
-                    PackError::Unreadable(item, e) => (Some(item), e.into()),
-                    PackError::Other(e) => (None, e.into()),
-                }),
+                Ok(mut sink) => {
+                    // P6-1b: máy nhận (agent, CLI) kiểm `state.json` trước khi dọn khối thừa (ADR 0015 mục 7).
+                    sink.enable_prune();
+                    pack(&prep, &mut sink).map(|_| ()).map_err(|e| match e {
+                        PackError::Unreadable(item, e) => (Some(item), e.into()),
+                        PackError::Other(e) => (None, e.into()),
+                    })
+                }
                 Err(e) => Err((None, e.into())),
             };
         let e = match attempt {

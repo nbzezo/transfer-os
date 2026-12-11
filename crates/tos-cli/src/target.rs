@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use tos_core::received::{Apply, Load, NoPrune, PackageState, ReceivedStore, Via, already_applied};
 use tos_core::win::{WinFs, WinProbe, WinProfiles, WinSleep, detect_target};
 use tos_core::{
     AwakeGuard, FileApplier, FileJournal, Job, ProfileApplier, TargetMachine, fmt_bytes,
@@ -16,6 +17,7 @@ use tos_model::{
     ManualTask, Plan, Report, UserMapping,
 };
 use tos_package::{PackageReader, PackageSource};
+use tos_transport::net::PruneRefusal;
 use tos_transport::{FileSource, NetReceiver};
 
 use crate::{
@@ -141,6 +143,15 @@ pub fn receive(
         let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
         tos_transport::net::space_check(total, free)
     });
+    // ADR 0015 mục 7: dọn khối thừa chỉ khi gói chưa áp và không là nền của gói tăng dần chưa áp (`state.json`).
+    // CLI không cho gói nền (`info` không có danh sách), nên `Fetch`/`Open { base }` luôn bị từ chối.
+    let store = ReceivedStore::new(&env.data_dir);
+    let prune_store = store.clone();
+    receiver.set_prune_check(move |id| match prune_store.prune_refusal(id) {
+        None => Ok(()),
+        Some(NoPrune::Applied) => Err(PruneRefusal::Applied),
+        Some(NoPrune::InUseAsBase) => Err(PruneRefusal::InUseAsBase),
+    });
     // R-P1-17: một phiên đứt mà máy này vẫn chờ kết nối khác.
     receiver.on_event(|ev| {
         if ev.peer {
@@ -189,6 +200,37 @@ pub fn receive(
         .context("thư mục gói không hợp lệ")?
         .to_string();
     println!("Đã nhận đủ gói {id}.");
+    // ADR 0016 mục 5: `state.json` bền trước khi áp; nhận lại cùng mã không đặt lại `apply`, gói đã/đang áp thì
+    // không áp lại bản vừa nhận.
+    let apply_state = match store.read(&id) {
+        Load::Found(s) if !s.apply.not_applied() => {
+            return Err(fail(EXIT_BLOCKED, already_applied(&id)));
+        }
+        Load::Corrupt => {
+            return Err(fail(
+                EXIT_BLOCKED,
+                format!("không đọc được trạng thái gói {id} trên máy này; không áp bản vừa nhận"),
+            ));
+        }
+        Load::Found(s) => s.apply,
+        Load::Missing => Apply::None,
+    };
+    let encrypted = matches!(
+        tos_package::encryption(&mut FileSource::open(&incoming, &id)?),
+        Ok(tos_package::Encryption::Encrypted { .. })
+    );
+    let state = PackageState {
+        via: Via::Network,
+        received_unix: unix_now(),
+        encrypted,
+        base: receiver.received_base().map(str::to_owned),
+        apply: apply_state,
+        opened: None,
+    };
+    store
+        .write(&id, &state, &WinFs)
+        .with_context(|| format!("ghi trạng thái gói {id}"))?;
+    // `apply` đổi `applying`/`applied` (chỉ khi đã có `state.json`), cả khi áp tiếp bằng `import`.
     apply(env, &id, FileSource::open(&incoming, &id)?, opts)?;
     match fs::remove_dir_all(&dir) {
         Ok(()) => println!("Đã xóa gói đã nhận ({}).", dir.display()),
@@ -356,6 +398,12 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
     if !opts.yes && !env.ask("Bắt đầu chép vào máy này?") {
         return Err(fail(EXIT_DECLINED, "đã hủy; chưa thay đổi gì trên máy này"));
     }
+    // ADR 0016 mục 5: gói nhận qua mạng (có `state.json`) thành `applying` ngay trước khi đụng máy: sau khi đọc gói,
+    // kiểm tra, mở journal và người dùng đồng ý. Gói từ ổ rời không có `state.json`: không ghi gì.
+    let received = ReceivedStore::new(&env.data_dir);
+    received
+        .set_apply(id, Apply::Applying, &WinFs)
+        .with_context(|| format!("ghi trạng thái gói {id}"))?;
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
         if !job.create_profiles.is_empty() {
@@ -451,6 +499,10 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         manual_tasks,
         apps: vec![],
     };
+    // Đã chạy hết các mục (kể cả lỗi từng mục): như agent, `applied` (hoàn tác thì `rolled_back`).
+    if let Err(e) = received.set_apply(id, Apply::Applied, &fs_ops) {
+        eprintln!("Cảnh báo: không ghi được trạng thái gói {id} ({e}).");
+    }
     let report_dir = env.reports_dir().join(&manifest.package_id);
     tos_core::write_report(&report_dir, &report, &manifest)?;
     let failed = print_summary(&report);
@@ -583,6 +635,11 @@ pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
     let failures = journal.rollback(&all)?;
     if failures.is_empty() {
         let _ = fs::remove_file(env.journal_dir().join(PACKAGE_MARKER));
+        // ADR 0016 mục 5: gói nhận qua mạng làm gói nền được lại (gói từ ổ rời không có `state.json`).
+        if let Err(e) = ReceivedStore::new(&env.data_dir).set_apply(&id, Apply::RolledBack, &fs_ops)
+        {
+            eprintln!("Cảnh báo: không ghi được trạng thái gói {id} ({e}).");
+        }
         println!("Đã hoàn tác xong.");
         return Ok(());
     }

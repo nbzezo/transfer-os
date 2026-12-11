@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tos_core::received::{Apply, ReceivedStore};
 use tos_core::{
     DestProbe, FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine,
 };
@@ -150,9 +151,11 @@ pub enum PairingEvent {
     /// Ghép đôi dừng hẳn vì lỗi không phải hủy (thiếu chỗ, quá số lần ghép hỏng...): báo lời rồi
     /// phát `Unpaired { connection_lost }`.
     Failed(String),
-    /// Đã nhận đủ gói vào `dir` (`<incoming>\<mã gói>`): agent mở gói như `import_from`.
+    /// Đã nhận đủ gói vào `dir` (`<incoming>\<mã gói>`), gói nền theo `open.base` (`NetReceiver::received_base`):
+    /// agent ghi `state.json` rồi mở gói rõ như `import_from` (gói mã hóa: `PackageLocked`).
     Received {
         dir: PathBuf,
+        base: Option<String>,
     },
     /// Tiến độ nhận (máy đích) hoặc gửi (máy nguồn) theo byte dữ liệu gốc (ADR 0011 mục 2); phía
     /// mạng đã giãn nhịp (≤ 4 lần/giây).
@@ -211,6 +214,11 @@ pub trait Pairing: Send {
     /// (không hỏi mã) và gửi tiếp. Kết cục báo bằng `PairingEvent::{Sent, SendFailed}`.
     fn send(&mut self, _generation: u64, _order: SendOrder) -> Result<(), String> {
         Err("Bản agent này chưa gửi gói qua mạng được; xuất gói ra ổ rời.".into())
+    }
+    /// Máy đích: gói nền của gói tăng dần đang nhận (đã qua kiểm `Open { base }`), giữ tới khi lần nhận kết thúc.
+    /// Gói đó không được áp trong lúc này (áp xong là dọn, gói tăng dần mất nền).
+    fn held_base(&self) -> Option<String> {
+        None
     }
 }
 
@@ -525,6 +533,9 @@ pub struct Agent {
     manifest: Option<Manifest>,
     /// Khóa của gói đang mở khi gói mã hóa (ADR 0015); `None` = gói rõ. Thay cùng lúc với `package`/`manifest`.
     package_key: Option<Arc<PackageKey>>,
+    /// Gói nền của gói đang mở khi gói là gói tăng dần (ADR 0016 mục 4), cùng khóa của nó. Thay cùng lúc với
+    /// `package`.
+    package_base: Option<BaseOpen>,
     /// Số lần `import_from` sai mật khẩu theo mã gói (viết thường) trong tiến trình agent này (mỗi kết nối pipe
     /// một tiến trình). Đủ `MAX_UNLOCK_FAILURES` → từ chối trước khi đọc gói.
     unlock_failures: BTreeMap<String, u32>,
@@ -576,9 +587,6 @@ pub fn allowed_while_busy(call: &Call) -> bool {
 
 /// Tùy chọn của ADR 0016 mà agent chưa cài (P6-1b).
 const INCREMENTAL_NOT_YET: &str = "Bản này chưa hỗ trợ gửi trước hay chuyển tăng dần.";
-
-/// `Unlock`/`ListReceived` có trong hợp đồng trước khi agent cài (P6-1b).
-const RECEIVED_NOT_YET: &str = "Bản này chưa mở được gói mã hóa nhận qua mạng.";
 
 /// Số lần sai mật khẩu cho một gói trước khi agent thôi thử (như `tos-cli`, ADR 0015 mục 7). Chỉ chặn đoán qua
 /// pipe trong một phiên; kẻ có ổ vẫn thử offline được (Argon2 làm chậm).
@@ -632,6 +640,7 @@ impl Agent {
             package: None,
             manifest: None,
             package_key: None,
+            package_base: None,
             unlock_failures: BTreeMap::new(),
             plan: None,
             pair: PairState::Idle,
@@ -987,10 +996,12 @@ impl Agent {
                 self.deferred.push(ready);
                 Ok(Reply::Ok)
             }
-            // Hợp đồng của P6-1b; agent cài ở PR sau (ADR 0015 mục 7, ADR 0016 mục 5).
-            Call::Unlock { .. } | Call::ListReceived => {
-                Err(err(ErrorCode::BadRequest, RECEIVED_NOT_YET))
-            }
+            // ADR 0015 mục 7, ADR 0016 mục 5: gói nhận qua mạng, theo mã (`state.json`).
+            Call::Unlock {
+                package_id,
+                password,
+            } => self.unlock(&package_id, password.as_ref()),
+            Call::ListReceived => Ok(self.list_received()),
             // ADR 0015 mục 7: máy đích không dùng mật khẩu ở `start` (mở khóa ở `import_from`).
             Call::Start(Some(StartOptions {
                 password: Some(_), ..
@@ -1190,19 +1201,8 @@ impl Agent {
             }
             // Gói đã nằm trên máy này (phía mạng đã kiểm trước khi trả `done`); GUI đi tiếp bằng
             // `get_manifest`/`set_plan`/`preflight`/`start`.
-            PairingEvent::Received { dir } => match self.import_from(&dir, None) {
-                Ok(ready) => ready,
-                // ADR 0015 mục 1: P6-2 không hỏi mật khẩu cho gói nhận qua mạng.
-                Err(e) if e.code == ErrorCode::PasswordRequired => Event::Warning {
-                    message:
-                        "Đã nhận gói nhưng gói đã mã hóa; bản này chưa mở được gói mã hóa nhận qua \
-                              mạng."
-                            .into(),
-                },
-                Err(e) => Event::Warning {
-                    message: format!("Đã nhận gói nhưng không mở được: {}", e.message),
-                },
-            },
+            // `state.json` trước; gói mã hóa → `PackageLocked` (mở bằng `Unlock`), gói rõ → `PackageReady`.
+            PairingEvent::Received { dir, base } => self.on_received(&dir, base),
             PairingEvent::Progress {
                 done_bytes,
                 total_bytes,
@@ -1307,20 +1307,13 @@ impl Agent {
             )));
         }
         let encrypted = key.is_some();
-        let ready = Event::PackageReady {
-            package_id: id.clone(),
-            source: manifest.source.clone(),
-            total_items: manifest.items.len() as u64,
-            total_bytes: package_bytes(&manifest),
-            base: manifest.base.as_ref().map(|b| b.package_id.clone()),
-            presync: manifest.presync,
-            encrypted,
-        };
+        let ready = package_ready(&manifest, encrypted);
         // ADR 0008: chỉ log mã gói, số mục, có mã hóa không.
         tracing::info!(package = %id, items = manifest.items.len(), encrypted, "package opened");
         self.package = Some((root.to_path_buf(), id));
         self.manifest = Some(manifest);
         self.package_key = key;
+        self.package_base = None;
         self.plan = None;
         self.accepted = true;
         self.stage = Stage::Opened;
@@ -1394,6 +1387,19 @@ impl Agent {
         let Some((root, id)) = self.package.clone() else {
             return Err(invalid("Chưa có gói (nhập gói trước)."));
         };
+        // Gói này, hay gói nền của nó (áp xong sẽ bị dọn), đang là gói nền của lần nhận qua mạng đang chạy.
+        let base_id = self.package_base.as_ref().map(|b| b.id.clone());
+        let held = |pairing: &dyn Pairing| {
+            pairing.held_base().is_some_and(|h| {
+                h.eq_ignore_ascii_case(&id)
+                    || base_id
+                        .as_deref()
+                        .is_some_and(|b| h.eq_ignore_ascii_case(b))
+            })
+        };
+        if held(self.pairing.as_ref()) {
+            return Err(invalid(HELD_AS_BASE));
+        }
         let plan = self
             .plan
             .clone()
@@ -1405,6 +1411,27 @@ impl Agent {
             return Err(invalid(job.error_titles()));
         }
         let mut journal = self.open_journal(&id)?;
+        // ADR 0016 mục 5: gói nhận qua mạng thành `applying` trước khi đụng máy (không làm gói nền được nữa).
+        let received = (root == self.cfg.incoming_dir()).then(|| self.store());
+        if let Some(store) = &received {
+            let before = store.read(&id).found().map(|s| s.apply);
+            if let Err(e) = store.set_apply(&id, Apply::Applying, self.machine.fs()) {
+                *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
+            }
+            // "Ghi trước, đọc sau", đối xứng với `received::hold_base` (đặt `held` rồi mới kiểm `state.json`): đã ghi
+            // `applying` rồi mới đọc `held`, nên mọi thứ tự xen kẽ đều có ít nhất một bên thấy bên kia.
+            if held(self.pairing.as_ref()) {
+                if let Some(prev) = before
+                    && let Err(e) = store.set_apply(&id, prev, self.machine.fs())
+                {
+                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                }
+                *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                return Err(invalid(HELD_AS_BASE));
+            }
+        }
         // 2. Tạo hồ sơ, đồng bộ; tạo trước, ghi journal sau (trong `create_profile_journaled`).
         for user in &job.create_profiles {
             let dir = tos_core::create_profile_journaled(
@@ -1432,7 +1459,9 @@ impl Agent {
         // 4. Nhận việc, chạy trên luồng riêng.
         let manifest = self.manifest.clone().expect("đã kiểm ở replan");
         let key = self.package_key.clone();
+        let base = self.package_base.clone();
         let ctx = Ctx {
+            received,
             machine: self.machine.clone(),
             emit: self.emit.clone(),
             journal: self.journal.clone(),
@@ -1447,7 +1476,7 @@ impl Agent {
         }
         self.accepted = true;
         self.stage = Stage::Applying;
-        self.spawn(move |ctrl| apply_job(ctx, &root, &id, key, manifest, job, ctrl));
+        self.spawn(move |ctrl| apply_job(ctx, &root, &id, (key, base), manifest, job, ctrl));
         Ok(Reply::Ok)
     }
 
@@ -1516,6 +1545,7 @@ impl Agent {
             package_id.to_string(),
         );
         let (tasks, gui_user) = (self.tasks.clone(), self.gui_user.clone());
+        let store = self.store();
         self.accepted = false;
         self.spawn(move |ctrl| {
             let files = FileApplier::new(machine.fs());
@@ -1541,6 +1571,10 @@ impl Agent {
                 .unwrap_or_else(|e| vec![e.to_string()]);
             if failures.is_empty() {
                 let _ = fs::remove_file(dir.join(PACKAGE_MARKER));
+                // ADR 0016 mục 5: gói nhận qua mạng làm gói nền được lại (không có `state.json` thì bỏ qua).
+                if let Err(e) = store.set_apply(&id, Apply::RolledBack, machine.fs()) {
+                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                }
             }
             // ADR 0007 mục 7 ý 4: từng bước lỗi kèm lý do, rồi một dòng tổng cuối cùng.
             let summary = (!failures.is_empty()).then(|| unfinished_rollback(failures.len()));
@@ -1725,6 +1759,30 @@ pub fn target_info(machine: &dyn Machine, journal_dir: &Path) -> Result<TargetIn
     })
 }
 
+/// `PackageReady` của gói vừa mở (manifest đã xác thực).
+fn package_ready(m: &Manifest, encrypted: bool) -> Event {
+    Event::PackageReady {
+        package_id: m.package_id.clone(),
+        source: m.source.clone(),
+        total_items: m.items.len() as u64,
+        total_bytes: package_bytes(m),
+        base: m.base.as_ref().map(|b| b.package_id.clone()),
+        presync: m.presync,
+        encrypted,
+    }
+}
+
+/// `start` khi gói đang mở (hay gói nền của nó) là gói nền của lần nhận qua mạng đang chạy.
+const HELD_AS_BASE: &str = "Gói này (hoặc gói nền của nó) đang là gói nền của gói đang nhận qua mạng; chờ nhận xong rồi áp.";
+
+/// Gói nền của gói tăng dần đang mở: `root\<id>`, khóa khi gói mã hóa.
+#[derive(Clone)]
+struct BaseOpen {
+    root: PathBuf,
+    id: String,
+    key: Option<Arc<PackageKey>>,
+}
+
 /// Tổng byte dữ liệu gốc theo manifest: file + luồng ADS + luồng cài đặt (ADR 0011 mục 2).
 pub fn package_bytes(m: &Manifest) -> u64 {
     m.items
@@ -1762,6 +1820,8 @@ fn bad_frame(id: u64, why: &str) -> Response {
 }
 
 struct Ctx {
+    /// Gói nhận qua mạng (`incoming`): `state.json` cần đổi `applied`, dọn gói sau khi áp xong.
+    received: Option<ReceivedStore>,
     machine: Arc<dyn Machine>,
     emit: Emit,
     journal: Arc<Mutex<Option<FileJournal>>>,
@@ -1773,14 +1833,18 @@ struct Ctx {
 
 /// Áp gói trên luồng riêng. Kết thúc (kể cả khi dừng hay lỗi) bằng `Event::Finished`.
 ///
-/// Mở lại gói đúng chế độ lúc nhập (`key` có → chỉ gói mã hóa bằng khóa đó; không → chỉ gói rõ) và đòi manifest
-/// trùng manifest đã lập kế hoạch: gói bị tráo hay sửa sau `import_from` → không áp mục nào. Manifest mã hóa gắn
-/// băm index (ADR 0015 mục 3) nên cùng manifest cũng là cùng index.
+/// Mở lại gói đúng chế độ lúc nhập (`key` có → chỉ gói mã hóa bằng khóa đó; không → chỉ gói rõ; gói tăng dần → cùng
+/// gói nền đã mở, ADR 0016 mục 4) và đòi manifest trùng manifest đã lập kế hoạch: gói bị tráo hay sửa sau
+/// `import_from`/`Unlock` → không áp mục nào. Manifest mã hóa gắn băm index (ADR 0015 mục 3) nên cùng manifest cũng là
+/// cùng index.
+///
+/// Gói nhận qua mạng: áp hết (không dừng giữa chừng) → `state.json` thành `applied`; thêm không mục nào lỗi → dọn thư
+/// mục gói và gói nền trong `incoming` (hoàn tác dùng bản sao lưu của journal, không cần gói).
 fn apply_job(
     ctx: Ctx,
     root: &Path,
     id: &str,
-    key: Option<Arc<PackageKey>>,
+    (key, base): (Option<Arc<PackageKey>>, Option<BaseOpen>),
     manifest: Manifest,
     job: Job,
     ctrl: &Control,
@@ -1793,9 +1857,20 @@ fn apply_job(
     let reader = FileSource::open(root, id)
         .map_err(|e| e.to_string())
         .and_then(|s| {
-            match &key {
-                Some(key) => PackageReader::open_encrypted(s, key),
-                None => PackageReader::open(s),
+            let base_src = base
+                .as_ref()
+                .map(|b| FileSource::open(&b.root, &b.id).map_err(|e| e.to_string()))
+                .transpose()?;
+            match (&key, base_src, base.as_ref().map(|b| &b.key)) {
+                (Some(key), Some(bs), Some(Some(bk))) => {
+                    PackageReader::open_encrypted_with_base(s, key, bs, bk)
+                }
+                (None, Some(bs), Some(None)) => PackageReader::open_with_base(s, bs),
+                (Some(key), None, _) => PackageReader::open_encrypted(s, key),
+                (None, None, _) => PackageReader::open(s),
+                _ => Err(ModelError::InvalidPackage(
+                    "gói tăng dần và gói nền khác chế độ mã hóa".into(),
+                )),
             }
             .map_err(|e| e.to_string())
         })
@@ -1867,6 +1942,8 @@ fn apply_job(
             }));
         }
     }
+    let cancelled = ctrl.cancel.load(Ordering::Acquire);
+    let all_ok = !cancelled && results.iter().all(|r| r.status != ItemStatus::Failed);
     let report = Report {
         package_id: id.to_string(),
         started_unix: started,
@@ -1879,6 +1956,21 @@ fn apply_job(
         (ctx.emit)(Event::Warning {
             message: format!("Không ghi được báo cáo: {e}"),
         });
+    }
+    if let Some(store) = &ctx.received
+        && !cancelled
+    {
+        if let Err(e) = store.set_apply(id, Apply::Applied, ctx.machine.fs()) {
+            tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+        }
+        if all_ok {
+            let ids = std::iter::once(id).chain(base.as_ref().map(|b| b.id.as_str()));
+            for dir in ids.filter_map(|i| received::package_dir(root, i)) {
+                if let Err(e) = fs::remove_dir_all(&dir) {
+                    tracing::warn!(error = %e, "không dọn được gói đã áp");
+                }
+            }
+        }
     }
     finish(&ctx.emit);
 }
@@ -2033,6 +2125,7 @@ fn unix_now() -> i64 {
 
 #[cfg(windows)]
 pub mod real;
+pub mod received;
 #[cfg(windows)]
 pub mod source;
 

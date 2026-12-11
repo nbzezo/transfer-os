@@ -518,7 +518,8 @@ fn pack_once(
 ///
 /// `password` có → gói mã hóa (ADR 0015 mục 1, 7): khóa suy một lần trên luồng mạng ở lần đóng gói đầu, giữ cho các
 /// lần nối lại; mật khẩu bị xóa ngay sau đó. Chỉ khối đã mã hóa đi qua dây, không bao giờ mật khẩu hay khóa. Nơi ghi
-/// mạng chưa dọn được khối cũ (`prune` → `Unsupported`, tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại.
+/// không dọn được khối cũ (`prune` → `Unsupported`: nơi ghi chưa bật `enable_prune`) → dừng hẳn với lời báo rõ, không
+/// thử lại. Nơi ghi mạng của agent bật `enable_prune` (P6-1b); máy mới từ chối `prune` → `real::send_stopped`.
 pub(crate) fn send_order(
     mut prep: Scan,
     emit: Emit,

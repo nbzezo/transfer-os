@@ -164,9 +164,17 @@ impl Machine for FakeMachine {
 
 /// Ghi lại các lần gọi ghép đôi; giữ việc gửi của máy nguồn như luồng mạng (hủy thì bỏ).
 #[derive(Clone, Default)]
-struct FakePairing(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<SendOrder>>>);
+struct FakePairing(
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Option<SendOrder>>>,
+    /// Gói nền đang giữ (`Pairing::held_base`).
+    Arc<Mutex<Option<String>>>,
+);
 
 impl Pairing for FakePairing {
+    fn held_base(&self) -> Option<String> {
+        self.2.lock().unwrap().clone()
+    }
     fn send(&mut self, g: u64, order: SendOrder) -> Result<(), String> {
         self.0.lock().unwrap().push(format!("send {g}"));
         *self.1.lock().unwrap() = Some(order);
@@ -341,6 +349,11 @@ fn write_package_keyed(
     extra: Vec<Item>,
     key: Option<&PackageKey>,
 ) -> PathBuf {
+    write_manifest(&root.join("usb"), &test_manifest(id, extra), key, None)
+}
+
+/// Manifest gói thử mang mã `id`: thư mục `Documents`, file `Documents\a.txt` (nội dung `CONTENT`), thêm `extra`.
+fn test_manifest(id: &str, extra: Vec<Item>) -> Manifest {
     let p = || PathRoot::Profile(Sid(OLD.into()));
     let item = |id, kind| Item {
         id: ItemId(id),
@@ -349,7 +362,7 @@ fn write_package_keyed(
         owner: Some(Sid(OLD.into())),
         kind,
     };
-    let manifest = Manifest {
+    Manifest {
         schema_version: SCHEMA_VERSION,
         base: None,
         presync: false,
@@ -389,16 +402,30 @@ fn write_package_keyed(
         .chain(extra)
         .collect(),
         apps: vec![],
-    };
-    let usb = root.join("usb");
-    let mut sink = FileSink::create(&usb, id).unwrap();
+    }
+}
+
+/// Ghi gói của `manifest` vào `<parent>\<mã>`: mọi file mang `CONTENT`; `key` → mã hóa; `base` → gói tăng dần
+/// (`manifest.base` bên gọi đặt).
+fn write_manifest(
+    parent: &Path,
+    manifest: &Manifest,
+    key: Option<&PackageKey>,
+    base: Option<&tos_package::BaseInput>,
+) -> PathBuf {
+    let id = &manifest.package_id;
+    let mut sink = FileSink::create(parent, id).unwrap();
     let data = |_: &Item| Ok(Mem(CONTENT.to_vec()));
-    match key {
-        Some(key) => write_package_encrypted(&manifest, data, &mut sink, key),
-        None => write_package(&manifest, data, &mut sink),
+    match (key, base) {
+        (Some(key), Some(b)) => {
+            tos_package::write_package_incremental_encrypted(manifest, data, &mut sink, b, key)
+        }
+        (None, Some(b)) => tos_package::write_package_incremental(manifest, data, &mut sink, b),
+        (Some(key), None) => write_package_encrypted(manifest, data, &mut sink, key),
+        (None, None) => write_package(manifest, data, &mut sink),
     }
     .unwrap();
-    usb.join(id)
+    parent.join(id)
 }
 
 fn test_plan(account: &str) -> Plan {
@@ -3434,28 +3461,6 @@ fn swapped_package_after_import_is_not_applied() {
     }
 }
 
-/// Gói mã hóa nhận qua mạng: P6-2 không hỏi mật khẩu (ADR 0015 mục 1) → cảnh báo, không `PackageReady`.
-#[test]
-fn encrypted_package_received_over_network_is_not_opened() {
-    let mut l = lab();
-    let pw = test_password();
-    let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key_for(&pw, PKG)));
-    ok(
-        &mut l.agent,
-        Call::Pair {
-            role: Role::Target,
-            peer: None,
-        },
-    );
-    let g = l.agent.generation;
-    assert!(l.agent.pairing_event(g, PairingEvent::Received { dir }));
-    match l.events.try_recv().unwrap() {
-        Event::Warning { message } => assert!(message.contains("đã mã hóa"), "{message}"),
-        e => panic!("{e:?}"),
-    }
-    assert!(manifest_of(&mut l, PKG).is_err());
-}
-
 /// Máy nguồn: mã gói 32 hex ngẫu nhiên; `export_to` mật khẩu ngắn → `BadRequest`, lần quét còn nguyên; có mật
 /// khẩu → gói trên ổ mã hóa (manifest là bản mã, chỉ mở được bằng mật khẩu đó).
 #[test]
@@ -3555,29 +3560,8 @@ fn target_start_with_password_is_refused() {
     assert!(!l.profile.join("Documents").exists());
 }
 
-/// P6-1b: `Unlock`/`ListReceived` có trong hợp đồng trước khi agent cài → `BadRequest`, gói đang mở giữ nguyên, lời
-/// báo không lộ mật khẩu.
-#[test]
-fn unlock_and_list_received_are_refused_until_implemented() {
-    let pw = test_password();
-    let mut l = lab();
-    load(&mut l, "an");
-    for call in [
-        Call::Unlock {
-            package_id: "0123456789abcdef0123456789abcdef".into(),
-            password: Some(Secret::new(pw.clone())),
-        },
-        Call::ListReceived,
-    ] {
-        let e = fails(&mut l.agent, call);
-        assert_eq!(e.code, ErrorCode::BadRequest);
-        assert!(!e.message.contains(&pw), "{e:?}");
-    }
-    assert!(l.agent.manifest.is_some());
-}
-
-/// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi chưa có `prune`
-/// (như `NetSink` tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
+/// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi không có `prune`
+/// (`NetSink` chưa bật `enable_prune`) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
 /// và ghi được gói chỉ mở bằng mật khẩu đó. Mật khẩu ngắn → `BadRequest`, lần quét còn nguyên.
 #[test]
 fn source_network_send_with_password_encrypts() {
@@ -3651,3 +3635,5 @@ fn source_network_send_with_password_encrypts() {
     let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
     assert_eq!(got.items.len(), m.items.len());
 }
+
+mod received_tests;

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tos_agent::real::{NetPairing, WinMachine};
 use tos_agent::{Agent, Config, deliver_to, pairing_channel};
+use tos_core::received::{Apply, PackageState, ReceivedStore, Via};
 use tos_ipc::{
     Call, ErrorCode, Event, PROTOCOL_VERSION, Phase, Request, Response, Role, UnpairReason,
 };
@@ -18,7 +19,7 @@ use tos_model::{
     ModelError, PathRoot, RunContext, SCHEMA_VERSION, Sid, UserProfile,
 };
 use tos_transport::NetSender;
-use tos_transport::net::EventKind;
+use tos_transport::net::{EventKind, PruneRefusal};
 
 const PKG: &str = "goi-mang-1";
 const OLD: &str = "S-1-5-21-1-2-3-1001";
@@ -38,6 +39,7 @@ fn lab() -> Lab {
     };
     let (deliver, inbox) = pairing_channel();
     let mut pairing = NetPairing::new(deliver, cfg.incoming_dir());
+    pairing.set_store(tos_core::received::ReceivedStore::new(&cfg.data_dir));
     pairing.addr = "127.0.0.1:0".parse().unwrap();
     pairing.expose = false;
     // Như `main.rs`: `info` = chỗ trống máy này (ADR 0011 mục 3).
@@ -166,10 +168,230 @@ fn send(
         let link = s.pair(addr, &mut |_| agree)?;
         let info = link.target_info().to_vec();
         let mut sink = link.open(PKG, total)?;
+        // Như agent/CLI nguồn từ P6-1b: máy này (agent) kiểm `state.json` rồi cho dọn khối thừa.
+        sink.enable_prune();
         tos_package::write_package(&manifest(), |_| Ok(NoData), &mut sink)
             .map_err(io::Error::other)?;
         Ok(info)
     })
+}
+
+/// Mật khẩu thử sinh lúc chạy (không cố định trong mã).
+fn test_password() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let a = RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("thu-{a:016x}")
+}
+
+/// `prune` thật qua agent với gói **mã hóa** (P6-1b b1): máy gửi bật `enable_prune`, agent đích trả lời bằng
+/// `set_prune_check` theo `state.json` (gói mới → cho dọn) nên gửi xong không lỗi; agent ghi `state.json` rồi phát
+/// `PackageLocked`; `Unlock` thật bằng IPC mở được gói (`PackageReady`), sai mật khẩu thì không. `state.json` không
+/// chứa mật khẩu.
+#[test]
+fn encrypted_send_with_prune_then_unlock() {
+    let pw = test_password();
+    let l = lab();
+    let addr = pair(&l);
+    let key_pw = pw.clone();
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let key = tos_package::PackageKey::derive(
+            &tos_package::Password::new(key_pw).map_err(io::Error::other)?,
+            PKG,
+        )
+        .map_err(io::Error::other)?;
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        let mut sink = link.open(PKG, 1)?;
+        sink.enable_prune();
+        tos_package::write_package_encrypted(&manifest(), |_| Ok(NoData), &mut sink, &key)
+            .map(|_| ())
+            .map_err(io::Error::other)
+    });
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    assert!(matches!(next(&l), Event::Paired { .. }));
+    sender
+        .join()
+        .unwrap()
+        .expect("gửi xong, prune được máy đích cho phép");
+    let locked = until(&l, |e| matches!(e, Event::PackageLocked { .. }));
+    assert!(
+        !locked
+            .iter()
+            .any(|e| matches!(e, Event::PackageReady { .. })),
+        "{locked:?}"
+    );
+    assert!(
+        matches!(locked.last(), Some(Event::PackageLocked { package_id }) if package_id == PKG)
+    );
+    let st = ReceivedStore::new(&data_dir(&l))
+        .read(PKG)
+        .found()
+        .expect("state.json");
+    assert_eq!(
+        (st.via, st.encrypted, st.apply),
+        (Via::Network, true, Apply::None)
+    );
+
+    let unlock = |p: &str| {
+        reply(
+            &l,
+            Call::Unlock {
+                package_id: PKG.into(),
+                password: Some(tos_ipc::Secret::new(p.to_owned())),
+            },
+        )
+    };
+    let e = unlock(&format!("{pw}-sai")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::WrongPassword, "{e:?}");
+    unlock(&pw).expect("Unlock đúng mật khẩu");
+    match next(&l) {
+        Event::PackageReady {
+            package_id,
+            encrypted,
+            ..
+        } => assert_eq!((package_id.as_str(), encrypted), (PKG, true)),
+        ev => panic!("{ev:?}"),
+    }
+    let st = ReceivedStore::new(&data_dir(&l)).read(PKG).found().unwrap();
+    assert!(st.opened.is_some(), "Unlock ghi opened");
+    let raw = std::fs::read(data_dir(&l).join("packages").join(PKG).join("state.json")).unwrap();
+    let utf16: Vec<u8> = pw.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for needle in [pw.as_bytes(), utf16.as_slice()] {
+        assert!(
+            !raw.windows(needle.len()).any(|w| w == needle),
+            "state.json chứa mật khẩu"
+        );
+    }
+}
+
+fn data_dir(l: &Lab) -> std::path::PathBuf {
+    l._tmp.path().join("data")
+}
+
+fn state(apply: Apply, base: Option<&str>) -> PackageState {
+    PackageState {
+        via: Via::Network,
+        received_unix: 1,
+        encrypted: true,
+        base: base.map(str::to_owned),
+        apply,
+        opened: None,
+    }
+}
+
+/// `prune` thật qua agent (ADR 0015 mục 7, P6-1b): gói đang/đã áp → `Applied`; gói là nền của gói tăng dần chưa áp
+/// → `InUseAsBase`. Bị từ chối thì máy gửi nhận lý do cố định, không dọn gì; gói mới thì được (test trên).
+#[test]
+fn agent_refuses_prune_by_package_state() {
+    for (states, want) in [
+        (
+            vec![(PKG, state(Apply::Applied, None))],
+            PruneRefusal::Applied,
+        ),
+        (
+            vec![(PKG, state(Apply::Applying, None))],
+            PruneRefusal::Applied,
+        ),
+        (
+            vec![("goi-tang-1", state(Apply::None, Some(PKG)))],
+            PruneRefusal::InUseAsBase,
+        ),
+    ] {
+        let l = lab();
+        let store = ReceivedStore::new(&data_dir(&l));
+        for (id, s) in &states {
+            store.write(id, s, &tos_core::win::WinFs).unwrap();
+        }
+        let sender = send(pair(&l), 1, true);
+        assert!(matches!(next(&l), Event::PairingCode { .. }));
+        call(&l, Call::ConfirmCode { matches: true }).unwrap();
+        assert!(matches!(next(&l), Event::Paired { .. }));
+        let e = sender.join().unwrap().unwrap_err();
+        let got = e
+            .get_ref()
+            .and_then(|x| x.downcast_ref::<ModelError>())
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| e.to_string());
+        assert!(got.contains(&want.to_string()), "{want:?}: {got}");
+        assert!(
+            !until_quiet(&l)
+                .iter()
+                .any(|e| matches!(e, Event::PackageReady { .. })),
+            "{want:?}"
+        );
+        // Không dọn, không đổi trạng thái.
+        for (id, s) in &states {
+            assert_eq!(store.read(id).found().as_ref(), Some(s));
+        }
+    }
+}
+
+/// Sự kiện tới khi im 500 ms.
+fn until_quiet(l: &Lab) -> Vec<Event> {
+    let mut got = Vec::new();
+    while let Ok(e) = l.events.recv_timeout(Duration::from_millis(500)) {
+        got.push(e);
+    }
+    got
+}
+
+/// Máy nguồn ghép bằng mã nhận danh sách gói nền theo `state.json` của agent đích (ADR 0016 mục 6): chỉ gói nhận
+/// qua mạng, mã hóa, không tăng dần, chưa áp, còn thư mục; gói chưa mở có tên máy rỗng.
+#[test]
+fn agent_lists_base_candidates_to_paired_source() {
+    let l = lab();
+    let store = ReceivedStore::new(&data_dir(&l));
+    let incoming = data_dir(&l).join("incoming");
+    let ops = tos_core::win::WinFs;
+    for (id, s) in [
+        ("nen-1", state(Apply::None, None)),
+        ("nen-2", state(Apply::RolledBack, None)),
+        ("da-ap", state(Apply::Applied, None)),
+        ("tang", state(Apply::None, Some("nen-1"))),
+        (
+            "ro",
+            PackageState {
+                encrypted: false,
+                ..state(Apply::None, None)
+            },
+        ),
+    ] {
+        std::fs::create_dir_all(incoming.join(id)).unwrap();
+        for name in [tos_package::MANIFEST, tos_package::INDEX] {
+            std::fs::write(incoming.join(id).join(name), b"{}").unwrap();
+        }
+        store.write(id, &s, &ops).unwrap();
+    }
+    let addr = pair(&l);
+    let h = std::thread::spawn(move || {
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        let mut ids: Vec<(String, String, i64)> = link
+            .base_candidates()
+            .iter()
+            .map(|b| {
+                (
+                    b.package_id.clone(),
+                    b.source_hostname.clone(),
+                    b.created_unix,
+                )
+            })
+            .collect();
+        ids.sort();
+        link.cancel()?;
+        Ok::<_, io::Error>(ids)
+    });
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    let ids = h.join().unwrap().unwrap();
+    assert_eq!(
+        ids,
+        vec![
+            ("nen-1".to_string(), String::new(), 1),
+            ("nen-2".to_string(), String::new(), 1)
+        ]
+    );
 }
 
 /// ADR 0011 mục 2–3: máy nguồn nhận `info` (chỗ trống máy này) khi ghép đôi; máy này phát tiến độ
