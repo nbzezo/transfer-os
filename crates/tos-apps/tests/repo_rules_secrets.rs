@@ -33,6 +33,8 @@ const NEVER_DIRS: &[&str] = &[
     r"%USERPROFILE%\AppData\Local\Packages\Microsoft.AAD.BrokerPlugin_*",
     // .ost/.nst, .pst, RoamCache: chỉ module Outlook (P4-9) chọn từng file, quy tắc không chép thư mục này.
     r"%USERPROFILE%\AppData\Local\Microsoft\Outlook",
+    // Bộ đệm ảnh bitmap màn hình các phiên RDP: lộ nội dung máy từ xa, vô dụng trên máy mới.
+    r"%USERPROFILE%\AppData\Local\Microsoft\Terminal Server Client\Cache",
 ];
 
 /// Đuôi file không bao giờ chép: bộ đệm hộp thư Exchange/M365/IMAP, đồng bộ lại từ máy chủ.
@@ -97,6 +99,8 @@ fn overlap_compares_whole_components() {
         r"%USERPROFILE%\.azure\",
         r"%USERPROFILE%\.azure\msal_token_cache.bin",
         r"%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\",
+        r"%LOCALAPPDATA%\Microsoft\Terminal Server Client\",
+        r"%LOCALAPPDATA%\Microsoft\Terminal Server Client\Cache\bcache24.bmc",
     ] {
         assert!(!hits(p, NEVER_DIRS).is_empty(), "{p}");
     }
