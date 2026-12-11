@@ -657,6 +657,58 @@ fn interrupted_apply_resumes_same_package() {
     assert_eq!(tree(&lab.dst), before);
 }
 
+/// ADR 0016 mục 5, CLI: gói có `state.json` (nhận qua mạng) chỉ thành `applying` sau khi người dùng đồng ý, ngay trước
+/// khi đụng máy; từ chối thì vẫn `none`. Áp dở → `applying`; áp tiếp bằng `import` → `applied`; hoàn tác →
+/// `rolled_back`. Gói từ ổ rời không có `state.json` thì không ghi gì.
+#[test]
+fn received_state_follows_cli_apply() {
+    use tos_core::received::{Apply, PackageState, ReceivedStore, Via};
+    let mut lab = lab("olduser");
+    let usb = lab.root.join("usb");
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::export(&mut e, &usb, &[]).unwrap();
+    let id = fs::read_dir(&usb)
+        .unwrap()
+        .flatten()
+        .find(|d| d.path().is_dir())
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let store = ReceivedStore::new(&e.data_dir);
+    let apply_of = || store.read(&id).found().expect("state.json").apply;
+    store
+        .write(
+            &id,
+            &PackageState {
+                via: Via::Network,
+                received_unix: 1,
+                encrypted: false,
+                base: None,
+                apply: Apply::None,
+                opened: None,
+            },
+            &tos_core::win::WinFs,
+        )
+        .unwrap();
+
+    e.ask = Box::new(|_| false);
+    let err = target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_DECLINED, "{err:#}");
+    assert_eq!(apply_of(), Apply::None, "từ chối: chưa áp gì");
+
+    lab.machine.stop_after = Some(4);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    assert!(target::import(&mut e, &usb, None, &ApplyOpts::default()).is_err());
+    assert_eq!(apply_of(), Apply::Applying);
+    lab.machine.stop_after = None;
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    assert_eq!(apply_of(), Apply::Applied);
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(apply_of(), Apply::RolledBack);
+}
+
 /// ACE `(…;;;sid)` trong DACL của SDDL.
 fn aces_of(sddl: &str, sid: &str) -> Vec<String> {
     let dacl = sddl.split("D:").nth(1).unwrap_or_default();

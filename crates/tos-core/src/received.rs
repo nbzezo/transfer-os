@@ -219,8 +219,8 @@ impl ReceivedStore {
         }
     }
 
-    /// Ghi bền `state.json` của gói `id`: khóa `packages` (chỉ Administrators + SYSTEM), từ chối liên kết, ghi file
-    /// tạm, flush, đổi tên đè, flush thư mục.
+    /// Ghi bền `state.json` của gói `id`: khóa `packages` và `packages\<id>` (chỉ Administrators + SYSTEM; thư mục con
+    /// có sẵn với DACL riêng cũng bị khóa lại), từ chối liên kết, ghi file tạm, flush, đổi tên đè, flush thư mục.
     pub fn write(&self, id: &str, state: &PackageState, ops: &dyn FsOps) -> Result<(), ModelError> {
         let dir = self
             .package_dir(id)
@@ -244,6 +244,7 @@ impl ReceivedStore {
                 dir.display()
             )));
         }
+        ops.protect_dir(&dir)?;
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(|e| ModelError::Other(format!("state.json: {e}")))?;
         let tmp = dir.join(TEMP_FILE);
@@ -294,6 +295,17 @@ impl ReceivedStore {
                         && s.apply != Apply::Applied)
         });
         in_use.then_some(NoPrune::InUseAsBase)
+    }
+
+    /// Gói `id` là gói nền của một gói tăng dần đang áp/đã áp trên máy này (áp xong sẽ dọn cả gói nền): không cho làm
+    /// gói nền của lần nhận khác nữa (ADR 0016 mục 5–6).
+    pub fn consumed_as_base(&self, id: &str) -> bool {
+        self.list().into_iter().any(|(other, load)| {
+            !other.eq_ignore_ascii_case(id)
+                && matches!(load, Load::Found(s)
+                    if s.base.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(id))
+                        && !s.apply.not_applied())
+        })
     }
 
     /// Mọi gói có thư mục trong `packages`, mới nhận trước (file hỏng xếp cuối). Bỏ qua tên không phải mã gói.
@@ -413,7 +425,14 @@ mod tests {
         assert_eq!(store.read("goi-1"), Load::Found(s.clone()));
         assert!(tmp.path().join(r"packages\goi-1\state.json").is_file());
         assert!(!tmp.path().join(r"packages\goi-1\state.json.tmp").exists());
-        assert_eq!(*ops.0.lock().unwrap(), vec![tmp.path().join("packages")]);
+        // Khóa cả `packages` lẫn thư mục gói (thư mục con có sẵn với DACL riêng cũng bị khóa lại).
+        assert_eq!(
+            *ops.0.lock().unwrap(),
+            vec![
+                tmp.path().join("packages"),
+                tmp.path().join(r"packages\goi-1")
+            ]
+        );
         // Đổi trạng thái áp ghi đè, không đổi trường khác.
         assert!(store.set_apply("goi-1", Apply::Applying, &ops).unwrap());
         assert_eq!(

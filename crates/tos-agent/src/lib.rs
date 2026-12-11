@@ -1387,14 +1387,18 @@ impl Agent {
         let Some((root, id)) = self.package.clone() else {
             return Err(invalid("Chưa có gói (nhập gói trước)."));
         };
-        if self
-            .pairing
-            .held_base()
-            .is_some_and(|b| b.eq_ignore_ascii_case(&id))
-        {
-            return Err(invalid(
-                "Gói này đang là gói nền của gói đang nhận qua mạng; chờ nhận xong rồi áp.",
-            ));
+        // Gói này, hay gói nền của nó (áp xong sẽ bị dọn), đang là gói nền của lần nhận qua mạng đang chạy.
+        let base_id = self.package_base.as_ref().map(|b| b.id.clone());
+        let held = |pairing: &dyn Pairing| {
+            pairing.held_base().is_some_and(|h| {
+                h.eq_ignore_ascii_case(&id)
+                    || base_id
+                        .as_deref()
+                        .is_some_and(|b| h.eq_ignore_ascii_case(b))
+            })
+        };
+        if held(self.pairing.as_ref()) {
+            return Err(invalid(HELD_AS_BASE));
         }
         let plan = self
             .plan
@@ -1409,12 +1413,23 @@ impl Agent {
         let mut journal = self.open_journal(&id)?;
         // ADR 0016 mục 5: gói nhận qua mạng thành `applying` trước khi đụng máy (không làm gói nền được nữa).
         let received = (root == self.cfg.incoming_dir()).then(|| self.store());
-        if let Some(store) = &received
-            && let Err(e) = store.set_apply(&id, Apply::Applying, self.machine.fs())
-        {
-            *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
-            tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
-            return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
+        if let Some(store) = &received {
+            let before = store.read(&id).found().map(|s| s.apply);
+            if let Err(e) = store.set_apply(&id, Apply::Applying, self.machine.fs()) {
+                *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                return Err(failed(format!("Không ghi được trạng thái gói {id}: {e}")));
+            }
+            // Từ đây `Open { base }` mới bị từ chối (`consumed_as_base`); kiểm lại lần nhận vừa kịp giữ gói nền.
+            if held(self.pairing.as_ref()) {
+                if let Some(prev) = before
+                    && let Err(e) = store.set_apply(&id, prev, self.machine.fs())
+                {
+                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                }
+                *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                return Err(invalid(HELD_AS_BASE));
+            }
         }
         // 2. Tạo hồ sơ, đồng bộ; tạo trước, ghi journal sau (trong `create_profile_journaled`).
         for user in &job.create_profiles {
@@ -1755,6 +1770,9 @@ fn package_ready(m: &Manifest, encrypted: bool) -> Event {
         encrypted,
     }
 }
+
+/// `start` khi gói đang mở (hay gói nền của nó) là gói nền của lần nhận qua mạng đang chạy.
+const HELD_AS_BASE: &str = "Gói này (hoặc gói nền của nó) đang là gói nền của gói đang nhận qua mạng; chờ nhận xong rồi áp.";
 
 /// Gói nền của gói tăng dần đang mở: `root\<id>`, khóa khi gói mã hóa.
 #[derive(Clone)]

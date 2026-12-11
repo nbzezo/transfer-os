@@ -55,6 +55,10 @@ pub fn base_candidate(
     if let Some(why) = state.base_refusal() {
         return Err(why);
     }
+    // Gói tăng dần dùng gói này đang/đã áp: áp xong sẽ dọn gói nền này.
+    if store.consumed_as_base(id) {
+        return Err(NotBase::Applied);
+    }
     let dir = package_dir(incoming, id).ok_or(NotBase::Unreadable)?;
     if !dir.join(MANIFEST).is_file() || !dir.join(INDEX).is_file() {
         return Err(NotBase::Unreadable);
@@ -130,6 +134,23 @@ fn opened_of(dir: &Path, m: &Manifest) -> Option<Opened> {
         created_unix: m.created_unix,
         presync: m.presync,
     })
+}
+
+/// Gói mã hóa giải mã được nhưng manifest/index không qua kiểm (ADR 0015 mục 7): câu cố định, chỉ kèm mã gói. Lỗi
+/// kiểm có thể chứa nội dung lấy từ manifest đã giải mã (tên luồng ADS...), nên không đưa ra IPC hay log.
+pub fn corrupt_after_unlock(id: &str) -> String {
+    format!("Gói {id} hỏng hoặc bị sửa; nhận lại gói.")
+}
+
+/// Lỗi sau khi đã có khóa: gói nền theo mã của ADR 0016, còn lại câu cố định (không kèm nội dung manifest).
+fn unlocked_error(id: &str, e: ModelError) -> IpcError {
+    match e {
+        e @ (ModelError::BaseMissing(_) | ModelError::BaseMismatch(_)) => base_error(id, e),
+        _ => {
+            tracing::warn!(package = %id, "gói mã hóa không qua kiểm sau khi mở khóa");
+            failed(corrupt_after_unlock(id))
+        }
+    }
 }
 
 /// Lỗi mở gói tăng dần theo mã của ADR 0016 (không kèm nội dung manifest).
@@ -297,8 +318,11 @@ impl Agent {
             // `base` là gói hỏng (`verify_with_base` đã từ chối trộn).
             let ready = self.import_from(&dir, None)?;
             if let Some(m) = &self.manifest {
+                // `opened` chỉ để hiển thị (ADR 0016 mục 5): ghi lỗi thì gói vẫn mở, lần sau hiện như chưa mở.
                 state.opened = opened_of(&dir, m);
-                let _ = store.write(id, &state, self.machine.fs());
+                if let Err(e) = store.write(id, &state, self.machine.fs()) {
+                    tracing::warn!(package = %id, error = %e, "ghi state.json lỗi");
+                }
             }
             self.deferred.push(ready);
             return Ok(Reply::Ok);
@@ -332,7 +356,12 @@ impl Agent {
             Err(UnlockError::BaseMismatch(why)) => {
                 return Err(err(ErrorCode::BaseMismatch, format!("Gói {id}: {why}")));
             }
-            Err(e) => return Err(failed(format!("Mở gói {id}: {e}"))),
+            Err(UnlockError::Io(e)) => return Err(failed(format!("Mở gói {id}: {e}"))),
+            // `Corrupt`: có thể từ kiểm manifest đã giải mã.
+            Err(_) => {
+                tracing::warn!(package = %id, "gói mã hóa hỏng khi mở khóa");
+                return Err(failed(corrupt_after_unlock(id)));
+            }
         };
         // 7. Manifest đã xác thực; `manifest.base` khớp `state.base` hai chiều.
         let read = match (&base, &base_key) {
@@ -341,7 +370,7 @@ impl Agent {
             }
             _ => PackageReader::open_encrypted(open(id)?, &key),
         };
-        let (manifest, _) = read.map_err(|e| base_error(id, e))?;
+        let (manifest, _) = read.map_err(|e| unlocked_error(id, e))?;
         let same_base = match (&manifest.base, &base) {
             (None, None) => true,
             (Some(r), Some(b)) => r.package_id.eq_ignore_ascii_case(b),
@@ -416,5 +445,28 @@ impl Agent {
             .take(MAX_RECEIVED_LISTED)
             .collect();
         Reply::Received(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR 0015 mục 7: lỗi kiểm sau khi giải mã (có thể mang tên luồng ADS từ manifest) → câu cố định chỉ kèm mã gói;
+    /// lỗi gói nền giữ mã riêng của ADR 0016.
+    #[test]
+    fn errors_after_unlock_do_not_carry_manifest_text() {
+        let secret = "luong-ads-bi-mat";
+        for e in [
+            ModelError::InvalidPackage(format!("tên luồng {secret} không hợp lệ")),
+            ModelError::Other(secret.into()),
+        ] {
+            let got = unlocked_error("goi-1", e);
+            assert_eq!(got.code, ErrorCode::Failed);
+            assert_eq!(got.message, corrupt_after_unlock("goi-1"));
+            assert!(!got.message.contains(secret));
+        }
+        let got = unlocked_error("goi-1", ModelError::BaseMissing("thiếu".into()));
+        assert_eq!(got.code, ErrorCode::BaseMissing);
     }
 }

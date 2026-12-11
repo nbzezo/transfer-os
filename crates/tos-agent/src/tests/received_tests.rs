@@ -2,7 +2,7 @@
 //! mục 7, ADR 0016 mục 5–6). Gói thật trên đĩa trong `<data>\incoming`, ghép đôi giả; mật khẩu sinh lúc chạy.
 
 use tos_core::received::{
-    Apply, Load, PackageState, ReceivedStore, Via, already_applied, opened_on_disk,
+    Apply, Load, NotBase, PackageState, ReceivedStore, Via, already_applied, opened_on_disk,
 };
 use tos_ipc::{ApplyState, ReceivedPackage};
 use tos_package::BaseInput;
@@ -292,8 +292,24 @@ fn unopened_presync_then_incremental_unlock_once_and_apply() {
             plan: test_plan("an"),
         },
     );
+    // Gói nền của gói này đang được lần nhận qua mạng khác giữ: áp xong sẽ dọn nó, nên không áp.
+    *l.pairing.2.lock().unwrap() = Some(BASE.to_ascii_uppercase());
+    let e = fails(&mut l.agent, Call::Start(None));
+    assert_eq!(e.code, ErrorCode::InvalidState);
+    assert!(e.message.contains("gói nền"), "{e:?}");
+    assert_eq!(
+        state_of(&l, PKG).apply,
+        Apply::None,
+        "không để lại applying"
+    );
+    *l.pairing.2.lock().unwrap() = None;
     ok(&mut l.agent, Call::Start(None));
     assert_eq!(state_of(&l, PKG).apply, Apply::Applying);
+    // Gói tăng dần dùng gói nền này đang áp → gói nền không cho lần nhận khác dùng nữa.
+    assert_eq!(
+        base_candidate(&store(&l), &incoming(&l), BASE).map(|_| ()),
+        Err(NotBase::Applied)
+    );
     let evs = until_finished(&mut l);
     assert!(
         !evs.iter().any(|e| matches!(e, Event::Warning { .. })),

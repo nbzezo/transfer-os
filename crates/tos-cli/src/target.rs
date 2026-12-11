@@ -230,13 +230,8 @@ pub fn receive(
     store
         .write(&id, &state, &WinFs)
         .with_context(|| format!("ghi trạng thái gói {id}"))?;
-    store
-        .set_apply(&id, Apply::Applying, &WinFs)
-        .with_context(|| format!("ghi trạng thái gói {id}"))?;
+    // `apply` đổi `applying`/`applied` (chỉ khi đã có `state.json`), cả khi áp tiếp bằng `import`.
     apply(env, &id, FileSource::open(&incoming, &id)?, opts)?;
-    store
-        .set_apply(&id, Apply::Applied, &WinFs)
-        .with_context(|| format!("ghi trạng thái gói {id}"))?;
     match fs::remove_dir_all(&dir) {
         Ok(()) => println!("Đã xóa gói đã nhận ({}).", dir.display()),
         Err(e) => eprintln!(
@@ -403,6 +398,12 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
     if !opts.yes && !env.ask("Bắt đầu chép vào máy này?") {
         return Err(fail(EXIT_DECLINED, "đã hủy; chưa thay đổi gì trên máy này"));
     }
+    // ADR 0016 mục 5: gói nhận qua mạng (có `state.json`) thành `applying` ngay trước khi đụng máy: sau khi đọc gói,
+    // kiểm tra, mở journal và người dùng đồng ý. Gói từ ổ rời không có `state.json`: không ghi gì.
+    let received = ReceivedStore::new(&env.data_dir);
+    received
+        .set_apply(id, Apply::Applying, &WinFs)
+        .with_context(|| format!("ghi trạng thái gói {id}"))?;
     if env.test.is_none() {
         tos_win::privilege::enable_backup_restore()?;
         if !job.create_profiles.is_empty() {
@@ -498,6 +499,10 @@ pub fn apply(env: &mut Env, id: &str, source: impl PackageSource, opts: &ApplyOp
         manual_tasks,
         apps: vec![],
     };
+    // Đã chạy hết các mục (kể cả lỗi từng mục): như agent, `applied` (hoàn tác thì `rolled_back`).
+    if let Err(e) = received.set_apply(id, Apply::Applied, &fs_ops) {
+        eprintln!("Cảnh báo: không ghi được trạng thái gói {id} ({e}).");
+    }
     let report_dir = env.reports_dir().join(&manifest.package_id);
     tos_core::write_report(&report_dir, &report, &manifest)?;
     let failed = print_summary(&report);
