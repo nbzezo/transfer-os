@@ -16,6 +16,7 @@
 //! - [`onedrive`]: file OneDrive chưa tải lên, để cảnh báo trước khi chuyển (P4-12).
 //! - [`take_env_var_at_startup`], [`child_command`]: mật khẩu gói qua biến môi trường, lấy rồi xóa lúc
 //!   khởi động, không truyền sang tiến trình con (ADR 0015 mục 7).
+//! - [`read_console_password`]: hỏi mật khẩu gói trên cửa sổ lệnh, không hiện chữ (ADR 0017 mục 5).
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
@@ -24,6 +25,7 @@ compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối ti�
 pub mod access;
 pub mod apps;
 pub mod backup;
+mod console;
 pub mod disk;
 pub mod firewall;
 mod hive_copy;
@@ -49,6 +51,7 @@ mod wlan;
 
 use std::path::{Component, Path, PathBuf, Prefix};
 
+pub use console::read_console_password;
 pub use secret_env::{PACKAGE_PASSWORD_ENV, child_command, take_env_var_at_startup};
 
 #[derive(Debug, thiserror::Error)]

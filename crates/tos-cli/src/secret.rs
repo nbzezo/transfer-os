@@ -36,7 +36,8 @@ const EMPTY_ENV: &str = "biến môi trường TOS_PACKAGE_PASSWORD để trốn
 pub const NO_RECOVERY: &str = "Không có cách lấy lại mật khẩu. Quên mật khẩu = không mở được gói.";
 const ASK_NEW: &str = "Mật khẩu gói (ít nhất 8 ký tự, không hiện khi gõ): ";
 const ASK_AGAIN: &str = "Nhập lại mật khẩu: ";
-const NO_INPUT: &str = "không đọc được mật khẩu từ bàn phím; đã dừng, chưa ghi gì";
+const NO_INPUT: &str = "không đọc được mật khẩu từ bàn phím; khi chạy không có cửa sổ lệnh, hãy dùng --password-file \
+     hoặc biến TOS_PACKAGE_PASSWORD. Đã dừng, chưa ghi gì";
 
 /// Hỏi mật khẩu không hiện chữ. `None` = không có bàn phím (hết dữ liệu vào, không có console).
 pub type Prompt = Box<dyn FnMut(&str) -> Option<Zeroizing<String>> + Send>;
@@ -59,7 +60,7 @@ pub struct Secrets {
 }
 
 impl Secrets {
-    /// Máy thật: hỏi bằng `rpassword` (không hiện chữ).
+    /// Máy thật: hỏi trên cửa sổ lệnh, không hiện chữ ([`tos_win::read_console_password`]).
     pub fn keyboard() -> Self {
         Self {
             prompt: Some(Box::new(read_hidden)),
@@ -247,11 +248,16 @@ fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 
-/// Hỏi mật khẩu trên console, không hiện chữ. Lỗi (không có console) → `None`.
+/// Hỏi mật khẩu trên cửa sổ lệnh, không hiện chữ. Không có cửa sổ lệnh → `None` (bên gọi dừng mã 7, câu
+/// [`NO_INPUT`]). Lỗi đọc (dòng quá dài, Unicode hỏng) in lý do (không chứa chữ đã gõ) rồi cũng trả `None`.
 fn read_hidden(question: &str) -> Option<Zeroizing<String>> {
-    rpassword::prompt_password(question)
-        .ok()
-        .map(Zeroizing::new)
+    match tos_win::read_console_password(question) {
+        Ok(got) => got,
+        Err(e) => {
+            eprintln!("Lỗi khi đọc mật khẩu: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

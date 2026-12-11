@@ -199,7 +199,7 @@ Chọn **AES-256-GCM-SIV** (RFC 8452, crate `aes-gcm-siv` của RustCrypto), ch�
 
 ### 7. Giao diện và đường gọi (làn C, U; IPC theo thứ tự hợp đồng)
 
-- **CLI** (`tos-cli`): `export --to <thư mục>` hỏi mật khẩu hai lần, không hiện chữ (crate `rpassword`); không bao giờ
+- **CLI** (`tos-cli`): `export --to <thư mục>` hỏi mật khẩu hai lần, không hiện chữ (`tos_win::read_console_password`); không bao giờ
   nhận mật khẩu qua đối số dòng lệnh (lộ trong danh sách tiến trình và lịch sử shell). Chạy không người (P6-5):
   `--password-file <file>` (bỏ đúng một `\n`/`\r\n` cuối) hoặc biến môi trường `TOS_PACKAGE_PASSWORD`; file cấu hình IT
   chỉ trỏ tới file mật khẩu, không chứa mật khẩu. Mật khẩu từ `TOS_PACKAGE_PASSWORD` không được truyền sang tiến trình

@@ -52,6 +52,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     # BSTR từ VARIANT (kết quả WMI).
     "Win32_System_Com_StructuredStorage",
+    # Hỏi mật khẩu gói không hiện chữ (ADR 0017 mục 5): CONIN$, ReadConsoleW, tắt ENABLE_ECHO_INPUT.
+    "Win32_System_Console",
     # Mật khẩu gói từ biến môi trường (ADR 0015 mục 7): đọc thẳng vào bộ đệm xóa được.
     "Win32_System_Environment",
     "Win32_System_IO",

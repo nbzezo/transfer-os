@@ -98,7 +98,8 @@ Mật khẩu gói (sửa 2026-12-11, P6-2c; ADR 0015 mục 7):
 - Khóa `password` ở bất kỳ đâu vẫn bị từ chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong
   `[cloud]`, `[report]` và khi là tên user trong `user_map`).
 - Nguồn mật khẩu theo thứ tự: `--password-file` (hoặc `password_file`) → biến `TOS_PACKAGE_PASSWORD` → hỏi bàn phím
-  không hiện chữ (`rpassword`; chạy không người thì không hỏi: thiếu mật khẩu → mã 7). Có cả file lẫn biến → mã 2.
+  không hiện chữ (`tos_win::read_console_password`: đọc `CONIN$` vào bộ đệm xóa được; không có cửa sổ lệnh hoặc chạy
+  không người thì không hỏi: thiếu mật khẩu → mã 7). Có cả file lẫn biến → mã 2.
   File: UTF-8, bỏ BOM và **đúng một** `\n`/`\r\n` cuối, không cắt gì khác. File hay biến rỗng → mã 2. Không bao giờ
   nhận mật khẩu từ đối số: `--password` (có giá trị hay không) → mã 2 với lý do cố định, không in giá trị.
 - `tos-cli` và `tos-agent` gọi `take_env_var_at_startup` của `tos-win` đầu tiên trong `main`, trước mọi luồng. Agent
