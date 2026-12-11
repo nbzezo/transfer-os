@@ -153,6 +153,8 @@ export function ExportSheet({
               <p id="export-password-hint" className="faint">
                 {t("export.passwordHint")}
               </p>
+              {/* ADR 0016: a hand-over is encrypted exactly when its pre-sync is, with the same password. */}
+              {kind === "handover" && <p className="export__same">{t("export.handoverPassword")}</p>}
               <p className="export__recovery">
                 <KeyRound size={16} aria-hidden="true" /> {t("export.noRecovery")}
               </p>

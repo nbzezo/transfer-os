@@ -177,8 +177,6 @@
     "drive": "ổ rời",
     "send": "Gửi sang máy mới",
     "export": "Ghi ra ổ rời",
-    "baseCandidates": "Máy mới đang giữ bản gửi trước từ {name} (ngày {date}). Bản này chưa gửi riêng phần thay đổi qua mạng được, nên sẽ gửi cả gói.",
-    "baseCandidatesNoName": "Máy mới đang giữ một bản gửi trước (ngày {date}). Bản này chưa gửi riêng phần thay đổi qua mạng được, nên sẽ gửi cả gói.",
     "conflict": "Khi tệp đã có trên máy này",
     "conflictPolicy": {
       "keep_both": "Giữ cả hai (đổi tên tệp mới)",
@@ -353,6 +351,7 @@
     },
     "baseDir": "Thư mục bản gửi trước",
     "baseDirHint": "Thư mục chứa bản gửi trước, nằm trong thư mục ghi gói trên ổ rời.",
+    "handoverPassword": "Dùng đúng mật khẩu đã đặt cho bản gửi trước.",
     "handoverLimit": "Tệp đã sửa mà vẫn giữ nguyên dung lượng và ngày sửa sẽ bị coi là chưa đổi, nên máy mới nhận bản cũ của tệp đó.",
     "password": "Mật khẩu gói",
     "passwordAgain": "Nhập lại mật khẩu",

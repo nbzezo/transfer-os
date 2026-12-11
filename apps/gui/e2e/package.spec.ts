@@ -33,9 +33,6 @@ async function importFromDrive(page: Page, setup?: string) {
 }
 
 const HELD = 1796083200;
-const HELD_DAY = new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" }).format(
-  new Date(HELD * 1000),
-);
 
 /** Old machine paired over the network, on Chọn; the new machine holds one pre-sync from `host` (may be ""). */
 async function oldPairedChoosing(page: Page, host: string) {
@@ -154,7 +151,8 @@ test("4. a package in the clear is labelled KHÔNG mã hóa", async ({ page }) =
   await expect(page.locator(".sidebar__package")).toContainText(vi.package.plainHint);
 });
 
-test("5. a pre-sync package waits for the hand-over; Áp bản này asks first", async ({ page }) => {
+/** New machine: a pre-sync package came over the network; the waiting screen is up. */
+async function presyncReceived(page: Page) {
   await page.addInitScript(() => {
     sessionStorage.setItem("tos.role", "target");
     sessionStorage.setItem("tos.link", "network");
@@ -165,7 +163,11 @@ test("5. a pre-sync package waits for the hand-over; Áp bản này asks first",
   await mock(page, "deliver()");
   await screen(page, vi.presync.title, 15_000);
   await expect(page.getByText(vi.presync.body.replace("{name}", "LAPTOP-KETOAN"))).toBeVisible();
-  await expect(page).toHaveURL(/#\/dang-nhan$/);
+  await expect(page.locator(".sidebar__route")).toHaveCount(0); // nothing to choose yet
+}
+
+test("5. a pre-sync package waits for the hand-over; Áp bản này asks first", async ({ page }) => {
+  await presyncReceived(page);
   await axe(page, "pre-sync waiting");
 
   await button(page, vi.presync.apply).click();
@@ -174,20 +176,48 @@ test("5. a pre-sync package waits for the hand-over; Áp bản này asks first",
   await expect(confirm.getByText(vi.presync.applyBody)).toBeVisible();
   await confirm.getByRole("button", { name: vi.common.cancel }).click();
   await expect(confirm).toBeHidden();
-  await expect(page).toHaveURL(/#\/dang-nhan$/);
+  await screen(page, vi.presync.title);
 
   await button(page, vi.presync.apply).click();
   await confirm.getByRole("button", { name: vi.presync.apply, exact: true }).click();
-  await expect(page).toHaveURL(/#\/chon$/);
   await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+});
+
+test("5b. after a reload the pre-sync still waits, and Áp bản này still asks", async ({ page }) => {
+  await presyncReceived(page);
+  await page.reload();
+  await screen(page, vi.presync.title, 15_000);
+  await expect(page.locator(".sidebar__route")).toHaveCount(0);
+  await button(page, vi.presync.apply).click();
+  const confirm = page.getByRole("dialog", { name: vi.presync.applyTitle });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: vi.presync.apply, exact: true }).click();
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+});
+
+test("5c. a hand-over package says so on Chọn, also after a reload", async ({ page }) => {
+  await importFromDrive(page, 'nextPackage({ base: "b1" })');
+  await expect(page).toHaveURL(/#\/chon$/, { timeout: 15_000 });
+  await expect(page.locator(".sidebar__package")).toContainText(vi.package.handoverNoDate);
+  await page.reload();
+  await expect(page.locator(".sidebar__route")).toBeVisible({ timeout: 15_000 });
+  const label = page.locator(".sidebar__package");
+  await expect(label).toContainText(vi.package.handoverNoDate);
+  await expect(label).not.toContainText(vi.package.plain); // `package_ready` is gone after a reload (PR, Lệch 3)
 });
 
 test("6. hand-over sends base_dir; base errors are our own words, never a folder", async ({ page }) => {
   await oldMachineChoosing(page, "drive");
   await button(page, vi.select.export).click();
   const s = sheet(page);
+  await expect(s.getByText(vi.export.handoverPassword)).toHaveCount(0);
   await kind(page, "handover").check();
   await expect(s.getByText(vi.export.handoverLimit)).toBeVisible();
+  // Encrypted exactly when its pre-sync is, with the same password (ADR 0016).
+  await expect(s.getByText(vi.export.handoverPassword)).toBeVisible();
+  await s.getByRole("checkbox", { name: vi.export.noEncrypt }).check();
+  await expect(s.getByText(vi.export.handoverPassword)).toHaveCount(0);
+  await s.getByRole("checkbox", { name: vi.export.noEncrypt }).uncheck();
   const write = s.getByRole("button", { name: vi.select.export, exact: true });
   await write.click();
   await expect(s.getByRole("alert")).toHaveText(vi.export.problem.baseRequired);
@@ -219,13 +249,13 @@ test("6b. pre-sync on the drive is encrypted by default and sends presync", asyn
   expect(await exports(page)).toEqual([{ dir: "E:\\TransferOS", presync: true, base_dir: null, encrypted: true }]);
 });
 
-test("7. over the network: held pre-syncs are shown, but no encryption, pre-sync or hand-over choice yet", async ({
+test("7. over the network: no encryption, pre-sync or hand-over choice yet, nor a word on held packages", async ({
   page,
 }) => {
+  // What the new machine holds may be any encrypted package, not only a pre-sync (#126); the old machine knows
+  // which only after decrypting it itself (P6-1b), so nothing is said about it yet.
   await oldPairedChoosing(page, "LAPTOP-KETOAN");
-  const note = page.locator(".select__base");
-  await expect(note).toContainText("LAPTOP-KETOAN");
-  await expect(note).toContainText(HELD_DAY);
+  await expect(page.getByText("LAPTOP-KETOAN", { exact: false })).toHaveCount(0);
   await expect(page.locator('input[type="password"]')).toHaveCount(0);
   await expect(
     page.getByRole("radio", { name: new RegExp(vi.export.kindDesc.presync.replace(/[()]/g, "\\$&")) }),
@@ -234,11 +264,6 @@ test("7. over the network: held pre-syncs are shown, but no encryption, pre-sync
   await button(page, vi.select.send).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page).toHaveURL(/#\/dang-gui$/);
-});
-
-test("7b. a held pre-sync whose sender the new machine has not read yet is shown without a name", async ({ page }) => {
-  await oldPairedChoosing(page, "");
-  await expect(page.locator(".select__base")).toHaveText(vi.select.baseCandidatesNoName.replace("{date}", HELD_DAY));
 });
 
 test("8. the password reaches neither storage, the URL, the page nor the console", async ({ page }) => {

@@ -194,16 +194,16 @@
   margin: var(--space-2) 0 0;
   padding: var(--space-3);
   border-radius: var(--radius-card);
-  background: var(--red-soft);
+  background: var(--surface-2);
   color: var(--text); /* the soft tints are light: secondary text greys fail contrast on them (axe) */
   font-size: var(--text-xs);
   line-height: 1.5;
 }
+.sidebar__package[data-encrypted="false"] {
+  background: var(--red-soft);
+}
 .sidebar__package[data-encrypted="true"] {
   background: var(--green-soft);
-}
-.select__base {
-  margin: 0 0 var(--space-3);
 }
 
 /* Old machine, drive: package kind and password before writing (ExportSheet). */
@@ -260,6 +260,7 @@
   font-weight: var(--weight-semibold);
 }
 .export__limit,
+.export__same,
 .export__base .faint,
 .export__password .faint {
   margin: 0;

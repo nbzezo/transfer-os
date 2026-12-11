@@ -1,19 +1,16 @@
 import { useState } from "react";
 import { CalendarClock } from "lucide-react";
 import { t } from "../../i18n";
-import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
-import { applyPresync, packageReady } from "./package";
 import "./style.css";
 
 /**
  * New machine holding a pre-sync package (ADR 0016 mục 5): nothing to choose or apply until the hand-over. "Áp bản
  * này" is there for when no hand-over will come, behind a confirmation: once applied, it cannot be the base of one.
  */
-export function PresyncWait() {
+export function PresyncWait({ from, onApply }: { from: string; onApply: () => void }) {
   const [confirm, setConfirm] = useState(false);
-  const from = packageReady()?.source.hostname ?? "";
 
   return (
     <>
@@ -49,8 +46,8 @@ export function PresyncWait() {
           <button
             className="btn btn--primary"
             onClick={() => {
-              applyPresync();
-              go("chon");
+              setConfirm(false);
+              onApply();
             }}
           >
             {t("presync.apply")}

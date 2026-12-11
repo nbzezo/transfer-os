@@ -136,9 +136,21 @@ type Role = "source" | "target";
 /** Agent state by role (ADR 0011 mục 1). */
 type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | "applying";
 
-// Survives a page reload like the real agent does, so a reloaded page can `get_manifest` again. Only ids: the
-// mock rebuilds the manifest from sample data, nothing secret is stored.
+// Survives a page reload like the real agent does, so a reloaded page can `get_manifest` again. Only ids and the
+// pre-sync/hand-over flags: the mock rebuilds the manifest from sample data, nothing secret is stored.
 const STORE = "tos.mock";
+
+/** Manifest of an opened package: the sample data under this id, pre-sync or hand-over as it came. */
+function opened(pkg: string, kind: NextPackage = {}): Manifest {
+  return {
+    ...MANIFEST,
+    package_id: pkg,
+    ...(kind.presync && { presync: true }),
+    ...(kind.base && {
+      base: { package_id: kind.base, index_blake3: "0".repeat(64), manifest_blake3: "1".repeat(64) },
+    }),
+  };
+}
 const storage = () => (typeof sessionStorage === "undefined" ? null : sessionStorage);
 
 /** sessionStorage keys of the mock's stand-in for the src-tauri screen state; e2e tests seed them directly. */
@@ -184,7 +196,8 @@ export function mockUiState(): UiStateStore {
 export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   const listeners = new Set<(e: Event) => void>();
   const emit = (e: Event) => listeners.forEach((l) => l(e));
-  const saved = JSON.parse(storage()?.getItem(STORE) ?? "null") as { role: Role; pkg: string } | null;
+  const saved = JSON.parse(storage()?.getItem(STORE) ?? "null") as
+    ({ role: Role; pkg: string } & Pick<NextPackage, "presync" | "base">) | null;
   let free = 64 * GIB;
   let timers: ReturnType<typeof setTimeout>[] = [];
   let role: Role | null = saved?.role ?? null;
@@ -207,7 +220,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     return fail(f.code, f.message);
   }
   /** Old machine: manifest of the last scan. New machine: manifest of the open package. */
-  let manifest: Manifest | null = saved ? { ...MANIFEST, package_id: saved.pkg } : null;
+  let manifest: Manifest | null = saved ? opened(saved.pkg, saved) : null;
   let plan: Plan | null = null;
   let job: { timer?: ReturnType<typeof setTimeout>; paused: boolean; resume: () => void } | null = null;
   const later = (f: () => void, ticks = 1) => timers.push(setTimeout(f, tick * ticks));
@@ -252,9 +265,9 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
     role = "target";
     state = "opened";
     plan = null;
-    const m: Manifest = { ...MANIFEST, package_id: pkg, ...(kind.presync && { presync: true }) };
+    const m = opened(pkg, kind);
     manifest = m;
-    storage()?.setItem(STORE, JSON.stringify({ role, pkg }));
+    storage()?.setItem(STORE, JSON.stringify({ role, pkg, presync: kind.presync, base: kind.base }));
     emit({
       event: "package_ready",
       data: {

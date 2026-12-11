@@ -34,7 +34,8 @@ import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
 import { Tag } from "../../ui/Tag";
 import { driveDir, machineLink, machineRole } from "../chao-mung/role";
-import { packageManifest, packageReady } from "../dang-nhan/package";
+import { applyPresync, packageManifest, packageReady, presyncConfirmed } from "../dang-nhan/package";
+import { PresyncWait } from "../dang-nhan/PresyncWait";
 import { scan, scanned } from "../quet/scan";
 import {
   accountName,
@@ -80,6 +81,7 @@ export function Select() {
   const [role] = useState(machineRole);
   const [manifest, setManifest] = useState(() => (role === "source" ? scanned() : null));
   const [error, setError] = useState<string | null>(null);
+  const [, setApplied] = useState(0);
 
   useEffect(() => {
     if (manifest) return;
@@ -96,6 +98,18 @@ export function Select() {
     };
   }, [manifest, role]);
 
+  // A pre-sync package is kept, not chosen from, until the hand-over or "Áp bản này" (ADR 0016 mục 5). Read from the
+  // manifest, so a reload shows the waiting screen again and asks again.
+  if (manifest && role === "target" && manifest.presync && !presyncConfirmed(manifest.package_id))
+    return (
+      <PresyncWait
+        from={manifest.source.hostname}
+        onApply={() => {
+          applyPresync(manifest.package_id);
+          setApplied((n) => n + 1);
+        }}
+      />
+    );
   if (manifest) return <Chooser m={manifest} role={role} />;
   return (
     <Panel title={t("select.title")}>
@@ -415,9 +429,10 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
     }
   }
 
-  const base = role === "target" && ready?.base;
+  // Hand-over package: from the manifest, so it shows after a reload too. The day only while the new machine still
+  // lists its pre-sync (`BaseRef` has none).
+  const base = role === "target" ? m.base?.package_id : undefined;
   const baseDate = base && target?.base_candidates?.find((b) => b.package_id === base)?.created_unix;
-  const heldBase = role === "source" && link === "network" ? target?.base_candidates?.[0] : undefined;
 
   return (
     <>
@@ -446,10 +461,10 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
           <span className="faint">{t("select.to")}</span>{" "}
           {role === "target" ? t("select.thisPc") : link === "drive" ? t("select.drive") : t("select.newPc")}
         </div>
-        {role === "target" && ready && (
-          <p className="sidebar__package" data-encrypted={ready.encrypted === true}>
-            <strong>{t(ready.encrypted ? "package.encrypted" : "package.plain")}</strong>
-            <span>{t(ready.encrypted ? "package.encryptedHint" : "package.plainHint")}</span>
+        {role === "target" && (ready || base) && (
+          <p className="sidebar__package" data-encrypted={ready ? ready.encrypted === true : undefined}>
+            {ready && <strong>{t(ready.encrypted ? "package.encrypted" : "package.plain")}</strong>}
+            {ready && <span>{t(ready.encrypted ? "package.encryptedHint" : "package.plainHint")}</span>}
             {base && (
               <span>
                 {baseDate ? t("package.handover", { date: formatDate(baseDate) }) : t("package.handoverNoDate")}
@@ -517,14 +532,6 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
           </>
         }
       >
-        {heldBase && (
-          <p className="select__base muted" role="note">
-            {heldBase.source_hostname
-              ? t("select.baseCandidates", { name: heldBase.source_hostname, date: formatDate(heldBase.created_unix) })
-              : // Empty until the new machine has opened it (#126); the name from the base manifest comes with P6-1b.
-                t("select.baseCandidatesNoName", { date: formatDate(heldBase.created_unix) })}
-          </p>
-        )}
         <div className="select__toolbar">
           <label className="select__search">
             <Search size={16} aria-hidden="true" />
