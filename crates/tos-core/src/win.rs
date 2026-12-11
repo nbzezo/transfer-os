@@ -275,8 +275,8 @@ pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
 /// quyền admin (agent hoặc `tos-cli`), cả mục của user: applier tự ghi vào hive của SID đích
 /// (`ApplyContext::sid_map`), không qua phiên user, nên không có dòng `session:` nào.
 ///
-/// Nơi gọi: áp mục theo `can_apply` theo đúng thứ tự `Job::items` (khóa cha trước khóa con, như
-/// manifest); hoàn tác bằng `FileJournal::rollback` với danh sách applier có các applier này
+/// Nơi gọi: áp mục theo `can_apply` theo đúng thứ tự `Job::items` (planner giữ thứ tự manifest giữa
+/// các mục registry; collector `regkey::collect_key_tree` xếp khóa cha trước khóa con); hoàn tác bằng `FileJournal::rollback` với danh sách applier có các applier này
 /// (bước `JournalAction::RegistryKey` mang owner `tos_win::regkey::NAME`). Sao lưu/khôi phục khóa
 /// đã có cần `privilege::enable_backup_restore()` trước.
 pub fn app_appliers() -> Vec<Box<dyn tos_model::Applier>> {
