@@ -9,9 +9,16 @@ thoát ở đây khớp `crates/tos-cli`. Bảng mã thoát (mục 7) có test g
 - `tos-cli.exe` nằm cạnh `tos.exe` trong thư mục Transfer OS (bản USB: xem `docs/PHAT-HANH.md`). Chạy bằng quyền
   admin; thiếu quyền → mã 3.
 - Máy cũ chỉ được đọc. Nhật ký:
-  - máy mới: `%ProgramData%\TransferOS\logs\tos.log`;
+  - máy mới: `%ProgramData%\TransferOS\logs\tos.log` (`tos-cli`) và `agent.log` (phần xử lý nền của giao diện,
+    `agent.1.log`, `agent.2.log` là bản cũ hơn; tối đa 3 file × 10 MiB). Thư mục `logs` chỉ quản trị viên (và SYSTEM)
+    đọc được; đọc `agent.log` được cả khi giao diện đang chạy;
   - `export`: `tos-export.log` trong thư mục gói trên ổ rời;
   - `scan`, `send`: chỉ in ra màn hình.
+  - **Máy cũ không giữ nhật ký trên đĩa**: khi giao diện chạy ở vai máy cũ, nhật ký của phần xử lý nền chỉ nằm trong
+    bộ nhớ và mất khi đóng app (ADR 0018 mục 8).
+  - Nhật ký không có mật khẩu, không có đường dẫn trong hồ sơ người dùng. Mức chi tiết cố định; biến `RUST_LOG`
+    **không** có tác dụng. Cần chẩn đoán thì thêm `--log-debug` vào lệnh `tos-cli` (chi tiết hơn cho phần của Transfer
+    OS; thư viện ngoài vẫn chỉ ghi cảnh báo).
 - Cài đặt của từng user (ví dụ biến môi trường của user) **không** được áp bằng `tos-cli`, vì `tos-cli` không có phiên
   của user trên máy mới. Các mục đó thành "Việc cần làm tay", in cuối lệnh và ghi trong báo cáo. File cấu hình trong hồ
   sơ (`.ssh`, `.gitconfig`…) vẫn được chép.
@@ -60,6 +67,8 @@ tos-cli run     --config <file.toml> [--role source|target] [--non-interactive] 
   qua.
 - `--yes`: không hỏi lại trước khi chép. **Mã ghép đôi qua mạng vẫn phải có người so 6 số ở hai máy.**
 - `--presync` và `--base` không dùng cùng nhau (mã 2). Xem mục 6.
+- `--log-debug`: dùng được với mọi lệnh. Nhật ký chi tiết hơn (mức debug) cho phần của Transfer OS để chẩn đoán; thư
+  viện ngoài vẫn chỉ ghi cảnh báo. `RUST_LOG` không có tác dụng.
 
 Ví dụ:
 

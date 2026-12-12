@@ -5,10 +5,13 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use tos_model::ModelError;
+use tracing::level_filters::LevelFilter;
 
-/// Ghi log `tracing` (mức INFO trở lên, hoặc theo `RUST_LOG`) nối vào cuối file `path`.
-/// Gọi một lần lúc khởi động `tos-cli`/`tos-agent`.
-pub fn init_file_log(path: &Path) -> Result<(), ModelError> {
+use crate::agent_log::{log_filter, tos_level};
+
+/// Ghi log `tracing` nối vào cuối file `path`: crate `tos-*` mức INFO (`debug`: DEBUG), crate khác WARN. Không đọc
+/// `RUST_LOG` (CP-6, [`crate::agent_log::log_filter`]). Gọi một lần lúc khởi động `tos-cli`.
+pub fn init_file_log(path: &Path, debug: bool) -> Result<(), ModelError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(crate::journal::io_at(dir))?;
     }
@@ -17,8 +20,7 @@ pub fn init_file_log(path: &Path) -> Result<(), ModelError> {
         .append(true)
         .open(path)
         .map_err(crate::journal::io_at(path))?;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let filter = log_filter(tos_level(debug), LevelFilter::WARN);
     tracing_subscriber::fmt()
         .with_writer(Mutex::new(file))
         .with_ansi(false)
@@ -27,11 +29,15 @@ pub fn init_file_log(path: &Path) -> Result<(), ModelError> {
         .map_err(|e| ModelError::Other(format!("không mở được nhật ký: {e}")))
 }
 
-/// Ghi log `tracing` ra màn hình (stderr), mức WARN trở lên hoặc theo `RUST_LOG`. Dùng trên máy cũ,
-/// nơi không được ghi gì lên ổ của máy (`scan`, `send`).
-pub fn init_screen_log() -> Result<(), ModelError> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+/// Ghi log `tracing` ra màn hình (stderr): mức WARN (`debug`: crate `tos-*` mức DEBUG, crate khác vẫn WARN). Không đọc
+/// `RUST_LOG`. Dùng trên máy cũ, nơi không được ghi gì lên ổ của máy (`scan`, `send`).
+pub fn init_screen_log(debug: bool) -> Result<(), ModelError> {
+    let tos = if debug {
+        tos_level(true)
+    } else {
+        LevelFilter::WARN
+    };
+    let filter = log_filter(tos, LevelFilter::WARN);
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
@@ -91,16 +97,45 @@ mod tests {
         assert_eq!(c.0.get(), 0);
     }
 
+    /// Nhật ký `tos-cli` ra file (CP-6 mục 7): `RUST_LOG=trace` không có tác dụng; `--log-debug` chỉ nâng crate
+    /// `tos-*` lên DEBUG, crate ngoài vẫn WARN. Chạy trong tiến trình con (subscriber toàn cục, biến môi trường).
     #[test]
     fn log_goes_to_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("logs").join("tos.log");
-        init_file_log(&path).unwrap();
-        tracing::info!(item = 3, "đã chép");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            text.contains("đã chép") && text.contains("item=3"),
-            "{text}"
-        );
+        const CHILD: &str = "TOS_RUN_LOG_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let debug = std::env::var("TOS_RUN_LOG_DEBUG").is_ok();
+            init_file_log(Path::new(&path), debug).unwrap();
+            tracing::info!(item = 3, "đã chép");
+            tracing::debug!("DEBUG-tos");
+            tracing::trace!("TRACE-tos");
+            tracing::info!(target: "rustls", "INFO-ngoai");
+            tracing::warn!(target: "rustls", "WARN-ngoai");
+            return;
+        }
+        for debug in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("logs").join("tos.log");
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "run::tests::log_goes_to_file",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &path)
+            .env("RUST_LOG", "trace");
+            if debug {
+                cmd.env("TOS_RUN_LOG_DEBUG", "1");
+            }
+            assert!(cmd.status().unwrap().success());
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains("đã chép") && text.contains("item=3") && text.contains("WARN-ngoai"),
+                "{text}"
+            );
+            assert_eq!(text.contains("DEBUG-tos"), debug, "{text}");
+            for no in ["TRACE-tos", "INFO-ngoai"] {
+                assert!(!text.contains(no), "{no}: {text}");
+            }
+        }
     }
 }

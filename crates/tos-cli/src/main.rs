@@ -45,6 +45,10 @@ use tos_transport::net::DEFAULT_PORT;
 #[derive(Parser)]
 #[command(name = "tos-cli", version)]
 struct Cli {
+    /// Nhật ký chi tiết (mức debug) cho phần của Transfer OS, để chẩn đoán; thư viện ngoài vẫn chỉ ghi cảnh báo. Mức
+    /// nhật ký không đọc từ biến `RUST_LOG`.
+    #[arg(long, global = true)]
+    log_debug: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -315,7 +319,7 @@ fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
     }) {
         eprintln!("Cảnh báo: không bắt được Ctrl+C ({e})");
     }
-    let mut env = Env::real(Box::new(ask_stdin));
+    let mut env = Env::real(Box::new(ask_stdin), cli.log_debug);
     env.secrets.from_env = from_env;
     match cli.cmd {
         Cmd::Scan { users } => source::scan(&mut env, &users),

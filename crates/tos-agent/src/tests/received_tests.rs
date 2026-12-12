@@ -70,7 +70,7 @@ fn receive_holding(
 }
 
 /// Gói gửi trước mã hóa đã nhận (chưa mở khóa) và gói tăng dần mã hóa trên nó, cùng mật khẩu `pw`.
-fn presync_then_incremental(l: &mut Lab, pw: &str) -> BaseInput {
+pub(super) fn presync_then_incremental(l: &mut Lab, pw: &str) -> BaseInput {
     let base_m = presync_manifest(BASE);
     let ev = receive(l, &base_m, Some(&key_for(pw, BASE)), None);
     assert_eq!(
@@ -98,7 +98,7 @@ fn presync_then_incremental(l: &mut Lab, pw: &str) -> BaseInput {
     base
 }
 
-fn unlock(l: &mut Lab, id: &str, pw: Option<&str>) -> Response {
+pub(super) fn unlock(l: &mut Lab, id: &str, pw: Option<&str>) -> Response {
     send(
         &mut l.agent,
         Call::Unlock {

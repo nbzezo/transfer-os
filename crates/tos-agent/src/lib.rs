@@ -132,7 +132,7 @@ impl LazyStaging {
         let area = match (self.open)(j) {
             Ok(a) => Some(a),
             Err(e) => {
-                tracing::warn!(error = %e, "không mở được staging");
+                tracing::warn!(os_code = ?tos_core::received::os_code(&e), "không mở được staging");
                 None
             }
         };
@@ -406,9 +406,10 @@ impl Tasks {
         let mut task = self.open.remove(&task_id)?;
         if let Some(area) = &self.backups {
             for path in task.reserved.drain(..) {
-                if let Err(e) = area.remove(&path) {
-                    // Còn sót: chỉ admin đọc được, dọn cùng thư mục journal (ADR 0007 mục 8).
-                    tracing::warn!(task = task_id, error = %e, "xóa file sao lưu chưa niêm phong lỗi");
+                if area.remove(&path).is_err() {
+                    // Còn sót: chỉ admin đọc được, dọn cùng thư mục journal (ADR 0007 mục 8). Nhật ký không ghi câu lỗi
+                    // (có đường dẫn).
+                    tracing::warn!(task = task_id, "xóa file sao lưu chưa niêm phong lỗi");
                 }
             }
         }
@@ -636,6 +637,8 @@ pub struct Agent {
     send_ctrl: Option<Arc<Control>>,
     #[cfg(windows)]
     source: Option<source::Source>,
+    /// Nhật ký mở trễ theo vai (CP-6, ADR 0018 mục 8). Không đặt (test) thì không ghi file.
+    log: Option<tos_core::agent_log::AgentLog>,
     /// Kết quả `user_task_done` cho phần định tuyến việc phiên user (C-2b).
     pub task_results: BTreeMap<u64, UserTaskOutcome>,
 }
@@ -763,6 +766,7 @@ impl Agent {
             send_ctrl: None,
             #[cfg(windows)]
             source: None,
+            log: None,
             task_results: BTreeMap::new(),
         }
     }
@@ -782,6 +786,25 @@ impl Agent {
                 "agent chỉ nhận khung request",
             ))),
             Err(e) => Some(Frame::Response(bad_frame(peek_id(line), &e.to_string()))),
+        }
+    }
+
+    /// Nhật ký của agent (CP-6): mở file ở lần đầu làm việc của máy đích, khóa về RAM khi làm việc máy nguồn.
+    pub fn set_log(&mut self, log: tos_core::agent_log::AgentLog) {
+        self.log = Some(log);
+    }
+
+    /// Bắt đầu việc của máy đích (đã qua kiểm vai và trạng thái, trước lần ghi đĩa đầu): mở file nhật ký.
+    fn log_target(&self) {
+        if let Some(l) = &self.log {
+            l.activate();
+        }
+    }
+
+    /// Bắt đầu việc của máy nguồn: nhật ký chỉ trong RAM tới hết tiến trình (ADR 0018).
+    fn log_source(&self) {
+        if let Some(l) = &self.log {
+            l.to_source();
         }
     }
 
@@ -880,6 +903,7 @@ impl Agent {
         if src.stage() == source::Stage::Sending {
             return Err(invalid("Đang gửi gói; dừng gửi trước khi quét lại."));
         }
+        self.log_source();
         {
             // Quét lại: bỏ bản quét cũ (và bản chụp của nó), mã gói mới.
             let mut st = lock(&src.state);
@@ -944,6 +968,8 @@ impl Agent {
             .map(|s| Password::new(s.expose().to_owned()))
             .transpose()
             .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+        // Sau các kiểm rẻ, trước gói nền (Argon2 và dòng nhật ký của máy nguồn) và trước mọi lần ghi (ADR 0018 mục 8).
+        self.log_source();
         let root = PathBuf::from(dir);
         // Gói nền (hợp đồng P6-3 (a2) mục 2): mở và kiểm **trước** khi lấy bản quét, nên lỗi (sai mật khẩu, trộn mã
         // hóa, thiếu khối) không tiêu lần quét. Argon2 của gói nền chạy ở đây như `ImportFrom` (lead chính đồng ý).
@@ -1297,6 +1323,11 @@ impl Agent {
             self.cancel_pairing(self.generation).map_err(failed)?;
             self.pair = PairState::Idle;
         }
+        // Máy đích: `start` tạo `incoming` (lần ghi đĩa đầu của vai này).
+        match role {
+            Role::Target => self.log_target(),
+            Role::Source => self.log_source(),
+        }
         self.generation += 1;
         self.pairing
             .start(self.generation, role, peer)
@@ -1464,6 +1495,9 @@ impl Agent {
         }
         let mut source =
             FileSource::open(&root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
+        if !self.source_active() {
+            self.log_target();
+        }
         // Chỉ để hỏi mật khẩu sớm, trước khi băm lại cả gói; không phải căn cứ an ninh (gói có thể bị tráo sau
         // lần đọc này). Lỗi ở đây để bước kiểm đủ bên dưới báo.
         let encrypted = matches!(
@@ -1494,6 +1528,8 @@ impl Agent {
             verify_own(&root, &id)?;
             let password = Password::for_unlock(secret.expose().to_owned());
             let mut too_many = false;
+            // Đo như `Unlock` (gồm cả tìm và mở gói nền cạnh gói); ghi cả khi sai mật khẩu.
+            let started = Instant::now();
             let got = tos_package::unlock_find_base(&mut source, &password, |r| {
                 // Bộ đếm sai của gói nền (`BaseWrongPassword`): kiểm trước Argon2 lần hai, như `Unlock`.
                 if self.too_many_wrong(&r.package_id.to_ascii_lowercase()) {
@@ -1502,6 +1538,8 @@ impl Agent {
                 }
                 find(&r.package_id)
             });
+            #[cfg(windows)]
+            source::argon2_timed(&id, None, started, "drive package unlocked");
             if too_many {
                 return Err(invalid(TOO_MANY_WRONG));
             }
@@ -1741,6 +1779,7 @@ impl Agent {
         let Some((root, id)) = self.package.clone() else {
             return Err(invalid("Chưa có gói (nhập gói trước)."));
         };
+        self.log_target();
         // Gói này, hay gói nền của nó (áp xong sẽ bị dọn), đang là gói nền của lần nhận qua mạng đang chạy.
         let base_id = self.package_base.as_ref().map(|b| b.id.clone());
         let held = |pairing: &dyn Pairing| {
@@ -2017,6 +2056,7 @@ impl Agent {
                 "Không có lần chuyển nào của gói {package_id} để hoàn tác."
             )));
         }
+        self.log_target();
         let journal = match self
             .journal
             .lock()
@@ -2147,8 +2187,8 @@ impl Agent {
                             "Giao diện còn mở file sao lưu; đóng file rồi ghi journal lại.",
                         ));
                     }
-                    Err(BackupError::Other(e)) => {
-                        tracing::warn!(task = task_id, error = %e, "niêm phong file sao lưu lỗi");
+                    Err(BackupError::Other(_)) => {
+                        tracing::warn!(task = task_id, "niêm phong file sao lưu lỗi");
                         return Err(failed("Không niêm phong được file sao lưu."));
                     }
                 }
@@ -2188,8 +2228,8 @@ impl Agent {
         if !journal_open {
             return Err(invalid("Chưa mở journal của lần chuyển nào."));
         }
-        let path = area.reserve(task_id, &task.user).map_err(|e| {
-            tracing::warn!(task = task_id, error = ?e, "giữ chỗ file sao lưu lỗi");
+        let path = area.reserve(task_id, &task.user).map_err(|_| {
+            tracing::warn!(task = task_id, "giữ chỗ file sao lưu lỗi");
             failed("Không giữ chỗ được file sao lưu.")
         })?;
         task.backups += 1;
@@ -2604,7 +2644,7 @@ fn user_item<S: tos_package::PackageSource>(
             Some(mut data) => match area.stage(task_id, user, item, &mut data) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    tracing::warn!(item = item.id.0, error = %e, "staging failed");
+                    tracing::warn!(item = item.id.0, os_code = ?tos_core::received::os_code(&e), "staging failed");
                     return result(ItemStatus::Failed, "không giải được dữ liệu đi kèm của mục");
                 }
             },

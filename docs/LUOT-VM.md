@@ -248,10 +248,11 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
      Connect-VMNetworkAdapter -VMName TOS-SRC -SwitchName 'Default Switch'
      ```
 
-     - **Thời gian Argon2:** `tos-agent` có dòng `tracing::info!` "argon2: …" (kèm `ms`, mã gói) nhưng hiện **không**
-       dựng tracing subscriber hay file nhật ký (`crates/tos-agent/src/main.rs`), nên các dòng đó không được ghi
-       ra đâu. Lượt này bấm giờ trên GUI máy mới: từ lúc bấm "Mở khóa" tới lúc màn kế hiện (phần lớn là Argon2), ba
-       lần, ghi số giây. Muốn số đo chính xác thì agent cần ghi nhật ký (việc sau, ngoài lượt này).
+     - **Thời gian Argon2, máy mới:** đọc nhật ký agent `C:\ProgramData\TransferOS\logs\agent.log` (cửa sổ admin;
+       có từ CP-6, ADR 0018 mục 8): dòng `argon2: package unlocked` (`Unlock`, gói nhận qua mạng) hay `argon2: drive
+       package unlocked` (`ImportFrom`, ổ rời), kèm mã gói và `ms`. Ghi số `ms` mỗi lần.
+     - **Thời gian Argon2, máy cũ:** máy nguồn không giữ nhật ký trên đĩa (ADR 0018), nên bấm giờ trên GUI máy cũ: từ
+       lúc bấm gửi/ghi tới lúc tiến độ bắt đầu chạy (phần lớn là Argon2), ba lần, ghi số giây.
      - **Mong đợi:** chuyển xong, verify ĐẠT; hạn 15 giây đủ cho cả hai lần nối lại.
   2. **Gửi trước rồi bàn giao:** "Gửi trước (chưa bàn giao)" → máy mới "Mở gói" + "Mở khóa" → "Đã nhận bản gửi trước".
      - **Đóng và mở lại app máy mới:** bản gửi trước vẫn có (`list_received`).
@@ -356,8 +357,8 @@ tên tài khoản bị dịch. Nếu sau này có máy mà ngôn ngữ dịch t�
 
 ### V-C3 Argon2 trên máy yếu nhất có
 
-- **Cách:** lặp V-A7 bước 1 trên máy thật cấu hình thấp; bấm giờ mở khóa như V-A7 bước 1 (agent chưa ghi nhật ký
-  Argon2).
+- **Cách:** lặp V-A7 bước 1 trên máy thật cấu hình thấp. Máy mới: đọc `ms` từ `agent.log`; máy cũ: bấm giờ (như V-A7
+  bước 1).
 - **Mong đợi:** mở khóa xong trong hạn 15 giây, kể cả hai lần nối lại.
 - **Hỏng thì:** P6-2 / P6-1 (tham số Argon2 hay hạn chờ).
 

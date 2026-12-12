@@ -3,6 +3,7 @@
 // Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod agent_log;
 mod applier;
 #[cfg(test)]
 mod applier_tests;

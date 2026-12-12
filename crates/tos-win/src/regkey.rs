@@ -1683,7 +1683,8 @@ impl RegistryApplier {
         if acl_kept {
             message.push_str("; quyền truy cập theo khóa cha trong hồ sơ của user trên máy mới");
         }
-        tracing::info!(key = %here, values = writes.len(), created, "registry key applied");
+        // Không ghi đường dẫn khóa (tên hồ sơ Outlook, tên người dùng... trong tên khóa; ADR 0008).
+        tracing::info!(values = writes.len(), created, "registry key applied");
         Ok((ItemStatus::Done, message))
     }
 
@@ -1877,7 +1878,7 @@ impl Applier for RegistryApplier {
         let closed = slot.map_or(Ok(()), UserHive::close);
         done?;
         closed.map_err(|u| ModelError::Other(format!("đã hoàn tác khóa {here} nhưng {u}")))?;
-        tracing::info!(key = %here, restored = backup.is_some(), "registry key undone");
+        tracing::info!(restored = backup.is_some(), "registry key undone");
         Ok(())
     }
 }
