@@ -140,17 +140,34 @@ impl Policy {
         }
     }
 
-    /// Theo token: admin → [`Policy::admin`]; không admin (test) → chủ sở hữu là user, thêm ACE cho user (đặt `O:BA`
-    /// sẽ bị Windows từ chối). Khớp SDDL `protect_dir` không admin của tos-core.
-    fn current() -> Result<Self> {
-        if crate::privilege::is_elevated()? {
-            return Ok(Self::admin());
-        }
+    /// Không admin, **chỉ test và bản debug**: chủ sở hữu là user, thêm ACE cho user (đặt `O:BA` sẽ bị Windows từ
+    /// chối). Khớp SDDL `protect_dir` không admin của tos-core. Bản phát hành không có mẫu này.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn user() -> Result<Self> {
         let me = crate::profile::current_user_sid()?;
         Ok(Self {
             sddl: format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
             owners: vec![me],
         })
+    }
+
+    /// Theo token: admin → [`Policy::admin`]; không admin → [`WinError::NotElevated`] ở bản phát hành (không bao giờ
+    /// tạo gốc do user sở hữu, kể cả khi sau này có lệnh không admin gọi tới), [`Policy::user`] ở test và bản debug.
+    fn current() -> Result<Self> {
+        Self::select(
+            crate::privilege::is_elevated()?,
+            cfg!(any(test, debug_assertions)),
+        )
+    }
+
+    /// Lõi thuần của [`Policy::current`] (có test cho cấu hình phát hành: `allow_user_policy = false`).
+    pub(crate) fn select(elevated: bool, allow_user_policy: bool) -> Result<Self> {
+        match (elevated, allow_user_policy) {
+            (true, _) => Ok(Self::admin()),
+            #[cfg(any(test, debug_assertions))]
+            (false, true) => Self::user(),
+            _ => Err(WinError::NotElevated),
+        }
     }
 
     #[cfg(test)]

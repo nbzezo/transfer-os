@@ -800,7 +800,6 @@ impl Agent {
         self.log = Some(log);
     }
 
-    /// Bắt đầu việc của máy đích (đã qua kiểm vai và trạng thái, trước lần ghi đĩa đầu): mở file nhật ký.
     /// Bắt đầu việc của máy đích (lần ghi đĩa đầu của vai này): mở/tạo gốc dữ liệu chỉ admin (CP-7, ADR 0018 mục 9)
     /// rồi mở nhật ký ra file. Gốc lệch mẫu → `ErrorCode::DataDirUntrusted`, không ghi gì.
     fn enter_target(&self) -> Result<(), IpcError> {

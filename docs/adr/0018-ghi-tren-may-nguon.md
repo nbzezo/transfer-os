@@ -197,8 +197,9 @@ junction) trước khi agent chạy, hay mở handle trong lúc gốc còn ACL k
 - **Không chọn thư mục khác ở bản phát hành**: `tos-cli` không có `--data-dir`; `tos-agent --data-dir` chỉ bản debug
   (`cfg(debug_assertions)`), in cảnh báo stderr, tin thư mục cha như đã cho; bản phát hành gặp tham số này thoát mã 2
   (`Test-PortablePackage.ps1` kiểm trên gói portable).
-- **Không cần admin (test)**: không chạy bằng quyền admin thì mẫu là chủ sở hữu = user hiện tại, thêm ACE của user đó
-  (như `WinFs::protect_dir`).
+- **Token không admin**: bản phát hành trả `WinError::NotElevated` (tos-cli mã 3), không bao giờ tạo gốc do user sở
+  hữu. Chỉ test và bản debug (`cfg(any(test, debug_assertions))`) dùng mẫu chủ sở hữu = user hiện tại, thêm ACE của
+  user đó (như `WinFs::protect_dir`).
 - **Không dùng đường volume GUID**: rủi ro còn lại là `DosDevices` của phiên (user ánh xạ lại chữ ổ): agent chạy bằng
   token admin của cùng user nên thấy cùng ánh xạ; ghi nhận, chưa xử lý, vì FileId của cha phải khớp known folder.
 

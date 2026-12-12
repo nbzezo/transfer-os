@@ -124,14 +124,33 @@ fn admin_sddl_is_the_policy() {
     assert!(sd_matches(ADMIN_ONLY_DIR_SDDL, &admin()));
 }
 
+/// Bản phát hành (`allow_user_policy = false`): không admin → lỗi, không dựng mẫu user. Admin → mẫu chỉ admin dù cờ
+/// thế nào; test/debug không admin → mẫu user.
+#[test]
+fn policy_by_token_and_build() {
+    assert!(matches!(
+        Policy::select(false, false),
+        Err(WinError::NotElevated)
+    ));
+    for allow in [false, true] {
+        let p = Policy::select(true, allow).unwrap();
+        assert_eq!(p.sddl, ADMIN_ONLY_DIR_SDDL);
+        assert_eq!(p.owners, ["BA", "SY"]);
+    }
+    let me = me();
+    let p = Policy::select(false, true).unwrap();
+    assert_eq!(p.owners, [me]);
+}
+
 #[test]
 fn not_elevated_policy_matches_tos_core_protect_dir() {
     // `WinFs::protect_dir` không admin (tos-core) đặt đúng SDDL này lên `journal`: lần mở sau vẫn khớp.
     let me = me();
-    let p = Policy {
-        sddl: format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
-        owners: vec![me.clone()],
-    };
+    let p = Policy::user().unwrap();
+    assert_eq!(
+        p.sddl,
+        format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})")
+    );
     assert!(sd_matches(
         &format!("O:{me}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
         &p

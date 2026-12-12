@@ -122,9 +122,10 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
             Some(tos_model::ModelError::DataDirUntrusted) => return EXIT_DATA_DIR,
             _ => {}
         }
-        if let Some(tos_win::WinError::DataDirUntrusted) = cause.downcast_ref::<tos_win::WinError>()
-        {
-            return EXIT_DATA_DIR;
+        match cause.downcast_ref::<tos_win::WinError>() {
+            Some(tos_win::WinError::DataDirUntrusted) => return EXIT_DATA_DIR,
+            Some(tos_win::WinError::NotElevated) => return EXIT_NOT_ADMIN,
+            _ => {}
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::TimedOut
@@ -424,6 +425,8 @@ mod tests {
         ] {
             assert_eq!(exit_code(&e), EXIT_DATA_DIR, "{e:#}");
         }
+        let e = anyhow::Error::new(tos_win::WinError::NotElevated).context("mở thư mục dữ liệu");
+        assert_eq!(exit_code(&e), EXIT_NOT_ADMIN, "{e:#}");
         assert!(DATA_DIR_UNTRUSTED_MSG.contains(r"%ProgramData%\TransferOS"));
         assert!(DATA_DIR_UNTRUSTED_MSG.contains("Nhờ IT xóa thư mục này bằng quyền quản trị"));
         assert!(

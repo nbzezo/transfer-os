@@ -87,6 +87,11 @@ pub enum WinError {
     /// [`data_root`]): không dùng, không sửa, không xóa. Câu cố định, không đường dẫn.
     #[error("{}", tos_model::DATA_DIR_UNTRUSTED)]
     DataDirUntrusted,
+    /// Tạo/mở gốc dữ liệu mà token không phải admin (bản phát hành, CP-7): không dựng mẫu do user sở hữu.
+    #[error(
+        "cần chạy quyền Administrator: thư mục dữ liệu của Transfer OS chỉ được tạo bằng quyền quản trị"
+    )]
+    NotElevated,
 }
 
 pub type Result<T> = std::result::Result<T, WinError>;
