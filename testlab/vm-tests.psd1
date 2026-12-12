@@ -49,6 +49,8 @@
             Reopen = 'P4-1 (làn A)' }
         @{ Id = 'V-A3-14'; Binary = 'test/scan_windows'; Name = 'other_users_hives'
             Source = 'crates/tos-apps/tests/scan_windows.rs'; Fixtures = @('rules/excluded.json'); Reopen = 'P4-1 (làn A)' }
+        @{ Id = 'V-A3-15'; Binary = 'lib/tos_win'; Name = 'settings::shortcut::tests::real_known_folders_apply_and_undo'
+            Source = 'crates/tos-win/src/settings/shortcut.rs'; Reopen = 'P5-1 (làn W)' }
     )
     Manual = @(
         @{ Name = 'settings::printer::tests::connects_and_undoes_real_printer'; Source = 'crates/tos-win/src/settings/printer.rs'

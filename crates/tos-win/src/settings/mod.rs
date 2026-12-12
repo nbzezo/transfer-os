@@ -45,6 +45,7 @@ pub mod printer;
 pub mod proxy;
 pub mod regional;
 pub mod service;
+pub mod shortcut;
 pub mod space;
 pub(crate) mod stream;
 pub mod task;

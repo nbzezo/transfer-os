@@ -78,6 +78,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
     "Win32_System_Wmi",
     "Win32_UI_Shell",
+    # Lối tắt của app (P5-1/W2b, ADR 0014 mục 5): AppUserModelID qua IPropertyStore.
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # #[interface] sinh mã gọi `windows_core::...` nên phải khai báo trực tiếp.

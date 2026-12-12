@@ -414,9 +414,26 @@ Applier:
 6. Chép vào `temp` (`CREATE_NEW`), flush, rồi đổi tên `temp` → `path` không ghi đè (`MoveFileExW` không
    `REPLACE_EXISTING`); đích vừa xuất hiện → xóa `temp`, `Skipped`.
 
-`undo`: xóa `temp` nếu còn (tên mang `run_id`, chỉ lần chạy này tạo); `path` còn và băm khớp → xóa. Băm khớp nghĩa là
-"nội dung vẫn là bản Transfer OS đã tạo": xóa một shortcut người dùng tạo lại giống hệt từng byte được chấp nhận (không
-mất dữ liệu). Bản ghi thư mục: còn và rỗng → xóa (sâu trước).
+Thứ tự bước 5–6 là **bản ghi trước, rồi `CREATE_NEW` file tạm** (quy tắc "bản ghi trước mỗi bước tạo").
+
+`undo`: `temp` còn → mở bằng `nofollow`, băm từ chính handle, xóa qua handle chỉ khi **rỗng hoặc đúng băm** `.lnk`;
+khác thì giữ. **Ca dư được chấp nhận:** file `~tos-<run_id>.lnk.tmp` rỗng hay giống hệt từng byte bản `.lnk` bị xóa kể
+cả khi do bên khác tạo (ví dụ đã có sẵn lúc `CREATE_NEW`, hay xuất hiện sau bản ghi khi mất điện). Lý do: không mất dữ
+liệu (rỗng, hay đúng bản Transfer OS); xóa qua handle `nofollow` nên không bị chuyển hướng sang chỗ khác; ở nhánh
+`common_*`, thư mục vị trí chỉ admin ghi được. `path` còn và băm khớp → xóa. Băm khớp nghĩa là "nội dung vẫn là bản Transfer OS đã tạo":
+xóa một shortcut người dùng tạo lại giống hệt từng byte được chấp nhận (không mất dữ liệu). Bản ghi thư mục: còn và rỗng
+→ xóa (sâu trước). `temp` đã có lúc `CREATE_NEW` → `Failed`, không ghi gì vào file đó.
+
+Thư mục vị trí (đường dẫn `SHGetKnownFolderPath` lúc áp, ghi trong bản ghi) mở từ gốc ổ, từng cấp không đi theo liên
+kết, cả lúc áp lẫn lúc hoàn tác; cấp nào là liên kết tên (junction, symlink, mount point: reparse tag có bit name
+surrogate), kể cả chính thư mục vị trí → không đi qua. Reparse point không chuyển hướng (thư mục OneDrive Files
+On-Demand) được nhận.
+
+**Giới hạn đã biết:** máy có hồ sơ user hay Desktop đi qua junction thật (ví dụ `C:\Users` là junction sang ổ khác,
+hoặc Desktop chuyển hướng bằng junction thủ công) nhận `Failed` cho shortcut ở vị trí đó, thông báo "thư mục vị trí là
+liên kết" (không kèm đường dẫn). Đây là hướng an toàn: không ghi hay xóa xuyên qua liên kết.
+Nếu một thư mục cha bị dời đi (đổi tên, chuyển chỗ) giữa chừng thì shortcut nằm ở thư mục đã dời: mọi thao tác đi tới
+đúng đối tượng đã mở theo handle nên không ghi hay xóa nhầm đối tượng khác. Đây cũng là giới hạn được chấp nhận.
 
 ### 6. `class_registration` (đăng ký COM và liên kết đuôi file)
 
