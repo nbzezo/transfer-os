@@ -9,7 +9,7 @@ use std::fs;
 const ADMIN_OK: &str = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)";
 
 fn admin() -> Policy {
-    Policy::admin()
+    Policy::admin().unwrap()
 }
 
 fn me() -> String {
@@ -137,9 +137,33 @@ fn policy_by_token_and_build() {
         assert_eq!(p.sddl, ADMIN_ONLY_DIR_SDDL);
         assert_eq!(p.owners, ["BA", "SY"]);
     }
-    let me = me();
     let p = Policy::select(false, true).unwrap();
-    assert_eq!(p.owners, [me]);
+    assert_eq!(p.owners, [canonical_owner(&me()).unwrap()]);
+}
+
+/// Mẫu viết bằng chuỗi SID đầy đủ được chuẩn hóa như Windows in SD đọc từ thư mục: SID có bí danh thành bí danh
+/// (CI chạy bằng Administrator dựng sẵn RID 500, Windows in `LA` chứ không in chuỗi SID).
+#[test]
+fn policy_is_canonical_like_sd_read_back() {
+    assert_eq!(canonical_owner("S-1-5-32-544").unwrap(), "BA");
+    assert_eq!(canonical_owner("S-1-5-18").unwrap(), "SY");
+    assert_eq!(
+        canonical_sddl("O:S-1-5-32-544D:P(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;FA;;;S-1-5-18)")
+            .unwrap(),
+        ADMIN_OK
+    );
+    let p = Policy::custom(
+        "O:S-1-5-32-544D:P(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;S-1-5-18)",
+        &["S-1-5-32-544", "S-1-5-18"],
+    );
+    assert!(sd_matches(ADMIN_OK, &p));
+    // Administrator dựng sẵn (RID 500) của miền tài khoản của user đang chạy: mẫu viết bằng chuỗi SID khớp SD đọc ra
+    // (dù Windows in bí danh `LA` hay chuỗi SID).
+    let me = me();
+    let rid500 = format!("{}-500", &me[..me.rfind('-').unwrap()]);
+    let p = Policy::custom(&format!("O:{rid500}D:P(A;OICI;FA;;;{rid500})"), &[&rid500]);
+    let read = canonical_sddl(&format!("O:{rid500}D:PAI(A;OICI;FA;;;{rid500})")).unwrap();
+    assert!(sd_matches(&read, &p), "{read}");
 }
 
 #[test]
@@ -149,12 +173,17 @@ fn not_elevated_policy_matches_tos_core_protect_dir() {
     let p = Policy::user().unwrap();
     assert_eq!(
         p.sddl,
-        format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})")
+        canonical_sddl(&format!(
+            "O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"
+        ))
+        .unwrap()
     );
-    assert!(sd_matches(
-        &format!("O:{me}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
-        &p
-    ));
+    // SD đọc từ thư mục luôn ở dạng chuẩn (`sddl_of`).
+    let read = canonical_sddl(&format!(
+        "O:{me}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"
+    ))
+    .unwrap();
+    assert!(sd_matches(&read, &p), "{read}");
 }
 
 // ---- trên thư mục thật (không admin) ----

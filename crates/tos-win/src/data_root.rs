@@ -29,11 +29,13 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ADD_SUBDIRECTORY, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_TRAVERSE, FileIdInfo,
@@ -41,7 +43,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::PWSTR;
+use windows::core::{HSTRING, PWSTR};
 
 use crate::backup::ADMIN_ONLY_DIR_SDDL;
 use crate::nofollow::{New, Open, create_child_secure, open_beneath, open_child, split_volume};
@@ -124,7 +126,8 @@ fn parent_of(data_dir: &Path) -> Result<&Path> {
     }
 }
 
-/// Mẫu security descriptor của gốc và mục con: SDDL để tạo, chủ sở hữu được nhận khi có sẵn.
+/// Mẫu security descriptor của gốc và mục con: SDDL để tạo, chủ sở hữu được nhận khi có sẵn. Cả hai ở **dạng chuẩn
+/// của Windows** ([`canonical_sddl`]), cùng dạng với SD đọc từ thư mục ([`sddl_of`]), vì [`sd_matches`] so chuỗi.
 #[derive(Clone, Debug)]
 pub(crate) struct Policy {
     sddl: String,
@@ -132,12 +135,20 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    /// Mẫu từ SDDL và chủ sở hữu viết tay (bí danh hay chuỗi SID đầy đủ): chuẩn hóa trước khi dùng.
+    fn new(sddl: &str, owners: &[&str]) -> Result<Self> {
+        Ok(Self {
+            sddl: canonical_sddl(sddl)?,
+            owners: owners
+                .iter()
+                .map(|o| canonical_owner(o))
+                .collect::<Result<_>>()?,
+        })
+    }
+
     /// Bản thật: [`ADMIN_ONLY_DIR_SDDL`], chủ sở hữu BA hoặc SY.
-    fn admin() -> Self {
-        Self {
-            sddl: ADMIN_ONLY_DIR_SDDL.into(),
-            owners: TRUSTED_OWNERS.iter().map(|s| (*s).into()).collect(),
-        }
+    fn admin() -> Result<Self> {
+        Self::new(ADMIN_ONLY_DIR_SDDL, &TRUSTED_OWNERS)
     }
 
     /// Không admin, **chỉ test và bản debug**: chủ sở hữu là user, thêm ACE cho user (đặt `O:BA` sẽ bị Windows từ
@@ -145,10 +156,10 @@ impl Policy {
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn user() -> Result<Self> {
         let me = crate::profile::current_user_sid()?;
-        Ok(Self {
-            sddl: format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
-            owners: vec![me],
-        })
+        Self::new(
+            &format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
+            &[me.as_str()],
+        )
     }
 
     /// Theo token: admin → [`Policy::admin`]; không admin → [`WinError::NotElevated`] ở bản phát hành (không bao giờ
@@ -163,7 +174,7 @@ impl Policy {
     /// Lõi thuần của [`Policy::current`] (có test cho cấu hình phát hành: `allow_user_policy = false`).
     pub(crate) fn select(elevated: bool, allow_user_policy: bool) -> Result<Self> {
         match (elevated, allow_user_policy) {
-            (true, _) => Ok(Self::admin()),
+            (true, _) => Self::admin(),
             #[cfg(any(test, debug_assertions))]
             (false, true) => Self::user(),
             _ => Err(WinError::NotElevated),
@@ -172,10 +183,7 @@ impl Policy {
 
     #[cfg(test)]
     pub(crate) fn custom(sddl: &str, owners: &[&str]) -> Self {
-        Self {
-            sddl: sddl.into(),
-            owners: owners.iter().map(|s| (*s).into()).collect(),
-        }
+        Self::new(sddl, owners).unwrap()
     }
 }
 
@@ -276,8 +284,13 @@ fn sddl_of(f: &File) -> Result<String> {
     .ok()
     .ctx("đọc security descriptor thư mục dữ liệu")?;
     let _sd = LocalMem(sd.0);
+    sd_string(sd, info)
+}
+
+/// SDDL của `sd` (phần `info`), dạng Windows in: SID có bí danh in bằng bí danh.
+fn sd_string(sd: PSECURITY_DESCRIPTOR, info: OBJECT_SECURITY_INFORMATION) -> Result<String> {
     let mut s = PWSTR::null();
-    // SAFETY: `sd` is valid until `_sd` drops; `s` receives a LocalAlloc'd string.
+    // SAFETY: caller keeps `sd` valid for the call; `s` receives a LocalAlloc'd string.
     unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd,
@@ -291,6 +304,38 @@ fn sddl_of(f: &File) -> Result<String> {
     let _s = LocalMem(s.0.cast());
     // SAFETY: `s` is a NUL-terminated UTF-16 string from the call above.
     unsafe { s.to_string() }.map_err(|e| WinError::Invalid(e.to_string()))
+}
+
+/// `sddl` qua một vòng Windows (chuỗi → SD → chuỗi, phần `info`). Windows in SID có bí danh bằng bí danh
+/// (`S-1-5-32-544` → `BA`, tài khoản Administrator dựng sẵn RID 500 → `LA`, ...), nên mẫu viết bằng chuỗi SID đầy đủ
+/// chỉ so được với SD đọc từ thư mục sau khi qua đây.
+fn canonical(sddl: &str, info: OBJECT_SECURITY_INFORMATION) -> Result<String> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: HSTRING is NUL-terminated and alive for the call; `sd` receives a LocalAlloc'd descriptor.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .ctx("SDDL mẫu của thư mục dữ liệu không hợp lệ")?;
+    let _sd = LocalMem(sd.0);
+    sd_string(sd, info)
+}
+
+/// Chủ sở hữu và DACL của `sddl` ở dạng chuẩn của Windows (xem [`canonical`]).
+pub(crate) fn canonical_sddl(sddl: &str) -> Result<String> {
+    canonical(sddl, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
+}
+
+/// Chủ sở hữu `owner` (bí danh hay chuỗi SID) ở dạng chuẩn của Windows, không có `O:`.
+pub(crate) fn canonical_owner(owner: &str) -> Result<String> {
+    let s = canonical(&format!("O:{owner}"), OWNER_SECURITY_INFORMATION)?;
+    s.strip_prefix("O:")
+        .map(str::to_owned)
+        .ok_or_else(|| WinError::Invalid(format!("chủ sở hữu không hợp lệ: {owner}")))
 }
 
 /// SD có sẵn khớp mẫu: chủ sở hữu thuộc `policy.owners`; DACL có mặt (không `NO_ACCESS_CONTROL`), có cờ bảo vệ `P`
