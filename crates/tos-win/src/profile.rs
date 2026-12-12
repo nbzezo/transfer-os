@@ -393,6 +393,11 @@ impl UserHive {
         Ok(hive)
     }
 
+    /// Gốc hive (chỉ đọc). Handle mở từ đây phải đóng trước khi `UserHive` drop (giữ hive/thư mục tạm).
+    pub(crate) fn root(&self) -> &RegKey {
+        &self.key
+    }
+
     /// Hive đã mở từ đâu.
     pub fn source(&self) -> HiveSource {
         self.source

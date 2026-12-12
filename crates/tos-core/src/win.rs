@@ -215,13 +215,15 @@ impl DestProbe for WinProbe {
     /// HKLM (nhánh gốc và WOW6432Node) và HKCU của từng user đích (hive chưa nạp: bản chép của
     /// `NTUSER.DAT`). Khóa không có `DisplayName` bỏ qua.
     fn uninstall_names(&self, users: &[TargetUser]) -> Result<Vec<UninstallName>, String> {
-        use tos_win::apps::{UNINSTALL, UNINSTALL_WOW, machine_subkeys, user_uninstall};
+        use tos_win::apps::{
+            UNINSTALL, UNINSTALL_WOW, machine_subkeys_strict, user_uninstall_strict,
+        };
         uninstall_names_from(
-            machine_subkeys(UNINSTALL),
-            machine_subkeys(UNINSTALL_WOW),
+            machine_subkeys_strict(UNINSTALL),
+            machine_subkeys_strict(UNINSTALL_WOW),
             users,
             |u, dir| {
-                user_uninstall(&tos_model::UserProfile {
+                user_uninstall_strict(&tos_model::UserProfile {
                     sid: u.sid.clone(),
                     account: u.account.clone(),
                     profile_dir: dir.to_string(),

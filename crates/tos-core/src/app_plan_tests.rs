@@ -320,7 +320,7 @@ fn clean_target_plans_apps_in_job_order() {
     );
     assert_eq!(app(&job, 2).items, [ItemId(6), ItemId(5), ItemId(7)]);
     assert_eq!(order.iter().filter(|id| **id == ItemId(5)).count(), 1);
-    assert_eq!(job.origin, PackageOrigin::PlainFile);
+    assert!(matches!(job.origin, PackageOrigin::PlainFile));
 }
 
 /// Mục bỏ chọn không có trong `AppPlan.items`; app không có trong gói thì không có `AppPlan`.
@@ -337,12 +337,12 @@ fn app_items_follow_selection() {
 /// `PackageOrigin` mặc định `PlainFile`; planner luôn đặt `PlainFile` (bên mở gói đặt lại, C3).
 #[test]
 fn package_origin_defaults_to_plain_file() {
-    assert_eq!(PackageOrigin::default(), PackageOrigin::PlainFile);
+    assert!(matches!(PackageOrigin::default(), PackageOrigin::PlainFile));
     let (m, p, t) = fixture();
-    assert_eq!(
+    assert!(matches!(
         plan_no_probe(&m, &p, &t, 1).origin,
         PackageOrigin::PlainFile
-    );
+    ));
 }
 
 /// Sửa manifest/bản dò cho một ca chặn.

@@ -251,12 +251,23 @@ pub fn run_activate(
 /// Nguồn gốc gói đang áp (ADR 0014 mục 2.9). **Bên mở gói đặt**, không suy từ gói hay thư mục; chưa
 /// biết thì `PlainFile` (fail-closed). `Paired`: chính tiến trình này vừa nhận gói qua kết nối đã ghép
 /// đôi, bằng chứng trong bộ nhớ đi cùng reader của lần nhận đó; `EncryptedFile`: reader mở gói mã hóa.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Không `Clone`/`Copy`: `Paired` mang [`PairedEvidence`] (không dựng được ngoài module nhận), một gói,
+/// một lần áp.
+#[derive(Debug, Default)]
 pub enum PackageOrigin {
-    Paired,
+    Paired(PairedEvidence),
     EncryptedFile,
     #[default]
     PlainFile,
+}
+
+/// Bằng chứng "chính tiến trình này vừa nhận gói qua kết nối đã ghép đôi" (ADR 0014 mục 2.9). Trường
+/// riêng tư, không hàm dựng công khai, không `Default`/`Clone`/`Deserialize`: chưa ai tạo được; module
+/// nhận gói thêm hàm dựng (PR C3).
+#[derive(Debug)]
+pub struct PairedEvidence {
+    _private: (),
 }
 
 /// Kế hoạch một app của `Plan.apps` có trong gói (ADR 0014 mục 7, 8). Mọi trường chép từ
@@ -479,6 +490,8 @@ fn same_app(u: &UninstallName, rec: &AppRecord) -> bool {
 
 /// `p` nằm dưới hoặc bằng `dir` (cùng gốc, so theo thành phần, không phân biệt hoa thường), như
 /// `tos_model::apps` (hàm đó không công khai).
+// TODO(P6-3): đổi sang `tos_model::name::path_under_loose` cùng lúc với `Manifest::narrowed` (sigma,
+// bảng upcase NTFS; test `greek_medial_sigma_still_counts_as_inside_tree`).
 fn is_under(p: &LogicalPath, dir: &LogicalPath) -> bool {
     if p.root != dir.root {
         return false;

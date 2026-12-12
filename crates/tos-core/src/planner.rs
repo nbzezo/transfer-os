@@ -149,7 +149,8 @@ pub struct UninstallName {
     pub publisher: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+/// Không `Clone`: `origin` có thể mang bằng chứng ghép đôi chỉ dùng một lần (ADR 0014 mục 2.9).
+#[derive(Debug)]
 pub struct Job {
     /// Thư mục trước (nông → sâu), rồi file, registry (theo thứ tự manifest), cài đặt.
     pub items: Vec<Item>,
