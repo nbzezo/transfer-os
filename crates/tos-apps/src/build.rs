@@ -16,7 +16,8 @@
 //! 7. chỉ app ra `CopyWhole`: duyệt cây thư mục cài rồi [`assemble`], gộp khối chặn của `assemble` rồi `classify` lại.
 //!
 //! **Hạ khỏi `CopyWhole` không thêm `AppBlock`:** không có thư mục cài, trùng thư mục cài với app đứng trước, cây vượt
-//! [`MAX_INSTALL_ITEMS`], lỗi duyệt cây (kể cả bỏ sót mục), ổ không được chụp → `strategy = ManualOnly`, giữ `tier`,
+//! [`MAX_INSTALL_ITEMS`], lỗi duyệt cây (kể cả bỏ sót mục), ổ không được chụp, tên trùng theo bậc lỏng trong cây
+//! ([`REASON_NAME_CASE`]) → `strategy = ManualOnly`, giữ `tier`,
 //! câu lý do cuối của `classify` (câu về chép nguyên khối) thay bằng một câu cố định `REASON_*`, bỏ cây và thành phần
 //! tầng B. `check_apps` chỉ cấm `CopyWhole` có `blocks`, nên `ManualOnly` không `blocks` vẫn hợp lệ. Thư mục cài không
 //! ánh xạ được (`install_dir_unmapped`) thì thêm `AppBlock::InstallDirUnmapped` **trước khi duyệt**, kết quả như
@@ -41,7 +42,10 @@
 //! chép riêng, để mọi manifest dựng ra qua `check_apps`: sở hữu, đếm `install_tree`, "thành phần là cha" theo bậc
 //! **lỏng** (chặn); exe chính dưới thư mục cài theo bậc **chặt** (cấp lòng tin). Dùng lại `ItemId` (tra cứu) theo khóa
 //! chặt [`strict_key`] (bắc cầu); va chạm theo bậc lỏng (`K` và `\u{212A}`) phát hiện bằng ba tập như
-//! `tos_package::validate`, mục sau bị bỏ thay vì tạo hai mục mà gói sẽ từ chối.
+//! `tos_package::validate`, mục sau bị bỏ thay vì tạo hai mục mà gói sẽ từ chối, và không dùng lại mã của mục kia:
+//! va chạm trong cây thư mục cài (với chính cây, mục đã có hay cây đứng trước) → hạ app khỏi `CopyWhole`
+//! ([`REASON_NAME_CASE`]) trước khi thêm mục nào của cây; mục quy tắc bị bỏ → ghi chú [`NOTE_NAME_CASE_DROPPED`] (quy
+//! tắc nhạy cảm: [`NOTE_NAME_CASE_DROPPED_SENSITIVE`]).
 //!
 //! **Outlook:** app đầu tiên khớp quy tắc có `stop_processes` chứa `outlook.exe` nhận `outlook_items`; không có thì app
 //! đầu tiên của quy tắc [`OFFICE_RULE`] (Office Click-to-Run không có khóa Uninstall riêng cho Outlook).
@@ -100,6 +104,17 @@ pub const REASON_TREE_UNREADABLE: &str =
 /// Hạ khỏi `CopyWhole`: ổ chứa thư mục cài không được chụp (VSS).
 pub const REASON_NOT_SNAPSHOTTED: &str =
     "Không chụp được ổ chứa thư mục cài nên không chép nguyên khối được: cài lại bằng tay.";
+
+/// Hạ khỏi `CopyWhole`: cây thư mục cài có hai tên mà cách so lỏng coi là một (`K`/`\u{212A}`, `ς`/`σ`, `İ`/`i̇`) hoặc
+/// trùng lỏng một mục đã có. Gói từ chối hai mục như vậy (`tos_package::validate`), nên không chép đủ cây được.
+pub const REASON_NAME_CASE: &str = "Thư mục cài có tên tệp chỉ khác tên khác về chữ hoa/thường nên không chép nguyên khối được: cài lại bằng tay.";
+
+/// Mục tệp của quy tắc trùng lỏng một mục đã có (gói không mang được cả hai): mục sau bị bỏ.
+pub const NOTE_NAME_CASE_DROPPED: &str =
+    "Có tệp cài đặt chỉ khác tên một tệp khác về chữ hoa/thường nên không mang sang được.";
+/// Như [`NOTE_NAME_CASE_DROPPED`], quy tắc đánh dấu nhạy cảm.
+pub const NOTE_NAME_CASE_DROPPED_SENSITIVE: &str =
+    "Có tệp cài đặt nhạy cảm chỉ khác tên một tệp khác về chữ hoa/thường nên không mang sang được.";
 
 /// Quy tắc của app giải lỗi: không có mục cài đặt nào từ quy tắc.
 pub const NOTE_RULE_UNRESOLVED: &str =
@@ -252,8 +267,16 @@ pub fn build_apps(input: &AppsInput, src: &dyn BuildSource) -> AppsBuilt {
     clear_nested_main_exe(&mut work);
 
     let mut items = Items::new(input);
-    // Cây thư mục cài trước: mục quy tắc trùng đường dẫn dùng lại mã và nhóm của cây.
-    for w in &work {
+    // Cây thư mục cài trước: mục quy tắc trùng đường dẫn dùng lại mã và nhóm của cây. Cây có tên trùng lỏng (với chính
+    // nó hay mục đã có, cây đứng trước) thì không chép đủ được: hạ app trước khi thêm mục nào của cây.
+    for w in work.iter_mut() {
+        if w.tree.is_empty() {
+            continue;
+        }
+        if items.collides(&w.tree) {
+            w.demote(REASON_NAME_CASE);
+            continue;
+        }
         let group = w.app.name.as_str();
         for kind in &w.tree {
             let owner = profile_owner(fs_path(kind));
@@ -616,6 +639,7 @@ fn add_rule_items(
     let group = w.app.name.clone();
     let mut ids = IdList::default();
     let mut unreadable = false;
+    let mut dropped = false;
     for t in &targets.files {
         match src.walk_target(t, &targets.excludes) {
             Ok(kinds) => {
@@ -625,8 +649,10 @@ fn add_rule_items(
                     {
                         continue;
                     }
-                    if let Some(id) = items.fs_item(kind, &group, t.owner.clone()) {
-                        ids.push(id);
+                    match items.fs_item(kind, &group, t.owner.clone()) {
+                        Some(id) => ids.push(id),
+                        // Trùng lỏng một mục đã có: không dùng lại mã của mục kia (khác tệp), báo thiếu.
+                        None => dropped = true,
                     }
                 }
             }
@@ -656,6 +682,14 @@ fn add_rule_items(
     }
     if unreadable {
         push_notes(&mut w.notes, &[NOTE_SETTINGS_UNREADABLE.to_string()]);
+    }
+    if dropped {
+        let note = if targets.sensitive {
+            NOTE_NAME_CASE_DROPPED_SENSITIVE
+        } else {
+            NOTE_NAME_CASE_DROPPED
+        };
+        push_notes(&mut w.notes, &[note.to_string()]);
     }
     for id in ids.order {
         w.components.push(id);
@@ -881,7 +915,31 @@ impl Items {
         id
     }
 
+    /// `tree` (chỉ `File`/`Directory`) có mục mà [`Self::fs_item`] sẽ bỏ: khác mọi mục đã có và mục khác của chính nó
+    /// theo bậc chặt nhưng trùng một trong số đó theo bậc lỏng. Không thêm gì.
+    fn collides(&self, tree: &[ItemKind]) -> bool {
+        let mut strict: HashSet<(PathRoot, String)> = HashSet::new();
+        let mut loose: [HashSet<(PathRoot, String)>; 3] = Default::default();
+        for kind in tree {
+            let path = fs_path(kind);
+            let key = path_key(path);
+            // Trùng chặt mục đã có: dùng lại mã; khóa lỏng của mục đó đã nằm trong `self.loose`.
+            if self.paths.contains_key(&key) || !strict.insert(key) {
+                continue;
+            }
+            let keys = LooseKeys::new(&path.rel);
+            for ((mine, theirs), k) in loose.iter_mut().zip(&self.loose).zip(keys.keys()) {
+                let e = (path.root.clone(), k.clone());
+                if theirs.contains(&e) || !mine.insert(e) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Mục `File`/`Directory`: `Admin`, chủ `owner` (ADR 0014 mục 2.8, như thư mục dữ liệu). Trùng đường dẫn → mã cũ.
+    /// `None`: trùng lỏng một mục đã có (gói sẽ từ chối hai mục), mục **không** được thêm và không dùng lại mã kia.
     fn fs_item(&mut self, kind: ItemKind, group: &str, owner: Option<Sid>) -> Option<ItemId> {
         let (path, is_dir) = match &kind {
             ItemKind::File(f) => (f.path.clone(), false),
