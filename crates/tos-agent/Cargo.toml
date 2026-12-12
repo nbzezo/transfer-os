@@ -8,20 +8,20 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[dependencies]
+# Mọi phụ thuộc chỉ cho đích Windows: tos-agent là dịch vụ admin chỉ chạy trên Windows; ngoài Windows thư viện rỗng
+# (`#![cfg(windows)]` ở lib.rs) và tệp chạy chỉ báo lỗi.
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4.4"
 serde_json = "1.0.157"
 tos-core = { path = "../tos-core", features = ["net"] }
 tos-ipc = { path = "../tos-ipc" }
 tos-model = { path = "../tos-model" }
 tos-package = { path = "../tos-package" }
 tos-transport = { path = "../tos-transport" }
+tos-win = { path = "../tos-win" }
 tracing = "0.1.44"
 
-[target.'cfg(windows)'.dependencies]
-getrandom = "0.4.4"
-tos-win = { path = "../tos-win" }
-
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 tempfile = "3.27.0"
 # Bắt log `tracing` trong test (log thời gian Argon2 không chứa mật khẩu); đã có trong cây phụ thuộc qua tos-core.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

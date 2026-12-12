@@ -8,6 +8,10 @@
 //! `Event::Progress`/`Event::Finished`. Khi có việc, chỉ các lệnh trong [`allowed_while_busy`]
 //! được nhận, còn lại trả `InvalidState` (ADR 0009 cuối mục 1).
 
+// Chỉ có trên Windows: tos-agent là dịch vụ admin của Windows (pipe, tos-win). Ngoài Windows crate rỗng, để workspace
+// kiểm được trên Linux.
+#![cfg(windows)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
