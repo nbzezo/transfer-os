@@ -1,0 +1,19 @@
+{
+  "name": "iTaxViewer",
+  "category": "Business",
+  "display_match": [
+    "iTaxViewer",
+    "iTaxViewer *"
+  ],
+  "always": false,
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "iTaxViewer chỉ dùng để đọc và in tờ khai thuế dạng XML, không giữ dữ liệu riêng. File tờ khai nằm trong thư mục của người dùng (Tài liệu, Tải về...) được chuyển cùng các thư mục đó."
+  ],
+  "post": [
+    "Trên máy mới: cài iTaxViewer bản mới nhất từ trang của Tổng cục Thuế (gdt.gov.vn) hoặc mục hỗ trợ của Cổng dịch vụ công thuế, rồi mở thử một tờ khai XML."
+  ],
+  "source": "tos"
+}
