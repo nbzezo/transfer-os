@@ -1,6 +1,7 @@
 //! Thư mục nhật ký của agent `data_dir\logs` (CP-6, ADR 0018 mục 8).
 //!
-//! - `logs` mở từng cấp từ gốc ổ theo handle, không đi qua liên kết; chưa có thì tạo; luôn đặt lại chủ sở hữu
+//! - Gốc dữ liệu và `logs` mở/tạo trước bằng [`crate::data_root::open_data_root`] (CP-7: chỉ admin từ lần tạo đầu,
+//!   lệch mẫu thì lỗi). Rồi `logs` mở từng cấp từ gốc ổ theo handle, không đi qua liên kết; đặt chủ sở hữu
 //!   Administrators và DACL được bảo vệ Administrators + SYSTEM ([`ADMIN_ONLY_DIR_SDDL`]), như `staging`.
 //! - File nhật ký mới tạo với security descriptor gắn **ngay lúc tạo**: chủ sở hữu Administrators tường minh
 //!   ([`LOG_FILE_SDDL`]), không lúc nào mang ACL kế thừa.
@@ -59,9 +60,10 @@ pub struct LogDir {
 }
 
 impl LogDir {
-    /// Mở (chưa có thì tạo) `data_dir\logs`. Cần chạy quyền admin. `data_dir` phải là đường dẫn tuyệt đối có ổ; cấp
-    /// nào chưa có thì tạo từng cấp từ gốc ổ theo handle, gặp liên kết thì dừng (không tạo gì ở đích của liên kết).
+    /// Mở `data_dir\logs` sau [`crate::data_root::open_data_root`] (tạo gốc và `logs` chỉ admin nếu chưa có). Cần chạy
+    /// quyền admin. `data_dir` phải là đường dẫn tuyệt đối có ổ.
     pub fn open(data_dir: &Path) -> Result<Self> {
+        crate::data_root::open_data_root(data_dir)?;
         Self::open_with(
             data_dir,
             ADMIN_ONLY_DIR_SDDL,
@@ -70,7 +72,8 @@ impl LogDir {
         )
     }
 
-    /// Như [`open`](Self::open) với SDDL và chủ sở hữu được nhận khác (test không cần admin).
+    /// Như [`open`](Self::open) với SDDL và chủ sở hữu được nhận khác (test không cần admin), không qua `open_data_root`:
+    /// `data_dir` phải có sẵn; chỉ `logs` được tạo (một cấp).
     fn open_with(
         data_dir: &Path,
         dir_sddl: &str,
@@ -78,12 +81,6 @@ impl LogDir {
         owners: Vec<String>,
     ) -> Result<Self> {
         let (root, data_rel) = split_volume(data_dir)?;
-        // Không dùng `create_dir_all` (đi theo junction): mỗi cấp mở lại từ gốc ổ, không theo liên kết.
-        let mut level = PathBuf::new();
-        for name in data_rel.components() {
-            level.push(name);
-            open_beneath(&root, &level, Open::DirOrCreate, 0, KEEP_SHARE)?;
-        }
         let rel = data_rel.join(LOGS_DIR);
         let dir = open_beneath(
             &root,
@@ -316,14 +313,13 @@ mod tests {
         assert!(fs::read_dir(&target.0).unwrap().next().is_none());
     }
 
-    /// Các cấp của `data_dir` chưa có được tạo (từng cấp, theo handle).
+    /// Cấp tạo gốc dữ liệu thuộc `data_root::open_data_root` (CP-7): `LogDir` không tạo cấp nào của `data_dir`.
     #[test]
-    fn missing_data_dir_levels_are_created() {
+    fn missing_data_dir_levels_are_not_created() {
         let t = data_dir();
         let deep = t.0.join("a").join("b");
-        let logs = open_as_me(&deep).unwrap();
-        drop(logs.open_append("agent.log").unwrap().unwrap());
-        assert!(deep.join(LOGS_DIR).join("agent.log").exists());
+        assert!(open_as_me(&deep).is_err());
+        assert!(!t.0.join("a").exists());
     }
 
     #[test]

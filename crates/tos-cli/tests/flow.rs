@@ -11,8 +11,8 @@ use std::time::Duration;
 use tos_cli::secret::Secrets;
 use tos_cli::target::{ApplyOpts, test_target};
 use tos_cli::{
-    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, PACKAGE_UNENCRYPTED_WARNING,
-    TestMachine, exit_code, source, target,
+    EXIT_BLOCKED, EXIT_DATA_DIR, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env,
+    PACKAGE_UNENCRYPTED_WARNING, TestMachine, exit_code, source, target,
 };
 use tos_core::TargetUser;
 use tos_model::{Sid, UserProfile};
@@ -93,6 +93,7 @@ fn lab(dst_name: &str) -> Lab {
         appliers: vec![],
         cloud: vec![],
         signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,
@@ -305,6 +306,39 @@ fn export_import_rollback_with_user_rename() {
             .iter()
             .all(|q| !q.contains("Mã ghép đôi"))
     );
+}
+
+/// CP-7 qua `tos_win::data_root` thật: gốc mới thì tạo đủ sáu mục con và nhập được; gốc có sẵn mang ACL kế thừa
+/// (bản thử trước CP-7) thì `import`, `rollback`, `accept` dừng mã 11 với câu cố định, không ghi gì, kể cả nhật ký.
+#[test]
+fn data_dir_is_checked_by_real_data_root() {
+    let mut lab = lab("newuser");
+    lab.machine.real_data_root = true;
+    let usb = lab.root.join("usb");
+    let opts = ApplyOpts {
+        maps: vec![("olduser".into(), "newuser".into())],
+        ..Default::default()
+    };
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::export(&mut e, &usb, &[]).unwrap();
+    target::import(&mut e, &usb, None, &opts).unwrap();
+    for c in tos_core::DATA_CHILDREN {
+        assert!(lab.root.join("data").join(c).is_dir(), "{c}");
+    }
+
+    let old = lab.root.join("data-cu");
+    fs::create_dir(&old).unwrap();
+    let mut e = env(&lab, "data-cu", Arc::new(Mutex::new(vec![])));
+    let errs = [
+        target::import(&mut e, &usb, None, &opts).unwrap_err(),
+        target::rollback(&mut e, true).unwrap_err(),
+        target::accept(&mut e).unwrap_err(),
+    ];
+    for err in errs {
+        assert_eq!(exit_code(&err), EXIT_DATA_DIR, "{err:#}");
+        assert_eq!(err.to_string(), tos_cli::DATA_DIR_UNTRUSTED_MSG);
+    }
+    assert!(fs::read_dir(&old).unwrap().next().is_none(), "không ghi gì");
 }
 
 /// ADR 0008 mục 5: `export` luôn in cảnh báo gói chưa mã hóa trước khi ghi; không chặn chuyển,
@@ -867,7 +901,8 @@ fn declined_pairing_code_changes_nothing() {
             "{data}: đã nhận khối"
         );
     }
-    assert!(!lab.root.join(r"dst-data\journal").exists());
+    // Gốc dữ liệu (CP-7) tạo `journal` rỗng; journal chưa mở.
+    assert!(empty_dir(&lab.root.join(r"dst-data\journal")));
     assert_eq!(tree(&lab.dst), before);
 }
 
@@ -1646,4 +1681,9 @@ fn copy_dir(from: &Path, to: &Path) {
             fs::copy(&p, to.join(e.file_name())).unwrap();
         }
     }
+}
+
+/// Thư mục chưa có, hoặc có mà rỗng.
+fn empty_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }

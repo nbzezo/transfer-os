@@ -9,9 +9,10 @@ use tos_model::{ItemKind, ItemStatus, Manifest, ModelError, Report};
 
 use crate::journal::io_at;
 
-/// Ghi `report.json` và `report.html` vào `dir`.
+/// Ghi `report.json` và `report.html` vào `dir` (`reports\<gói>`). Chỉ tạo một cấp: `reports` có sẵn nhờ
+/// `FsOps::open_data_root` của bên gọi (CP-7).
 pub fn write_report(dir: &Path, report: &Report, manifest: &Manifest) -> Result<(), ModelError> {
-    fs::create_dir_all(dir).map_err(io_at(dir))?;
+    crate::create_one(dir)?;
     let json =
         serde_json::to_string_pretty(report).map_err(|e| ModelError::Other(e.to_string()))?;
     let (j, h) = (dir.join("report.json"), dir.join("report.html"));

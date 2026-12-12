@@ -482,6 +482,9 @@ pub enum ErrorCode {
     PasswordRequired,
     /// Mật khẩu sai **hoặc** thông tin khóa trong gói hỏng; không phân biệt được (ADR 0015 mục 2, 7).
     WrongPassword,
+    /// Thư mục dữ liệu `%ProgramData%\TransferOS` (hay một mục con có sẵn) không đạt mẫu chỉ admin: agent không ghi gì
+    /// (CP-7, ADR 0018 mục 9). `message` là câu cố định `tos_model::DATA_DIR_UNTRUSTED`; GUI hiện nguyên văn.
+    DataDirUntrusted,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]

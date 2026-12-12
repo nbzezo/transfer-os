@@ -378,11 +378,13 @@ fn debug_level_raises_only_tos_crates() {
 #[ignore = "cần quyền Administrator"]
 fn win_fs_agent_log_real_store_is_admin_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let first = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    // Gốc dữ liệu mới (CP-7): `open_data_root` tạo nó chỉ admin; thư mục tạm có ACL kế thừa thì bị từ chối.
+    let data = tmp.path().join("TransferOS");
+    let first = AgentLog::new(win_store(data.clone()), Limits::default());
     first.activate();
     emit(&first, 1, "lan mot");
     drop(first);
-    let logs = tmp.path().join("logs");
+    let logs = data.join("logs");
     let dir = tos_win::walk::read_sddl(&logs).unwrap();
     assert!(dir.starts_with("O:BA"), "{dir}");
     let dacl = &dir[dir.find("D:").unwrap()..];
@@ -396,11 +398,11 @@ fn win_fs_agent_log_real_store_is_admin_only() {
     assert_eq!(sids, ["BA", "SY"], "{dir}");
     let file = tos_win::walk::read_sddl(&logs.join(LOG_FILE)).unwrap();
     assert!(file.starts_with("O:BA"), "{file}");
-    let second = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    let second = AgentLog::new(win_store(data.clone()), Limits::default());
     second.activate();
     emit(&second, 1, "lan hai");
     drop(second);
-    let text = read_log(tmp.path(), LOG_FILE);
+    let text = read_log(&data, LOG_FILE);
     assert!(
         text.contains("lan mot") && text.contains("lan hai"),
         "{text}"
@@ -414,15 +416,17 @@ fn win_fs_agent_log_real_store_is_admin_only() {
 #[ignore = "cần quyền Administrator"]
 fn win_fs_agent_log_foreign_owner_stays_in_ram() {
     let tmp = tempfile::tempdir().unwrap();
-    let first = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    // Gốc dữ liệu mới (CP-7): `open_data_root` tạo nó chỉ admin; thư mục tạm có ACL kế thừa thì bị từ chối.
+    let data = tmp.path().join("TransferOS");
+    let first = AgentLog::new(win_store(data.clone()), Limits::default());
     first.activate();
     emit(&first, 1, "cua admin");
     drop(first);
-    let path = tmp.path().join("logs").join(LOG_FILE);
+    let path = data.join("logs").join(LOG_FILE);
     let me = tos_win::profile::current_user_sid().unwrap();
     tos_win::backup::set_sddl(&path, &format!("O:{me}")).unwrap();
     let before = std::fs::read(&path).unwrap();
-    let second = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    let second = AgentLog::new(win_store(data.clone()), Limits::default());
     second.activate();
     emit(&second, 1, "khong duoc ghi");
     drop(second);

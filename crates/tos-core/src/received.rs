@@ -346,7 +346,8 @@ impl ReceivedStore {
             .package_dir(id)
             .ok_or_else(|| ModelError::Other(format!("mã gói không hợp lệ: {id}")))?;
         let fail = state_error(id);
-        fs::create_dir_all(&self.dir).map_err(&fail)?;
+        // Gốc dữ liệu do bên gọi mở trước (`FsOps::open_data_root`); chỉ tạo một cấp, không bao giờ tạo gốc.
+        crate::create_one(&self.dir)?;
         if is_link(&self.dir).map_err(&fail)? {
             return Err(state_dir_linked(id));
         }
@@ -1035,6 +1036,9 @@ mod tests {
             self.0.lock().unwrap().push(dir.to_path_buf());
             Ok(())
         }
+        fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+            crate::plain_data_root(data_dir)
+        }
     }
 
     fn state(received_unix: i64) -> PackageState {
@@ -1552,6 +1556,9 @@ mod lock_tests {
         fn protect_dir(&self, _: &Path) -> Result<(), ModelError> {
             Ok(())
         }
+        fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+            crate::plain_data_root(data_dir)
+        }
     }
 
     const P: &str = "goi-nen";
@@ -1790,6 +1797,9 @@ mod drive_tests {
         }
         fn protect_dir(&self, _: &Path) -> Result<(), ModelError> {
             Ok(())
+        }
+        fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+            crate::plain_data_root(data_dir)
         }
     }
 

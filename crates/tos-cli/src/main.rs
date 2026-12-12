@@ -319,7 +319,7 @@ fn run(cli: Cli, from_env: Option<Zeroizing<String>>) -> anyhow::Result<()> {
     }) {
         eprintln!("Cảnh báo: không bắt được Ctrl+C ({e})");
     }
-    let mut env = Env::real(Box::new(ask_stdin), cli.log_debug);
+    let mut env = Env::real(Box::new(ask_stdin), cli.log_debug)?;
     env.secrets.from_env = from_env;
     match cli.cmd {
         Cmd::Scan { users } => source::scan(&mut env, &users),

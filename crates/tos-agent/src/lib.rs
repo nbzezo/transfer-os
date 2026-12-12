@@ -706,8 +706,14 @@ fn invalid(message: impl Into<String>) -> IpcError {
     err(ErrorCode::InvalidState, message)
 }
 
+/// Lỗi chung → `Failed`. Riêng gốc dữ liệu lệch mẫu chỉ admin (câu cố định [`tos_model::DATA_DIR_UNTRUSTED`], có thể
+/// đã bị bọc thêm ngữ cảnh) → `DataDirUntrusted` với đúng câu cố định để GUI hiện nguyên văn (CP-7).
 fn failed(e: impl std::fmt::Display) -> IpcError {
-    err(ErrorCode::Failed, e.to_string())
+    let message = e.to_string();
+    if message.contains(tos_model::DATA_DIR_UNTRUSTED) {
+        return err(ErrorCode::DataDirUntrusted, tos_model::DATA_DIR_UNTRUSTED);
+    }
+    err(ErrorCode::Failed, message)
 }
 
 /// Chữ ổ (hoa) của một đường dẫn `X:\...` (bỏ tiền tố `\\?\`).
@@ -794,11 +800,17 @@ impl Agent {
         self.log = Some(log);
     }
 
-    /// Bắt đầu việc của máy đích (đã qua kiểm vai và trạng thái, trước lần ghi đĩa đầu): mở file nhật ký.
-    fn log_target(&self) {
+    /// Bắt đầu việc của máy đích (lần ghi đĩa đầu của vai này): mở/tạo gốc dữ liệu chỉ admin (CP-7, ADR 0018 mục 9)
+    /// rồi mở nhật ký ra file. Gốc lệch mẫu → `ErrorCode::DataDirUntrusted`, không ghi gì.
+    fn enter_target(&self) -> Result<(), IpcError> {
+        self.machine
+            .fs()
+            .open_data_root(&self.cfg.data_dir)
+            .map_err(failed)?;
         if let Some(l) = &self.log {
             l.activate();
         }
+        Ok(())
     }
 
     /// Bắt đầu việc của máy nguồn: nhật ký chỉ trong RAM tới hết tiến trình (ADR 0018).
@@ -1325,7 +1337,7 @@ impl Agent {
         }
         // Máy đích: `start` tạo `incoming` (lần ghi đĩa đầu của vai này).
         match role {
-            Role::Target => self.log_target(),
+            Role::Target => self.enter_target()?,
             Role::Source => self.log_source(),
         }
         self.generation += 1;
@@ -1496,7 +1508,7 @@ impl Agent {
         let mut source =
             FileSource::open(&root, &id).map_err(|e| failed(format!("Mở gói: {e}")))?;
         if !self.source_active() {
-            self.log_target();
+            self.enter_target()?;
         }
         // Chỉ để hỏi mật khẩu sớm, trước khi băm lại cả gói; không phải căn cứ an ninh (gói có thể bị tráo sau
         // lần đọc này). Lỗi ở đây để bước kiểm đủ bên dưới báo.
@@ -1779,7 +1791,7 @@ impl Agent {
         let Some((root, id)) = self.package.clone() else {
             return Err(invalid("Chưa có gói (nhập gói trước)."));
         };
-        self.log_target();
+        self.enter_target()?;
         // Gói này, hay gói nền của nó (áp xong sẽ bị dọn), đang là gói nền của lần nhận qua mạng đang chạy.
         let base_id = self.package_base.as_ref().map(|b| b.id.clone());
         let held = |pairing: &dyn Pairing| {
@@ -2056,7 +2068,7 @@ impl Agent {
                 "Không có lần chuyển nào của gói {package_id} để hoàn tác."
             )));
         }
-        self.log_target();
+        self.enter_target()?;
         let journal = match self
             .journal
             .lock()

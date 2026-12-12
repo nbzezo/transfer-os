@@ -5,7 +5,9 @@
 //! - Một client: đúng tiến trình `--client-pid` (kiểm PID; SID lấy từ token của nó, ADR 0003).
 //! - `--no-elevate`: chế độ test (`launch_agent(.., false)`), **chỉ có ở bản debug**: không đòi quyền
 //!   admin, không kiểm thư mục exe của client (test chạy từ `target\debug\deps`).
-//! - `--data-dir`: thư mục dữ liệu (mặc định `%ProgramData%\TransferOS`, chung với `tos-cli`).
+//! - `--data-dir`: thư mục dữ liệu khác `<ProgramData>\TransferOS` (known folder, chung với `tos-cli`), **chỉ có ở bản
+//!   debug** (test): bản phát hành gặp tham số này thì thoát mã 2. Bản debug in cảnh báo ra stderr; ngoài mô hình đe
+//!   dọa (CP-7, ADR 0018 mục 9).
 //! - `--log-debug`: nhật ký mức debug cho crate `tos-*`, **chỉ có ở bản debug**. Mức không đọc từ `RUST_LOG`.
 //!
 //! Nhật ký (CP-6, ADR 0018 mục 8): vùng đệm RAM từ đầu; `data_dir\logs\agent.log` chỉ mở ở lần đầu agent làm việc của
@@ -68,7 +70,8 @@ mod win {
                 "--client-pid" => pid = it.next().and_then(|p| p.parse().ok()),
                 // Chỉ bản debug (test): bản phát hành không bỏ kiểm tra client được (review PR #3).
                 "--no-elevate" if cfg!(debug_assertions) => no_elevate = true,
-                "--data-dir" => data_dir = it.next().map(PathBuf::from),
+                // Chỉ bản debug (CP-7): bản phát hành luôn dùng `<ProgramData>\TransferOS` từ known folder.
+                "--data-dir" if cfg!(debug_assertions) => data_dir = it.next().map(PathBuf::from),
                 // Chỉ bản debug, như `--no-elevate`: bản phát hành không có đường nào nâng mức nhật ký.
                 "--log-debug" if cfg!(debug_assertions) => log_debug = true,
                 // Không có `--user-sid`: SID lấy từ token của client (review PR #3).
@@ -87,11 +90,17 @@ mod win {
     pub fn run() -> Result<(), (i32, String)> {
         tos_win::pipe::harden_dll_search().map_err(|e| (1, e.to_string()))?;
         let a = args().map_err(|e| (2, e))?;
-        let data_dir = a.data_dir.clone().unwrap_or_else(|| {
-            let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-            PathBuf::from(base).join("TransferOS")
-        });
-        // Nhật ký: RAM trước, file mở khi biết là máy đích (`Agent::log_target`). Panic hook không ghi payload.
+        let data_dir = match a.data_dir.clone() {
+            Some(d) => {
+                eprintln!(
+                    "tos-agent: cảnh báo: --data-dir chỉ dành cho test (bản debug), không kiểm thư mục cha là ProgramData"
+                );
+                d
+            }
+            // Known folder, không đọc biến môi trường (CP-7).
+            None => tos_win::data_root::default_data_dir().map_err(|e| (1, e.to_string()))?,
+        };
+        // Nhật ký: RAM trước, file mở khi biết là máy đích (`Agent::enter_target`). Panic hook không ghi payload.
         let log = AgentLog::new(win_store(data_dir.clone()), Limits::default());
         if let Err(e) = log.install(a.log_debug) {
             eprintln!("tos-agent: {e}");

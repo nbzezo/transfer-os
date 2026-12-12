@@ -46,8 +46,16 @@ pub const EXIT_TIMEOUT: i32 = 8;
 pub const EXIT_BAD_PACKAGE: i32 = 9;
 /// Cần người trả lời nhưng đang chạy không người (`run --non-interactive`, `unattended = true`).
 pub const EXIT_NEEDS_HUMAN: i32 = 10;
+/// Thư mục dữ liệu `%ProgramData%\TransferOS` (hay một mục con có sẵn) không đạt mẫu chỉ admin hoặc là liên kết:
+/// không ghi gì. IT xóa thư mục bằng quyền quản trị rồi chạy lại (CP-7, ADR 0018 mục 9).
+pub const EXIT_DATA_DIR: i32 = 11;
 /// Người dùng bấm Ctrl+C (quy ước 128 + SIGINT).
 pub const EXIT_CANCELLED: i32 = 130;
+
+/// Câu của [`EXIT_DATA_DIR`]: đường dẫn cố định, không đường dẫn của người dùng; nói đúng việc IT phải làm.
+pub const DATA_DIR_UNTRUSTED_MSG: &str = "thư mục dữ liệu %ProgramData%\\TransferOS có quyền không đúng (không chỉ \
+     quản trị viên, hoặc là liên kết). Nhờ IT xóa thư mục này bằng quyền quản trị (xem HUONG-DAN-IT mục 7, mã 11) \
+     rồi chạy lại lệnh.";
 
 /// Lỗi kèm mã thoát riêng; thông báo tiếng Việt cho người dùng.
 #[derive(Debug)]
@@ -96,7 +104,7 @@ pub fn fail_logged(code: i32, msg: impl Into<String>, log: impl Into<String>) ->
 }
 
 /// Mã thoát của một lỗi: `Fail` mang mã riêng; không có thì theo nguyên nhân trong chuỗi lỗi
-/// (hết giờ → 8, gói hỏng → 9); còn lại 1.
+/// (thư mục dữ liệu lệch mẫu chỉ admin → 11, hết giờ → 8, gói hỏng → 9); còn lại 1.
 pub fn exit_code(e: &anyhow::Error) -> i32 {
     if let Some(f) = e.downcast_ref::<Fail>() {
         return f.code;
@@ -109,10 +117,15 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
                 _ => {}
             }
         }
-        if let Some(tos_model::ModelError::InvalidPackage(_)) =
-            cause.downcast_ref::<tos_model::ModelError>()
-        {
-            return EXIT_BAD_PACKAGE;
+        match cause.downcast_ref::<tos_model::ModelError>() {
+            Some(tos_model::ModelError::InvalidPackage(_)) => return EXIT_BAD_PACKAGE,
+            Some(tos_model::ModelError::DataDirUntrusted) => return EXIT_DATA_DIR,
+            _ => {}
+        }
+        match cause.downcast_ref::<tos_win::WinError>() {
+            Some(tos_win::WinError::DataDirUntrusted) => return EXIT_DATA_DIR,
+            Some(tos_win::WinError::NotElevated) => return EXIT_NOT_ADMIN,
+            _ => {}
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::TimedOut
@@ -170,15 +183,18 @@ pub struct TestMachine {
     pub cloud: Vec<tos_win::settings::cloud::CloudFolder>,
     /// User đích đang đăng nhập (máy thật: hive đã nạp ở `HKEY_USERS\<SID>`).
     pub signed_in: Vec<Sid>,
+    /// Mở gốc dữ liệu bằng `tos_win::data_root` thật (CP-7). `false`: bản giả `plain_data_root`, vì test dựng sẵn
+    /// từng phần thư mục dữ liệu bằng std fs (ACL kế thừa), bản thật sẽ từ chối.
+    pub real_data_root: bool,
 }
 
 impl Env {
-    /// Máy thật: dữ liệu của tos-cli trong `%ProgramData%\TransferOS`. `log_debug`: `--log-debug` (crate `tos-*` mức
-    /// DEBUG; mức không bao giờ lấy từ `RUST_LOG`).
-    pub fn real(ask: Ask, log_debug: bool) -> Self {
-        let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-        Self {
-            data_dir: PathBuf::from(base).join("TransferOS"),
+    /// Máy thật: dữ liệu của tos-cli trong `<ProgramData>\TransferOS`, `ProgramData` lấy từ known folder, không từ
+    /// biến môi trường (CP-7); không có tham số nào đổi được thư mục này. `log_debug`: `--log-debug` (crate `tos-*`
+    /// mức DEBUG; mức không bao giờ lấy từ `RUST_LOG`).
+    pub fn real(ask: Ask, log_debug: bool) -> anyhow::Result<Self> {
+        Ok(Self {
+            data_dir: tos_win::data_root::default_data_dir()?,
             test: None,
             ask,
             warn: Box::new(|m| eprintln!("{m}")),
@@ -193,13 +209,27 @@ impl Env {
                 tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-cli start");
             }),
             secrets: secret::Secrets::keyboard(),
-        }
+        })
     }
 
-    /// Nhật ký của máy mới: `logs\tos.log` trong thư mục dữ liệu.
-    fn log_to_data_dir(&mut self) {
+    /// Lần ghi đầu của máy mới: mở/tạo gốc dữ liệu và sáu mục con chỉ admin (CP-7, ADR 0018 mục 9; test chạy không
+    /// admin thì theo chính sách của `WinFs::protect_dir`), rồi mở nhật ký `logs\tos.log`. Gốc lệch mẫu hay là liên
+    /// kết → [`EXIT_DATA_DIR`], không ghi gì, kể cả nhật ký.
+    fn enter_data_dir(&mut self) -> anyhow::Result<()> {
+        if self.test.as_ref().is_some_and(|t| !t.real_data_root) {
+            tos_core::plain_data_root(&self.data_dir)?;
+        } else {
+            match tos_win::data_root::open_data_root(&self.data_dir) {
+                Ok(()) => {}
+                Err(tos_win::WinError::DataDirUntrusted) => {
+                    return Err(fail(EXIT_DATA_DIR, DATA_DIR_UNTRUSTED_MSG));
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context("mở thư mục dữ liệu")),
+            }
+        }
         let f = self.data_dir.join("logs").join("tos.log");
         (self.log)(Some(&f));
+        Ok(())
     }
 
     pub fn journal_dir(&self) -> PathBuf {
@@ -384,9 +414,24 @@ mod tests {
                 EXIT_PASSWORD,
                 EXIT_TIMEOUT,
                 EXIT_BAD_PACKAGE,
-                EXIT_NEEDS_HUMAN
+                EXIT_NEEDS_HUMAN,
+                EXIT_DATA_DIR
             ],
-            [2, 7, 8, 9, 10]
+            [2, 7, 8, 9, 10, 11]
+        );
+        for e in [
+            anyhow::Error::new(tos_model::ModelError::DataDirUntrusted).context("mở journal"),
+            anyhow::Error::new(tos_win::WinError::DataDirUntrusted).context("mở nhật ký"),
+        ] {
+            assert_eq!(exit_code(&e), EXIT_DATA_DIR, "{e:#}");
+        }
+        let e = anyhow::Error::new(tos_win::WinError::NotElevated).context("mở thư mục dữ liệu");
+        assert_eq!(exit_code(&e), EXIT_NOT_ADMIN, "{e:#}");
+        assert!(DATA_DIR_UNTRUSTED_MSG.contains(r"%ProgramData%\TransferOS"));
+        assert!(DATA_DIR_UNTRUSTED_MSG.contains("Nhờ IT xóa thư mục này bằng quyền quản trị"));
+        assert!(
+            !DATA_DIR_UNTRUSTED_MSG.contains("  "),
+            "một dấu cách giữa các từ"
         );
     }
 

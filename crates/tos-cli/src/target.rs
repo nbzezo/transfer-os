@@ -51,7 +51,7 @@ pub fn import(env: &mut Env, from: &Path, package: Option<&str>, opts: &ApplyOpt
     if opts.dry_run {
         (env.log)(None);
     } else {
-        env.log_to_data_dir();
+        env.enter_data_dir()?;
     }
     let (root, id) = find_package(from, package)?;
     let source = FileSource::open(&root, &id).with_context(|| format!("mở gói {id}"))?;
@@ -491,7 +491,7 @@ pub fn receive(
             "chạy thử (--dry-run) trên máy mới chỉ dùng với import từ ổ rời",
         ));
     }
-    env.log_to_data_dir();
+    env.enter_data_dir()?;
     let incoming = env.incoming_dir();
     // Báo sớm, trước khi nhận cả gói qua mạng.
     if let Some((_, open)) = open_pending(env)? {
@@ -503,7 +503,7 @@ pub fn receive(
             ),
         ));
     }
-    fs::create_dir_all(&incoming).with_context(|| format!("tạo {}", incoming.display()))?;
+    // `incoming` có sẵn nhờ `enter_data_dir` (CP-7): không `create_dir_all` trên đường dữ liệu.
     let mut receiver = NetReceiver::bind(addr).with_context(|| format!("mở cổng {addr}"))?;
     // R-P1-9: thiếu chỗ (dưới 2 × cỡ gói máy cũ báo) thì từ chối trước khi nhận khối nào.
     let space_dir = incoming.clone();
@@ -855,7 +855,6 @@ pub fn apply(
         );
         return Ok(Outcome::Applied);
     }
-    fs::create_dir_all(&journal_dir).with_context(|| format!("tạo {}", journal_dir.display()))?;
     // Trước khi hỏi và tạo hồ sơ: còn lần chuyển dở của gói khác thì dừng khi chưa đổi gì.
     let mut journal = open_journal(&journal_dir, &manifest.package_id)?;
     println!(
@@ -1294,7 +1293,7 @@ fn open_pending(env: &Env) -> Result<Option<(FileJournal, String)>> {
 /// `rollback`: hoàn tác lần chuyển đang mở theo thứ tự ngược (xóa file/thư mục đã chép, trả lại
 /// file bị ghi đè). Lỗi giữa chừng thì chạy lại được.
 pub fn rollback(env: &mut Env, yes: bool) -> Result<()> {
-    env.log_to_data_dir();
+    env.enter_data_dir()?;
     let Some((journal, id)) = open_pending(env)? else {
         println!("Không có lần chuyển nào để hoàn tác.");
         return Ok(());
@@ -1372,7 +1371,7 @@ fn profile_rollback_notice(entries: &[JournalEntry]) -> Vec<String> {
 
 /// `accept`: giữ kết quả; lần chuyển này không hoàn tác được nữa.
 pub fn accept(env: &mut Env) -> Result<()> {
-    env.log_to_data_dir();
+    env.enter_data_dir()?;
     let Some((journal, id)) = open_pending(env)? else {
         println!("Không có lần chuyển nào đang chờ.");
         return Ok(());

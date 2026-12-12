@@ -75,6 +75,7 @@ fn lab() -> Lab {
         appliers: vec![],
         cloud: vec![],
         signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,
@@ -108,8 +109,11 @@ fn dst_env(lab: &Lab, password: Option<&str>) -> Env {
     env(lab, "dst-data", password)
 }
 
+/// Kho `state.json` của máy mới. Gốc dữ liệu dựng trước (như sau một lần chạy, CP-7): kho gói không tạo gốc.
 fn store(lab: &Lab) -> ReceivedStore {
-    ReceivedStore::new(&lab.root.join("dst-data"))
+    let data = lab.root.join("dst-data");
+    tos_core::plain_data_root(&data).unwrap();
+    ReceivedStore::new(&data)
 }
 
 fn packages(usb: &Path) -> Vec<String> {

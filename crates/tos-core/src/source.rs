@@ -345,7 +345,11 @@ pub fn source_path(profiles: &[UserProfile], p: &LogicalPath) -> Option<PathBuf>
         PathRoot::Drive(c) => format!("{}:\\", c.to_ascii_uppercase()),
         PathRoot::ProgramFiles => std::env::var("ProgramFiles").ok()?,
         PathRoot::ProgramFilesX86 => std::env::var("ProgramFiles(x86)").ok()?,
-        PathRoot::ProgramData => std::env::var("ProgramData").ok()?,
+        // Known folder, không đọc biến môi trường (CP-7).
+        PathRoot::ProgramData => tos_win::data_root::program_data_dir()
+            .ok()?
+            .to_string_lossy()
+            .into_owned(),
     };
     p.resolve(&base).ok()
 }

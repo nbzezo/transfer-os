@@ -512,7 +512,8 @@ export type ErrorCode =
   | "base_mismatch"
   | "base_already_applied"
   | "password_required"
-  | "wrong_password";
+  | "wrong_password"
+  | "data_dir_untrusted";
 export type Event =
   | {
       data: {

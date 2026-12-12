@@ -224,16 +224,18 @@ impl FileJournal {
     }
 
     fn open(dir: &Path, ops: Option<&dyn FsOps>) -> Result<Self, ModelError> {
-        fs::create_dir_all(dir).map_err(io_at(dir))?;
+        // Một cấp (CP-7): `journal` của thư mục dữ liệu thật do `FsOps::open_data_root` tạo trước; quên thì cha thiếu →
+        // lỗi, không tạo gốc `%ProgramData%\TransferOS` với ACL kế thừa.
+        crate::create_one(dir)?;
         let backup = dir.join(BACKUP_DIR);
         if let Some(ops) = ops {
             ops.protect_dir(dir)?;
-            fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+            crate::create_one(&backup)?;
             // Thường đã kế thừa từ `dir`; khóa lại phòng `backup/` có sẵn với DACL riêng.
             ops.protect_dir(&backup)?;
             check_entries(dir, ops)?;
         } else {
-            fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+            crate::create_one(&backup)?;
         }
         let path = dir.join(JOURNAL_FILE);
         let mut opts = OpenOptions::new();

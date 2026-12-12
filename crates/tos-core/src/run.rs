@@ -12,8 +12,9 @@ use crate::agent_log::{log_filter, tos_level};
 /// Ghi log `tracing` nối vào cuối file `path`: crate `tos-*` mức INFO (`debug`: DEBUG), crate khác WARN. Không đọc
 /// `RUST_LOG` (CP-6, [`crate::agent_log::log_filter`]). Gọi một lần lúc khởi động `tos-cli`.
 pub fn init_file_log(path: &Path, debug: bool) -> Result<(), ModelError> {
+    // Một cấp (CP-7): `logs` của thư mục dữ liệu do `open_data_root` tạo trước; thư mục gói trên ổ rời do `export`.
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(crate::journal::io_at(dir))?;
+        crate::create_one(dir)?;
     }
     let file = OpenOptions::new()
         .create(true)

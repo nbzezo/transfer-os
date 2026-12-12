@@ -235,7 +235,7 @@ impl Agent {
         if state.removed_unix.is_some() {
             return Err(invalid(removed_line(id)));
         }
-        self.log_target();
+        self.enter_target()?;
         let incoming = self.cfg.incoming_dir();
         let dir = package_dir(&incoming, id).ok_or_else(not_here)?;
         if !state.encrypted && password.is_some() {

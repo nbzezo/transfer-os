@@ -18,6 +18,11 @@ pub use path::*;
 pub use plan::*;
 pub use sddl::remap_sddl;
 
+/// Câu cố định khi gốc dữ liệu `%ProgramData%\TransferOS` (hay mục con có sẵn) không đạt mẫu chỉ admin (CP-7, ADR 0018
+/// mục 9). GUI hiện nguyên văn (mã IPC `data_dir_untrusted`); tos-cli thêm cách xử lý và mã thoát riêng.
+pub const DATA_DIR_UNTRUSTED: &str = "Thư mục dữ liệu của Transfer OS có quyền không đúng. Nhờ IT xóa thư mục bằng \
+     quyền quản trị rồi chạy lại.";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
     #[error("đường dẫn không hợp lệ: {0}")]
@@ -42,6 +47,10 @@ pub enum ModelError {
     /// gói nền lại là gói tăng dần). Ánh xạ sang `ErrorCode::BaseMismatch`.
     #[error("gói nền không khớp với gói tăng dần: {0}")]
     BaseMismatch(String),
+    /// Gốc dữ liệu không đạt mẫu chỉ admin (CP-7, ADR 0018 mục 9). Agent ánh xạ sang `ErrorCode::DataDirUntrusted`,
+    /// tos-cli sang `EXIT_DATA_DIR`. Câu cố định [`DATA_DIR_UNTRUSTED`], không đường dẫn.
+    #[error("{}", DATA_DIR_UNTRUSTED)]
+    DataDirUntrusted,
 }
 
 /// `u64` ghi dạng chuỗi thập phân trong JSON (số > 2^53 mất chính xác trong JavaScript).

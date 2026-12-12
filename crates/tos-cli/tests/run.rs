@@ -71,6 +71,7 @@ fn lab() -> Lab {
         appliers: vec![],
         cloud: vec![],
         signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,
@@ -384,6 +385,40 @@ fn bad_summary_json_combinations_are_usage_errors() {
     assert_eq!(after, before, "không ghi gì");
 }
 
+/// CP-7: tóm tắt và báo cáo không được ghi vào thư mục dữ liệu (kể cả khác hoa thường): mã 2, không ghi gì.
+#[test]
+fn summary_and_report_inside_data_dir_are_usage_errors() {
+    let lab = lab();
+    let before = all_paths(&lab.root);
+    let cfg = config(&lab, "");
+    let mut a = args(&cfg, Role::Target);
+    a.summary_json = Some(lab.root.join("DATA").join("logs").join("x.json"));
+    let e = run(&mut env(&lab, "data"), &a, &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE, "{e:#}");
+    let inside = lab.root.join("bao-cao.toml");
+    let rep = lab.root.join("data").join("reports");
+    fs::write(
+        &inside,
+        format!(
+            "version = 1\nunattended = true\n[target]\nmode = \"import\"\nfrom = '{}'\n[report]\ndir = '{}'\n",
+            lab.usb.display(),
+            rep.display()
+        ),
+    )
+    .unwrap();
+    let e = run(
+        &mut env(&lab, "data"),
+        &args(&inside, Role::Target),
+        &mut no_ready(),
+    )
+    .unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE, "{e:#}");
+    let mut after = all_paths(&lab.root);
+    after.remove(&cfg);
+    after.remove(&inside);
+    assert_eq!(after, before, "không ghi gì");
+}
+
 /// Lỗi cấu hình: mã 2, thông báo tiếng Việt có tên file và dòng; không làm gì.
 #[test]
 fn config_errors_exit_2() {
@@ -532,7 +567,8 @@ fn unattended_wrong_password_is_exit_7() {
     let err = run(&mut e, &args(&cfg, Role::Target), &mut no_ready()).unwrap_err();
     assert_eq!(exit_code(&err), tos_cli::EXIT_PASSWORD, "{err:#}");
     assert!(!lab.root.join(r"dst\newuser\Documents\a.txt").exists());
-    assert!(!lab.root.join(r"dst-data\journal").exists());
+    // Gốc dữ liệu (CP-7) tạo `journal` rỗng; journal chưa mở.
+    assert!(empty_dir(&lab.root.join(r"dst-data\journal")));
 }
 
 /// File mật khẩu và biến môi trường cùng lúc → mã 2 trước khi ghi gì; `encrypt = false` + biến → mã 2.
@@ -584,4 +620,9 @@ fn dry_run_plain_package_does_not_ask() {
     )
     .unwrap();
     assert_eq!(all_paths(&lab.root), before, "không ghi gì");
+}
+
+/// Thư mục chưa có, hoặc có mà rỗng.
+fn empty_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }

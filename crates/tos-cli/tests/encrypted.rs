@@ -84,6 +84,7 @@ fn lab(big: bool) -> Lab {
         appliers: vec![],
         cloud: vec![],
         signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,
@@ -259,7 +260,11 @@ fn wrong_password_is_exit_7_and_changes_nothing() {
     assert_eq!(exit_code(&err), EXIT_PASSWORD, "{err:#}");
 
     assert_eq!(tree(&lab.dst), before);
-    assert!(!lab.root.join(r"data\journal").exists(), "chưa mở journal");
+    // Gốc dữ liệu (CP-7) tạo `journal` rỗng; journal chưa mở.
+    assert!(
+        empty_dir(&lab.root.join(r"data\journal")),
+        "chưa mở journal"
+    );
 
     // Lần thứ hai trên bàn phím đúng → nhập được.
     let mut e = env(&lab, "data", &seen, true);
@@ -513,4 +518,9 @@ fn send_never_overwrites_a_base_candidate() {
         !incoming.join(&id).exists(),
         "máy nhận không nhận byte nào của gói"
     );
+}
+
+/// Thư mục chưa có, hoặc có mà rỗng.
+fn empty_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }
