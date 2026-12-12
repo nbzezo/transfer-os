@@ -53,7 +53,7 @@ function Assert-Verify([string]$root, [string]$expectedPath, [string[]]$wantFail
 }
 
 Write-Host '== 1. Parse =='
-foreach ($f in Get-ChildItem -LiteralPath $here -Filter *.ps1) {
+foreach ($f in Get-ChildItem -LiteralPath $here -File | Where-Object { '.ps1', '.psd1' -contains $_.Extension }) {
     $tok = $null; $err = $null
     [void][Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tok, [ref]$err)
     $bom = ([IO.File]::ReadAllBytes($f.FullName)[0..2] -join ',') -eq '239,187,191'
@@ -61,6 +61,56 @@ foreach ($f in Get-ChildItem -LiteralPath $here -Filter *.ps1) {
     if (-not $ok) { $fail++ }
     Write-Host ("{0,-20} {1}  lỗi parse: {2}  BOM UTF-8: {3}" -f $f.Name, $(if ($ok) { 'PASS' } else { 'FAIL' }), $err.Count, $bom)
     $err | ForEach-Object { Write-Host "   $_" }
+}
+
+# Danh sách test VM của Invoke-VmTests.ps1 khớp mã nguồn: tên có thật và có #[ignore]; file đọc theo
+# CARGO_MANIFEST_DIR/env! thì khai Fixtures; mọi test #[ignore] ghi "VM"/"máy thật" đều có trong danh sách.
+Write-Host "`n== 1b. vm-tests.psd1 khớp mã nguồn =="
+$repo = Split-Path -Parent $here
+# Trong VM (T0-8) thường chỉ chép thư mục testlab: không có mã nguồn thì bỏ qua bước này (CI luôn chạy đủ).
+if (-not (Test-Path -LiteralPath (Join-Path $repo 'crates'))) {
+    Write-Host 'Bỏ qua: không có mã nguồn cạnh testlab (bước này chạy ở CI và máy dev).' -ForegroundColor Yellow
+} else {
+    $vmList = Import-PowerShellDataFile (Join-Path $here 'vm-tests.psd1')
+    $listed = @{}
+    foreach ($t in @($vmList.Tests) + @($vmList.Manual)) {
+        $leaf = ($t.Name -split '::')[-1]
+        $listed[$leaf] = $true
+        $src = Join-Path $repo ($t.Source -replace '/', '\')
+        $why = $null
+        if (-not (Test-Path -LiteralPath $src)) { $why = "không có file $($t.Source)" } else {
+            $lines = [IO.File]::ReadAllLines($src)
+            $i = -1
+            for ($k = 0; $k -lt $lines.Count; $k++) { if ($lines[$k] -match "^\s*fn $leaf\s*\(") { $i = $k; break } }
+            if ($i -lt 1) { $why = "không có fn $leaf trong $($t.Source)" }
+            elseif (-not (@($lines[[Math]::Max(0, $i - 6)..($i - 1)]) -match '#\[ignore')) { $why = "fn $leaf không có #[ignore]" }
+            elseif ($t.ContainsKey('Binary') -and -not $t.ContainsKey('Fixtures') -and
+                ([IO.File]::ReadAllText($src) -match 'CARGO_MANIFEST_DIR|env!\(')) {
+                $why = "$($t.Source) đọc file theo đường dẫn lúc biên dịch (CARGO_MANIFEST_DIR/env!): khai Fixtures"
+            }
+        }
+        if ($t.ContainsKey('Fixtures')) {
+            foreach ($fx in $t.Fixtures) { if (-not (Test-Path -LiteralPath (Join-Path $repo ($fx -replace '/', '\')))) { $why = "không có fixture $fx" } }
+        }
+        if ($why) { $fail++; Write-Host "   FAIL $($t.Name): $why" -ForegroundColor Red }
+    }
+    $roots = @('crates', 'apps\gui\src-tauri\src' | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ })
+    foreach ($f in Get-ChildItem -LiteralPath $roots -Recurse -File -Filter *.rs) {
+        $lines = [IO.File]::ReadAllLines($f.FullName)
+        for ($k = 0; $k -lt $lines.Count; $k++) {
+            if ($lines[$k] -notmatch '#\[ignore\s*=\s*"[^"]*(VM|máy thật)') { continue }
+            for ($j = $k + 1; $j -le [Math]::Min($k + 5, $lines.Count - 1); $j++) {
+                if ($lines[$j] -match '^\s*fn (\w+)') {
+                    if (-not $listed.ContainsKey($Matches[1])) {
+                        $fail++
+                        Write-Host "   FAIL $($f.FullName.Substring($repo.Length + 1)): test $($Matches[1]) ghi cần VM/máy thật mà không có trong vm-tests.psd1" -ForegroundColor Red
+                    }
+                    break
+                }
+            }
+        }
+    }
+    Write-Host ("vm-tests.psd1: {0} test tự động, {1} test làm tay" -f @($vmList.Tests).Count, @($vmList.Manual).Count)
 }
 
 $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -146,3 +196,4 @@ try {
 
 if ($fail) { Write-Host "`nTỰ KIỂM TRA: FAIL ($fail bước sai)" -ForegroundColor Red; exit 1 }
 Write-Host "`nTỰ KIỂM TRA: PASS" -ForegroundColor Green
+exit 0
