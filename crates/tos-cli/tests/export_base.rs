@@ -70,6 +70,7 @@ fn lab() -> Lab {
         appliers: vec![],
         cloud: vec![],
         signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,

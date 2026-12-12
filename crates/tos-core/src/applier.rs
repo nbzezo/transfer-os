@@ -57,6 +57,38 @@ pub trait FsOps {
     /// con (ADR 0007 mục 5, ADR 0008 mục 6). Lỗi thì journal không được mở.
     /// tos-win: `backup::protect_dir` (`SetSecurityInfo`, không đi theo reparse point).
     fn protect_dir(&self, dir: &Path) -> Result<(), ModelError>;
+    /// Mở/tạo gốc dữ liệu `data_dir` (`%ProgramData%\TransferOS`) và sáu mục con chỉ admin (CP-7, ADR 0018 mục 9).
+    /// Hợp đồng: chưa có → tạo với security descriptor gắn ngay lúc tạo; có sẵn và khớp mẫu → không đổi gì; có sẵn mà
+    /// lệch mẫu, là liên kết, hay cha không phải `ProgramData` → lỗi (`ModelError::DataDirUntrusted` khi lệch mẫu),
+    /// không sửa, không xóa; gọi lại nhiều lần không sao. Mọi điểm ghi đầu tiên vào thư mục dữ liệu (agent, tos-cli)
+    /// gọi hàm này trước; journal, kho gói, báo cáo chỉ tạo một cấp bên dưới, không bao giờ tạo gốc.
+    /// tos-win: `data_root::open_data_root`. Bản giả của test: [`crate::plain_data_root`].
+    fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError>;
+}
+
+/// Bản giả của [`FsOps::open_data_root`] **chỉ cho test** (`FsOps` giả): tạo gốc (một cấp, cha phải có sẵn) và mục
+/// con bằng std fs, không ACL, không kiểm liên kết. Agent và tos-cli dùng `WinFs` (`tos_win::data_root`).
+pub fn plain_data_root(data_dir: &Path) -> Result<(), ModelError> {
+    create_one(data_dir)?;
+    for c in DATA_CHILDREN {
+        create_one(&data_dir.join(c))?;
+    }
+    Ok(())
+}
+
+/// Tên mục con ngay dưới gốc dữ liệu (như `tos_win::data_root::DATA_CHILDREN`; có test giữ khớp trên Windows).
+pub const DATA_CHILDREN: [&str; 6] = [
+    "incoming", "packages", "journal", "logs", "staging", "reports",
+];
+
+/// Tạo đúng một cấp `dir` (cha phải có sẵn); đã có thì thôi. Thay `create_dir_all` trên đường dữ liệu: không bao giờ
+/// tạo gốc `%ProgramData%\TransferOS` với ACL kế thừa khi bên gọi quên [`FsOps::open_data_root`] (cha thiếu → lỗi).
+pub fn create_one(dir: &Path) -> Result<(), ModelError> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(crate::journal::io_at(dir)(e)),
+    }
 }
 
 pub struct FileApplier<'a> {
@@ -833,6 +865,10 @@ pub(crate) mod fake {
             }
             self.protected.borrow_mut().push(dir.to_path_buf());
             Ok(())
+        }
+
+        fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+            crate::plain_data_root(data_dir)
         }
     }
 }

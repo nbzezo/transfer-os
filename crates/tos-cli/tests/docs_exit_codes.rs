@@ -6,8 +6,8 @@ use std::fs;
 use std::path::Path;
 
 use tos_cli::{
-    EXIT_BAD_PACKAGE, EXIT_BLOCKED, EXIT_CANCELLED, EXIT_DECLINED, EXIT_ERROR, EXIT_NEEDS_HUMAN,
-    EXIT_NOT_ADMIN, EXIT_PARTIAL, EXIT_PASSWORD, EXIT_TIMEOUT, EXIT_USAGE,
+    EXIT_BAD_PACKAGE, EXIT_BLOCKED, EXIT_CANCELLED, EXIT_DATA_DIR, EXIT_DECLINED, EXIT_ERROR,
+    EXIT_NEEDS_HUMAN, EXIT_NOT_ADMIN, EXIT_PARTIAL, EXIT_PASSWORD, EXIT_TIMEOUT, EXIT_USAGE,
 };
 
 /// Tiêu đề mục chứa bảng; bảng kết thúc ở tiêu đề `## ` kế tiếp.
@@ -53,6 +53,7 @@ fn exit_code_table_matches_constants() {
         ("EXIT_TIMEOUT", EXIT_TIMEOUT),
         ("EXIT_BAD_PACKAGE", EXIT_BAD_PACKAGE),
         ("EXIT_NEEDS_HUMAN", EXIT_NEEDS_HUMAN),
+        ("EXIT_DATA_DIR", EXIT_DATA_DIR),
         ("EXIT_CANCELLED", EXIT_CANCELLED),
     ];
     let mut expected: BTreeMap<i32, Option<String>> = BTreeMap::from([(0, None)]);

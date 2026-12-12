@@ -1,6 +1,5 @@
 //! Máy thật (Windows): `Machine` bằng `tos_core::win` và `tos_win::disk`.
 
-use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -436,7 +435,15 @@ impl Pairing for NetPairing {
                 }
             }
         }
-        fs::create_dir_all(&self.incoming).map_err(|e| format!("Tạo thư mục nhận: {e}"))?;
+        // Gốc dữ liệu và `incoming` chỉ admin từ lần tạo đầu (CP-7): không `create_dir_all`. Lệch mẫu → câu cố định.
+        let data_dir = self
+            .incoming
+            .parent()
+            .ok_or_else(|| "Thư mục nhận không hợp lệ".to_string())?;
+        tos_win::data_root::open_data_root(data_dir).map_err(|e| match e {
+            tos_win::WinError::DataDirUntrusted => e.to_string(),
+            other => format!("Tạo thư mục nhận: {other}"),
+        })?;
         let mut rx = NetReceiver::bind(self.addr).map_err(|e| format!("Mở cổng nhận: {e}"))?;
         if let Some(t) = self.receiver_timeouts {
             rx.timeouts = t;
@@ -1090,7 +1097,7 @@ mod backup_tests {
         let a = b.reserve(7, &user()).unwrap();
         assert_eq!(a.parent(), Some(b.dir.as_path()));
         assert!(a.is_file());
-        let held = fs::File::open(&a).unwrap();
+        let held = std::fs::File::open(&a).unwrap();
         assert!(matches!(b.seal(&a, &user()), Err(BackupError::InUse)));
         drop(held);
         b.seal(&a, &user()).unwrap();

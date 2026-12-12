@@ -88,10 +88,11 @@ pub struct StagingRoot {
 }
 
 impl StagingRoot {
-    /// Mở (chưa có thì tạo) `data_dir\staging` không theo liên kết, đặt chủ sở hữu
-    /// Administrators và DACL được bảo vệ Administrators + SYSTEM ([`ADMIN_ONLY_DIR_SDDL`]).
-    /// Cần chạy quyền admin. `data_dir` là thư mục dữ liệu của agent, đã tin cậy.
+    /// Mở `data_dir\staging` không theo liên kết, đặt chủ sở hữu Administrators và DACL được bảo vệ
+    /// Administrators + SYSTEM ([`ADMIN_ONLY_DIR_SDDL`]). Gốc dữ liệu và `staging` mở/tạo trước bằng
+    /// [`crate::data_root::open_data_root`] (CP-7): lệch mẫu chỉ admin thì lỗi, không đụng gì. Cần chạy quyền admin.
     pub fn open(data_dir: &Path) -> Result<Self> {
+        crate::data_root::open_data_root(data_dir)?;
         Self::open_with(data_dir, ADMIN_ONLY_DIR_SDDL, "BA")
     }
 
@@ -699,7 +700,9 @@ mod tests {
     #[ignore = "cần quyền Administrator (chủ sở hữu BA, DACL chỉ BA + SY)"]
     fn admin_staging_flow() {
         let tmp = TempDir::new("tos-test-staging").unwrap();
-        let root = StagingRoot::open(&tmp.0).unwrap();
+        // Gốc dữ liệu mới (CP-7): thư mục tạm có ACL kế thừa thì `open_data_root` từ chối.
+        let data = tmp.0.join("TransferOS");
+        let root = StagingRoot::open(&data).unwrap();
         let s = read_sddl(root.path()).unwrap();
         assert!(
             s.starts_with("O:BA") && s.contains("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
@@ -715,7 +718,7 @@ mod tests {
         );
         task.remove().unwrap();
         drop((run, root));
-        let root = StagingRoot::open(&tmp.0).unwrap();
+        let root = StagingRoot::open(&data).unwrap();
         assert!(root.cleanup_stale().is_empty());
         assert!(names(root.path()).is_empty());
     }

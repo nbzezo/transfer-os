@@ -64,6 +64,45 @@ struct FakeMachine {
     settings: Arc<Mutex<Vec<String>>>,
     /// User đích đang đăng nhập (`Machine::user_signed_in`).
     signed_in: Mutex<Vec<Sid>>,
+    /// `FsOps` thật, trừ gốc dữ liệu (xem [`TestFs`]).
+    fs: TestFs,
+}
+
+/// `WinFs`, nhưng `open_data_root` là bản giả (`plain_data_root`): test dựng sẵn từng phần thư mục dữ liệu bằng std fs
+/// (ACL kế thừa), bản thật sẽ từ chối. `real_root` bật bản thật (`WinFs`) cho test của CP-7.
+#[derive(Default)]
+struct TestFs {
+    real_root: std::sync::atomic::AtomicBool,
+}
+
+impl FsOps for TestFs {
+    fn copy_full(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+        WinFs.copy_full(from, to)
+    }
+    fn read_meta(&self, path: &Path) -> Result<tos_core::Meta, ModelError> {
+        WinFs.read_meta(path)
+    }
+    fn write_meta(
+        &self,
+        path: &Path,
+        owner: Option<&str>,
+        attributes: u32,
+    ) -> Result<(), ModelError> {
+        WinFs.write_meta(path, owner, attributes)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+        WinFs.rename_no_replace(from, to)
+    }
+    fn protect_dir(&self, dir: &Path) -> Result<(), ModelError> {
+        WinFs.protect_dir(dir)
+    }
+    fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+        if self.real_root.load(std::sync::atomic::Ordering::SeqCst) {
+            WinFs.open_data_root(data_dir)
+        } else {
+            tos_core::plain_data_root(data_dir)
+        }
+    }
 }
 
 /// Applier khóa registry giả (thay `tos_win::regkey::RegistryApplier`): SID đích theo ánh xạ, ghi journal trước.
@@ -207,7 +246,7 @@ impl Machine for FakeMachine {
         &self.profiles
     }
     fn fs(&self) -> &dyn FsOps {
-        &WinFs
+        &self.fs
     }
     fn probe(&self) -> &dyn DestProbe {
         &tos_core::win::WinProbe
@@ -319,6 +358,7 @@ fn lab_with(profile_exists: bool) -> Lab {
         profiles,
         settings: Arc::default(),
         signed_in: Mutex::default(),
+        fs: TestFs::default(),
     });
     let pairing = FakePairing::default();
     let (tx, events) = mpsc::channel();
@@ -1024,7 +1064,12 @@ fn start_refused_by_errors_changes_nothing() {
     let e = fails(&mut l.agent, Call::Start(None));
     assert_eq!(e.code, ErrorCode::InvalidState);
     assert_eq!(e.message, "Máy mới chưa có tài khoản khach");
-    assert!(!l.root.join(r"data\journal").exists(), "chưa mở journal");
+    // Gốc dữ liệu (cả `journal` rỗng) đã tạo ở lần đầu agent làm việc của máy đích (CP-7); journal chưa mở.
+    let journal = l.root.join(r"data\journal");
+    assert!(
+        fs::read_dir(&journal).is_ok_and(|mut d| d.next().is_none()),
+        "chưa mở journal"
+    );
     assert!(!l.agent.is_busy());
 }
 
@@ -1042,6 +1087,7 @@ fn start_stops_on_profile_read_error() {
         },
         settings: Arc::default(),
         signed_in: Mutex::default(),
+        fs: TestFs::default(),
     });
     let mut a = Agent::new(
         Config {
@@ -4235,3 +4281,49 @@ fn outgoing_holds_no_password() {
 mod drive_tests;
 mod log_tests;
 mod received_tests;
+
+/// CP-7 (ADR 0018 mục 9): gốc dữ liệu có sẵn với ACL kế thừa (bản thử trước CP-7, hay user tạo sẵn) → lệnh máy đích
+/// đầu tiên trả `DataDirUntrusted` với đúng câu cố định, không đường dẫn; không tạo mục con, không mở nhật ký.
+#[test]
+fn untrusted_data_dir_is_refused_with_its_own_code() {
+    let mut l = lab();
+    l.machine
+        .fs
+        .real_root
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let data = l.root.join("data");
+    fs::create_dir(&data).unwrap();
+    let e = fails(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    assert_eq!(e.code, ErrorCode::DataDirUntrusted, "{e:?}");
+    assert_eq!(e.message, tos_model::DATA_DIR_UNTRUSTED);
+    assert!(
+        fs::read_dir(&data).unwrap().next().is_none(),
+        "không tạo gì"
+    );
+}
+
+/// Gốc mới qua `WinFs` thật: tạo đủ sáu mục con, lệnh máy đích chạy tiếp.
+#[test]
+fn new_data_dir_is_created_by_real_fs() {
+    let mut l = lab();
+    l.machine
+        .fs
+        .real_root
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    for c in tos_core::DATA_CHILDREN {
+        assert!(l.root.join("data").join(c).is_dir(), "{c}");
+    }
+}

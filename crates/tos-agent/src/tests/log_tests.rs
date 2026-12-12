@@ -41,8 +41,10 @@ impl Routed {
         fs::read_to_string(self.data.join("logs").join(LOG_FILE)).unwrap_or_default()
     }
 
-    fn has_logs_dir(&self) -> bool {
-        self.data.join("logs").exists()
+    /// Có file nhật ký nào trong `logs`. Thư mục `logs` rỗng có thể có: máy đích tạo gốc dữ liệu và cả sáu mục con
+    /// (CP-7) trước khi biết nhật ký có được mở hay không.
+    fn has_log_files(&self) -> bool {
+        std::fs::read_dir(self.data.join("logs")).is_ok_and(|mut d| d.next().is_some())
     }
 }
 
@@ -183,7 +185,7 @@ fn source_never_writes_a_log_file() {
         },
     );
     export_done(&mut l, &m.package_id);
-    assert!(!r.has_logs_dir(), "máy nguồn không tạo logs");
+    assert!(!r.has_log_files(), "máy nguồn không tạo logs");
     let logs: Vec<_> = walk(&out)
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "log"))
@@ -219,7 +221,7 @@ fn target_then_source_stops_logging_with_fixed_line() {
             peer: None,
         },
     );
-    assert!(r.has_logs_dir(), "Pair Target mở nhật ký");
+    assert!(r.has_log_files(), "Pair Target mở nhật ký");
     ok(&mut l.agent, Call::CancelPair);
     let _m = scan_done(&mut l, &replies);
     tracing::info!("sau khi chuyen vai");
@@ -244,7 +246,7 @@ fn source_then_target_never_opens_file() {
         },
     );
     ok(&mut l.agent, Call::CancelPair);
-    assert!(!r.has_logs_dir());
+    assert!(!r.has_log_files());
 }
 
 /// Lệnh máy đích bị từ chối (chưa có gói, máy nguồn chưa quét) không mở nhật ký (Codex: mở sau kiểm vai và trạng thái).
@@ -269,5 +271,5 @@ fn refused_target_calls_do_not_open_log() {
         },
     );
     assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
-    assert!(!r.has_logs_dir());
+    assert!(!r.has_log_files());
 }

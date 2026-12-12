@@ -351,10 +351,32 @@ Nguồn: `crates/tos-cli/src/lib.rs` (`EXIT_*`), ADR 0017 mục 7. Test `docs_ex
 | 8 | `EXIT_TIMEOUT` | hết thời gian chờ (mạng) | kiểm mạng, chạy lại (`send --resume`) |
 | 9 | `EXIT_BAD_PACKAGE` | gói hỏng hay không hợp lệ; gói nền thiếu, khác, hỏng, hay không mở được; gói không mã hóa khi chạy không người hay `require_encrypted` | ghi lại gói trên máy cũ; với gói tăng dần, chép đúng gói nền vào cạnh gói |
 | 10 | `EXIT_NEEDS_HUMAN` | cần người trả lời nhưng đang chạy không người | chạy lại có người, hoặc sửa cấu hình cho khỏi phải hỏi |
+| 11 | `EXIT_DATA_DIR` | thư mục dữ liệu `%ProgramData%\TransferOS` (hay một mục con có sẵn: `incoming`, `packages`, `journal`, `logs`, `staging`, `reports`) không phải chỉ quản trị viên, hoặc là liên kết (junction, symlink); không ghi gì (mục 7.1) | xóa thư mục bằng quyền quản trị (mục 7.1) rồi chạy lại |
 | 130 | `EXIT_CANCELLED` | bấm Ctrl+C | — |
 
-Cách tính khi lỗi lồng nhau: lỗi mang mã riêng giữ mã đó; không có thì hết thời gian chờ → 8, gói hỏng hay băm không
-khớp → 9, còn lại 1. Mã 8 và 9 có thể xuất hiện ở lệnh cũ trước kia trả 1: script chỉ so `!= 0` không bị ảnh hưởng.
+Cách tính khi lỗi lồng nhau: lỗi mang mã riêng giữ mã đó; không có thì thư mục dữ liệu sai quyền → 11, hết thời gian
+chờ → 8, gói hỏng hay băm không khớp → 9, còn lại 1. Mã 8 và 9 có thể xuất hiện ở lệnh cũ trước kia trả 1: script chỉ so `!= 0` không bị ảnh hưởng.
+
+### 7.1. Thư mục dữ liệu sai quyền (mã 11)
+
+`%ProgramData%\TransferOS` chỉ quản trị viên và SYSTEM được đọc, ghi, ngay từ lúc tạo (ADR 0018 mục 9). Transfer OS
+không sửa quyền một thư mục có sẵn: thư mục (hay mục con `incoming`, `packages`, `journal`, `logs`, `staging`,
+`reports`) không đúng mẫu, hay là liên kết, thì `tos-cli` dừng với mã 11 và giao diện báo: "Thư mục dữ liệu của
+Transfer OS có quyền không đúng. Nhờ IT xóa thư mục bằng quyền quản trị rồi chạy lại." Không có gì được ghi.
+
+- **Máy đã chạy bản thử trước CP-7 phải xóa thư mục này một lần**: bản cũ tạo thư mục với quyền kế thừa của
+  `ProgramData` (mọi user được tạo file trong đó), bản mới từ chối.
+- Trước khi xóa: lần chuyển dở (journal) và gói đã nhận qua mạng mất theo thư mục; lần chuyển đó không hoàn tác được
+  nữa. Nếu còn lần chuyển dở, chạy `tos-cli rollback` hoặc `tos-cli accept` bằng bản cũ trước khi cập nhật.
+- Xóa trong **Command Prompt chạy bằng quyền quản trị** (`rd /s` xóa liên kết như một mục, không đi vào đích của nó):
+
+  ```bat
+  rd /s /q "%ProgramData%\TransferOS"
+  ```
+
+- `rd` báo `Access is denied`: thư mục đã bị đổi quyền. Đừng dùng `takeown /R` hay `icacls /T` (hai lệnh này đi theo
+  liên kết, có thể đổi quyền file hệ thống); ghi lại kết quả `dir /AL /S "%ProgramData%\TransferOS"` và báo nhóm phát
+  triển.
 
 ## 8. Báo cáo và hoàn tác (máy mới)
 

@@ -399,16 +399,25 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
      tính hỏng. Xóa ba file txt sau khi ghi kết quả.
 - **Hỏng thì:** 1–6 → CP-6 (làn C, `tos-core::agent_log`, `tos-win::logfile`); 7 → CP-6 (`tos-core::run`, tos-cli).
 
-### V-A11 CP-7: gốc dữ liệu `%ProgramData%\TransferOS` (khung; P6-5 điền khi PR CP-7 gộp)
+### V-A11 CP-7: gốc dữ liệu `%ProgramData%\TransferOS`
 
 - **Máy:** TOS-DST khôi phục `clean`. Chỉ chạy khi bộ chạy dựng từ commit **sau** khi PR CP-7 gộp (`vm-kit.json`);
-  trước đó ghi "chưa có CP-7".
-- **Cách:** tay. P6-5 điền lệnh và mong đợi chi tiết theo PR CP-7. Khung:
-  1. junction cài sẵn ở `C:\ProgramData\TransferOS\incoming` (trỏ sang thư mục khác) → agent và tos-cli từ chối, không
-     ghi gì ở đích junction;
-  2. `tos-agent.exe --data-dir <thư mục>` chạy từ gói portable (bản phát hành) → thoát **mã 2**;
-  3. máy từng chạy bản thử trước CP-7: phải xóa `C:\ProgramData\TransferOS` trước khi chạy bản có CP-7; ghi lại bản
-     có CP-7 báo gì khi gốc cũ còn.
+  trước đó ghi "chưa có CP-7". Dùng gói portable bản phát hành (`tos-agent.exe`, `tos-cli.exe`), PowerShell **Run as
+  administrator**.
+- **Cách:** tay, theo thứ tự (mỗi bước bắt đầu bằng `rd /s /q "%ProgramData%\TransferOS"` trong cmd admin).
+  1. **Gốc mới.** `tos-cli import --from <ổ rời>` một gói thử → xong. Kiểm:
+     `icacls "%ProgramData%\TransferOS"` và từng mục con (`incoming`, `packages`, `journal`, `logs`, `staging`,
+     `reports`) chỉ có `BUILTIN\Administrators:(OI)(CI)(F)` và `NT AUTHORITY\SYSTEM:(OI)(CI)(F)`, không dòng `(I)`;
+     `Get-Acl` cho `Owner` là `BUILTIN\Administrators`.
+  2. **Gốc cũ (giả lập bản thử trước CP-7).** Bằng user **thường** (không admin): `mkdir "%ProgramData%\TransferOS"`.
+     Rồi bằng admin: `tos-cli import --from <ổ rời>` → **mã 11**, dòng `Lỗi:` nói `%ProgramData%\TransferOS` sai quyền
+     và nhờ IT xóa; thư mục vẫn rỗng. GUI máy mới (nhập từ ổ rời) → câu "Thư mục dữ liệu của Transfer OS có quyền
+     không đúng. Nhờ IT xóa thư mục bằng quyền quản trị rồi chạy lại." Xóa theo HUONG-DAN-IT mục 7.1 rồi chạy lại → xong.
+  3. **Junction ở `incoming`.** Sau bước 1: `rd "%ProgramData%\TransferOS\incoming"`, rồi
+     `mklink /J "%ProgramData%\TransferOS\incoming" C:\Users\Public\dich` (thư mục đích rỗng có sẵn). `tos-cli receive`
+     và GUI "Nhận qua mạng" → mã 11 / câu cố định ở trên; `C:\Users\Public\dich` vẫn rỗng.
+  4. **`--data-dir` bản phát hành.** `& .\tos-agent.exe --data-dir C:\x; $LASTEXITCODE` → **2**, stderr "tham số lạ";
+     không có `C:\x`.
 - **Hỏng thì:** CP-7 (P6-5).
 
 ## Lượt B. Win11 tiếng Việt (vi-VN)
@@ -545,7 +554,7 @@ lượt sau khi P5-1b gộp.
 | V-A8 | winget, 7-Zip, Foxit, đếm `~`, SAP | P4-6, P4-7, P5-1 | tay | | P4-6, P4-7 |
 | V-A9 | Tên hiển thị iTaxViewer, eSigner, TCT SigningHub | P4-7 đợt 2, #214 | tay | | P4-7 (quy tắc tương ứng) |
 | V-A10 | CP-6 nhật ký agent, tos-cli `RUST_LOG`/`--log-debug` | CP-6, #211 | tay | | CP-6 |
-| V-A11 | CP-7 gốc `ProgramData\TransferOS` (khung) | CP-7 | tay | | CP-7 (P6-5) |
+| V-A11 | CP-7 gốc `ProgramData\TransferOS` | CP-7 | tay | | CP-7 (P6-5) |
 | V-B1 | Tự động trên vi-VN | P4-6, P5-3 | tự động | | như lượt A |
 | V-B2 | winget vi-VN | P4-6 | tay | | P4-6 |
 | V-B3 | icacls theo SID | P6-7 | tay | | P6-7 |

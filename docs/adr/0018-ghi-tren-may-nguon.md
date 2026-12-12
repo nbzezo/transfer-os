@@ -142,9 +142,9 @@ GUI mở nó qua UAC mỗi lần chạy, trước khi biết vai, nên không đ
   mở file thì chờ mở xong rồi mới đóng, nên sau khi chuyển vai không còn đường nào tạo file. Từ đó tới khi agent thoát
   chỉ RAM, kể cả khi sau đó có lệnh máy đích: dòng của vai nguồn đang trong RAM không bao giờ ra đĩa. Agent hôm nay
   không chặn đổi vai trong một tiến trình.
-- **Vị trí và quyền.** `%ProgramData%\TransferOS\logs\agent.log` (`--data-dir` thì dưới thư mục đó). `logs` (và cấp chưa
-  có của thư mục dữ liệu) mở hay tạo từng cấp từ gốc ổ theo handle, không đi qua liên kết, không `create_dir_all`; chủ
-  sở hữu Administrators, DACL được bảo vệ Administrators + SYSTEM (như `staging`). File mới tạo với security descriptor
+- **Vị trí và quyền.** `%ProgramData%\TransferOS\logs\agent.log` (`--data-dir` của bản debug thì dưới thư mục đó).
+  Gốc và `logs` mở hay tạo bằng `open_data_root` (mục 9); rồi `logs` mở từ gốc ổ theo handle, không đi qua liên kết,
+  không `create_dir_all`; chủ sở hữu Administrators, DACL được bảo vệ Administrators + SYSTEM (như `staging`). File mới tạo với security descriptor
   gắn lúc tạo, chủ sở hữu Administrators **tường minh**. File có sẵn chỉ dùng khi không phải liên kết, chủ sở hữu là
   Administrators hoặc SYSTEM, và có đúng một liên kết cứng; không thì chỉ RAM, không xóa, không sửa. Mở ghi nối, chia sẻ
   chỉ đọc: quản trị viên đọc được khi agent chạy; agent thứ hai (hai GUI) không mở được → chỉ RAM, không tạo file thứ
@@ -167,6 +167,44 @@ GUI mở nó qua UAC mỗi lần chạy, trước khi biết vai, nên không đ
 - **Ngoài phạm vi.** Lệnh "xuất nhật ký" ở máy nguồn ra thư mục người dùng chọn: nếu cần thì đưa người dùng quyết, như
   một ngoại lệ sửa ADR này.
 
+### 9. Thư mục dữ liệu chỉ admin từ lần tạo đầu (CP-7, 2026-12-12)
+
+Trước CP-7, `journal`, kho gói, báo cáo, `tos-cli receive` tạo `%ProgramData%\TransferOS` bằng `create_dir_all`: gốc
+mang ACL kế thừa của `ProgramData`, nơi mọi user được tạo thư mục. Một user thường có thể tạo sẵn gốc hay mục con (hoặc
+junction) trước khi agent chạy, hay mở handle trong lúc gốc còn ACL kế thừa và giữ quyền đó sau khi DACL bị đổi.
+
+- **Một hàm mở gốc**: `tos_win::data_root::open_data_root(data_dir)`, qua `FsOps::open_data_root` (tos-core), gọi trước
+  lần ghi đầu của máy đích: agent `enter_target` (`Pair { role: Target }`, `ImportFrom`, `Unlock`, `Start`, `Rollback`),
+  `NetPairing::start`, `StagingRoot::open`, `LogDir::open`; `tos-cli` `Env::enter_data_dir` (`import`, `receive`,
+  `rollback`, `accept`). Mở cha theo handle không đi theo liên kết, so `VolumeSerialNumber` + `FileId` với known folder;
+  tạo gốc rồi sáu mục con (`incoming`, `packages`, `journal`, `logs`, `staging`, `reports`) bằng `NtCreateFile`
+  `FILE_CREATE` với security descriptor gắn **lúc tạo**: `O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`. Bên dưới (journal,
+  `packages\<mã>`, `reports\<mã>`) chỉ tạo từng cấp (`tos_core::create_one`), không bao giờ tạo gốc.
+- **Có sẵn thì so đúng mẫu, lệch thì từ chối, không sửa**: chủ sở hữu BA hay SY; DACL có cờ `P` (chỉ thêm được `AI`,
+  `AR`); đúng hai ACE allow BA và SY, `FA`, `OICI`; không ACE thừa, không deny, không ACE kế thừa. Gốc hay mục con là
+  junction/symlink → từ chối **kể cả khi SD khớp**. Lý do không đặt lại DACL: handle mở từ trước giữ quyền đã cấp, và
+  cháu của cây cũ vẫn mang ACL cũ. Tên lạ trong gốc để yên.
+- **Báo lỗi**: `ModelError::DataDirUntrusted` / `WinError::DataDirUntrusted`, câu cố định
+  `tos_model::DATA_DIR_UNTRUSTED` ("Thư mục dữ liệu của Transfer OS có quyền không đúng. Nhờ IT xóa thư mục bằng quyền
+  quản trị rồi chạy lại."), không đường dẫn người dùng. IPC `ErrorCode::DataDirUntrusted` (`data_dir_untrusted`, không
+  tăng `PROTOCOL_VERSION`, như ADR 0016); GUI hiện nguyên văn. `tos-cli` mã thoát 11 `EXIT_DATA_DIR`, câu có đường cố
+  định `%ProgramData%\TransferOS` và việc IT phải làm (HUONG-DAN-IT mục 7.1).
+- **Không đọc biến môi trường**: `ProgramData`, `PROGRAMDATA`, `ALLUSERSPROFILE` không được đọc ở mã phát hành (test
+  `tos-win/tests/cp7_guard.rs` quét cả workspace); `SHGetKnownFolderPath(FOLDERID_ProgramData)` cờ mặc định, một hàm
+  `tos_win::data_root::program_data_dir` cho cả ba nơi dùng: thư mục dữ liệu, `PathRoot::ProgramData` máy nguồn
+  (`source_path`), `TargetMachine::program_data` máy đích. Hai nơi sau đổi hành vi chỉ khi biến môi trường từng bị
+  sửa khác known folder.
+- **Không chọn thư mục khác ở bản phát hành**: `tos-cli` không có `--data-dir`; `tos-agent --data-dir` chỉ bản debug
+  (`cfg(debug_assertions)`), in cảnh báo stderr, tin thư mục cha như đã cho; bản phát hành gặp tham số này thoát mã 2
+  (`Test-PortablePackage.ps1` kiểm trên gói portable).
+- **Không cần admin (test)**: không chạy bằng quyền admin thì mẫu là chủ sở hữu = user hiện tại, thêm ACE của user đó
+  (như `WinFs::protect_dir`).
+- **Không dùng đường volume GUID**: rủi ro còn lại là `DosDevices` của phiên (user ánh xạ lại chữ ổ): agent chạy bằng
+  token admin của cùng user nên thấy cùng ánh xạ; ghi nhận, chưa xử lý, vì FileId của cha phải khớp known folder.
+
+Hệ quả: user thường chỉ gây được **từ chối dịch vụ** (tạo sẵn thư mục sai quyền thì Transfer OS dừng, IT xóa rồi chạy
+lại), không nâng quyền được. Máy đã chạy bản thử trước CP-7 phải xóa thư mục một lần.
+
 ## Ảnh hưởng
 
 | Làn | Việc |
@@ -176,7 +214,9 @@ GUI mở nó qua UAC mỗi lần chạy, trước khi biết vai, nên không đ
 | W (`tos-win`) | Bản chép hive theo mục 4 (tên ngẫu nhiên, DACL); về lâu dài đọc hive offline từ bản chụp. Dò `BusType` nếu cần. |
 | tos-apps | `winget export` không ghi `%TEMP%` máy nguồn khi nối (mục 3 dòng 8). |
 
-Không đổi hợp đồng `tos-model`, `tos-ipc`, schema.
+Mục 1–8 không đổi hợp đồng `tos-model`, `tos-ipc`, schema. Mục 9 (CP-7, làn C) thêm `ModelError::DataDirUntrusted` và
+hằng `DATA_DIR_UNTRUSTED` (`tos-model`), `ErrorCode::DataDirUntrusted` (`tos-ipc`, schema, `types.ts` sinh lại), phương
+thức `FsOps::open_data_root` (`tos-core`).
 
 ## Kiểm tra
 
@@ -197,6 +237,13 @@ Không đổi hợp đồng `tos-model`, `tos-ipc`, schema.
   nền rồi đúng, gói dưới thư mục đánh dấu → có dòng Argon2, không mật khẩu, không đường dẫn; máy nguồn: `Hello`, `Scan`,
   `ExportTo` có mật khẩu → không có `logs`, thư mục xuất không có `*.log`; đổi vai hai chiều; lệnh máy đích bị từ chối
   không mở file; hàm kiểm "không lộ" có test bắt lộ).
+
+- CP-7 (mục 9): `tos-win` `data_root` (mẫu SD từng kiểu lệch; tạo mới đúng SD, không ACE kế thừa, gọi lại không đổi;
+  gốc có sẵn kế thừa, thêm ACE, mục con kế thừa → từ chối, không sửa; gốc hay mục con là junction → từ chối, không tạo
+  gì ở đích; cha không phải thư mục tin cậy; known folder); `tos-core` `win_fs_data_root_*` (admin: chủ sở hữu BA và
+  đúng SDDL, gốc cũ/chủ lạ/ACE Users bị từ chối, junction ở gốc và từng mục con, staging và nhật ký cũng dừng);
+  `tos-ipc` `cp7`; `tos-cli` mã 11; `cp7_guard` (biến môi trường, `create_dir_all`); gói portable: `tos-agent
+  --data-dir` thoát 2.
 
 ## Hệ quả
 
@@ -228,6 +275,11 @@ Codex (`codex exec -s read-only`, 2026-12-10) nêu 11 điểm, sửa cả 11:
 10. File hive không nhận DACL của thư mục → ACE kế thừa OI|CI.
 11. Mục 6 trái ADR 0015 (bắt buộc mã hóa) và tin nhánh so chuỗi → theo ADR 0015; đường ghi phải giải được; loại thư mục
     gói khỏi phần quét trước khi chụp; không có xác nhận "đã nhận" cho máy nguồn.
+
+Mục 9 (CP-7): Codex phản biện ba vòng (2026-12-12). Vòng 1 chặn đặt lại DACL (handle mở trước, cháu của cây cũ), cha
+`--data-dir` không tin được, biến môi trường `ProgramData` → từ chối thay vì sửa, known folder + FileId, `--data-dir` chỉ
+debug. Vòng 2 chặn mẫu SD chưa chặt và so chuỗi đường dẫn → so đúng mẫu, so FileId. Vòng 3: `--data-dir` bản debug chạy
+bằng admin vẫn hở → lead chính chấp nhận là ngoài mô hình đe dọa, kèm cảnh báo stderr và kiểm mã 2 ở bản phát hành.
 
 Lead chính duyệt (2026-12-10): xác nhận hai chỗ lệch so với lời người dùng (ACL WebView2 chỉ thêm đúng ACE tài liệu yêu
 cầu, không cấp quyền ghi cho `Users`/`Everyone`/`Authenticated Users`; staging mở ở lần `stage_user_item` đầu tiên, khóa

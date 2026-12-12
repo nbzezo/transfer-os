@@ -28,7 +28,10 @@ mod streams;
 #[cfg(windows)]
 pub mod win;
 
-pub use applier::{FILE_APPLIER, FileApplier, FsOps, Meta, SETTABLE_ATTRIBUTES};
+pub use applier::{
+    DATA_CHILDREN, FILE_APPLIER, FileApplier, FsOps, Meta, SETTABLE_ATTRIBUTES, create_one,
+    plain_data_root,
+};
 pub use journal::FileJournal;
 pub use planner::{
     DestProbe, Job, LOW_SPACE_MARGIN, MIN_BUILD, NEW_PROFILE_BYTES, TargetMachine, TargetUser,

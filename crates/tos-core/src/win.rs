@@ -82,6 +82,10 @@ impl FsOps for WinFs {
             &format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
         )?)
     }
+
+    fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+        Ok(tos_win::data_root::open_data_root(data_dir)?)
+    }
 }
 
 /// `SetThreadExecutionState`: bật và tắt trên cùng một luồng (`AwakeGuard` lo việc này).
@@ -175,7 +179,10 @@ pub fn detect_target(accounts: &[&str], journal_dir: &Path) -> Result<TargetMach
         free_bytes,
         program_files: env("ProgramFiles", r"C:\Program Files"),
         program_files_x86: env("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-        program_data: env("ProgramData", r"C:\ProgramData"),
+        // Known folder, không đọc biến môi trường (CP-7).
+        program_data: tos_win::data_root::program_data_dir()?
+            .to_string_lossy()
+            .into_owned(),
         protected_drives: protected_drives(vols.iter().map(|v| v.letter)),
         journal_drive,
         profiles_dir: profiles_dir.to_string_lossy().into_owned(),
@@ -729,6 +736,130 @@ mod tests {
         assert_eq!(crate::FileJournal::resume(&dir).unwrap().entries().len(), 1);
     }
 
+    /// Bản giả của test (`plain_data_root`) tạo đúng các mục con của bản thật.
+    #[test]
+    fn data_children_match_tos_win() {
+        assert_eq!(crate::DATA_CHILDREN, tos_win::data_root::DATA_CHILDREN);
+    }
+
+    /// `mklink /J link target`.
+    fn junction(link: &Path, target: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+    }
+
+    fn is_empty(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    /// Chủ sở hữu và DACL (bỏ phần `G:`) của `path`, đọc không theo liên kết.
+    fn owner_dacl(path: &Path) -> String {
+        let s = tos_win::walk::read_sddl(path).unwrap();
+        let owner = &s[..s.find("G:").or_else(|| s.find("D:")).unwrap()];
+        format!("{owner}{}", &s[s.find("D:").unwrap()..])
+    }
+
+    /// CP-7 (ADR 0018 mục 9) bằng quyền admin: gốc mới và sáu mục con có chủ sở hữu Administrators và đúng DACL
+    /// `P(BA)(SY)` ngay lúc tạo (không ACE kế thừa); mở lại không đổi gì. Agent, `tos-cli`, staging, nhật ký đều qua
+    /// đường này. Chạy: PowerShell "Run as administrator" → `cargo test -p tos-core -- --ignored win_fs_`
+    #[test]
+    #[ignore = "cần quyền Administrator"]
+    fn win_fs_data_root_new_is_admin_only() {
+        assert!(privilege::is_elevated().unwrap(), "chạy bằng quyền admin");
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("TransferOS");
+        WinFs.open_data_root(&data).unwrap();
+        let want = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)";
+        assert_eq!(owner_dacl(&data), want);
+        for c in crate::DATA_CHILDREN {
+            assert_eq!(owner_dacl(&data.join(c)), want, "{c}");
+        }
+        WinFs.open_data_root(&data).unwrap();
+        assert_eq!(owner_dacl(&data), want, "mở lại không đổi");
+        // Bên dưới tạo từng cấp, kế thừa đúng hai ACE.
+        let journal = crate::FileJournal::resume_with(&data.join("journal"), &WinFs).unwrap();
+        drop(journal);
+        let agent_log = crate::agent_log::win_store(data.clone());
+        assert!(agent_log().is_ok());
+    }
+
+    /// Gốc có sẵn sai mẫu (bản thử trước CP-7: ACL kế thừa của cha; chủ sở hữu là user; thêm ACE Users) → lỗi
+    /// `DataDirUntrusted`, không sửa SD, không tạo mục con. Staging và nhật ký cũng dừng ở đó.
+    #[test]
+    #[ignore = "cần quyền Administrator"]
+    fn win_fs_data_root_existing_wrong_root_is_refused() {
+        assert!(privilege::is_elevated().unwrap(), "chạy bằng quyền admin");
+        let me = tos_win::profile::current_user_sid().unwrap();
+        for sddl in [
+            None,
+            Some(format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)")),
+            Some("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)".to_string()),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("TransferOS");
+            fs::create_dir(&data).unwrap();
+            if let Some(s) = &sddl {
+                tos_win::backup::set_sddl(&data, s).unwrap();
+            }
+            let before = owner_dacl(&data);
+            assert!(
+                matches!(
+                    WinFs.open_data_root(&data),
+                    Err(ModelError::DataDirUntrusted)
+                ),
+                "{sddl:?}"
+            );
+            assert!(tos_win::staging::StagingRoot::open(&data).is_err());
+            assert!(tos_win::logfile::LogDir::open(&data).is_err());
+            assert_eq!(owner_dacl(&data), before, "không sửa SD");
+            assert!(is_empty(&data), "không tạo mục con");
+        }
+    }
+
+    /// Gốc là junction, hay một mục con của gốc đúng mẫu là junction → lỗi, không ghi gì ở đích; kể cả staging,
+    /// nhật ký, journal và kho gói đã nhận (những chỗ bắt đầu bằng `open_data_root`).
+    #[test]
+    #[ignore = "cần quyền Administrator"]
+    fn win_fs_data_root_junctions_are_refused() {
+        assert!(privilege::is_elevated().unwrap(), "chạy bằng quyền admin");
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("TransferOS");
+        junction(&data, target.path());
+        assert!(WinFs.open_data_root(&data).is_err());
+        assert!(is_empty(target.path()));
+        fs::remove_dir(&data).unwrap();
+
+        for child in crate::DATA_CHILDREN {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("TransferOS");
+            WinFs.open_data_root(&data).unwrap();
+            fs::remove_dir(data.join(child)).unwrap();
+            junction(&data.join(child), target.path());
+            assert!(
+                matches!(
+                    WinFs.open_data_root(&data),
+                    Err(ModelError::DataDirUntrusted)
+                ),
+                "{child}"
+            );
+            assert!(
+                tos_win::staging::StagingRoot::open(&data).is_err(),
+                "{child}"
+            );
+            assert!(tos_win::logfile::LogDir::open(&data).is_err(), "{child}");
+            assert!(is_empty(target.path()), "{child}: không ghi gì ở đích");
+            fs::remove_dir(data.join(child)).unwrap();
+        }
+    }
+
     /// Kích thước theo handle; liên kết ở giữa → lỗi; file đang mở bởi chính tiến trình này thì
     /// Restart Manager nêu tên nó.
     #[test]
@@ -929,15 +1060,15 @@ mod tests {
     fn win_fs_staging_streams_and_cleanup() {
         use std::os::windows::fs::OpenOptionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let old = tmp.path().join("staging").join("cu").join("1");
+        // Gốc dữ liệu mới chỉ admin (CP-7); run cũ đặt bên trong `staging` đã đúng mẫu.
+        let data = tmp.path().join("TransferOS");
+        WinFs.open_data_root(&data).unwrap();
+        let old = data.join("staging").join("cu").join("1");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("0"), "cũ").unwrap();
-        let journal = crate::FileJournal::resume(&tmp.path().join("journal")).unwrap();
-        let st = Staging::open(tmp.path(), &journal).unwrap();
-        assert!(
-            !tmp.path().join("staging").join("cu").exists(),
-            "run cũ bị xóa"
-        );
+        let journal = crate::FileJournal::resume(&data.join("journal")).unwrap();
+        let st = Staging::open(&data, &journal).unwrap();
+        assert!(!data.join("staging").join("cu").exists(), "run cũ bị xóa");
 
         let user = Sid("S-1-5-21-1-2-3-1002".into());
         let item = stream_item(&user, &[("a", "a.jpg", 3), ("b", "b.jpg", 2)]);

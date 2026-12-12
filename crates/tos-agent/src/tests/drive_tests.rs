@@ -233,6 +233,8 @@ fn drive_incremental_on_applied_base_and_same_id_as_received_are_refused() {
     let pw = test_password();
     let mut l = lab();
     drive_pair(&l, &pw);
+    // Ghi `state.json` trực tiếp (như một lần áp trước): gốc dữ liệu phải có sẵn (CP-7: kho gói không tạo gốc).
+    tos_core::plain_data_root(&l.root.join("data")).unwrap();
     let applied = PackageState {
         via: Via::Drive,
         received_unix: 1,

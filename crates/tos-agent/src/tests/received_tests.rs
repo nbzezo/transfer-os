@@ -1208,6 +1208,9 @@ impl tos_core::FsOps for ProbeOps {
         }
         Ok(())
     }
+    fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+        tos_core::plain_data_root(data_dir)
+    }
 }
 
 /// Khóa của lần nhận nhả **sau** khi `state.json` (có `base`) đã ghi: trong lúc ghi, bên dọn không lấy được khóa.

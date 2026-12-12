@@ -264,7 +264,7 @@ mod tests {
     /// theo tên); cấu hình lập trình là file, đi qua `FileApplier`.
     #[test]
     fn real_appliers_cover_every_collected_setting() {
-        let env = crate::Env::real(Box::new(|_| false), false);
+        let env = crate::Env::real(Box::new(|_| false), false).unwrap();
         let collected: Vec<_> = super::collectors(&env).iter().map(|c| c.name()).collect();
         let appliers: Vec<_> = super::real_appliers().iter().map(|a| a.name()).collect();
         let mut unique = appliers.clone();

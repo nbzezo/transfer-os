@@ -29,6 +29,7 @@ pub mod access;
 pub mod apps;
 pub mod backup;
 mod console;
+pub mod data_root;
 pub mod disk;
 pub mod firewall;
 mod hive_copy;
@@ -82,6 +83,10 @@ pub enum WinError {
         "Bạn đã chọn \"Không\" ở hộp thoại UAC. Transfer OS cần quyền quản trị để chạy phần xử lý nền; hãy chạy lại và chọn \"Có\"."
     )]
     UacCancelled,
+    /// Gốc dữ liệu `%ProgramData%\TransferOS` hay một mục con có sẵn không đạt mẫu chỉ admin (CP-7,
+    /// [`data_root`]): không dùng, không sửa, không xóa. Câu cố định, không đường dẫn.
+    #[error("{}", tos_model::DATA_DIR_UNTRUSTED)]
+    DataDirUntrusted,
 }
 
 pub type Result<T> = std::result::Result<T, WinError>;
@@ -93,6 +98,7 @@ impl From<WinError> for tos_model::ModelError {
                 source.kind(),
                 format!("{what}: {source}"),
             )),
+            WinError::DataDirUntrusted => Self::DataDirUntrusted,
             other => Self::Other(other.to_string()),
         }
     }

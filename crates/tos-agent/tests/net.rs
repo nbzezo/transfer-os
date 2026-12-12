@@ -274,6 +274,14 @@ fn data_dir(l: &Lab) -> std::path::PathBuf {
     l._tmp.path().join("data")
 }
 
+/// Thư mục dữ liệu như sau lần chạy trước của agent: gốc và mục con tạo bằng `open_data_root` thật (CP-7), để test
+/// ghi sẵn `state.json`, gói trong `incoming`.
+fn seeded_data_dir(l: &Lab) -> std::path::PathBuf {
+    let d = data_dir(l);
+    tos_win::data_root::open_data_root(&d).unwrap();
+    d
+}
+
 fn state(apply: Apply, base: Option<&str>) -> PackageState {
     PackageState {
         via: Via::Network,
@@ -336,7 +344,7 @@ fn agent_refuses_open_by_package_state() {
         ),
     ] {
         let l = lab();
-        let store = ReceivedStore::new(&data_dir(&l));
+        let store = ReceivedStore::new(&seeded_data_dir(&l));
         for (id, s) in &states {
             store.write(id, s, &tos_core::win::WinFs).unwrap();
         }
@@ -392,7 +400,7 @@ fn until_quiet(l: &Lab) -> Vec<Event> {
 #[test]
 fn agent_lists_base_candidates_to_paired_source() {
     let l = lab();
-    let store = ReceivedStore::new(&data_dir(&l));
+    let store = ReceivedStore::new(&seeded_data_dir(&l));
     let incoming = data_dir(&l).join("incoming");
     let ops = tos_core::win::WinFs;
     for (id, s) in [
