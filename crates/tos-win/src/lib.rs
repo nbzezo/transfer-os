@@ -19,6 +19,9 @@
 //!   khởi động, không truyền sang tiến trình con (ADR 0015 mục 7).
 //! - [`read_console_password`]: hỏi mật khẩu gói trên cửa sổ lệnh, không hiện chữ (ADR 0017 mục 5).
 
+// Chỉ có trên Windows: mọi module và các item ở gốc (`WinError::Api`, `Ctx`, `LocalMem`, ...) dùng crate `windows`, mà
+// `windows` chỉ khai cho đích Windows (Cargo.toml). Ngoài Windows crate rỗng, để workspace kiểm được trên Linux.
+#![cfg(windows)]
 // Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 

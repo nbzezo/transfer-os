@@ -120,6 +120,18 @@ jobs:
       - name: tos-agent admin tests
         run: cargo test -p tos-agent -- --ignored --test-threads=1 agent_admin_
 
+  # Workspace gốc biên dịch được trên Linux (windows-future, #227): tos-win và tos-cli rỗng ngoài Windows, các crate
+  # khác có phần Windows sau cfg. Chỉ `cargo check`: test chưa chạy trên Linux (một số test tos-core giả định Windows).
+  linux:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+
   # Spike Phase 0 có Cargo workspace riêng (gốc exclude "spikes"), nên `cargo test` ở gốc không chạy tới.
   spikes:
     needs: changes
@@ -307,7 +319,7 @@ jobs:
   # Một check duy nhất để đặt làm "required": xanh khi mọi job cần chạy đều xanh, job bị skip vì không
   # liên quan không tính là hỏng. Hỏng hoặc bị hủy ở bất kỳ job nào (kể cả `changes`) thì đỏ.
   ci-ok:
-    needs: [changes, rust, spikes, gui, testlab, workflows, deny, notices]
+    needs: [changes, rust, linux, spikes, gui, testlab, workflows, deny, notices]
     if: always()
     runs-on: ubuntu-latest
     steps:

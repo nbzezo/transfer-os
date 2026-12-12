@@ -1,6 +1,8 @@
 //! Bảng mã thoát trong tài liệu IT (`docs/HUONG-DAN-IT.md` mục 7, P6-7) khớp các hằng `EXIT_*` của `tos-cli`: cùng
 //! tập mã, mỗi mã đúng tên hằng. Thêm, bớt hay đổi số một mã mà không sửa tài liệu thì test này hỏng.
 
+#![cfg(windows)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

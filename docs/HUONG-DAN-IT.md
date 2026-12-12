@@ -39,7 +39,7 @@ thoát ở đây khớp `crates/tos-cli`. Bảng mã thoát (mục 7) có test g
 
 ## 2. Lệnh con và cờ
 
-Nguồn: `crates/tos-cli/src/main.rs` (`enum Cmd`).
+Nguồn: `crates/tos-cli/src/cli.rs` (`enum Cmd`).
 
 ```
 tos-cli scan    [--user <tên>]...

@@ -8,7 +8,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[dependencies]
+# Mọi phụ thuộc chỉ cho đích Windows: ngoài Windows tos-win là crate rỗng (`#![cfg(windows)]` ở lib.rs), và
+# `windows-future` (kéo theo `windows` 0.62) không biên dịch được trên Linux.
+[target.'cfg(windows)'.dependencies]
 # Dữ liệu nhị phân trong payload cài đặt (file hình nền, font, value registry), P2-5..P2-9.
 base64 = "0.22"
 # Băm file do applier cài đặt tạo: hoàn tác chỉ xóa khi nội dung còn khớp (font, hình nền).

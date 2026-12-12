@@ -2,6 +2,8 @@
 //! trên ổ rời, mượn khối của gói nền nằm cạnh nó. Không cần admin: hồ sơ nguồn là thư mục tạm (`TestMachine`). Mật
 //! khẩu thử sinh lúc chạy.
 
+#![cfg(windows)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -10,18 +10,28 @@
 //! - Không đổi `apps` của manifest (P5-1b). Không mang email/máy chủ sang máy đích (ADR riêng nếu cần): máy đích dựng
 //!   việc làm tay chung bằng [`manual_tasks`] từ mục nhóm [`GROUP`] đã chép.
 //! - Không log email, máy chủ, đường dẫn; cảnh báo không kèm đường dẫn hay tên tài khoản (lead chính).
+//!
+//! Phần quét ([`add_items`]) dùng `tos_win` và `crate::source`, chỉ có trên Windows; [`pst_name`], [`manual_tasks`] và
+//! các câu cảnh báo có trên mọi nền (tos-agent dùng ngoài cfg). Import và hàm phụ chỉ phần quét dùng cũng chỉ có trên
+//! Windows.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(windows)]
+use std::collections::{BTreeMap, HashMap};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 
-use tos_apps::outlook::{Found, ProfileReader, ProfileValue, Pst, RegData, scan_user};
+use tos_apps::outlook::{Found, Pst};
+#[cfg(windows)]
+use tos_apps::outlook::{ProfileReader, ProfileValue, RegData, scan_user};
 use tos_apps::rules::FileTarget;
-use tos_model::{
-    Item, ItemId, ItemKind, ItemResult, ItemStatus, LogicalPath, ManualTask, PathRoot, RunContext,
-    UserProfile,
-};
+use tos_model::{Item, ItemId, ItemKind, ItemResult, ItemStatus, ManualTask};
+#[cfg(windows)]
+use tos_model::{LogicalPath, PathRoot, RunContext, UserProfile};
+#[cfg(windows)]
 use tos_win::walk::{DEFAULT_EXCLUDES, Exclusions, walk};
 
+#[cfg(windows)]
 use crate::source::{Notes, Scanned, item_bytes};
 
 /// Nhóm hiển thị (và nhận diện cho P5-1b) của mục Outlook trong manifest. Không đổi.
@@ -40,10 +50,12 @@ pub const NO_SNAPSHOT: &str = "Không chụp ổ đĩa (VSS): tệp dữ liệu 
 pub const LOCKED: &str = "Hãy đóng Outlook rồi chạy lại";
 
 /// Câu cố định khi không đọc được một phần dữ liệu Outlook (không kèm đường dẫn, tên tài khoản hay lỗi gốc).
+#[cfg(windows)]
 const PART_UNREADABLE: &str = "Outlook: không đọc được một phần dữ liệu Outlook trên máy cũ; kiểm tra lại tài khoản và \
                                tệp dữ liệu Outlook trên máy mới.";
 
 /// Nơi đọc của [`add_items`] (tiêm được trong test).
+#[cfg(windows)]
 pub(crate) struct Env<'a> {
     /// Đường thật trên máy nguồn → đường đọc được (trong bản chụp, hoặc chính nó khi không chụp); `None` = không ánh xạ
     /// được.
@@ -58,8 +70,10 @@ pub(crate) struct Env<'a> {
 }
 
 /// HKCU không mở được: không hồ sơ Outlook nào (chỉ quét thư mục mặc định).
+#[cfg(windows)]
 pub(crate) struct NoProfiles;
 
+#[cfg(windows)]
 impl ProfileReader for NoProfiles {
     fn subkeys(&self, _: &str) -> std::io::Result<Vec<String>> {
         Ok(Vec::new())
@@ -75,6 +89,7 @@ impl ProfileReader for NoProfiles {
 /// Trả mã các mục Outlook (sắp xếp, không trùng): mục vừa thêm và mục có sẵn (thư mục dữ liệu) vừa đổi nhóm. P5-1b đưa
 /// danh sách này vào `AppRecord::components` của app Outlook (Lead-P5), không dò theo chuỗi nhóm. Không có bản chụp
 /// vẫn trả đủ: `.pst` vẫn được chép (lead chính, 2026-12-11).
+#[cfg(windows)]
 pub(crate) fn add_items(
     profiles: &[UserProfile],
     env: &Env,
@@ -141,6 +156,7 @@ pub(crate) fn add_items(
 /// Mục File của `targets` (đường dẫn tương đối với hồ sơ của `user`): duyệt thư mục cha **trên đường đọc** (`root`),
 /// bỏ mọi anh em, chỉ giữ `ItemKind::File` khớp đúng tên (file bị thay bằng thư mục thì bỏ). Mục đã có trong `scan`
 /// (thư mục dữ liệu) → đổi nhóm, không thêm. Trả (mã mục, đường dẫn tương đối, là `.pst`) của từng file đã có trong gói.
+#[cfg(windows)]
 fn add_files(
     user: &UserProfile,
     root: &Path,
@@ -247,6 +263,7 @@ fn add_files(
 }
 
 /// Một file của `targets` không thành mục (bị thay bằng thư mục, không đọc được giữa lúc liệt kê và lúc duyệt...).
+#[cfg(windows)]
 fn scan_lost(targets: &[&FileTarget], user: &UserProfile, scan: &Scanned) -> bool {
     let have: BTreeSet<String> = scan
         .items
@@ -259,6 +276,7 @@ fn scan_lost(targets: &[&FileTarget], user: &UserProfile, scan: &Scanned) -> boo
         .any(|t| !t.is_dir && !have.contains(&t.path.rel.to_lowercase()))
 }
 
+#[cfg(windows)]
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -267,6 +285,7 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn rel_of(item: &Item) -> String {
     match &item.kind {
         ItemKind::File(f) => f.path.rel.clone(),
@@ -330,7 +349,7 @@ pub fn manual_tasks(items: &[Item], results: &[ItemResult]) -> Vec<ManualTask> {
     tasks
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
