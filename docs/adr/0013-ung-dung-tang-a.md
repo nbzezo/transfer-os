@@ -292,6 +292,18 @@ pub enum AppState {
        install` như mục 4.3. Có cờ chỉ lấy manifest thì dùng cờ đó (P4-6 kiểm phiên bản winget); không có thì `download`
        tải cả installer — tốn băng thông thêm một lần tải mỗi app `Machine` cần tự hoàn tác — và installer bị xóa cùng thư
        mục ngay sau khi đọc manifest. Lỗi tải ⇒ `reversible = false`, không chặn việc cài.
+     - **Bản làm rõ (P6-3, lead chính duyệt 2026-12-12): "installer khớp scope và kiến trúc đã cài".** Không có bằng chứng
+       độc lập về installer mà winget đã chọn: view registry của khóa mới không chứng minh kiến trúc (installer ghi được
+       view khác; trên ARM64 bản native không phân biệt x64/ARM64). Vì vậy (f) xét **mọi** installer winget có thể chọn
+       cho `install --scope machine` trên máy đích: installer không khai scope `user` và có kiến trúc **chạy được** trên
+       máy đích (x64: x64, x86; ARM64: arm64, x64, x86; x86: x86). Đạt khi ít nhất một installer đó khai scope `machine`
+       và **mọi** installer đó khai **cùng một** tập mã khác rỗng chứa đúng tên khóa mới. Không đạt khi: có installer
+       `neutral`, `arm` hay kiến trúc không biết mà không khai scope `user` (mã không gắn với kiến trúc nào ⇒ mơ hồ); các
+       installer đó khai mã khác nhau (thường gặp: MSI x64 và x86 khác `ProductCode`); một installer không khai mã; hay
+       manifest chỉ có installer scope `user`. Chặt hơn chữ "khớp kiến trúc đã cài" (chỉ mất `reversible`, không bao giờ
+       gỡ nhầm). `V` chỉ được công nhận khi `download` thoát mã nhóm thành công và thư mục có **đúng một** manifest `.yaml`
+       đọc được, khớp `PackageIdentifier` và `PackageVersion` = `V`; không công nhận ⇒ `install` không có `--version`,
+       `reversible = false`. Hàm: `tos_apps::install::{machine_codes, runnable_arches, prepare_request}`.
    - **Chỉ app `InstallScope::Machine` được tự hoàn tác.** App `User` luôn `reversible = false`, không ghi `AppInstalled`
      (chỉ `AppInstallStarted`), hoàn tác là việc làm tay "gỡ <app> trong tài khoản <user> nếu không cần". Lý do: gỡ trong
      phiên user phải chạy ở GUI, GUI không có bằng chứng độc lập gắn bản cài với đúng lần chuyển (Codex vòng 5–6); tự gỡ

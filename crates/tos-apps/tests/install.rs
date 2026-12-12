@@ -1,4 +1,5 @@
-//! P4-6: logic cài winget (ADR 0013 mục 4.3–4.6), kể cả "Test bắt buộc ở P4-6".
+//! P4-6: logic cài winget (ADR 0013 mục 4.3–4.6), kể cả "Test bắt buộc ở P4-6". P6-3 (I-1): `RunEnd`, `WingetOps`,
+//! `verify`, `prepare_request`, (f) theo mọi installer chạy được.
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
@@ -6,7 +7,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use tos_apps::install::*;
-use tos_model::{AppOutcome, Arch, InstallScope, JournalAction, Sid, UninstallEntry};
+use tos_apps::rules::{AppRule, RuleSet};
+use tos_apps::winget::WingetMap;
+use tos_model::{
+    AppId, AppOutcome, AppRecord, AppSource, AppStrategy, Arch, InstallScope, InstallTree, JournalAction, Sid, Tier,
+    UninstallEntry,
+};
 
 const OK: i32 = 0;
 const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
@@ -296,10 +302,15 @@ fn manifest_codes_filter_by_scope_and_arch() {
             ),
         ],
     };
-    assert_eq!(machine_codes(&m, Some(Arch::X64)), codes(&["acmewriter"]));
-    // Không installer nào khớp; không biết kiến trúc đã cài.
-    assert_eq!(machine_codes(&m, Some(Arch::X86)), None);
-    assert_eq!(machine_codes(&m, None), None);
+    assert_eq!(
+        machine_codes(&m, runnable_arches(Arch::X64)),
+        codes(&["acmewriter"])
+    );
+    // Không installer nào chạy được; không biết kiến trúc máy đích.
+    assert_eq!(machine_codes(&m, runnable_arches(Arch::X86)), None);
+    assert_eq!(machine_codes(&m, &[]), None);
+    // Máy ARM64 chạy được cả installer arm64 lẫn x64: hai installer khai mã khác nhau ⇒ mơ hồ.
+    assert_eq!(machine_codes(&m, runnable_arches(Arch::Arm64)), None);
     // Installer không khai scope hay kiến trúc không chứng minh được gì: không khớp.
     for i in [
         inst(None, None, &["AcmeWriter"]),
@@ -309,7 +320,11 @@ fn manifest_codes_filter_by_scope_and_arch() {
         let one = ManifestCodes {
             installers: vec![i.clone()],
         };
-        assert_eq!(machine_codes(&one, Some(Arch::X64)), None, "{i:?}");
+        assert_eq!(
+            machine_codes(&one, runnable_arches(Arch::X64)),
+            None,
+            "{i:?}"
+        );
     }
 }
 
@@ -321,22 +336,22 @@ fn manifest_codes_refuse_ambiguous_or_empty() {
             inst(Some(ManifestScope::Machine), Some(Arch::X64), &["B"]),
         ],
     };
-    assert_eq!(machine_codes(&differ, Some(Arch::X64)), None);
+    assert_eq!(machine_codes(&differ, &[Arch::X64]), None);
     let same = ManifestCodes {
         installers: vec![
             inst(Some(ManifestScope::Machine), Some(Arch::X64), &["A", "B"]),
             inst(Some(ManifestScope::Machine), Some(Arch::X64), &["b", "a"]),
         ],
     };
-    assert_eq!(machine_codes(&same, Some(Arch::X64)), codes(&["a", "b"]));
+    assert_eq!(machine_codes(&same, &[Arch::X64]), codes(&["a", "b"]));
     let empty = ManifestCodes {
         installers: vec![inst(Some(ManifestScope::Machine), Some(Arch::X64), &[])],
     };
-    assert_eq!(machine_codes(&empty, Some(Arch::X64)), None);
+    assert_eq!(machine_codes(&empty, &[Arch::X64]), None);
     let many = ManifestCodes {
-        installers: vec![inst(None, None, &["A"]); MAX_MANIFEST_INSTALLERS + 1],
+        installers: vec![machine_x64(&["A"]); MAX_MANIFEST_INSTALLERS + 1],
     };
-    assert_eq!(machine_codes(&many, None), None);
+    assert_eq!(machine_codes(&many, &[Arch::X64]), None);
 }
 
 #[test]
@@ -592,7 +607,7 @@ fn after_uninstall_needs_entry_gone() {
 
 #[derive(Default)]
 struct Fake {
-    exits: VecDeque<Option<i32>>,
+    exits: VecDeque<RunEnd>,
     snapshots: VecDeque<Option<Vec<UninstallEntry>>>,
     ran: Vec<Vec<String>>,
     waited: Vec<Duration>,
@@ -601,7 +616,16 @@ struct Fake {
 }
 
 impl Fake {
+    /// `Some(c)` = thoát mã `c`, `None` = quá hạn.
     fn new(exits: &[Option<i32>], snapshots: Vec<Option<Vec<UninstallEntry>>>) -> Self {
+        let ends: Vec<RunEnd> = exits
+            .iter()
+            .map(|e| e.map_or(RunEnd::TimedOut, RunEnd::Exited))
+            .collect();
+        Self::ends(&ends, snapshots)
+    }
+
+    fn ends(exits: &[RunEnd], snapshots: Vec<Option<Vec<UninstallEntry>>>) -> Self {
         Self {
             exits: exits.iter().copied().collect(),
             snapshots: snapshots.into(),
@@ -615,7 +639,7 @@ impl Fake {
 }
 
 impl WingetRunner for Fake {
-    fn run(&mut self, args: &[OsString], _timeout: Duration) -> Option<i32> {
+    fn run(&mut self, args: &[OsString], _timeout: Duration) -> RunEnd {
         self.ran.push(strs(args));
         self.events.push("run");
         self.exits.pop_front().expect("thiếu mã thoát giả")
@@ -633,14 +657,31 @@ impl WingetRunner for Fake {
     }
 }
 
+/// Yêu cầu trên máy x64; `c` = mã khai của một installer x64 `machine` trong manifest V.
 fn request(scope: InstallScope, version: Option<&str>, c: Option<Vec<String>>) -> InstallRequest {
+    let manifest = c.map(|c| ManifestCodes {
+        installers: vec![ManifestInstaller {
+            scope: Some(ManifestScope::Machine),
+            arch: Some(Arch::X64),
+            product_codes: c,
+        }],
+    });
+    request_with(scope, version, manifest)
+}
+
+fn request_with(
+    scope: InstallScope,
+    version: Option<&str>,
+    manifest: Option<ManifestCodes>,
+) -> InstallRequest {
     InstallRequest {
         winget_id: "Acme.Writer".into(),
         version: version.map(Into::into),
         scope,
         verified: true,
         match_names: names(),
-        manifest_codes: c,
+        manifest,
+        runnable: runnable_arches(Arch::X64).to_vec(),
     }
 }
 
@@ -656,7 +697,7 @@ fn kinds(j: &[JournalAction]) -> Vec<&'static str> {
 
 fn run_install(fake: &mut Fake, req: &InstallRequest) -> (InstallReport, Vec<JournalAction>) {
     let mut j = Vec::new();
-    let r = install_app(fake, req, &mut |a| {
+    let r = install_app(&mut LocalOps(fake), req, &mut |a| {
         j.push(a);
         Ok(())
     });
@@ -703,7 +744,7 @@ fn user_install_is_never_reversible() {
     );
     let (r, j) = run_install(
         &mut fake,
-        &request(user(), Some("2.0"), codes(&["AcmeWriter"])),
+        &request(user(), None, codes(&["AcmeWriter"])),
     );
     assert_eq!((r.outcome, r.reversible), (AppOutcome::Installed, false));
     assert_eq!(kinds(&j), ["started"]);
@@ -798,7 +839,7 @@ fn timeout_is_uncertain_without_retry() {
 fn journal_failure_before_install_runs_nothing() {
     let mut fake = Fake::new(&[Some(NOT_FOUND)], vec![Some(vec![other_app()])]);
     let r = install_app(
-        &mut fake,
+        &mut LocalOps(&mut fake),
         &request(InstallScope::Machine, Some("2.0"), None),
         &mut |_| Err("đĩa đầy".into()),
     );
@@ -814,7 +855,7 @@ fn journal_failure_after_install_is_not_reversible() {
     );
     let mut calls = 0;
     let r = install_app(
-        &mut fake,
+        &mut LocalOps(&mut fake),
         &request(InstallScope::Machine, Some("2.0"), codes(&["AcmeWriter"])),
         &mut |_| {
             calls += 1;
@@ -880,19 +921,18 @@ fn undo_with_changed_entry_runs_nothing() {
 // ---------------------------------------------------------------------------------------------
 // Test bắt buộc ở P4-6: (f) qua cả luồng `install_app` với runner giả
 
-/// Cài app `Machine` phiên bản V: manifest V (nếu có) qua `machine_codes` với kiến trúc x64, ảnh sau cài thêm `new`.
+/// Cài app `Machine` phiên bản V trên máy x64: manifest V (nếu có) qua `machine_codes`, ảnh sau cài thêm `new`.
 fn machine_install(
     manifest: Option<ManifestCodes>,
     new: UninstallEntry,
 ) -> (InstallReport, Vec<JournalAction>, Fake) {
-    let codes = manifest.and_then(|m| machine_codes(&m, Some(Arch::X64)));
     let mut fake = Fake::new(
         &[Some(NOT_FOUND), Some(OK), Some(OK)],
         vec![Some(vec![other_app()]), Some(vec![other_app(), new])],
     );
     let (r, j) = run_install(
         &mut fake,
-        &request(InstallScope::Machine, Some("2.0"), codes),
+        &request_with(InstallScope::Machine, Some("2.0"), manifest),
     );
     (r, j, fake)
 }
@@ -1063,19 +1103,32 @@ fn manifest_yaml_valid_reads_every_installer_with_inheritance() {
 
 #[test]
 fn manifest_yaml_installers_by_scope_and_arch_feed_machine_codes() {
+    // Bản mẫu có installer `neutral` scope `machine`: winget có thể chọn nó trên mọi máy ⇒ mơ hồ.
     let m = read_ok(MANIFEST);
+    for a in [Arch::X64, Arch::Arm64, Arch::X86] {
+        assert_eq!(machine_codes(&m, runnable_arches(a)), None, "{a:?}");
+    }
+    // Bỏ installer `neutral`: x64 chỉ còn installer x64 machine (installer exe kế thừa scope `user` ở gốc bị bỏ qua).
+    let no_neutral = MANIFEST.replace(
+        "  - Architecture: neutral\n    InstallerType: zip\n    Scope: machine\n",
+        "",
+    );
+    assert_ne!(no_neutral, MANIFEST);
+    let m = read_ok(&no_neutral);
     assert_eq!(
-        machine_codes(&m, Some(Arch::X64)),
+        machine_codes(&m, runnable_arches(Arch::X64)),
         codes(&[
             "{aaaaaaaa-0000-0000-0000-000000000001}",
             "{aaaaaaaa-0000-0000-0000-000000000002}",
         ])
     );
+    // ARM64 chạy được cả arm64 và x64, mã khác nhau ⇒ mơ hồ; máy x86 không chạy được installer nào.
+    assert_eq!(machine_codes(&m, runnable_arches(Arch::Arm64)), None);
+    assert_eq!(machine_codes(&m, runnable_arches(Arch::X86)), None);
     assert_eq!(
-        machine_codes(&m, Some(Arch::Arm64)),
+        machine_codes(&m, &[Arch::Arm64]),
         codes(&["{cccccccc-0000-0000-0000-000000000001}"])
     );
-    assert_eq!(machine_codes(&m, Some(Arch::X86)), None);
     // Hai installer x64 machine khai mã khác nhau ⇒ mơ hồ.
     let two = r#"
 PackageIdentifier: Acme.Writer
@@ -1088,7 +1141,7 @@ Installers:
     Scope: machine
     ProductCode: "{B}"
 "#;
-    assert_eq!(machine_codes(&read_ok(two), Some(Arch::X64)), None);
+    assert_eq!(machine_codes(&read_ok(two), &[Arch::X64]), None);
     // AppsAndFeaturesEntries ở gốc được áp cho installer không khai.
     let root_arp = r#"
 PackageIdentifier: Acme.Writer
@@ -1100,7 +1153,7 @@ Installers:
     Scope: machine
 "#;
     assert_eq!(
-        machine_codes(&read_ok(root_arp), Some(Arch::X86)),
+        machine_codes(&read_ok(root_arp), runnable_arches(Arch::X64)),
         codes(&["{root}"])
     );
 }
@@ -1218,7 +1271,7 @@ Installers:
             inst(Some(ManifestScope::Machine), Some(Arch::X64), &[]),
         ]
     );
-    assert_eq!(machine_codes(&m, Some(Arch::X64)), None);
+    assert_eq!(machine_codes(&m, &[Arch::X64]), None);
 }
 
 #[test]
@@ -1520,4 +1573,554 @@ fn manifest_yaml_codes_are_sorted_and_deduplicated() {
             &["{A}", "{B}"]
         )])
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// P6-3 (I-1): `RunEnd` qua cả trình tự
+
+fn started_count(j: &[JournalAction]) -> usize {
+    kinds(j).iter().filter(|k| **k == "started").count()
+}
+
+/// `list` trước cài không chạy được (không phân giải được winget, kiểm nguồn lỗi): việc làm tay, không ghi gì.
+#[test]
+fn probe_not_started_before_install_is_manual() {
+    let mut fake = Fake::ends(&[RunEnd::NotStarted], vec![Some(vec![other_app()])]);
+    let (r, j) = run_install(
+        &mut fake,
+        &request(InstallScope::Machine, Some("2.0"), None),
+    );
+    assert_eq!((r.outcome, r.attempts), (AppOutcome::Manual, 0));
+    assert!(j.is_empty());
+    assert_eq!(fake.commands(), ["list"]);
+}
+
+/// Lần `install` đầu không chạy được: `Manual`, `attempts = 0`; `AppInstallStarted` đã ghi (hoàn tác nhắc kiểm tay).
+#[test]
+fn first_install_not_started_is_manual() {
+    let mut fake = Fake::ends(
+        &[RunEnd::Exited(NOT_FOUND), RunEnd::NotStarted],
+        vec![Some(vec![other_app()])],
+    );
+    let (r, j) = run_install(
+        &mut fake,
+        &request(InstallScope::Machine, Some("2.0"), codes(&["AcmeWriter"])),
+    );
+    assert_eq!(
+        (r.outcome, r.attempts, r.exit_code, r.reversible),
+        (AppOutcome::Manual, 0, None, false)
+    );
+    assert_eq!(kinds(&j), ["started"]);
+    assert!(fake.waited.is_empty());
+    // Không dò sau cài.
+    assert_eq!(fake.events, ["run", "snap", "run"]);
+}
+
+/// Lần thử lại không chạy được: `Failed`, giữ số lần đã chạy và mã của lần chạy trước.
+#[test]
+fn retry_not_started_is_failed_keeping_previous_run() {
+    let clean = || Some(vec![other_app()]);
+    let mut fake = Fake::ends(
+        &[
+            RunEnd::Exited(NOT_FOUND),
+            RunEnd::Exited(NO_NETWORK),
+            RunEnd::Exited(NOT_FOUND),
+            RunEnd::NotStarted,
+        ],
+        vec![clean(), clean()],
+    );
+    let (r, j) = run_install(
+        &mut fake,
+        &request(InstallScope::Machine, Some("2.0"), None),
+    );
+    assert_eq!(
+        (r.outcome, r.attempts, r.exit_code),
+        (AppOutcome::Failed, 1, Some(NO_NETWORK))
+    );
+    assert_eq!(started_count(&j), 1);
+    assert_eq!(fake.waited, [RETRY_BASE]);
+    assert_eq!(fake.commands(), ["list", "install", "list", "install"]);
+}
+
+/// `Lost` ở `install` = dòng 1; `TimedOut`, `Lost`, `NotStarted` ở lần dò sau cài = dòng 2 (dù mã thành công).
+#[test]
+fn lost_or_failed_probe_after_install_is_uncertain() {
+    let mut fake = Fake::ends(
+        &[RunEnd::Exited(NOT_FOUND), RunEnd::Lost],
+        vec![Some(vec![other_app()])],
+    );
+    let (r, _) = run_install(
+        &mut fake,
+        &request(InstallScope::Machine, Some("2.0"), None),
+    );
+    assert_eq!(
+        (r.outcome, r.attempts, r.exit_code),
+        (AppOutcome::Uncertain, 1, None)
+    );
+    for end in [RunEnd::TimedOut, RunEnd::Lost, RunEnd::NotStarted] {
+        let mut fake = Fake::ends(
+            &[RunEnd::Exited(NOT_FOUND), RunEnd::Exited(OK), end],
+            vec![
+                Some(vec![other_app()]),
+                Some(vec![other_app(), writer()]),
+            ],
+        );
+        let (r, j) = run_install(
+            &mut fake,
+            &request(InstallScope::Machine, Some("2.0"), codes(&["AcmeWriter"])),
+        );
+        assert_eq!(
+            (r.outcome, r.reversible, r.exit_code),
+            (AppOutcome::Uncertain, false, Some(OK)),
+            "{end:?}"
+        );
+        assert_eq!(kinds(&j), ["started"], "{end:?}");
+    }
+}
+
+/// App `User` không được mang phiên bản: từ chối, không chạy lệnh nào, không âm thầm bỏ `--version`.
+#[test]
+fn user_request_with_version_is_refused() {
+    let mut fake = Fake::ends(&[], vec![]);
+    let (r, j) = run_install(&mut fake, &request(user(), Some("2.0"), None));
+    assert_eq!((r.outcome, r.attempts), (AppOutcome::Manual, 0));
+    assert!(j.is_empty());
+    assert!(fake.events.is_empty());
+}
+
+/// `AlreadyInstalled` báo phiên bản của mục khớp; chỉ `list` thấy (không mục nào khớp tên) ⇒ không biết phiên bản.
+#[test]
+fn already_installed_reports_found_version() {
+    let mut fake = Fake::new(&[Some(NOT_FOUND)], vec![Some(vec![other_app(), writer()])]);
+    let (r, _) = run_install(
+        &mut fake,
+        &request(InstallScope::Machine, Some("2.0"), None),
+    );
+    assert_eq!(
+        (r.outcome, r.found_version.as_deref()),
+        (AppOutcome::AlreadyInstalled, Some("2.0"))
+    );
+    let mut fake = Fake::new(&[Some(OK)], vec![Some(vec![other_app()])]);
+    let (r, _) = run_install(
+        &mut fake,
+        &request(InstallScope::Machine, Some("2.0"), None),
+    );
+    assert_eq!(
+        (r.outcome, r.found_version),
+        (AppOutcome::AlreadyInstalled, None)
+    );
+}
+
+/// Ngữ cảnh agent: đối số không dựng được ⇒ `NotStarted`, không gọi runner chạy lệnh (vẫn đọc ảnh chụp).
+#[test]
+fn local_ops_bad_arguments_are_not_started() {
+    let mut fake = Fake::ends(&[], vec![Some(vec![])]);
+    let mut ops = LocalOps(&mut fake);
+    let p = ops.probe("-bad id", CommandScope::Machine);
+    assert_eq!((p.list, p.entries), (RunEnd::NotStarted, Some(vec![])));
+    assert_eq!(
+        ops.install("Acme.Writer", Some("-1"), CommandScope::Machine),
+        RunEnd::NotStarted
+    );
+    assert!(fake.ran.is_empty());
+}
+
+/// Gỡ không chạy được (`NotStarted`) hay mất phản hồi: việc làm tay.
+#[test]
+fn undo_with_unstarted_uninstall_is_manual() {
+    for end in [RunEnd::NotStarted, RunEnd::Lost] {
+        let mut fake = Fake::ends(
+            &[end],
+            vec![
+                Some(vec![other_app(), writer()]),
+                Some(vec![other_app(), writer()]),
+            ],
+        );
+        assert_eq!(
+            undo_app(&mut fake, &InstallScope::Machine, &[writer()], &names()),
+            UndoDecision::Manual,
+            "{end:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P6-3 (I-1): (f) theo mọi installer chạy được trên máy đích (đặc tả mục 5)
+
+fn machine_inst(arch: Arch, c: &[&str]) -> ManifestInstaller {
+    inst(Some(ManifestScope::Machine), Some(arch), c)
+}
+
+fn f_on(machine: Arch, installers: Vec<ManifestInstaller>, new_key: &str) -> InstallReport {
+    let new = entry(UNINSTALL, new_key, "Acme Writer 2.0", "2.0", 100);
+    let mut fake = Fake::new(
+        &[Some(NOT_FOUND), Some(OK), Some(OK)],
+        vec![Some(vec![other_app()]), Some(vec![other_app(), new])],
+    );
+    let mut req = request_with(
+        InstallScope::Machine,
+        Some("2.0"),
+        Some(ManifestCodes { installers }),
+    );
+    req.runnable = runnable_arches(machine).to_vec();
+    run_install(&mut fake, &req).0
+}
+
+#[test]
+fn f_same_codes_on_every_runnable_installer_passes() {
+    let r = f_on(
+        Arch::X64,
+        vec![machine_inst(Arch::X64, &["KeyA"]), machine_inst(Arch::X86, &["KeyA"])],
+        "KeyA",
+    );
+    assert_eq!((r.outcome, r.reversible), (AppOutcome::Installed, true));
+    // ARM64 chỉ có installer arm64.
+    let r = f_on(Arch::Arm64, vec![machine_inst(Arch::Arm64, &["KeyA"])], "KeyA");
+    assert!(r.reversible);
+}
+
+#[test]
+fn f_differing_runnable_installers_fail_whichever_key_appears() {
+    for key in ["KeyA", "KeyB"] {
+        let r = f_on(
+            Arch::X64,
+            vec![machine_inst(Arch::X64, &["KeyA"]), machine_inst(Arch::X86, &["KeyB"])],
+            key,
+        );
+        assert_eq!(
+            (r.outcome, r.reversible),
+            (AppOutcome::Installed, false),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn f_neutral_or_user_only_manifest_fails() {
+    let neutral = inst(Some(ManifestScope::Machine), None, &["KeyA"]);
+    let r = f_on(
+        Arch::X64,
+        vec![machine_inst(Arch::X64, &["KeyA"]), neutral],
+        "KeyA",
+    );
+    assert!(!r.reversible);
+    // `neutral` không khai scope cũng mơ hồ (winget có thể chọn nó cho `--scope machine`).
+    let r = f_on(
+        Arch::X64,
+        vec![machine_inst(Arch::X64, &["KeyA"]), inst(None, None, &["KeyA"])],
+        "KeyA",
+    );
+    assert!(!r.reversible);
+    let r = f_on(
+        Arch::X64,
+        vec![inst(Some(ManifestScope::User), Some(Arch::X64), &["KeyA"])],
+        "KeyA",
+    );
+    assert!(!r.reversible);
+    // Không biết kiến trúc máy đích.
+    let new = entry(UNINSTALL, "KeyA", "Acme Writer 2.0", "2.0", 100);
+    let mut fake = Fake::new(
+        &[Some(NOT_FOUND), Some(OK), Some(OK)],
+        vec![Some(vec![other_app()]), Some(vec![other_app(), new])],
+    );
+    let mut req = request_with(
+        InstallScope::Machine,
+        Some("2.0"),
+        Some(ManifestCodes {
+            installers: vec![machine_inst(Arch::X64, &["KeyA"])],
+        }),
+    );
+    req.runnable.clear();
+    assert!(!run_install(&mut fake, &req).0.reversible);
+}
+
+/// Installer ngoài kiến trúc chạy được (arm64 trên x64) không làm (f) mơ hồ.
+#[test]
+fn f_ignores_installers_the_machine_cannot_run() {
+    let r = f_on(
+        Arch::X64,
+        vec![machine_inst(Arch::X64, &["KeyA"]), machine_inst(Arch::Arm64, &["KeyZ"])],
+        "KeyA",
+    );
+    assert!(r.reversible);
+}
+
+#[test]
+fn runnable_arches_by_machine() {
+    assert_eq!(runnable_arches(Arch::X64), [Arch::X64, Arch::X86]);
+    assert_eq!(
+        runnable_arches(Arch::Arm64),
+        [Arch::Arm64, Arch::X64, Arch::X86]
+    );
+    assert_eq!(runnable_arches(Arch::X86), [Arch::X86]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// P6-3 (I-1): `verify` và `prepare_request` (đặc tả mục 4, 5)
+
+fn record(rule: Option<&str>, winget_id: Option<&str>, scope: Option<InstallScope>) -> AppRecord {
+    AppRecord {
+        id: AppId(1),
+        name: "Acme Writer 2.0".into(),
+        version: Some("2.0".into()),
+        publisher: None,
+        install_dir: None,
+        sources: vec![AppSource::UninstallKey],
+        winget_id: winget_id.map(Into::into),
+        tier: Tier::Green,
+        reasons: vec![],
+        strategy: AppStrategy::Reinstall,
+        components: vec![],
+        scope,
+        arch: Some(Arch::X64),
+        winget_match: None,
+        rule: rule.map(Into::into),
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: vec![],
+        notes: vec![],
+        runtimes: vec![],
+        main_exe: None,
+        install_tree: InstallTree::default(),
+    }
+}
+
+fn rule_set(rules: &[(&str, &[&str], Option<&str>)]) -> RuleSet {
+    RuleSet::from(
+        rules
+            .iter()
+            .map(|(name, display, id)| {
+                serde_json::from_value::<AppRule>(serde_json::json!({
+                    "name": name,
+                    "category": "Office",
+                    "display_match": display,
+                    "winget_id": id,
+                }))
+                .expect("quy tắc mẫu")
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn map() -> WingetMap {
+    WingetMap::from_json(r#"{"Beta Draw": "Beta.Draw", "beta draw pro": "Beta.Draw", "Acme Writer": "Acme.Writer"}"#)
+        .expect("bảng mẫu")
+}
+
+#[test]
+fn verify_by_target_rule_uses_its_display_match() {
+    let rules = rule_set(&[("Acme", &["Acme Writer*"], Some("acme.writer"))]);
+    let v = verify(
+        &record(Some("Acme"), Some("Acme.Writer"), Some(InstallScope::Machine)),
+        &rules,
+        &WingetMap::default(),
+    );
+    assert_eq!(
+        v,
+        Verified {
+            verified: true,
+            match_names: vec!["Acme Writer*".into()],
+        }
+    );
+}
+
+#[test]
+fn verify_by_map_uses_map_keys() {
+    let v = verify(
+        &record(None, Some("Beta.Draw"), Some(InstallScope::Machine)),
+        &rule_set(&[]),
+        &map(),
+    );
+    assert!(v.verified);
+    assert_eq!(v.match_names, ["beta draw", "beta draw pro"]);
+}
+
+/// Gói ghép quy tắc A với mã của B: không lấy tên của A, chỉ tên của B (cùng bằng chứng với mã).
+#[test]
+fn verify_never_pairs_rule_names_with_another_id() {
+    let rules = rule_set(&[("Acme", &["Acme Writer*"], Some("Acme.Writer"))]);
+    let v = verify(
+        &record(Some("Acme"), Some("Beta.Draw"), Some(InstallScope::Machine)),
+        &rules,
+        &map(),
+    );
+    assert!(v.verified);
+    assert!(!v.match_names.iter().any(|n| n.contains("Acme")));
+    assert_eq!(v.match_names, ["beta draw", "beta draw pro"]);
+}
+
+#[test]
+fn verify_unknown_id_or_missing_rule_is_unverified() {
+    let rules = rule_set(&[("Acme", &["Acme Writer*"], Some("Acme.Writer"))]);
+    // Mã lạ (không trong quy tắc lẫn bảng).
+    let v = verify(
+        &record(Some("Acme"), Some("Other.Tool"), Some(InstallScope::Machine)),
+        &rules,
+        &map(),
+    );
+    assert_eq!((v.verified, v.match_names.len()), (false, 1));
+    // Quy tắc của gói không có trên máy đích ⇒ như không có quy tắc; bảng vẫn xác minh được.
+    let v = verify(
+        &record(Some("Missing"), Some("Acme.Writer"), Some(InstallScope::Machine)),
+        &rules,
+        &map(),
+    );
+    assert_eq!(
+        v,
+        Verified {
+            verified: true,
+            match_names: vec!["acme writer".into()],
+        }
+    );
+    let v = verify(
+        &record(Some("Missing"), Some("Acme.Writer"), Some(InstallScope::Machine)),
+        &rules,
+        &WingetMap::default(),
+    );
+    assert!(!v.verified);
+    // Không có mã.
+    let v = verify(&record(Some("Acme"), None, None), &rules, &map());
+    assert!(!v.verified);
+}
+
+#[derive(Default)]
+struct Fetch {
+    yaml: Option<String>,
+    asked: Vec<(String, String)>,
+}
+
+impl ManifestFetch for Fetch {
+    fn manifest(&mut self, id: &str, version: &str) -> Option<Vec<u8>> {
+        self.asked.push((id.into(), version.into()));
+        self.yaml.clone().map(String::into_bytes)
+    }
+}
+
+const V2: &str = r#"
+PackageIdentifier: Acme.Writer
+PackageVersion: "2.0"
+Installers:
+  - Architecture: x64
+    Scope: machine
+    ProductCode: AcmeWriter
+"#;
+
+fn ok_verified() -> Verified {
+    Verified {
+        verified: true,
+        match_names: names(),
+    }
+}
+
+#[test]
+fn prepare_accepts_version_only_with_matching_manifest() {
+    let rec = record(None, Some("Acme.Writer"), Some(InstallScope::Machine));
+    let mut f = Fetch {
+        yaml: Some(V2.into()),
+        ..Fetch::default()
+    };
+    let req = prepare_request(&rec, ok_verified(), Some(Arch::X64), &mut f).unwrap();
+    assert_eq!(req.version.as_deref(), Some("2.0"));
+    assert!(req.manifest.is_some());
+    assert_eq!(req.runnable, [Arch::X64, Arch::X86]);
+    assert_eq!(f.asked, [("Acme.Writer".into(), "2.0".into())]);
+    // Cả luồng: khóa mới đúng mã khai ⇒ tự hoàn tác được.
+    let mut fake = Fake::new(
+        &[Some(NOT_FOUND), Some(OK), Some(OK)],
+        vec![Some(vec![other_app()]), Some(vec![other_app(), writer()])],
+    );
+    assert!(run_install(&mut fake, &req).0.reversible);
+    assert!(fake.ran[1].contains(&"--version".to_string()));
+
+    // Không lấy được manifest, hay manifest của phiên bản khác ⇒ không `--version`.
+    for yaml in [None, Some(V2.replace("\"2.0\"", "\"2.1\""))] {
+        let mut f = Fetch {
+            yaml,
+            ..Fetch::default()
+        };
+        let req = prepare_request(&rec, ok_verified(), Some(Arch::X64), &mut f).unwrap();
+        assert_eq!((req.version, req.manifest), (None, None));
+        let mut fake = Fake::new(
+            &[Some(NOT_FOUND), Some(OK), Some(OK)],
+            vec![Some(vec![other_app()]), Some(vec![other_app(), writer()])],
+        );
+        let (r, _) = run_install(&mut fake, &req);
+        assert_eq!((r.outcome, r.reversible), (AppOutcome::Installed, false));
+        assert!(!fake.ran[1].contains(&"--version".to_string()));
+    }
+}
+
+#[test]
+fn prepare_fetches_only_for_verified_machine_apps_with_valid_version() {
+    let mut cases = vec![
+        (record(None, Some("Acme.Writer"), Some(user())), ok_verified()),
+        (
+            record(None, Some("Acme.Writer"), Some(InstallScope::Machine)),
+            Verified {
+                verified: false,
+                match_names: names(),
+            },
+        ),
+    ];
+    let mut bad_v = record(None, Some("Acme.Writer"), Some(InstallScope::Machine));
+    bad_v.version = Some("-2.0".into());
+    cases.push((bad_v, ok_verified()));
+    let mut no_v = record(None, Some("Acme.Writer"), Some(InstallScope::Machine));
+    no_v.version = None;
+    cases.push((no_v, ok_verified()));
+    for (rec, v) in cases {
+        let mut f = Fetch {
+            yaml: Some(V2.into()),
+            ..Fetch::default()
+        };
+        let req = prepare_request(&rec, v, Some(Arch::X64), &mut f).unwrap();
+        assert!(f.asked.is_empty(), "{rec:?}");
+        assert_eq!((req.version, req.manifest), (None, None));
+    }
+}
+
+#[test]
+fn prepare_refuses_missing_id_or_scope() {
+    let mut f = Fetch::default();
+    assert_eq!(
+        prepare_request(
+            &record(None, None, Some(InstallScope::Machine)),
+            ok_verified(),
+            Some(Arch::X64),
+            &mut f
+        ),
+        Err(PrepareError::NoWingetId)
+    );
+    assert_eq!(
+        prepare_request(
+            &record(None, Some("-x"), Some(InstallScope::Machine)),
+            ok_verified(),
+            Some(Arch::X64),
+            &mut f
+        ),
+        Err(PrepareError::NoWingetId)
+    );
+    assert_eq!(
+        prepare_request(
+            &record(None, Some("Acme.Writer"), None),
+            ok_verified(),
+            Some(Arch::X64),
+            &mut f
+        ),
+        Err(PrepareError::NoScope)
+    );
+    // Không biết kiến trúc máy đích: vẫn công nhận V, (f) không đạt.
+    let mut f = Fetch {
+        yaml: Some(V2.into()),
+        ..Fetch::default()
+    };
+    let req = prepare_request(
+        &record(None, Some("Acme.Writer"), Some(InstallScope::Machine)),
+        ok_verified(),
+        None,
+        &mut f,
+    )
+    .unwrap();
+    assert!(req.runnable.is_empty());
+    assert_eq!(req.version.as_deref(), Some("2.0"));
 }
