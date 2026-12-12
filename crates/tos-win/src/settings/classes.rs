@@ -4101,6 +4101,163 @@ mod tests {
         assert!(!t.contains("OpenWithProgids|Acme.Doc"), "{t}");
     }
 
+    #[test]
+    fn user_payload_guard_targets_machine_and_undo_checks_hklm() {
+        // `scope = user`, gốc chỉ có ở HKLM và trỏ vào thư mục cài → bản ghi bảo vệ phạm vi máy;
+        // hoàn tác kiểm đúng HKLM (không phải HKCU).
+        let f = fix();
+        let root = clsid_root();
+        let (srv, _) = f
+            .base("M")
+            .create_subkey(format!(r"{root}\InprocServer32"))
+            .unwrap();
+        srv.set_value("", &f.real(r"Acme\acme.dll")).unwrap();
+        let (o, recs) = f.apply(&clsid(ClassScope::User, ClassView::Native, "acme.dll"));
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert_eq!(recs.len(), 1);
+        let ClassRecord::Guard(g) = &recs[0].0 else {
+            panic!("cần bản ghi bảo vệ, có {:?}", recs[0].0)
+        };
+        assert_eq!(g.guard.scope, ClassScope::Machine);
+        assert_eq!(f.user(), "");
+        let user = Sid(SID.into());
+        is_blocked(
+            undo_class(&f.reg, &recs[0].0, Some(&user)),
+            "không chứng minh được",
+            &f,
+        );
+        // HKLM thôi trỏ vào, HKCU có bản trỏ vào → Ok: hoàn tác đọc HKLM.
+        srv.set_value("", &r"C:\Windows\System32\other.dll")
+            .unwrap();
+        let (u, _) = f
+            .base(r"U\Classes")
+            .create_subkey(format!(r"{root}\InprocServer32"))
+            .unwrap();
+        u.set_value("", &f.real(r"Acme\acme.dll")).unwrap();
+        undo_class(&f.reg, &recs[0].0, Some(&user)).unwrap();
+    }
+
+    #[test]
+    fn open_with_key_with_any_value_or_subkey_is_kept() {
+        // Hoàn tác `added_key` không xóa `OpenWithProgids` khi khóa còn bất kỳ giá trị nào (kể cả
+        // giá trị mặc định rỗng, tên của bên khác) hay khóa con nào.
+        let f = fix();
+        let m = f.base("M");
+        m.create_subkey("Acme.Doc").unwrap();
+        let (ext, _) = m.create_subkey(".acme").unwrap();
+        let p = file_ext(ClassScope::Machine, &["Acme.Doc"]);
+        let hooks = Hooks {
+            crash: Some(Step::AddedKeyRecorded),
+            ..Default::default()
+        };
+        type Fill = fn(&RegKey);
+        let cases: [(&str, Fill, &str); 3] = [
+            (
+                "giá trị mặc định rỗng",
+                |k| k.set_value("", &"").unwrap(),
+                r".acme\OpenWithProgids|=",
+            ),
+            (
+                "tên của bên khác",
+                |k| k.set_value("Other.Doc", &"").unwrap(),
+                r".acme\OpenWithProgids|Other.Doc=",
+            ),
+            (
+                "khóa con",
+                |k| {
+                    k.create_subkey("Sub").unwrap();
+                },
+                r".acme\OpenWithProgids\Sub",
+            ),
+        ];
+        for (what, fill, line) in cases {
+            let (_, recs) = f.run(
+                &p,
+                Opts {
+                    hooks: Some(&hooks),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                matches!(&recs[..], [(ClassRecord::AddedKey(_), _)]),
+                "{what}"
+            );
+            let (owp, _) = ext.create_subkey("OpenWithProgids").unwrap();
+            fill(&owp);
+            f.undo_all(&recs);
+            let t = f.machine();
+            assert!(t.contains(line), "{what}: {t}");
+            ext.delete_subkey_all("OpenWithProgids").unwrap();
+        }
+    }
+
+    /// Giới hạn đã biết (b), ADR 0014 mục 6: bản ghi `added` ghi trước lần kiểm lại; bên khác đã
+    /// có đúng tên đó với dữ liệu rỗng → bước áp bỏ qua tên đó, nhưng hoàn tác vẫn xóa nó (dữ liệu
+    /// rỗng trùng). Test giữ hành vi này hiển nhiên để không ai tưởng đã đóng hẳn khoảng hở.
+    #[test]
+    fn residual_empty_open_with_name_before_recheck_is_removed_by_undo() {
+        let f = fix();
+        let m = f.base("M");
+        m.create_subkey("Acme.Doc").unwrap();
+        let (ext, _) = m.create_subkey(".acme").unwrap();
+        let (owp, _) = ext.create_subkey("OpenWithProgids").unwrap();
+        let other = || owp.set_value("Acme.Doc", &"").unwrap();
+        let hooks = Hooks {
+            at: Some((Step::AddedRecorded(0), &other)),
+            ..Default::default()
+        };
+        let (o, recs) = f.run(
+            &file_ext(ClassScope::Machine, &["Acme.Doc"]),
+            Opts {
+                hooks: Some(&hooks),
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.status, ItemStatus::Skipped, "{}", o.message);
+        assert!(f.machine().contains("OpenWithProgids|Acme.Doc="));
+        f.undo_all(&recs);
+        assert!(
+            !f.machine().contains("OpenWithProgids|Acme.Doc"),
+            "giới hạn đã biết: tên rỗng của bên khác bị xóa"
+        );
+    }
+
+    /// Giới hạn đã biết (c), ADR 0014 mục 6: hoàn tác `added_key` xóa `OpenWithProgids` rỗng kể cả
+    /// khi bên khác tạo nó (sau bản ghi, trước khi mình tạo; hay giữa hai lần chạy hoàn tác).
+    #[test]
+    fn residual_empty_open_with_key_of_other_party_is_removed_by_undo() {
+        let f = fix();
+        let m = f.base("M");
+        m.create_subkey("Acme.Doc").unwrap();
+        let (ext, _) = m.create_subkey(".acme").unwrap();
+        let p = file_ext(ClassScope::Machine, &["Acme.Doc"]);
+        let hooks = Hooks {
+            crash: Some(Step::AddedKeyRecorded),
+            ..Default::default()
+        };
+        let (_, recs) = f.run(
+            &p,
+            Opts {
+                hooks: Some(&hooks),
+                ..Default::default()
+            },
+        );
+        ext.create_subkey("OpenWithProgids").unwrap();
+        f.undo_all(&recs);
+        assert!(
+            !f.machine().contains("OpenWithProgids"),
+            "giới hạn đã biết: khóa rỗng bên khác tạo sau bản ghi bị xóa"
+        );
+        let (_, recs) = f.apply(&p);
+        f.undo_all(&recs);
+        ext.create_subkey("OpenWithProgids").unwrap();
+        f.undo_all(&recs);
+        assert!(
+            !f.machine().contains("OpenWithProgids"),
+            "giới hạn đã biết: khóa rỗng bên khác tạo giữa hai lần hoàn tác bị xóa"
+        );
+    }
+
     // ---- vai trò, kiến trúc, quyền cao ----
 
     #[test]
