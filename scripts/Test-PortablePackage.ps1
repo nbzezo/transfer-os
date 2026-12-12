@@ -4,12 +4,15 @@
 
 .DESCRIPTION
   Dựng gói giả trong thư mục tạm: 3 exe là file PE tối thiểu (linker = major.minor của MSVC ghi trong notices),
-  bản sao thư mục notices thật (kết quả của scripts/New-ThirdPartyNotices.ps1). Rồi chạy New-Portable.ps1
-  -Step Package ở tiến trình pwsh riêng cho từng ca:
+  bản sao thư mục notices thật (kết quả của scripts/New-ThirdPartyNotices.ps1), bản sao rules\ như bước Build chép
+  (rules/apps/*.json, excluded.json, winget-map.json của repo). Rồi chạy New-Portable.ps1 -Step Package ở tiến
+  trình pwsh riêng cho từng ca:
     - đủ và đúng: thành công; gói có THIRD-PARTY-NOTICES.txt, RUST-STD-COPYRIGHT.html; SHA256SUMS.txt của gói có
-      đúng 5 dòng (3 exe + 2 notices) và hash khớp; có file zip;
-    - không có thư mục notices, thiếu từng file, sửa một byte notices, từng exe lệch linker: phải dừng
-      với mã thoát khác 0 và không tạo zip.
+      đúng 3 exe + 2 notices + từng file trong rules\, hash khớp; có file zip;
+      zip giải nén ra có rules\ trùng rules/ của repo;
+    - không có thư mục notices, thiếu từng file, sửa một byte notices, từng exe lệch linker; không có rules\,
+      thiếu excluded.json/winget-map.json, rules\apps rỗng, thiếu một quy tắc, thừa một quy tắc, sửa một byte
+      quy tắc: phải dừng với mã thoát khác 0, báo đúng lỗi rules và không tạo zip.
   Không build, không ký, không đụng repo (mọi thứ trong thư mục tạm). Cần Windows (Get-AuthenticodeSignature).
 
 .EXAMPLE
@@ -23,6 +26,10 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
 $NoticesDir = [IO.Path]::GetFullPath($NoticesDir)
 $portable = Join-Path $PSScriptRoot 'New-Portable.ps1'
+$repoRules = Join-Path (Split-Path -Parent $PSScriptRoot) 'rules'
+$ruleFiles = 'excluded.json', 'winget-map.json'
+$appRules = @(Get-ChildItem -LiteralPath (Join-Path $repoRules 'apps') -Filter *.json -File)
+if (-not $appRules.Count) { throw "Không có quy tắc app trong $repoRules\apps" }
 $pwsh = (Get-Process -Id $PID).Path
 $exes = 'tos.exe', 'tos-agent.exe', 'tos-cli.exe'
 $all = 'THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html', 'third-party-notices.json', 'SHA256SUMS.txt'
@@ -66,6 +73,10 @@ try {
         # Tên biến vòng lặp khác $f/$e của ca gọi: `$mutate` đọc $f/$e theo phạm vi động.
         foreach ($exeName in $exes) { Write-FakePe (Join-Path $stage $exeName) $linker }
         foreach ($fileName in $all) { Copy-Item -LiteralPath (Join-Path $NoticesDir $fileName) -Destination $notices }
+        # Như bước Build của New-Portable.ps1.
+        [void](New-Item -ItemType Directory -Force -Path (Join-Path $stage 'rules\apps'))
+        foreach ($ruleFile in $appRules) { Copy-Item -LiteralPath $ruleFile.FullName -Destination (Join-Path $stage 'rules\apps') }
+        foreach ($ruleName in $ruleFiles) { Copy-Item -LiteralPath (Join-Path $repoRules $ruleName) -Destination (Join-Path $stage 'rules') }
         & $mutate $stage $notices
         $log = & $pwsh -NoProfile -NonInteractive -File $portable -Step Package -OutDir $out -NoticesDir $notices 2>&1
         [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out; Stage = $stage; Log = ($log | Out-String) }
@@ -82,19 +93,40 @@ try {
         -not @('THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html' | Where-Object {
                 (Get-FileHash (Join-Path $r.Stage $_)).Hash -ne (Get-FileHash (Join-Path $NoticesDir $_)).Hash })
     }
-    Check 'SHA256SUMS.txt của gói: 5 dòng (3 exe + 2 notices), hash khớp' {
+    Check "SHA256SUMS.txt của gói: 3 exe + 2 notices + $($appRules.Count + $ruleFiles.Count) file rules, hash khớp" {
         $lines = @([IO.File]::ReadAllLines((Join-Path $r.Stage 'SHA256SUMS.txt')) | Where-Object { $_ })
         $names = @($lines | ForEach-Object { ($_ -split '  ', 2)[1] } | Sort-Object)
-        $want = @(@($exes) + 'THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html' | Sort-Object)
+        $want = @(@($exes) + 'THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html' +
+            @($ruleFiles | ForEach-Object { "rules/$_" }) + @($appRules | ForEach-Object { "rules/apps/$($_.Name)" }) |
+                Sort-Object)
         if (($names -join '|') -ne ($want -join '|')) { throw "có: $($names -join ', ')" }
         -not @($lines | Where-Object {
                 $h, $f = $_ -split '  ', 2
                 (Get-FileHash (Join-Path $r.Stage $f)).Hash.ToLowerInvariant() -ne $h })
     }
-    Check 'README-USB.txt nhắc THIRD-PARTY-NOTICES.txt' {
-        [IO.File]::ReadAllText((Join-Path $r.Stage 'README-USB.txt')).Contains('THIRD-PARTY-NOTICES.txt')
+    Check 'README-USB.txt nhắc THIRD-PARTY-NOTICES.txt và rules\' {
+        $text = [IO.File]::ReadAllText((Join-Path $r.Stage 'README-USB.txt'))
+        $text.Contains('THIRD-PARTY-NOTICES.txt') -and $text.Contains('rules\')
     }
     Check 'có file zip' { @(Get-ChildItem -LiteralPath $r.Out -Filter *.zip -File).Count -eq 1 }
+    Check 'zip giải nén ra có rules\ trùng rules/ của repo (tên và hash)' {
+        $zip = @(Get-ChildItem -LiteralPath $r.Out -Filter *.zip -File)[0]
+        $x = Join-Path $r.Out 'giai-nen'
+        Expand-Archive -LiteralPath $zip.FullName -DestinationPath $x
+        $got = Join-Path $x 'TransferOS-portable\rules'
+        $list = {
+            param($dir)
+            Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName | ForEach-Object {
+                '{0} {1}' -f [IO.Path]::GetRelativePath($dir, $_.FullName), (Get-FileHash -LiteralPath $_.FullName).Hash
+            }
+        }
+        $want = @($ruleFiles | ForEach-Object { Join-Path $repoRules $_ }) + @($appRules.FullName) |
+            ForEach-Object { '{0} {1}' -f [IO.Path]::GetRelativePath($repoRules, $_), (Get-FileHash -LiteralPath $_).Hash } |
+            Sort-Object
+        $have = & $list $got | Sort-Object
+        if (($have -join '|') -ne ($want -join '|')) { throw "zip có $(@($have).Count) file rules, cần $(@($want).Count)" }
+        $true
+    }
 
     Check 'không có thư mục notices: dừng, báo thiếu' {
         $r = Invoke-Case 'khong-thu-muc' { param($s, $n) Remove-Item -LiteralPath $n -Recurse -Force }
@@ -118,6 +150,40 @@ try {
             [IO.File]::WriteAllText((Join-Path $n 'SHA256SUMS.txt'), ($lines -join "`n") + "`n")
         }
         Assert-Refused $r
+    }
+    Check 'không có rules\: dừng, báo thiếu bộ quy tắc' {
+        $r = Invoke-Case 'khong-rules' { param($s, $n) Remove-Item -LiteralPath (Join-Path $s 'rules') -Recurse -Force }
+        (Assert-Refused $r) -and $r.Log.Contains('Thiếu bộ quy tắc ứng dụng')
+    }
+    foreach ($rf in $ruleFiles) {
+        Check "thiếu rules\$rf`: dừng" {
+            $r = Invoke-Case "thieu-rules-$rf" { param($s, $n) Remove-Item -LiteralPath (Join-Path $s "rules\$rf") }
+            (Assert-Refused $r) -and $r.Log.Contains($rf)
+        }
+    }
+    Check 'rules\apps không có quy tắc nào: dừng' {
+        $r = Invoke-Case 'rules-apps-rong' { param($s, $n) Remove-Item -Path (Join-Path $s 'rules\apps\*.json') }
+        (Assert-Refused $r) -and $r.Log.Contains('Thiếu bộ quy tắc ứng dụng')
+    }
+    $one = $appRules[0].Name
+    Check "thiếu một quy tắc (rules\apps\$one): dừng" {
+        $r = Invoke-Case 'rules-thieu-mot' { param($s, $n) Remove-Item -LiteralPath (Join-Path $s "rules\apps\$one") }
+        (Assert-Refused $r) -and $r.Log.Contains("rules/apps/$one")
+    }
+    Check 'thừa một quy tắc ngoài repo (rules\apps\zz-gia.json): dừng' {
+        $r = Invoke-Case 'rules-thua' {
+            param($s, $n)
+            Copy-Item -LiteralPath (Join-Path $s "rules\apps\$one") -Destination (Join-Path $s 'rules\apps\zz-gia.json')
+        }
+        (Assert-Refused $r) -and $r.Log.Contains('rules/apps/zz-gia.json')
+    }
+    Check "sửa một quy tắc (JSON vẫn hợp lệ, rules\apps\$one thành {}): dừng" {
+        $r = Invoke-Case 'rules-sua' { param($s, $n) [IO.File]::WriteAllText((Join-Path $s "rules\apps\$one"), '{}') }
+        (Assert-Refused $r) -and $r.Log.Contains('khác rules/ của repo')
+    }
+    Check 'excluded.json thành {}: dừng' {
+        $r = Invoke-Case 'rules-excluded-sua' { param($s, $n) [IO.File]::WriteAllText((Join-Path $s 'rules\excluded.json'), '{}') }
+        (Assert-Refused $r) -and $r.Log.Contains('rules/excluded.json')
     }
     foreach ($e in 'tos.exe', 'tos-agent.exe', 'tos-cli.exe') {
         Check "$e lệch linker ($wrong so với MSVC $msvc): dừng" {
