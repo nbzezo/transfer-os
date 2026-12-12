@@ -1,6 +1,8 @@
 //! Gói mã hóa qua `tos-cli` (P6-2c; ADR 0015 mục 7 và "Tiêu chí của P6-2c"), không cần admin: hồ sơ nguồn/đích là
 //! thư mục tạm (`TestMachine`). Mật khẩu thử sinh lúc chạy, không có mật khẩu cố định trong mã.
 
+#![cfg(windows)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

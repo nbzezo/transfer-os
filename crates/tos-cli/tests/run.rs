@@ -1,5 +1,7 @@
 //! Test `tos-cli run` (P6-5, ADR 0017) không cần admin: máy cũ/máy mới là thư mục tạm.
 
+#![cfg(windows)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

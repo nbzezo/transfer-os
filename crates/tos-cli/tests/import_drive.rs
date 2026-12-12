@@ -2,6 +2,8 @@
 //! trước khi áp, `state.json` mục `via = drive` (phương án A), kiểm đối xứng, trùng mã giữa hai đường. Không cần admin:
 //! hồ sơ là thư mục tạm (`TestMachine`). Mật khẩu thử sinh lúc chạy.
 
+#![cfg(windows)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

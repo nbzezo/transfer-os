@@ -2,6 +2,8 @@
 //! trước nằm ở máy mới. Máy mới là `NetReceiver` giả đóng vai agent đích (danh sách gói nền, `fetch` từ `incoming\`)
 //! hoặc `tos-cli receive` thật (cho gói nền và áp gói tăng dần, P6-3 (a1)). Mật khẩu thử sinh lúc chạy.
 
+#![cfg(windows)]
+
 use std::fs;
 use std::io;
 use std::net::SocketAddr;

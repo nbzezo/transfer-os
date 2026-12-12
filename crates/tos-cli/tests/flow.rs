@@ -1,6 +1,8 @@
 //! Test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm (`TestMachine`), cùng SID của
 //! user chạy test. Kiểm export → import, send → receive qua loopback, rồi rollback về như cũ.
 
+#![cfg(windows)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};

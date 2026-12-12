@@ -9,7 +9,11 @@
 //! - IT ([`run`]): `tos-cli run --config <file.toml>` đọc [`config`] rồi gọi đúng một lệnh trên,
 //!   chạy được không người (ADR 0017).
 //!
-//! `main.rs` chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
+//! Tệp chạy (`main.rs`, lệnh ở `cli.rs`) chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
+
+// Chỉ có trên Windows: mọi lệnh dùng tos-win, mà tos-win chỉ khai cho đích Windows (Cargo.toml). Ngoài Windows crate
+// rỗng, để workspace kiểm được trên Linux.
+#![cfg(windows)]
 
 pub mod config;
 pub mod run;
