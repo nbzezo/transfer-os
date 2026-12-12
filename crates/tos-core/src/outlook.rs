@@ -12,19 +12,22 @@
 //! - Không log email, máy chủ, đường dẫn; cảnh báo không kèm đường dẫn hay tên tài khoản (lead chính).
 //!
 //! Phần quét ([`add_items`]) dùng `tos_win` và `crate::source`, chỉ có trên Windows; [`pst_name`], [`manual_tasks`] và
-//! các câu cảnh báo có trên mọi nền (tos-agent dùng ngoài cfg). Ngoài Windows các import của phần quét không dùng tới.
+//! các câu cảnh báo có trên mọi nền (tos-agent dùng ngoài cfg). Import và hàm phụ chỉ phần quét dùng cũng chỉ có trên
+//! Windows.
 
-#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
-
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(windows)]
+use std::collections::{BTreeMap, HashMap};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 
-use tos_apps::outlook::{Found, ProfileReader, ProfileValue, Pst, RegData, scan_user};
+use tos_apps::outlook::{Found, Pst};
+#[cfg(windows)]
+use tos_apps::outlook::{ProfileReader, ProfileValue, RegData, scan_user};
 use tos_apps::rules::FileTarget;
-use tos_model::{
-    Item, ItemId, ItemKind, ItemResult, ItemStatus, LogicalPath, ManualTask, PathRoot, RunContext,
-    UserProfile,
-};
+use tos_model::{Item, ItemId, ItemKind, ItemResult, ItemStatus, ManualTask};
+#[cfg(windows)]
+use tos_model::{LogicalPath, PathRoot, RunContext, UserProfile};
 #[cfg(windows)]
 use tos_win::walk::{DEFAULT_EXCLUDES, Exclusions, walk};
 
@@ -47,6 +50,7 @@ pub const NO_SNAPSHOT: &str = "Không chụp ổ đĩa (VSS): tệp dữ liệu 
 pub const LOCKED: &str = "Hãy đóng Outlook rồi chạy lại";
 
 /// Câu cố định khi không đọc được một phần dữ liệu Outlook (không kèm đường dẫn, tên tài khoản hay lỗi gốc).
+#[cfg(windows)]
 const PART_UNREADABLE: &str = "Outlook: không đọc được một phần dữ liệu Outlook trên máy cũ; kiểm tra lại tài khoản và \
                                tệp dữ liệu Outlook trên máy mới.";
 
@@ -272,6 +276,7 @@ fn scan_lost(targets: &[&FileTarget], user: &UserProfile, scan: &Scanned) -> boo
         .any(|t| !t.is_dir && !have.contains(&t.path.rel.to_lowercase()))
 }
 
+#[cfg(windows)]
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -280,6 +285,7 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn rel_of(item: &Item) -> String {
     match &item.kind {
         ItemKind::File(f) => f.path.rel.clone(),
