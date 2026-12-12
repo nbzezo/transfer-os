@@ -495,6 +495,29 @@ fn run(case: &Case, fake: &Fake) -> Out {
     }
     let ids: BTreeSet<ItemId> = manifest.items.iter().map(|i| i.id).collect();
     for a in &manifest.apps {
+        // Cổng máy đích (C3): app `CopyWhole` có `install_tree` **bằng** số mục của cây trong gói (đếm lỏng).
+        if a.strategy == AppStrategy::CopyWhole
+            && let Some(d) = &a.install_dir
+        {
+            let (mut files, mut dirs) = (0u32, 0u32);
+            for i in &manifest.items {
+                match &i.kind {
+                    ItemKind::File(f) if tos_model::name::path_under_loose(&f.path, d) => {
+                        files += 1
+                    }
+                    ItemKind::Directory(x) if tos_model::name::path_under_loose(&x.path, d) => {
+                        dirs += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (a.install_tree.files, a.install_tree.dirs),
+                (files, dirs),
+                "{}: install_tree khác số mục của cây",
+                a.name
+            );
+        }
         assert!(a.components.iter().all(|id| ids.contains(id)), "{}", a.name);
         assert!(a.notes.len() <= MAX_APP_NOTES);
         assert!(
@@ -1695,8 +1718,6 @@ fn path_folding_matches_tos_model() {
     assert!(t.install_tree.files >= 2);
 }
 
-/// Mục mới khác mọi mục theo bậc chặt nhưng trùng một mục theo bậc lỏng (`\u{212A}.txt` và `K.txt` đã có): không tạo
-/// mục thứ hai (gói sẽ từ chối hai đường dẫn này), không dùng lại mã của tệp khác.
 /// Cây thư mục cài có tên chỉ trùng theo bậc lỏng (NTFS coi là hai tệp) với chính cây hay mục đã có: gói không mang
 /// được cả hai (`tos_package::validate`), nên không chép nguyên khối. Hạ app trước khi thêm mục nào của cây, không dùng
 /// lại mã của mục kia; `check_apps` vẫn qua (`run`).
@@ -1780,6 +1801,7 @@ fn medial_sigma_pair_in_install_tree_is_one_item() {
     let t = out.app("Tool");
     assert_eq!(t.strategy, AppStrategy::CopyWhole);
     assert_eq!(out.built.items.len(), 2, "thư mục và một tệp");
+    assert_eq!((t.install_tree.dirs, t.install_tree.files), (1, 1));
 }
 
 /// Mục tệp của quy tắc (ngoài cây cài) trùng lỏng một mục đã có: bỏ mục, không dùng lại mã của mục kia, ghi chú thiếu
@@ -2146,4 +2168,260 @@ fn loose_parent_of_install_dir_is_not_a_component() {
     let t = out.app("Tool");
     assert_eq!(t.strategy, AppStrategy::CopyWhole);
     assert!(!t.components.contains(&ItemId(0)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lead-P5 Codex lần 2 trên #244: ghi chú mất dữ liệu không bị cắt; nhiều app
+
+/// Quy tắc đã đủ `MAX_APP_NOTES` câu ghi chú cộng một mục bị bỏ vì va chạm: câu báo mất dữ liệu vẫn còn, câu cuối của
+/// quy tắc nhường chỗ, tổng không vượt giới hạn, thứ tự giữ nguyên.
+#[test]
+fn loss_warning_survives_full_rule_notes() {
+    for sensitive in [false, true] {
+        let mut r = rule("Cfg", "Cfg*", &[r"%USERPROFILE%\.cfg\"], &[]);
+        r.sensitive = sensitive;
+        r.notes = (1..=MAX_APP_NOTES)
+            .map(|n| format!("Ghi chú {n}."))
+            .collect();
+        r.post = vec![];
+        let case = Case {
+            apps: vec![app("Cfg Tool", None, None)],
+            rules: vec![r],
+            existing: vec![dir(prof(".cfg")), file(prof(r".cfg\K.txt"))],
+            ..Default::default()
+        };
+        let fake = Fake::default().target(
+            prof(".cfg"),
+            vec![dir(prof(".cfg")), file(prof(".cfg\\\u{212A}.txt"))],
+        );
+        let out = run(&case, &fake);
+        let a = out.app("Cfg Tool");
+        let warning = if sensitive {
+            tos_apps::build::NOTE_NAME_CASE_DROPPED_SENSITIVE
+        } else {
+            tos_apps::build::NOTE_NAME_CASE_DROPPED
+        };
+        let mut expected: Vec<String> = (1..MAX_APP_NOTES)
+            .map(|n| format!("Ghi chú {n}."))
+            .collect();
+        expected.push(warning.into());
+        assert_eq!(a.notes, expected, "sensitive = {sensitive}");
+    }
+}
+
+/// Mọi câu trong `LOSS_WARNINGS` cùng lúc vẫn để chỗ cho ghi chú khác.
+#[test]
+fn loss_warnings_fit_with_room_to_spare() {
+    assert!(tos_apps::build::LOSS_WARNINGS.len() < MAX_APP_NOTES);
+}
+
+/// App cha và app con lồng nhau, cả hai thứ tự: mỗi tệp đúng một mã, thuộc app sâu nhất; `install_tree` bằng số mục
+/// của cây (kiểm trong `run`).
+#[test]
+fn nested_trees_in_both_orders_own_exact_ids() {
+    let parent_app = || app("Acme", Some(r"C:\Program Files\Acme"), None);
+    let child_app = || app("Acme Tool", Some(r"C:\Program Files\Acme\Tool"), None);
+    let child = vec![
+        dir(pf(r"Acme\Tool")),
+        file(pf(r"Acme\Tool\tool.exe")),
+        file(pf(r"Acme\Tool\t.dll")),
+    ];
+    let mut parent = vec![dir(pf("Acme")), file(pf(r"Acme\readme.txt"))];
+    parent.extend(child.clone());
+    for parent_first in [true, false] {
+        let apps = if parent_first {
+            vec![parent_app(), child_app()]
+        } else {
+            vec![child_app(), parent_app()]
+        };
+        let case = Case {
+            apps,
+            rules: vec![
+                rule("Acme", "Acme", &[], &[]),
+                rule("Acme Tool", "Acme Tool", &[], &[]),
+            ],
+            ..Default::default()
+        };
+        let fake = Fake::default()
+            .tree(pf("Acme"), parent.clone())
+            .tree(pf(r"Acme\Tool"), child.clone());
+        let out = run(&case, &fake);
+        assert_eq!(out.built.items.len(), 5, "mỗi đường dẫn một mục");
+        let id = |rel: &str| out.id_of(&pf(rel)).unwrap();
+        let sorted = |a: &AppRecord| {
+            let mut c = a.components.clone();
+            c.sort();
+            c
+        };
+        let mut want_p = vec![id("Acme"), id(r"Acme\readme.txt")];
+        want_p.sort();
+        let mut want_c = vec![
+            id(r"Acme\Tool"),
+            id(r"Acme\Tool\tool.exe"),
+            id(r"Acme\Tool\t.dll"),
+        ];
+        want_c.sort();
+        let (p, c) = (out.app("Acme"), out.app("Acme Tool"));
+        assert_eq!(
+            (p.strategy, c.strategy),
+            (AppStrategy::CopyWhole, AppStrategy::CopyWhole)
+        );
+        assert_eq!(sorted(p), want_p, "parent_first = {parent_first}");
+        assert_eq!(sorted(c), want_c, "parent_first = {parent_first}");
+        assert_eq!(p.install_tree, InstallTree { files: 3, dirs: 2 });
+        assert_eq!(c.install_tree, InstallTree { files: 2, dirs: 1 });
+        // Thứ tự app quyết định mã: app đứng trước thêm cây trước.
+        let first_tree_root = if parent_first { "Acme" } else { r"Acme\Tool" };
+        assert_eq!(id(first_tree_root), ItemId(out.first));
+    }
+}
+
+/// Cây của app sau trùng lỏng cây của app đứng trước. Thư mục cài trùng lỏng (`Kapp`/`\u{212A}app`) đã bị luật "dùng
+/// chung thư mục cài" bắt trước; ở đây app sau nằm trong cây app trước và có tệp `\u{212A}.txt` trùng lỏng `K.txt`
+/// của cây trước: app sau bị hạ, không thêm mục nào của nó, app trước giữ nguyên cây.
+#[test]
+fn tree_colliding_with_previous_app_tree_demotes_the_later_app() {
+    let mut first = app("Outer", Some(r"C:\Users\an\Documents\P"), None);
+    first.scope = Scope::User(sid());
+    let mut second = app("Inner", Some(r"C:\Users\an\Documents\P\Sub"), None);
+    second.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![first, second],
+        rules: vec![
+            rule("Outer", "Outer", &[], &[]),
+            rule("Inner", "Inner", &[], &[]),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .tree(
+            prof(r"Documents\P"),
+            vec![
+                dir(prof(r"Documents\P")),
+                dir(prof(r"Documents\P\Sub")),
+                file(prof(r"Documents\P\Sub\K.txt")),
+            ],
+        )
+        .tree(
+            prof(r"Documents\P\Sub"),
+            vec![
+                dir(prof(r"Documents\P\Sub")),
+                file(prof("Documents\\P\\Sub\\\u{212A}.txt")),
+            ],
+        );
+    let out = run(&case, &fake);
+    let (a, b) = (out.app("Outer"), out.app("Inner"));
+    assert_eq!(a.strategy, AppStrategy::CopyWhole);
+    assert_eq!(b.strategy, AppStrategy::ManualOnly);
+    assert_eq!(
+        b.reasons.last().map(String::as_str),
+        Some(tos_apps::build::REASON_NAME_CASE)
+    );
+    assert_eq!(out.built.items.len(), 3, "chỉ cây của app trước");
+    let mut ca = a.components.clone();
+    ca.sort();
+    assert_eq!(
+        ca,
+        [
+            ItemId(out.first),
+            ItemId(out.first + 1),
+            ItemId(out.first + 2)
+        ]
+    );
+    assert!(b.components.is_empty());
+    assert_eq!(a.install_tree, InstallTree { files: 1, dirs: 2 });
+    // App không chép nguyên khối vẫn đếm mục có trong manifest dưới thư mục cài (doc module): `Sub`, `K.txt`.
+    assert_eq!(b.install_tree, InstallTree { files: 1, dirs: 1 });
+}
+
+/// Thư mục cài trùng lỏng thư mục cài của app trước (`Kapp`/`\u{212A}app`): luật dùng chung thư mục cài hạ app sau.
+#[test]
+fn install_dir_loosely_equal_to_previous_app_dir_demotes_the_later_app() {
+    let mut first = app("Kay", Some(r"C:\Users\an\Documents\Kapp"), None);
+    first.scope = Scope::User(sid());
+    let mut second = app(
+        "Kelvin",
+        Some("C:\\Users\\an\\Documents\\\u{212A}app"),
+        None,
+    );
+    second.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![first, second],
+        rules: vec![
+            rule("Kay", "Kay", &[], &[]),
+            rule("Kelvin", "Kelvin", &[], &[]),
+        ],
+        ..Default::default()
+    };
+    let k = prof(r"Documents\Kapp");
+    let kelvin = prof("Documents\\\u{212A}app");
+    let fake = Fake::default()
+        .tree(
+            k.clone(),
+            vec![dir(k.clone()), file(prof(r"Documents\Kapp\a.txt"))],
+        )
+        .tree(
+            kelvin.clone(),
+            vec![
+                dir(kelvin.clone()),
+                file(prof("Documents\\\u{212A}app\\b.txt")),
+            ],
+        );
+    let out = run(&case, &fake);
+    let (a, b) = (out.app("Kay"), out.app("Kelvin"));
+    assert_eq!(a.strategy, AppStrategy::CopyWhole);
+    assert_eq!(b.strategy, AppStrategy::ManualOnly);
+    assert_eq!(
+        b.reasons.last().map(String::as_str),
+        Some(REASON_SAME_INSTALL_DIR)
+    );
+    assert_eq!(out.built.items.len(), 2, "chỉ cây của app trước");
+    assert_eq!(a.install_tree, InstallTree { files: 1, dirs: 1 });
+}
+
+/// App bị hạ vì va chạm trong cây vẫn nhận mục quy tắc không va chạm, giữ cờ nhạy cảm.
+#[test]
+fn demoted_app_keeps_non_colliding_sensitive_rule_items() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let mut r = rule("Tool", "Tool", &[r"%USERPROFILE%\.cfg\"], &[]);
+    r.sensitive = true;
+    let case = Case {
+        apps: vec![a],
+        rules: vec![r],
+        ..Default::default()
+    };
+    let root = prof(r"Documents\Tool");
+    let fake = Fake::default()
+        .tree(
+            root.clone(),
+            vec![
+                dir(root.clone()),
+                file(prof(r"Documents\Tool\K.txt")),
+                file(prof("Documents\\Tool\\\u{212A}.txt")),
+            ],
+        )
+        .target(
+            prof(".cfg"),
+            vec![dir(prof(".cfg")), file(prof(r".cfg\a.txt"))],
+        );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::ManualOnly);
+    assert_eq!(
+        t.reasons.last().map(String::as_str),
+        Some(tos_apps::build::REASON_NAME_CASE)
+    );
+    let cfg = out.id_of(&prof(".cfg")).unwrap();
+    let a_txt = out.id_of(&prof(r".cfg\a.txt")).unwrap();
+    assert_eq!(out.built.items.len(), 2, "chỉ mục quy tắc");
+    let mut comps = t.components.clone();
+    comps.sort();
+    let mut want = vec![cfg, a_txt];
+    want.sort();
+    assert_eq!(comps, want);
+    let mut sens = t.sensitive.clone();
+    sens.sort();
+    assert_eq!(sens, want);
+    assert_eq!(t.install_tree, InstallTree::default());
 }

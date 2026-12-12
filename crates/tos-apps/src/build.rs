@@ -58,7 +58,8 @@
 //! `…\Schedule\TaskCache` không bao giờ thành `RegistryKey` ([`forbidden_app_key`]).
 //!
 //! **Ghi chú:** `license`, `notes` của quy tắc, ghi chú tầng B/dựng, ghi chú runtime, rồi `post`; bỏ trùng, tối đa
-//! `MAX_APP_NOTES` câu, mỗi câu tối đa `MAX_APP_NOTE_CHARS` ký tự.
+//! `MAX_APP_NOTES` câu, mỗi câu tối đa `MAX_APP_NOTE_CHARS` ký tự. Câu báo mất dữ liệu ([`LOSS_WARNINGS`]) luôn được
+//! giữ: các câu khác nhường chỗ.
 //!
 //! Chưa làm: quy tắc `always` (P5-1c); `AppBlock::Antivirus`, `AppBlock::MachineLicense` chưa có nguồn dữ liệu.
 //! `warnings` là câu cố định, không có tên app, hãng, mã winget hay đường dẫn (ADR 0008, ADR 0013 mục 9).
@@ -387,22 +388,13 @@ impl Work<'_> {
     }
 
     fn into_record(self, id: AppId) -> AppRecord {
-        let mut notes: Vec<String> = Vec::new();
-        for n in self
-            .rule_head
-            .iter()
-            .chain(&self.notes)
-            .chain(&self.runtime_notes)
-            .chain(&self.rule_post)
-        {
-            if notes.len() >= MAX_APP_NOTES {
-                break;
-            }
-            let n = clip_note(n);
-            if !n.trim().is_empty() && !notes.contains(&n) {
-                notes.push(n);
-            }
-        }
+        let notes = cap_notes(
+            self.rule_head
+                .iter()
+                .chain(&self.notes)
+                .chain(&self.runtime_notes)
+                .chain(&self.rule_post),
+        );
         AppRecord {
             id,
             name: self.app.name.clone(),
@@ -573,11 +565,16 @@ fn tier_b_stage(
     if walked.skipped > 0 {
         return w.demote(REASON_TREE_UNREADABLE);
     }
+    // Bỏ mục trùng đường dẫn bậc chặt (NTFS: cùng một tên, một mục): `assemble` đếm `install_tree` trên đúng danh sách
+    // này, và mỗi phần tử thành đúng một mục (hoặc cả cây bị hạ vì va chạm lỏng), nên với app còn `CopyWhole`,
+    // `install_tree` bằng số mục `File`/`Directory` dưới thư mục cài trong manifest (đếm lỏng như `check_apps`).
+    let mut seen = HashSet::new();
     let tree: Vec<ItemKind> = walked
         .items
         .into_iter()
         .filter(|k| matches!(k, ItemKind::File(_) | ItemKind::Directory(_)))
         .filter(|k| path_under_loose(fs_path(k), &dir))
+        .filter(|k| seen.insert(path_key(fs_path(k))))
         .collect();
     let has_root = tree
         .iter()
@@ -1064,6 +1061,40 @@ fn push_notes(notes: &mut Vec<String>, add: &[String]) {
             notes.push(n.clone());
         }
     }
+}
+
+/// Câu báo **mất dữ liệu** do code thêm: luôn giữ trong `AppRecord::notes`, ghi chú khác (của quy tắc trước tiên vì
+/// đứng đầu) nhường chỗ. Thêm câu cảnh báo mất dữ liệu mới thì thêm vào đây.
+pub const LOSS_WARNINGS: [&str; 4] = [
+    NOTE_NAME_CASE_DROPPED,
+    NOTE_NAME_CASE_DROPPED_SENSITIVE,
+    NOTE_RULE_UNRESOLVED,
+    NOTE_SETTINGS_UNREADABLE,
+];
+
+/// Ghi chú cuối của app: giữ thứ tự, cắt từng câu ([`clip_note`]), bỏ rỗng và trùng, tối đa `MAX_APP_NOTES` câu.
+/// Mọi câu trong [`LOSS_WARNINGS`] có mặt đều được giữ (số câu này nhỏ hơn `MAX_APP_NOTES`); chỗ còn lại cho các câu
+/// khác theo thứ tự, nên khi quy tắc đã đủ `MAX_APP_NOTES` câu thì câu cuối của quy tắc bị bỏ để dành chỗ.
+fn cap_notes<'a>(all: impl Iterator<Item = &'a String>) -> Vec<String> {
+    const _: () = assert!(LOSS_WARNINGS.len() < MAX_APP_NOTES);
+    let mut uniq: Vec<String> = Vec::new();
+    for n in all {
+        let n = clip_note(n);
+        if !n.trim().is_empty() && !uniq.contains(&n) {
+            uniq.push(n);
+        }
+    }
+    let is_warning = |n: &String| LOSS_WARNINGS.contains(&n.as_str());
+    let mut room = MAX_APP_NOTES - uniq.iter().filter(|n| is_warning(n)).count();
+    uniq.retain(|n| {
+        if is_warning(n) {
+            return true;
+        }
+        let keep = room > 0;
+        room = room.saturating_sub(1);
+        keep
+    });
+    uniq
 }
 
 /// Cắt câu ghi chú về `MAX_APP_NOTE_CHARS` ký tự.
