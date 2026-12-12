@@ -516,6 +516,20 @@ hoặc được lần chạy này tạo `Done`); mỗi tên một bản ghi `{"a
 đổi mặc định, không ghi marker vào gốc có sẵn. `undo`: giá trị còn và dữ liệu còn bằng → xóa; không đụng gì khác. Không
 có gì để thêm → `Skipped`. `file_ext` gốc chưa có: giá trị mặc định (ProgID chính) chỉ đặt khi ProgID đó đã có hoặc vừa
 tạo `Done`; không thì bỏ giá trị mặc định.
+Chưa có khóa `OpenWithProgids` → bản ghi `{"added_key": [scope, view, root]}` trước khi tạo khóa; `undo` xóa khóa đó
+(qua handle mở không theo liên kết) chỉ khi rỗng: không giá trị nào (kể cả giá trị mặc định) và không khóa con nào. Ngay
+trước khi ghi một tên, applier kiểm lại tên đó trên chính handle ghi: đã có → bỏ tên đó, không ghi đè.
+
+**Giới hạn đã biết (`OpenWithProgids` của đuôi có sẵn):**
+- (a) Còn khe hở một lời gọi giữa lần kiểm lại (`read_raw` trên handle ghi) và `RegSetValueExW`: registry không có
+  "ghi nếu chưa có".
+- (b) Bản ghi `added` ghi trước lần kiểm lại. Nếu bên khác đã có đúng tên đó với dữ liệu rỗng `""`, bước áp bỏ qua tên
+  đó nhưng hoàn tác vẫn có thể xóa nó.
+- (c) Hoàn tác `added_key` xóa khóa `OpenWithProgids` rỗng kể cả khi khóa rỗng đó do bên khác tạo (sau bản ghi, trước
+  khi Transfer OS tạo; hay giữa hai lần chạy hoàn tác).
+
+Chấp nhận cả ba vì chỉ xóa một tên có dữ liệu rỗng hoặc một khóa rỗng, nên không mất dữ liệu; mọi xóa đi qua handle mở
+không theo liên kết. Đóng hẳn phải đặt dấu sở hữu dưới gốc có sẵn, mà mục này không cho.
 
 Thứ tự (lõi sắp): `type_lib` → `clsid` → `prog_id` → `file_ext`. `scope = user` hoàn tác ở nơi khác dùng hive của
 `JournalEntry::user` (`common::UserRegistry`). Lõi (không phải applier) thêm `ManualTask` "Chọn ứng dụng mặc định cho

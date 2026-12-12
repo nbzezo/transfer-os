@@ -29,6 +29,7 @@
 //!   `HKCU\Software\TransferOS-test\<tên duy nhất>` (xóa khi xong); test không đụng cài đặt thật.
 
 pub mod certificate;
+pub mod classes;
 pub mod cloud;
 pub(crate) mod common;
 pub mod credential;

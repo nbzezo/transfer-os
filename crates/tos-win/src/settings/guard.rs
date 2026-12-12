@@ -842,16 +842,22 @@ pub fn elevated_params_ok(values: &[&str], install_dir: &str) -> Result<(), &'st
 /// - service: luôn `true`;
 /// - scheduled task: principal `system`/`local_service`/`network_service` hoặc
 ///   `run_level = highest`; payload hỏng (không đọc được hay không qua `validate`) → `true`;
-/// - class_registration: **tạm luôn `true`** vì payload chưa có (W2). W2 phải thay bằng luật
-///   `scope = machine` trước khi PR C đăng ký applier;
+/// - class_registration: `scope = machine` (COM của máy chạy trong mọi tiến trình, kể cả tiến
+///   trình admin); payload hỏng (không đọc được hay không qua `validate`) → `true`;
 /// - shortcut và loại khác: `false`.
 pub fn runs_elevated(item: &SettingItem) -> bool {
     match item.kind {
-        SettingKind::Service | SettingKind::ClassRegistration => true,
+        SettingKind::Service => true,
         SettingKind::ScheduledTask => match TaskPayload::deserialize(&item.payload) {
             Ok(p) if p.validate().is_ok() => super::task::runs_elevated(&p),
             _ => true,
         },
+        SettingKind::ClassRegistration => {
+            match super::classes::ClassPayload::deserialize(&item.payload) {
+                Ok(p) if p.validate().is_ok() => super::classes::runs_elevated(&p),
+                _ => true,
+            }
+        }
         _ => false,
     }
 }
@@ -2284,7 +2290,27 @@ mod tests {
             SettingKind::Service,
             serde_json::json!({})
         )));
-        // Tạm, tới khi W2 có payload (`scope = machine`).
+        // class_registration: theo `scope`; payload hỏng hay ngoài bảng → true.
+        let class = |scope: &str, view: &str, server: &str| {
+            item(
+                SettingKind::ClassRegistration,
+                serde_json::json!({"scope":scope,"view":view,"class":"clsid",
+                    "root":"CLSID\\{01234567-89AB-CDEF-0123-456789ABCDEF}",
+                    "keys":[{"path":"","values":[]},{"path":server,"values":[
+                        {"name":"","value":{"type":"path","path":{"root":{"kind":"program_files"},
+                            "rel":"Acme\\acme.dll"}}}]}]}),
+            )
+        };
+        assert!(runs_elevated(&class("machine", "native", "InprocServer32")));
+        assert!(runs_elevated(&class(
+            "machine",
+            "wow64_32",
+            "InprocServer32"
+        )));
+        assert!(!runs_elevated(&class("user", "native", "InprocServer32")));
+        assert!(!runs_elevated(&class("user", "wow64_32", "InprocServer32")));
+        assert!(runs_elevated(&class("user", "native", "TreatAs")));
+        assert!(runs_elevated(&class("user", "sideways", "InprocServer32")));
         assert!(runs_elevated(&item(
             SettingKind::ClassRegistration,
             serde_json::json!({})
