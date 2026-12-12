@@ -735,6 +735,18 @@ fn read_name<R: Read + Seek>(
     Some(String::from_utf8_lossy(name).to_ascii_lowercase())
 }
 
+/// Kiến trúc (`Machine`) của PE đọc từ `file` (độ dài `file_len`) bằng bộ đọc của module này: không gọi API Windows,
+/// chỉ đọc header, bảng section, bảng import và gốc CLR qua cửa sổ đệm 64 KiB (vài lần đọc mỗi file). Không phải PE,
+/// hỏng header hay `Machine` lạ → `None`. ARM64EC tính là x64 như [`detect_runtimes`]. Dùng cho
+/// `TierBSource::pe_arch` (P5-1b, ADR 0014 mục 9): file có thể nằm trong bản chụp, là dữ liệu không tin cậy.
+pub fn pe_arch<R: Read + Seek>(file: &mut R, file_len: u64) -> Option<tos_model::Arch> {
+    parse_pe(file, file_len)?.arch.map(|a| match a {
+        Arch::X64 => tos_model::Arch::X64,
+        Arch::X86 => tos_model::Arch::X86,
+        Arch::Arm64 => tos_model::Arch::Arm64,
+    })
+}
+
 /// Đọc PE từ `r` (độ dài `file_len`). File không phải PE hoặc hỏng phần header thì `None`; hỏng bảng import hay CLR
 /// thì bỏ phần đó.
 fn parse_pe<R: Read + Seek>(file: &mut R, file_len: u64) -> Option<PeInfo> {
@@ -1111,6 +1123,28 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(parse(&other).unwrap().arch, None);
+    }
+
+    #[test]
+    fn pe_arch_reads_machine_only_from_pe() {
+        let arch = |machine| {
+            let pe = build_pe(&PeSpec {
+                machine,
+                ..Default::default()
+            });
+            pe_arch(&mut std::io::Cursor::new(&pe), pe.len() as u64)
+        };
+        assert_eq!(arch(IMAGE_FILE_MACHINE_AMD64), Some(tos_model::Arch::X64));
+        assert_eq!(arch(IMAGE_FILE_MACHINE_ARM64EC), Some(tos_model::Arch::X64));
+        assert_eq!(arch(IMAGE_FILE_MACHINE_I386), Some(tos_model::Arch::X86));
+        assert_eq!(arch(IMAGE_FILE_MACHINE_ARM64), Some(tos_model::Arch::Arm64));
+        assert_eq!(arch(0x01c4), None);
+        let not_pe = b"MZ not really a PE file";
+        assert_eq!(
+            pe_arch(&mut std::io::Cursor::new(not_pe), not_pe.len() as u64),
+            None
+        );
+        assert_eq!(pe_arch(&mut std::io::Cursor::new(b""), 0), None);
     }
 
     #[test]

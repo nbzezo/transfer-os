@@ -23,7 +23,9 @@
 //! ADR 0008: `notes` không mang payload hay đường dẫn của thành phần; `Debug` của [`TierBParts`] đi qua `Debug` của
 //! `SettingItem` (payload in thành `<ẩn>`).
 
-use tos_model::{AppBlock, Arch, Collected, InstallTree, ItemKind, LogicalPath, PathRoot};
+use tos_model::{
+    AppBlock, Arch, Collected, InstallTree, ItemKind, LogicalPath, PathRoot, SettingItem, Sid,
+};
 
 use crate::scan::ScannedApp;
 
@@ -171,6 +173,30 @@ fn depth(p: &LogicalPath) -> usize {
     }
 }
 
+/// Định danh đầy đủ của một thành phần tầng B (ADR 0014 mục 3–6), dùng chung cho mọi phép bỏ trùng và xác định thành
+/// phần dùng chung (ở đây và trong `build`): loại, chủ, `name` **nguyên văn**, và phần định danh trong payload mà applier
+/// dùng: `location` của shortcut (`name` chỉ là đường dẫn trong vị trí), `scope`/`view` của class (`name` chỉ là tên
+/// gốc). Hai mục khác nhau ở một trong các trường đó là hai thành phần. `RunContext` không cần: nó suy từ loại và chủ.
+pub fn component_identity(s: &SettingItem, owner: Option<&Sid>) -> String {
+    let field = |k: &str| {
+        s.payload
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let sep = '\u{1f}';
+    format!(
+        "{:?}{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}",
+        s.kind,
+        owner.map_or("", |o| o.0.as_str()),
+        s.name,
+        field("location"),
+        field("scope"),
+        field("view"),
+    )
+}
+
 /// Exe ở gốc thư mục cài có tên bị loại (bước 2).
 pub fn main_exe_excluded(name: &str) -> bool {
     let lower = name.to_lowercase();
@@ -293,7 +319,7 @@ fn attach_components(
     };
 
     let key = |c: &Collected| match &c.kind {
-        ItemKind::Setting(s) if s.kind.is_tier_b() => Some((s.kind, s.name.clone())),
+        ItemKind::Setting(s) if s.kind.is_tier_b() => Some(component_identity(s, c.owner.as_ref())),
         _ => None,
     };
     let mut shared = false;
