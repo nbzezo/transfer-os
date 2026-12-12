@@ -224,6 +224,9 @@ pub(crate) struct AppsPrepared {
     pub(crate) roots: AppRoots,
     /// Thư mục cài (đã đổi được, bỏ trùng) và đường thật của nó.
     pub(crate) dirs: Vec<(LogicalPath, PathBuf)>,
+    /// Chữ ổ của **mọi** `InstallLocation` trong `scan` ([`install_drive`]), kể cả thư mục không đổi được sang
+    /// `LogicalPath` hay không còn trên máy: vào tập ổ cấm ghi gói (`Prepared::drives`), tách khỏi `dirs`.
+    pub(crate) drives: BTreeSet<char>,
 }
 
 impl AppsPrepared {
@@ -265,6 +268,22 @@ pub(crate) fn pre_scan(
     };
     // Cảnh báo của `scan`: câu cố định, chỉ có tên tài khoản hay mã lỗi (không tên app hay đường dẫn).
     scan.warnings.iter().for_each(|w| notes.warn(w));
+    Some(prepared_from(scan, rules, winget_map, users))
+}
+
+/// Phần sau quét của [`pre_scan`] (không chạy gì, không đọc khóa Uninstall): thư mục cài đổi được và tập ổ của mọi
+/// thư mục cài.
+pub(crate) fn prepared_from(
+    scan: ScanResult,
+    rules: RuleSet,
+    winget_map: WingetMap,
+    users: &[UserProfile],
+) -> AppsPrepared {
+    let drives = scan
+        .apps
+        .iter()
+        .filter_map(|a| install_drive(a.install_location.as_deref()?))
+        .collect();
     let roots = AppRoots::of_machine(users);
     let mut dirs: Vec<(LogicalPath, PathBuf)> = Vec::new();
     for app in &scan.apps {
@@ -288,13 +307,41 @@ pub(crate) fn pre_scan(
         install_dirs = dirs.len(),
         "installed apps scanned"
     );
-    Some(AppsPrepared {
+    AppsPrepared {
         scan,
         rules,
         winget_map,
         roots,
         dirs,
-    })
+        drives,
+    }
+}
+
+/// Chữ ổ (hoa) của một `InstallLocation` thô, cho tập ổ cấm ghi gói; **không** xem thư mục có tồn tại.
+/// - Dạng thường của guard W0 (`normalize_path`: bỏ ngoặc kép, giải `%VAR%`) → ổ của nó.
+/// - Không thì bỏ khoảng trắng, một cặp ngoặc kép, tiền tố thiết bị `\\?\`, `\\.\` hay `\??\`, rồi lấy `X:` ở đầu
+///   (không phân biệt hoa thường): `D:\Apps`, `\\?\d:\Program Files\…`.
+/// - UNC (`\\máy\chia-sẻ\…`, `\\?\UNC\…`) không phải ổ cục bộ của máy nguồn: bỏ qua.
+/// - Chuỗi không phân tích được (biến chưa định nghĩa, đường tương đối…): bỏ qua. Đường đó không đổi được sang
+///   `LogicalPath` nên app không được đọc từ đó, không có ổ nào cần bảo vệ.
+pub(crate) fn install_drive(raw: &str) -> Option<char> {
+    if let Some(c) = normalize_path(raw.trim()) {
+        return c[0].chars().next().map(|l| l.to_ascii_uppercase());
+    }
+    let s = raw.trim();
+    let s = s
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(s);
+    let s = [r"\\?\", r"\\.\", r"\??\"]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))
+        .unwrap_or(s);
+    let mut c = s.chars();
+    match (c.next(), c.next()) {
+        (Some(l), Some(':')) if l.is_ascii_alphabetic() => Some(l.to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1445,7 +1492,7 @@ pub(crate) fn assert_install_trees(m: &Manifest) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tos_apps::scan::ScannedApp;
     use tos_model::{AppSource, FileItem, MachineInfo, RunContext, SCHEMA_VERSION};
     use tos_win::settings::task::{TaskAction, TaskLogonType, TaskRunLevel};
@@ -1644,6 +1691,29 @@ mod tests {
             src.walk_install(&pf("Acme"), 100),
             Err(WalkError::Failed(_))
         ));
+    }
+
+    /// Soát #241 lần 3: chữ ổ của `InstallLocation` thô cho tập ổ cấm, không cần thư mục tồn tại hay đổi được.
+    #[test]
+    fn install_drive_forms() {
+        for (raw, want) in [
+            (r"D:\Apps\Acme", Some('D')),
+            (r#"  "e:\Apps\Acme\"  "#, Some('E')),
+            (r"\\?\d:\Program Files\Acme", Some('D')),
+            (r"\\.\F:\Apps", Some('F')),
+            (r"\??\g:\Apps", Some('G')),
+            (r"D:\Apps\..\Acme", Some('D')),
+            (r"\\server\share\Acme", None),
+            (r"\\?\UNC\server\share\Acme", None),
+            (r"%KHONG_CO_BIEN_NAY%\Acme", None),
+            (r"Apps\Acme", None),
+            ("", None),
+        ] {
+            assert_eq!(install_drive(raw), want, "{raw}");
+        }
+        let sys = std::env::var("SystemDrive").unwrap();
+        let want = sys.chars().next().map(|c| c.to_ascii_uppercase());
+        assert_eq!(install_drive(r"%SystemDrive%\Apps"), want);
     }
 
     /// Đổi `InstallLocation`: dạng thường dưới gốc trong bảng (ngoặc kép, `\` cuối được); tên 8.3, gốc, ổ khác, mạng → `None`.
@@ -1912,7 +1982,7 @@ mod tests {
         assert!(notes.0.is_empty(), "{:?}", notes.0);
     }
 
-    fn scanned(name: &str, loc: &str, scope: Scope) -> ScannedApp {
+    pub(crate) fn scanned(name: &str, loc: &str, scope: Scope) -> ScannedApp {
         ScannedApp {
             name: name.into(),
             version: Some("1.0".into()),

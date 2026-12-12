@@ -532,18 +532,33 @@ pub fn prepare(
     package_id: String,
     notes: &mut dyn Notes,
 ) -> Result<Prepared, ModelError> {
-    // Cài đặt đã thu trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
-    let extra: Vec<PathBuf> = stream_sources(&gathered, &src.profiles).collect();
-    // C6: quét app (winget export tới 300 giây) trước khi chụp; ổ của thư mục cài vào danh sách chụp và `drives`.
+    // C6: quét app (winget export tới 300 giây) trước khi chụp.
     let apps_pre = src
         .apps
         .as_ref()
         .and_then(|cfg| apps_src::pre_scan(cfg, &src.profiles, notes));
+    prepare_scanned(src, gathered, vss, package_id, apps_pre, notes)
+}
+
+/// [`prepare`] sau bước quét app (`apps_pre`: kết quả của `apps_src::pre_scan`, `None` khi tắt hay quét lỗi).
+fn prepare_scanned(
+    src: Sources,
+    gathered: Gathered,
+    vss: bool,
+    package_id: String,
+    apps_pre: Option<AppsPrepared>,
+    notes: &mut dyn Notes,
+) -> Result<Prepared, ModelError> {
+    // Cài đặt đã thu trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
+    let extra: Vec<PathBuf> = stream_sources(&gathered, &src.profiles).collect();
+    // Thư mục cài đang có trên máy vào danh sách chụp; ổ của **mọi** thư mục cài vào `drives` (tập ổ cấm ghi gói).
     let app_paths: Vec<PathBuf> = apps_pre
         .as_ref()
         .map(AppsPrepared::snapshot_paths)
         .unwrap_or_default();
-    let drives = read_drives(src.drives(), &extra, &app_paths);
+    let no_apps = BTreeSet::new();
+    let app_drives = apps_pre.as_ref().map_or(&no_apps, |p| &p.drives);
+    let drives = read_drives(src.drives(), &extra, app_drives);
     let snapshot = if vss && !src.profiles.is_empty() {
         notes.say("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
         let mut at = src.snapshot_paths();
@@ -680,14 +695,16 @@ pub fn prepare(
 }
 
 /// Ổ máy nguồn được đọc (`Prepared::drives`, cũng là tập ổ **cấm ghi gói**): ổ của thư mục dữ liệu, của file luồng cài
-/// đặt (`extra`) và của thư mục cài app (`apps`, P5-1b). Bên ghi gói kiểm ổ đích với tập này **sau** `prepare` (agent:
-/// `check_export_dir` dùng bản quét), nên thư mục cài ở ổ khác (Program Files trên D:) cũng bị chặn.
-pub(crate) fn read_drives(
+/// đặt (`extra`) và ổ của mọi `InstallLocation` app (`apps`, P5-1b: `AppsPrepared::drives`, kể cả thư mục không chép
+/// được). Bên ghi gói kiểm ổ đích với tập này **sau** `prepare` (agent: `check_export_dir` dùng bản quét), nên thư mục
+/// cài ở ổ khác (Program Files trên D:) cũng bị chặn.
+fn read_drives(
     mut base: BTreeSet<char>,
     extra: &[PathBuf],
-    apps: &[PathBuf],
+    apps: &BTreeSet<char>,
 ) -> BTreeSet<char> {
-    base.extend(extra.iter().chain(apps).filter_map(|p| drive_letter(p)));
+    base.extend(extra.iter().filter_map(|p| drive_letter(p)));
+    base.extend(apps);
     base
 }
 
@@ -1321,19 +1338,55 @@ mod tests {
         prep.finish(&mut notes);
     }
 
-    /// Soát #241 lần 2: ổ của thư mục cài app (Program Files trên D:) vào tập ổ cấm ghi gói, cùng ổ dữ liệu và ổ của file
-    /// luồng.
+    /// Soát #241 lần 2 và 3: ổ của **mọi** `InstallLocation` trong bản quét app vào tập ổ cấm ghi gói, đi qua
+    /// `prepare` (không gọi thẳng `read_drives`), kể cả thư mục không đổi được sang `LogicalPath` hay không tồn tại
+    /// (không chép, không chụp). UNC và chuỗi không phân tích được không thêm ổ.
     #[test]
     fn app_drive_is_forbidden_for_package() {
-        let d = read_drives(
-            BTreeSet::from(['C']),
-            &[PathBuf::from(r"E:\Fonts\a.ttf")],
-            &[
-                PathBuf::from(r"D:\Program Files\Acme"),
-                PathBuf::from(r"\\?\f:\Apps\X"),
-            ],
-        );
-        assert_eq!(d, BTreeSet::from(['C', 'D', 'E', 'F']));
+        use crate::apps_src::tests::scanned;
+        use tos_apps::scan::{ScanResult, Scope};
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.txt"), b"abc").unwrap();
+        let u = user(tmp.path());
+        let folders = profile::known_folders(None, &u);
+        let base = drive_letter(tmp.path()).unwrap();
+        let run = |locs: &[&str]| {
+            let mut notes = Collect::default();
+            let src = find_roots(vec![(u.clone(), folders.clone())], vec![], &mut notes);
+            let scan = ScanResult {
+                apps: locs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| scanned(&format!("App{i}"), l, Scope::Machine))
+                    .collect(),
+                ..ScanResult::default()
+            };
+            let pre = crate::apps_src::prepared_from(
+                scan,
+                Default::default(),
+                Default::default(),
+                std::slice::from_ref(&u),
+            );
+            let prep =
+                prepare_scanned(src, vec![], false, "goi-o".into(), Some(pre), &mut notes).unwrap();
+            crate::apps_src::assert_install_trees(&prep.manifest);
+            prep.drives().clone()
+        };
+        let want = BTreeSet::from([base, 'D']);
+        // Không tồn tại, ngoài mọi gốc đã biết: bị lọc khỏi danh sách chép/chụp, ổ vẫn bị cấm.
+        assert_eq!(run(&[r"D:\Apps\Acme-khong-co-that"]), want);
+        // Tiền tố thiết bị, chữ thường: guard W0 không nhận, ổ vẫn bị cấm.
+        assert_eq!(run(&[r"\\?\d:\Program Files\Acme"]), want);
+        // UNC, chuỗi không phân tích được: không có ổ cục bộ nào được đọc.
+        let other = [
+            r"\\server\share\Acme",
+            r"\\?\UNC\server\share\Acme",
+            r"%KHONG_CO_BIEN_NAY%\Acme",
+            r"Acme",
+        ];
+        assert_eq!(run(&other), BTreeSet::from([base]));
     }
 
     /// P5-1b: bật quét app mà không có bộ quy tắc → không quét (không chạy winget, không đọc khóa Uninstall), `apps`
