@@ -114,14 +114,30 @@ const BAD_CONTEXT: &str =
 
 /// ADR 0014 mục 9: the agent builds `AppApplyContext` from the job it applies (the GUI does not match it with any
 /// package); the GUI only checks its form: `run_id` 32 lowercase hex, `package_id` as a package folder name
-/// (`tos_transport::file::check_package_id`: 1–64 `[A-Za-z0-9_-]`, not a device name).
+/// ([`package_id_in_form`]).
 fn context_in_form(app: &AppApplyContext) -> bool {
     app.run_id.len() == 32
         && app
             .run_id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && tos_transport::file::check_package_id(&app.package_id).is_ok()
+        && package_id_in_form(&app.package_id)
+}
+
+/// The rule of package ids (`tos_transport::file::check_package_id`, `tos_package`): 1–64 `[A-Za-z0-9_-]`, not a
+/// Windows device name. Written out here: neither crate is a dependency of the GUI, and `tos-transport` would bring
+/// the network stack with it.
+fn package_id_in_form(id: &str) -> bool {
+    let up = id.to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str())
+        || (up.len() == 4
+            && (up.starts_with("COM") || up.starts_with("LPT"))
+            && up.as_bytes()[3].is_ascii_digit());
+    (1..=64).contains(&id.len())
+        && !device
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// `ApplyContext.roots` for an item of `owner` applied in this session (ADR 0014 mục 9): `ProgramFiles`,
@@ -1304,7 +1320,11 @@ pub(crate) mod tests {
             ("goi.1", RUN_ID),
             (r"..\x", RUN_ID),
             ("CON", RUN_ID),
+            ("nul", RUN_ID),
+            ("Com7", RUN_ID),
+            ("LPT1", RUN_ID),
             ("gói", RUN_ID),
+            ("a b", RUN_ID),
         ] {
             let seen = Arc::default();
             let mut journal = Steps::default();
@@ -1319,7 +1339,7 @@ pub(crate) mod tests {
         }
         // The edges of the rule are accepted.
         let seen = Arc::default();
-        for package_id in ["a".repeat(64).as_str(), "A-z_0"] {
+        for package_id in ["a".repeat(64).as_str(), "A-z_0", "COM", "CONX", "COMX"] {
             let op = tier_b_op(
                 tier_b_item(SettingKind::Shortcut, &[]),
                 Some(app_ctx(package_id, RUN_ID)),
