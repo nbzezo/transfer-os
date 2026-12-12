@@ -6,7 +6,7 @@
 //! ScheduledTask, name, undo }` **trước** bước tạo tương ứng, pha `Activate` bật task, và đổi
 //! [`TaskError::Blocked`] sang `ModelError::UndoBlocked`. Cả ba đường (tạo, bật, hoàn tác) dùng
 //! cùng một Task Scheduler tiêm qua hàm dựng; bản thật [`ComScheduler`] nối COM ở đúng một chỗ.
-//! Chưa đăng ký vào `setting_appliers()` (việc của PR C).
+//! Lõi đăng ký qua [`TaskApplier::with_tree_check`] (PR C).
 //!
 //! - Thu (máy nguồn, chỉ đọc): COM `ITaskService` máy cục bộ, duyệt đệ quy từ `\` bỏ cây
 //!   `\Microsoft\`, chỉ `GetFolder`/`GetFolders`/`GetTasks(TASK_ENUM_HIDDEN)`/`get_Xml`/`Definition`.
@@ -1130,8 +1130,8 @@ trait TaskDef {
     fn set_enabled(&mut self, enabled: bool) -> Result<(), ModelError>;
 }
 
-/// `Applier` của `SettingKind::ScheduledTask` (ADR 0014 mục 2.10, 4), `RunContext::Admin`. Chưa
-/// đăng ký vào `setting_appliers()` (PR C). Ba đường dùng cùng `store` tiêm qua hàm dựng:
+/// `Applier` của `SettingKind::ScheduledTask` (ADR 0014 mục 2.10, 4), `RunContext::Admin`. Lõi
+/// đăng ký bằng [`TaskApplier::with_tree_check`] (PR C). Ba đường dùng cùng `store` tiêm qua hàm dựng:
 ///
 /// - Pha `Create` ([`apply_with`]): task luôn đăng ký ở trạng thái tắt. Mỗi [`TaskUndo`] thành
 ///   `JournalEntry { owner: "scheduled_task", user: None, action: JournalAction::Setting { kind:
@@ -1155,6 +1155,12 @@ impl TaskApplier {
     /// Task Scheduler thật ([`ComScheduler`]), kiểm ACL thật (`guard::program_tree_secure`).
     pub fn new() -> Self {
         Self::with_store(ComScheduler::default(), Box::new(program_tree_secure))
+    }
+
+    /// Task Scheduler thật, kiểm ACL cây chương trình do lõi tiêm (bản cache theo app trong một lần
+    /// áp, PR C).
+    pub fn with_tree_check(tree: Box<TreeCheck>) -> Self {
+        Self::with_store(ComScheduler::default(), tree)
     }
 }
 

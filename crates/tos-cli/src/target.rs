@@ -988,7 +988,11 @@ pub fn apply(
         if stop_at == Some(n) {
             return Err(anyhow::anyhow!("test: dừng giữa lúc áp (mục {n})"));
         }
-        let r = if settings::is_manual(item, &job.ctx) {
+        let r = if let Some(r) = tos_core::tier_b::precheck(item, &job.ctx) {
+            // Mục tầng B sai ngữ cảnh hoặc thiếu ngữ cảnh app (ADR 0014; PR C): không gọi applier, không ghi journal. Không vào
+            // `manual_items` (việc làm tay "đăng nhập tài khoản" của R-P2-11 không đúng với nó).
+            r
+        } else if settings::is_manual(item, &job.ctx) {
             // R-P2-11: không gọi applier, không ghi journal.
             manual_items.push(item);
             settings::manual_result(item)

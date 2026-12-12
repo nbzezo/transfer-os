@@ -5,7 +5,7 @@
 //! `install_dir`, `phase` từ `ApplyContext`, ghi mỗi [`ServiceRecord`] thành một
 //! `JournalAction::Setting { kind: Service, name, undo }` **trước** bước tạo tương ứng, và đổi
 //! [`ServiceUndoError::Blocked`] sang `ModelError::UndoBlocked { reason, keep: vec![keep] }`.
-//! Chưa đăng ký vào `setting_appliers()` của lõi (việc của PR C, ADR 0014 "Chia việc cài đặt").
+//! Lõi đăng ký qua [`ServiceApplier::with_tree_check`] (PR C, ADR 0014 "Chia việc cài đặt").
 //! Collector chưa có (P5-1).
 //!
 //! - Thu (máy nguồn, chỉ đọc): [`collect_services`] mở SCM bằng `SC_MANAGER_ENUMERATE_SERVICE`,
@@ -2225,8 +2225,8 @@ fn undo_owned<S: Scm + ?Sized>(scm: &S, u: &ServiceUndo) -> Result<(), ServiceUn
 // Applier
 // ---------------------------------------------------------------------------------------------
 
-/// `Applier` của `SettingKind::Service` (ADR 0014 mục 2.10, 3). Chưa đăng ký vào
-/// `setting_appliers()` (PR C).
+/// `Applier` của `SettingKind::Service` (ADR 0014 mục 2.10, 3). Lõi đăng ký bằng
+/// [`ServiceApplier::with_tree_check`] (PR C).
 ///
 /// - Pha `Create`: [`apply_service`] với `run_id`, `app_files`, `install_dir` của `ApplyContext`;
 ///   mỗi [`ServiceRecord`] thành `JournalEntry { owner: "service", user: None, action:
@@ -2245,6 +2245,11 @@ impl ServiceApplier {
     /// SCM thật, kiểm ACL thật (`guard::program_tree_secure`).
     pub fn new() -> Self {
         Self::with_scm(Win32Scm)
+    }
+
+    /// SCM thật, kiểm ACL cây chương trình do lõi tiêm (bản cache theo app trong một lần áp, PR C).
+    pub fn with_tree_check(tree: Box<TreeCheck>) -> Self {
+        Self::with_parts(Win32Scm, tree)
     }
 }
 

@@ -450,8 +450,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Bước do GUI ghi (việc phiên user, ADR 0007 mục 3 và 7) lưu trong journal với owner
 /// `session:<applier>`: applier quyền admin của agent không bao giờ khớp tên này, nên không bao giờ
 /// hoàn tác (đọc nội dung do user ghi) bằng quyền admin; `rollback` gửi bước đó cho GUI qua
-/// `UserOp::Undo` với owner gốc. Mỗi applier cài đặt (`tos_core::win::setting_appliers`) một dòng:
-/// (tên applier, owner trong journal). Applier không có trong bảng → GUI không ghi được bước.
+/// `UserOp::Undo` với owner gốc. Mỗi applier cài đặt (`tos_core::win::setting_appliers`) có mục áp trong phiên user
+/// một dòng: (tên applier, owner trong journal). Applier không có trong bảng → GUI không ghi được bước. Service và
+/// scheduled task (ADR 0014 mục 3, 4) chỉ chạy quyền admin, không ghi journal của user, nên không có dòng
+/// ([`ADMIN_ONLY_SETTINGS`]).
 pub const SESSION_OWNERS: &[(&str, &str)] = &[
     ("wifi_profile", "session:wifi_profile"),
     ("env_var", "session:env_var"),
@@ -466,7 +468,13 @@ pub const SESSION_OWNERS: &[(&str, &str)] = &[
     ("vpn", "session:vpn"),
     ("credential", "session:credential"),
     ("certificate", "session:certificate"),
+    ("shortcut", "session:shortcut"),
+    ("class_registration", "session:class_registration"),
 ];
+
+/// Applier cài đặt chỉ chạy quyền admin (không có mục `RunContext::User`): không có trong [`SESSION_OWNERS`], nên GUI
+/// không bao giờ ghi được bước journal của chúng.
+pub const ADMIN_ONLY_SETTINGS: &[&str] = &["service", "scheduled_task"];
 
 /// Hoàn tác một bước phiên user trong phiên của chính user đó (ADR 0007 mục 7): gửi
 /// `UserTask { Undo }` cho GUI, chờ `UserTaskDone` hoặc lệnh dừng. GUI không phải của user đó
@@ -2478,7 +2486,11 @@ fn apply_job(
             });
             break;
         }
-        let r = if is_user_setting(item) {
+        let r = if let Some(r) = tos_core::tier_b::precheck(item, &job.ctx) {
+            // Mục tầng B sai ngữ cảnh hoặc thiếu ngữ cảnh app (ADR 0014; PR C): không applier, không journal, không gửi
+            // GUI.
+            r
+        } else if is_user_setting(item) {
             // Không giữ khóa journal: GUI ghi journal qua `journal_record` trong lúc áp.
             user_item(&ctx, &mut reader, item, &job, ctrl)
         } else if manual_registry_key(item, &job) {

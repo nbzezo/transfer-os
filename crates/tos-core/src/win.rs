@@ -1,12 +1,13 @@
 //! Nối lõi với API Windows thật (`tos-win`): `FsOps`, `SleepBlocker`, thông tin máy đích.
 //! Không có `unsafe` ở đây.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tos_model::{ItemData, ItemKind, ModelError, Sid};
 use tos_win::nofollow::Open;
+use tos_win::settings::guard::{AclVerdict, TreeCheck, program_tree_secure};
 use tos_win::{access, backup, disk, locks, nofollow, privilege, profile, staging, system};
 
 use crate::applier::{FsOps, Meta};
@@ -250,16 +251,86 @@ pub fn current_user() -> Result<(Sid, String), ModelError> {
     Ok((sid, dir))
 }
 
+/// Hàm kiểm ACL cây chương trình gốc của [`TreeCache`] (bản thật: `guard::program_tree_secure`).
+type BaseTreeCheck = dyn Fn(&Path) -> tos_win::Result<AclVerdict>;
+
+/// Khóa của [`TreeCache`]: đường dẫn **nguyên văn**, chỉ bỏ tiền tố `\\?\` và đổi `/` thành `\`.
+/// Không đổi hoa thường (lead chính, PR C): `to_lowercase` theo Unicode khác bảng upcase của NTFS
+/// (`\u{212A}app` ký hiệu Kelvin và `kapp` thành cùng chuỗi mà là hai thư mục), nên gộp có thể cho thư
+/// mục ACL yếu dùng lại kết quả "đạt" của thư mục khác. Hai cách viết hoa thường của cùng thư mục thì
+/// kiểm hai lần. Không dùng `service::normalize_file_path` (có chữ thường, dùng cho `app_files`).
+/// Đường dẫn không phải Unicode hợp lệ (UTF-16 có surrogate lẻ, tên hợp lệ trên NTFS) → `None`:
+/// không cache, vì `to_string_lossy` sẽ đổi mọi surrogate lẻ thành `U+FFFD` và gộp hai thư mục.
+fn tree_cache_key(dir: &Path) -> Option<String> {
+    let s = dir.to_str()?.replace('/', "\\");
+    Some(match s.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => s,
+    })
+}
+
+/// Kết quả kiểm ACL cây chương trình theo thư mục cài, trong **một** bảng applier, tức một lần áp
+/// (ADR 0014 mục 2.2a; Lead-P5 cho PR C): service, task và đăng ký lớp của cùng app chung một lần
+/// kiểm. Mỗi lần gọi [`setting_appliers`] dựng cache mới, nên không dùng lại giữa các lần chạy, và
+/// hoàn tác (bảng riêng, không kiểm ACL) không dùng chung với áp. Lần kiểm đầu tiên của một app
+/// rơi vào mục tầng B đầu tiên của app, sau mọi `Directory`/`File` (thứ tự `Job.items`), tức sau
+/// khi đã chép thư mục cài. Khóa: [`tree_cache_key`] của thư mục cài. Verdict (đạt hay
+/// không) được nhớ; lỗi khi kiểm không nhớ (lần sau kiểm lại). Pha bật không dùng cache này: lõi
+/// gọi kiểm mới ngay trước khi bật (ADR 0014 mục 2.10).
+#[derive(Clone)]
+struct TreeCache {
+    verdicts: Arc<Mutex<HashMap<String, AclVerdict>>>,
+    base: Arc<BaseTreeCheck>,
+}
+
+impl TreeCache {
+    fn new(base: Arc<BaseTreeCheck>) -> Self {
+        Self {
+            verdicts: Arc::default(),
+            base,
+        }
+    }
+
+    /// Hàm kiểm tiêm vào một applier (`with_tree_check`); mọi bản dùng chung cache.
+    fn check(&self) -> Box<TreeCheck> {
+        let cache = self.clone();
+        Box::new(move |dir| cache.verdict(dir))
+    }
+
+    fn verdict(&self, dir: &Path) -> tos_win::Result<AclVerdict> {
+        let Some(key) = tree_cache_key(dir) else {
+            return (self.base)(dir);
+        };
+        if let Some(v) = lock(&self.verdicts).get(&key) {
+            return Ok(*v);
+        }
+        let v = (self.base)(dir)?;
+        lock(&self.verdicts).insert(key, v);
+        Ok(v)
+    }
+}
+
 /// Applier cài đặt của máy thật (R-P2-9, ADR 0010/0012), dùng chung cho `tos-cli` và agent: áp
 /// mục theo `can_apply`, hoàn tác theo `name()` (các tên khác nhau). Applier phiên user (font của
 /// user, hình nền, máy in, ổ mạng, VPN, Credential, chứng chỉ) tự kiểm phiên đúng user đích
 /// (`common::require_session_user`); nơi gọi vẫn không đưa mục `RunContext::User` cho chúng khi
 /// không chạy trong phiên đó (R-P2-11).
+///
+/// Bốn applier tầng B (ADR 0014; PR C): service, task, đăng ký lớp dùng chung một [`TreeCache`]
+/// mới của lần gọi này; lối tắt không kiểm ACL. Đăng ký lớp ghi mục user vào HKCU của phiên
+/// (`ClassApplier::new`): mục user chỉ áp trong phiên user đích (GUI), hoàn tác qua phiên đó.
+/// Nơi gọi chặn mục tầng B thiếu ngữ cảnh app bằng [`crate::tier_b::not_ready`] trước khi tra
+/// applier.
 pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
+    setting_appliers_with(Arc::new(program_tree_secure))
+}
+
+fn setting_appliers_with(base: Arc<BaseTreeCheck>) -> Vec<Box<dyn tos_model::Applier>> {
     use tos_win::settings::{
-        certificate, credential, drive, env, font, hosts, personalization, power, printer, proxy,
-        regional, vpn, wifi,
+        certificate, classes, credential, drive, env, font, hosts, personalization, power, printer,
+        proxy, regional, service, shortcut, task, vpn, wifi,
     };
+    let tree = TreeCache::new(base);
     vec![
         Box::new(wifi::WifiApplier),
         Box::new(env::EnvApplier::new()),
@@ -274,6 +345,10 @@ pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
         Box::new(vpn::VpnApplier::new()),
         Box::new(credential::CredentialApplier::new()),
         Box::new(certificate::CertificateApplier::new()),
+        Box::new(service::ServiceApplier::with_tree_check(tree.check())),
+        Box::new(task::TaskApplier::with_tree_check(tree.check())),
+        Box::new(shortcut::ShortcutApplier::new()),
+        Box::new(classes::ClassApplier::with_tree_check(tree.check())),
     ]
 }
 
@@ -1109,5 +1184,265 @@ mod tests {
         let staged = st.stage(10, &user, &none, &mut good()).unwrap();
         assert!(staged.files().is_empty());
         assert!(!st.run_path().join("10").exists());
+    }
+
+    fn verdict(secure: bool) -> AclVerdict {
+        use tos_win::settings::guard::AclRule;
+        AclVerdict {
+            secure,
+            rule: if secure {
+                AclRule::Pass
+            } else {
+                AclRule::WriteAce
+            },
+        }
+    }
+
+    /// Hàm kiểm gốc giả: đếm số lần gọi; kết quả lấy từ `answers` theo lượt (hết thì đạt).
+    fn counting(answers: Vec<Option<bool>>) -> (Arc<BaseTreeCheck>, Arc<Mutex<usize>>) {
+        let calls = Arc::new(Mutex::new(0usize));
+        let seen = calls.clone();
+        let base = move |_: &Path| {
+            let mut n = lock(&seen);
+            let answer = answers.get(*n).copied().unwrap_or(Some(true));
+            *n += 1;
+            match answer {
+                Some(ok) => Ok(verdict(ok)),
+                None => Err(tos_win::WinError::Io {
+                    what: "kiểm ACL".into(),
+                    source: std::io::Error::other("giả"),
+                }),
+            }
+        };
+        (Arc::new(base), calls)
+    }
+
+    /// Service, task, đăng ký lớp của cùng app (cùng chuỗi thư mục cài, kể cả viết bằng `/` hay có
+    /// `\\?\`) trong một bảng applier: kiểm ACL một lần; thư mục khác: kiểm riêng. Khác hoa thường thì
+    /// kiểm lại ([`tree_cache_key`] không đổi hoa thường; trước đây gộp, nay thắt chặt).
+    #[test]
+    fn tree_cache_is_shared_within_one_table() {
+        let (base, calls) = counting(vec![]);
+        let cache = TreeCache::new(base);
+        let (svc, task, class) = (cache.check(), cache.check(), cache.check());
+        assert!(svc(Path::new(r"C:\Program Files\Acme")).unwrap().secure);
+        assert!(task(Path::new(r"C:\Program Files\Acme")).unwrap().secure);
+        assert!(task(Path::new("C:/Program Files/Acme")).unwrap().secure);
+        assert!(
+            class(Path::new(r"\\?\C:\Program Files\Acme"))
+                .unwrap()
+                .secure
+        );
+        assert_eq!(*lock(&calls), 1);
+        assert!(svc(Path::new(r"c:\program files\ACME")).unwrap().secure);
+        assert_eq!(*lock(&calls), 2, "khác hoa thường: kiểm lại");
+        assert!(svc(Path::new(r"C:\Program Files\Other")).unwrap().secure);
+        assert_eq!(*lock(&calls), 3);
+    }
+
+    /// Chữ hoa thường theo Unicode không gộp hai thư mục NTFS khác nhau: `Kapp` và `\u{212A}app` (ký
+    /// hiệu Kelvin), `İ` (U+0130) và `i\u{0307}` → mỗi tên một lần kiểm.
+    #[test]
+    fn tree_cache_key_keeps_unicode_case_apart() {
+        let (base, calls) = counting(vec![]);
+        let check = TreeCache::new(base).check();
+        for dir in [
+            "C:\\Program Files\\Kapp",
+            "C:\\Program Files\\\u{212A}app",
+            "C:\\Program Files\\kapp",
+            "C:\\Program Files\\\u{130}",
+            "C:\\Program Files\\i\u{307}",
+        ] {
+            assert!(check(Path::new(dir)).unwrap().secure);
+        }
+        assert_eq!(*lock(&calls), 5);
+        assert_eq!(
+            tree_cache_key(Path::new(r"\\?\C:\X")).as_deref(),
+            Some(r"C:\X")
+        );
+        assert_eq!(tree_cache_key(Path::new("C:/X")).as_deref(), Some(r"C:\X"));
+        assert_eq!(
+            tree_cache_key(Path::new("C:/Kapp")).as_deref(),
+            Some(r"C:\Kapp")
+        );
+    }
+
+    /// Tên có UTF-16 surrogate lẻ (hợp lệ trên NTFS): hai thư mục khác surrogate không gộp chung một
+    /// kết quả (`to_string_lossy` sẽ đổi cả hai thành `U+FFFD`); cùng một tên như vậy cũng kiểm lại mỗi
+    /// lần (không cache).
+    #[test]
+    fn tree_cache_skips_paths_with_lone_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let dir = |s: u16| {
+            let mut w: Vec<u16> = r"C:\Program Files\A".encode_utf16().collect();
+            w.push(s);
+            PathBuf::from(OsString::from_wide(&w))
+        };
+        let (a, b) = (dir(0xD800), dir(0xD801));
+        assert_ne!(a, b);
+        assert_eq!(tree_cache_key(&a), None);
+        let (base, calls) = counting(vec![]);
+        let check = TreeCache::new(base).check();
+        assert!(check(&a).unwrap().secure);
+        assert!(check(&b).unwrap().secure);
+        assert_eq!(*lock(&calls), 2, "hai surrogate lẻ khác nhau: kiểm riêng");
+        assert!(check(&a).unwrap().secure);
+        assert_eq!(*lock(&calls), 3, "không cache");
+    }
+
+    /// Hai lần áp (hai bảng): ACL đổi giữa hai lần thì lần sau thấy kết quả mới.
+    #[test]
+    fn tree_cache_rechecks_in_next_run() {
+        let (base, calls) = counting(vec![Some(true), Some(false)]);
+        let dir = Path::new(r"C:\Program Files\Acme");
+        let first = TreeCache::new(base.clone()).check();
+        assert!(first(dir).unwrap().secure);
+        assert!(first(dir).unwrap().secure);
+        let second = TreeCache::new(base).check();
+        assert!(!second(dir).unwrap().secure);
+        // Kết quả không đạt cũng được nhớ trong lần áp đó.
+        assert!(!second(dir).unwrap().secure);
+        assert_eq!(*lock(&calls), 2);
+    }
+
+    /// Lỗi khi kiểm không được nhớ: lần sau kiểm lại.
+    #[test]
+    fn tree_cache_does_not_keep_errors() {
+        let (base, calls) = counting(vec![None, Some(true)]);
+        let check = TreeCache::new(base).check();
+        let dir = Path::new(r"C:\Program Files\Acme");
+        assert!(check(dir).is_err());
+        assert!(check(dir).unwrap().secure);
+        assert!(check(dir).unwrap().secure);
+        assert_eq!(*lock(&calls), 2);
+    }
+
+    /// Ảnh PE x64 tối thiểu (header DOS, `PE\0\0`, file header `0x8664`, optional header PE32+), như
+    /// `guard::minimal_pe` của tos-win (hàm đó chỉ có trong test của tos-win).
+    fn minimal_pe() -> Vec<u8> {
+        let mut v = vec![0u8; 0x40 + 4 + 20 + 0xF0];
+        v[..2].copy_from_slice(b"MZ");
+        v[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        v[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let coff = 0x44;
+        v[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        v[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        v[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+        let opt = coff + 20;
+        v[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        v[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        v
+    }
+
+    /// Journal ghi lại mọi bản ghi (test kiểm không có bản ghi nào).
+    #[derive(Default)]
+    struct Steps(Vec<tos_model::JournalEntry>);
+
+    impl tos_model::Journal for Steps {
+        fn record(&mut self, entry: tos_model::JournalEntry) -> Result<(), ModelError> {
+            self.0.push(entry);
+            Ok(())
+        }
+        fn reserve_backup(&mut self) -> Result<PathBuf, ModelError> {
+            Err(ModelError::Other("test không giữ chỗ sao lưu".into()))
+        }
+    }
+
+    /// Vòng đời cache trên **bảng applier thật** (`setting_appliers_with`, `ServiceApplier` thật): trong một bảng, áp
+    /// hai lần cùng app chỉ kiểm ACL một lần; bảng thứ hai (lần áp sau) kiểm lại (bắt lỗi bảng vô tình dùng chung
+    /// cache). Hàm kiểm giả luôn trả "không đạt" (lần đầu), rồi lỗi (lần sau): applier dừng ở `Manual` trước mọi lời
+    /// gọi SCM thật và không ghi journal; "đạt" sẽ đi tiếp tới SCM thật nên không dùng ở đây.
+    #[test]
+    fn tree_cache_lifecycle_on_real_tables() {
+        use std::collections::BTreeSet;
+        use tos_model::{ApplyContext, ApplyPhase, Item, ItemId, ItemStatus, PathRoot};
+        use tos_win::settings::service::normalize_file_path;
+        // Thư mục tạm cạnh tệp test: đường dẫn dạng thường (thư mục tạm của hệ thống có thể là tên 8.3 `~`).
+        let near = std::env::current_exe().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("tos-tree-cache")
+            .tempdir_in(near.parent().unwrap())
+            .unwrap();
+        let pf = tmp.path().join("PF");
+        fs::create_dir_all(pf.join("Acme")).unwrap();
+        let exe = pf.join(r"Acme\AcmeSvc.exe");
+        fs::write(&exe, minimal_pe()).unwrap();
+        let ctx = ApplyContext {
+            roots: BTreeMap::from([(PathRoot::ProgramFiles, pf.to_string_lossy().into_owned())]),
+            run_id: "0123456789abcdef0123456789abcdef".into(),
+            app_files: BTreeSet::from([normalize_file_path(&exe)]),
+            install_dir: Some(normalize_file_path(&pf.join("Acme"))),
+            phase: ApplyPhase::Create,
+            ..ApplyContext::default()
+        };
+        let item = Item {
+            id: ItemId(7),
+            group: "Acme".into(),
+            context: tos_model::RunContext::Admin,
+            owner: None,
+            kind: ItemKind::Setting(tos_model::SettingItem {
+                kind: tos_model::SettingKind::Service,
+                name: "AcmeSync".into(),
+                payload: serde_json::json!({"name":"AcmeSync","display_name":"Acme Sync Service",
+                    "description":null,"service_type":"own_process","start":"auto",
+                    "error_control":"normal",
+                    "exe":{"root":{"kind":"program_files"},"rel":"Acme\\AcmeSvc.exe"},
+                    "args":[],"load_order_group":null,"dependencies":[],
+                    "account":{"kind":"local_system"},"sid_type":"unrestricted",
+                    "required_privileges":[],"parameters":[],"parameters_truncated":false}),
+                streams: vec![],
+            }),
+        };
+        let (base, calls) = counting(vec![Some(false), None]);
+        let apply = |table: &[Box<dyn tos_model::Applier>]| {
+            let a = table.iter().find(|a| a.can_apply(&item.kind)).unwrap();
+            let mut steps = Steps::default();
+            let r = a.apply(&item, None, &ctx, &mut steps);
+            assert_eq!(r.status, ItemStatus::Manual, "{:?}", r.message);
+            assert!(
+                r.message
+                    .as_deref()
+                    .unwrap()
+                    .contains("quyền tệp chương trình"),
+                "{:?}",
+                r.message
+            );
+            assert!(steps.0.is_empty());
+        };
+        let first = setting_appliers_with(base.clone());
+        apply(&first);
+        apply(&first);
+        assert_eq!(*lock(&calls), 1, "một bảng: kiểm một lần");
+        let second = setting_appliers_with(base);
+        apply(&second);
+        assert_eq!(*lock(&calls), 2, "bảng mới: kiểm lại");
+    }
+
+    /// Bốn loại tầng B, mỗi loại đúng một applier nhận, đúng tên của loại (hoàn tác tra theo tên).
+    #[test]
+    fn setting_appliers_take_tier_b_kinds() {
+        use tos_model::{SettingItem, SettingKind};
+        use tos_win::settings::{classes, service, shortcut, task};
+        let all = setting_appliers();
+        for (kind, name) in [
+            (SettingKind::Service, service::NAME),
+            (SettingKind::ScheduledTask, task::NAME),
+            (SettingKind::Shortcut, shortcut::NAME),
+            (SettingKind::ClassRegistration, classes::NAME),
+        ] {
+            let item = ItemKind::Setting(SettingItem {
+                kind,
+                name: "x".into(),
+                payload: serde_json::Value::Null,
+                streams: vec![],
+            });
+            let takers: Vec<_> = all
+                .iter()
+                .filter(|a| a.can_apply(&item))
+                .map(|a| a.name())
+                .collect();
+            assert_eq!(takers, [name], "{kind:?}");
+        }
     }
 }

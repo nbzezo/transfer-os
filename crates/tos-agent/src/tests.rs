@@ -2912,18 +2912,170 @@ fn rollback_user_steps_need_that_user_and_keep_journal() {
     assert!(w.is_empty(), "{w:?}");
 }
 
-/// Bảng phiên user phủ mọi applier cài đặt thật (applier mới phải thêm vào bảng).
+/// Mỗi applier cài đặt thật nằm ở **đúng một** trong hai bảng: [`SESSION_OWNERS`] (có mục áp trong phiên user, owner
+/// `session:<tên>`) hoặc [`ADMIN_ONLY_SETTINGS`] (service, scheduled task: luôn `context = Admin`, ADR 0014 mục 3, 4).
+/// Applier mới phải vào một trong hai. Trước PR C (ADR 0014) bảng phiên phủ mọi applier; service và task là applier đầu
+/// tiên không có mục user nên kỳ vọng đổi.
 #[test]
 fn session_owners_cover_setting_appliers() {
-    for a in tos_core::win::setting_appliers() {
-        assert!(
-            SESSION_OWNERS
-                .iter()
-                .any(|&(o, n)| o == a.name() && n == format!("session:{o}")),
-            "{}",
-            a.name()
-        );
+    use tos_win::settings::{service, task};
+    assert_eq!(ADMIN_ONLY_SETTINGS, [service::NAME, task::NAME]);
+    let names: Vec<_> = tos_core::win::setting_appliers()
+        .iter()
+        .map(|a| a.name())
+        .collect();
+    for name in &names {
+        let session = SESSION_OWNERS.iter().filter(|&&(o, _)| o == *name).count();
+        let admin = ADMIN_ONLY_SETTINGS.iter().filter(|&&o| o == *name).count();
+        assert_eq!(session + admin, 1, "{name}");
     }
+    for &(o, n) in SESSION_OWNERS {
+        assert_eq!(n, format!("session:{o}"));
+        assert!(names.contains(&o), "{o}");
+    }
+    for o in ADMIN_ONLY_SETTINGS {
+        assert!(names.contains(o), "{o}");
+    }
+}
+
+/// Định tuyến mục tầng B trong `apply_job` (ADR 0014; PR C), theo đúng thứ tự ở đó: `tier_b::precheck` trước, rồi
+/// `is_user_setting`. Khi đã có ngữ cảnh app: lối tắt và đăng ký lớp của user đi phiên user (bảng phiên có dòng),
+/// của máy thì agent áp; service và task mang `context = User` (gói lạ) bị chặn `Failed`, không đi phiên; mang
+/// `context = Admin` thì agent áp. Thiếu ngữ cảnh app → `Manual`, không đi đâu.
+#[test]
+fn tier_b_items_route_by_context() {
+    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED, precheck};
+    let app = tos_model::ApplyContext {
+        run_id: "0123456789abcdef0123456789abcdef".into(),
+        install_dir: Some(r"c:\program files\acme".into()),
+        ..Default::default()
+    };
+    let none = tos_model::ApplyContext::default();
+    for (kind, name) in [
+        (SettingKind::Shortcut, "shortcut"),
+        (SettingKind::ClassRegistration, "class_registration"),
+    ] {
+        let user = setting(1, RunContext::User, kind, "x");
+        assert!(precheck(&user, &app).is_none(), "{kind:?}");
+        assert!(is_user_setting(&user), "{kind:?}");
+        assert!(SESSION_OWNERS.iter().any(|&(o, _)| o == name), "{name}");
+        let machine = setting(2, RunContext::Admin, kind, "x");
+        assert!(precheck(&machine, &app).is_none(), "{kind:?}");
+        assert!(!is_user_setting(&machine), "{kind:?}");
+        for item in [&user, &machine] {
+            let r = precheck(item, &none).unwrap();
+            assert_eq!(
+                (r.status, r.message.as_deref()),
+                (ItemStatus::Manual, Some(NOT_SUPPORTED))
+            );
+        }
+    }
+    for kind in [SettingKind::Service, SettingKind::ScheduledTask] {
+        let user = setting(3, RunContext::User, kind, "x");
+        for ctx in [&app, &none] {
+            let r = precheck(&user, ctx).expect("chặn trước khi đi phiên");
+            assert_eq!(
+                (r.id, r.status, r.message.as_deref()),
+                (ItemId(3), ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER))
+            );
+        }
+        let admin = setting(4, RunContext::Admin, kind, "x");
+        assert!(precheck(&admin, &app).is_none(), "{kind:?}");
+        assert!(!is_user_setting(&admin), "{kind:?}");
+    }
+}
+
+/// Mục tầng B qua vòng áp thật (`apply_job`, ADR 0014; PR C): khi lõi chưa dựng ngữ cảnh app, mọi mục 4 loại thành
+/// `Manual`, service mang `context = User` (gói tự dựng) thành `Failed`; không mục nào tới applier (mục không có applier
+/// sẽ ra `Failed` "chưa áp được"), không phát `UserTask` dù GUI của đúng user đang nối, không ghi bước journal cài đặt.
+/// Bỏ `tier_b::precheck` hay đặt nó sau `is_user_setting` thì test đỏ.
+#[test]
+fn tier_b_items_are_blocked_in_apply_job() {
+    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED};
+    let mut l = lab();
+    let stage = FakeStage {
+        dir: l.root.join("staging"),
+        ..Default::default()
+    };
+    l.agent.set_session(Some(Sid(NEW.into())), stage.lazy(None));
+    let tier_b = [
+        (3, RunContext::Admin, SettingKind::Service),
+        (4, RunContext::Admin, SettingKind::ScheduledTask),
+        (5, RunContext::User, SettingKind::Shortcut),
+        (6, RunContext::User, SettingKind::ClassRegistration),
+        (7, RunContext::User, SettingKind::Service),
+        (8, RunContext::Admin, SettingKind::Shortcut),
+        (9, RunContext::Admin, SettingKind::ClassRegistration),
+    ];
+    let mut m = test_manifest(
+        PKG,
+        tier_b
+            .iter()
+            .map(|&(id, ctx, kind)| setting(id, ctx, kind, "Acme"))
+            .collect(),
+    );
+    // Kiểm gói: mục tầng B phải thuộc đúng một ứng dụng (ADR 0014 mục 10).
+    m.apps.push(tos_model::AppRecord {
+        runtimes: Default::default(),
+        main_exe: Default::default(),
+        install_tree: Default::default(),
+        id: tos_model::AppId(1),
+        name: "Acme".into(),
+        version: None,
+        publisher: None,
+        install_dir: None,
+        sources: vec![],
+        winget_id: None,
+        tier: tos_model::Tier::Yellow,
+        reasons: vec![],
+        strategy: tos_model::AppStrategy::Reinstall,
+        components: tier_b.iter().map(|&(id, ..)| ItemId(id)).collect(),
+        scope: None,
+        arch: None,
+        winget_match: None,
+        rule: None,
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: vec![],
+        notes: vec![],
+    });
+    let dir = write_manifest(&l.root.join("usb"), &m, None, None);
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected
+        .extend(tier_b.iter().map(|&(id, ..)| ItemId(id)));
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
+        "{evs:?}"
+    );
+    for &(id, ..) in &tier_b {
+        let expected = if id == 7 {
+            (ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER.to_string()))
+        } else {
+            (ItemStatus::Manual, Some(NOT_SUPPORTED.to_string()))
+        };
+        assert_eq!(report_status(&mut l, id), expected, "mục {id}");
+    }
+    assert!(l.machine.settings.lock().unwrap().is_empty());
+    assert_eq!(stage.opened(), 0);
+    let journal = l.agent.journal.lock().unwrap();
+    let entries = journal.as_ref().unwrap().entries();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.action, JournalAction::Setting { .. })),
+        "{entries:?}"
+    );
 }
 
 /// Nơi giữ chỗ sao lưu giả (thay `tos_win::user_backup::UserBackups`): ghi lại các lần gọi.
