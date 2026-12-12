@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
@@ -135,6 +135,8 @@ struct State {
 
 struct Inner {
     state: Mutex<State>,
+    /// Báo khi `activate` rời `Activating` (để `to_source` chờ, không để file được tạo sau khi đã sang vai nguồn).
+    settled: Condvar,
     limits: Limits,
     open_store: OpenStore,
 }
@@ -158,6 +160,7 @@ impl AgentLog {
                 ram: VecDeque::new(),
                 ram_bytes: 0,
             }),
+            settled: Condvar::new(),
             limits,
             open_store,
         }))
@@ -203,11 +206,8 @@ impl AgentLog {
         });
         let report = {
             let mut st = self.lock();
-            if matches!(st.mode, Mode::SourceSeen) {
-                // `to_source` trong lúc mở: đóng file vừa mở, không xả gì.
-                return;
-            }
-            match opened {
+            // `to_source` chờ tới khi rời `Activating` (xem đó), nên ở đây vẫn là `Activating`.
+            let report = match opened {
                 Ok(Some((store, file, len))) => {
                     st.mode = Mode::File { store, file, len };
                     let lines: Vec<_> = st.ram.drain(..).collect();
@@ -225,7 +225,9 @@ impl AgentLog {
                     st.mode = Mode::RamOnly;
                     Opened::Failed(e.raw_os_error())
                 }
-            }
+            };
+            self.0.settled.notify_all();
+            report
         };
         match report {
             Opened::Done => {}
@@ -245,11 +247,26 @@ impl AgentLog {
 
     /// Agent làm việc của máy nguồn: file đang mở thì ghi [`SOURCE_LINE`] rồi đóng; từ đó tới hết tiến trình chỉ RAM,
     /// không mở file nữa. Chưa từng mở thì không mở chỉ để ghi dòng này.
+    ///
+    /// Luồng khác đang mở file (`Activating`) thì chờ nó xong rồi mới đóng: khi hàm này trả về, không còn đường nào
+    /// tạo hay ghi file nhật ký.
     pub fn to_source(&self) {
         let mut st = self.lock();
-        if let Mode::File { file, .. } = &mut st.mode {
-            let _ = file.write_all(SOURCE_LINE.as_bytes());
-            let _ = file.flush();
+        while matches!(st.mode, Mode::Activating) {
+            let g = st.0.take().expect("đang giữ khóa");
+            st.0 = Some(
+                self.0
+                    .settled
+                    .wait(g)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+        if matches!(st.mode, Mode::File { .. }) {
+            // Qua đường ghi chung: kiểm trần cỡ, xoay như mọi dòng.
+            st.append(SOURCE_LINE.as_bytes().into(), &self.0.limits);
+            if let Mode::File { file, .. } = &mut st.mode {
+                let _ = file.flush();
+            }
         }
         st.mode = Mode::SourceSeen;
     }
@@ -458,12 +475,11 @@ impl LogStore for PlainStore {
 }
 
 /// Thư mục nhật ký thật trên Windows (`tos_win::logfile::LogDir`): mở theo handle, chủ sở hữu Administrators, DACL
-/// được bảo vệ. Tạo `data_dir` nếu chưa có (như `packages`, `journal`). Cần quyền admin.
+/// được bảo vệ. Cấp nào của `data_dir` chưa có thì tạo từng cấp theo handle, không đi qua liên kết. Cần quyền admin.
 #[cfg(windows)]
 pub fn win_store(data_dir: PathBuf) -> OpenStore {
     Box::new(move || {
         let data_dir = std::path::absolute(&data_dir)?;
-        std::fs::create_dir_all(&data_dir)?;
         let dir = tos_win::logfile::LogDir::open(&data_dir).map_err(win_io)?;
         Ok(Box::new(WinStore(dir)) as Box<dyn LogStore>)
     })

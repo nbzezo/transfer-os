@@ -136,16 +136,19 @@ GUI mở nó qua UAC mỗi lần chạy, trước khi biết vai, nên không đ
   đầu của lệnh đó: `Pair { role: Target }` (trước khi `NetPairing::start` tạo `incoming`), `Unlock` (đã tìm thấy gói
   nhận qua mạng), `ImportFrom` (mở được gói, máy chưa ở vai nguồn), `Start` máy đích (đã có gói), `Rollback` (có
   journal của gói). Lệnh bị từ chối trước đó không mở file. Mở xong thì xả vùng đệm vào file theo thứ tự.
-- **Vai nguồn khóa vĩnh viễn trong tiến trình.** `Scan`, `ExportTo`, `Pair { role: Source }` (sau kiểm của chúng): file
-  đang mở thì ghi một dòng cố định "agent chuyển sang vai máy nguồn, ngừng ghi nhật ký" rồi đóng; chưa mở thì không mở
-  chỉ để ghi dòng này. Từ đó tới khi agent thoát chỉ RAM, kể cả khi sau đó có lệnh máy đích: dòng của vai nguồn đang
-  trong RAM không bao giờ ra đĩa. Agent hôm nay không chặn đổi vai trong một tiến trình.
-- **Vị trí và quyền.** `%ProgramData%\TransferOS\logs\agent.log` (`--data-dir` thì dưới thư mục đó). `logs` mở từng cấp từ
-  gốc ổ theo handle, không đi qua liên kết; chủ sở hữu Administrators, DACL được bảo vệ Administrators + SYSTEM (như
-  `staging`). File mới tạo với security descriptor gắn lúc tạo, chủ sở hữu Administrators **tường minh**. File có sẵn
-  chỉ dùng khi không phải liên kết, chủ sở hữu là Administrators hoặc SYSTEM, và có đúng một liên kết cứng; không thì
-  chỉ RAM, không xóa, không sửa. Mở ghi nối, chia sẻ chỉ đọc: quản trị viên đọc được khi agent chạy; agent thứ hai (hai
-  GUI) không mở được → chỉ RAM, không tạo file thứ hai. Mã: `tos_win::logfile`.
+- **Vai nguồn khóa vĩnh viễn trong tiến trình.** `Scan`, `ExportTo` (sau kiểm mật khẩu, trước gói nền), `Pair { role:
+  Source }` (sau kiểm của chúng): file đang mở thì ghi một dòng cố định "agent chuyển sang vai máy nguồn, ngừng ghi nhật
+  ký" rồi đóng; chưa mở thì không mở chỉ để ghi dòng này. Dòng này qua cùng đường kiểm cỡ như mọi dòng. Luồng khác đang
+  mở file thì chờ mở xong rồi mới đóng, nên sau khi chuyển vai không còn đường nào tạo file. Từ đó tới khi agent thoát
+  chỉ RAM, kể cả khi sau đó có lệnh máy đích: dòng của vai nguồn đang trong RAM không bao giờ ra đĩa. Agent hôm nay
+  không chặn đổi vai trong một tiến trình.
+- **Vị trí và quyền.** `%ProgramData%\TransferOS\logs\agent.log` (`--data-dir` thì dưới thư mục đó). `logs` (và cấp chưa
+  có của thư mục dữ liệu) mở hay tạo từng cấp từ gốc ổ theo handle, không đi qua liên kết, không `create_dir_all`; chủ
+  sở hữu Administrators, DACL được bảo vệ Administrators + SYSTEM (như `staging`). File mới tạo với security descriptor
+  gắn lúc tạo, chủ sở hữu Administrators **tường minh**. File có sẵn chỉ dùng khi không phải liên kết, chủ sở hữu là
+  Administrators hoặc SYSTEM, và có đúng một liên kết cứng; không thì chỉ RAM, không xóa, không sửa. Mở ghi nối, chia sẻ
+  chỉ đọc: quản trị viên đọc được khi agent chạy; agent thứ hai (hai GUI) không mở được → chỉ RAM, không tạo file thứ
+  hai. Mã: `tos_win::logfile`.
 - **Cỡ.** Tối đa 3 file × 10 MiB (`agent.log`, `agent.1.log`, `agent.2.log`), xoay vòng lúc mở và trước khi một dòng
   làm vượt cỡ; mọi lần ghi (cả xả RAM) qua một đường kiểm cỡ. Mỗi dòng tối đa 4 KiB kể cả dấu cắt, cắt không giữa một
   ký tự UTF-8. Xoay không được (người khác đang mở file cũ không cho xóa) → chỉ RAM, không ghi vượt cỡ. File cũ khi xoay

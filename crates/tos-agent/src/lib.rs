@@ -963,12 +963,13 @@ impl Agent {
         if presync && base_dir.is_some() {
             return Err(err(ErrorCode::BadRequest, EXPORT_PRESYNC_WITH_BASE));
         }
-        self.log_source();
         // `Password::new` xóa bản sao vừa tạo; `Secret` tự xóa khi drop.
         let password = password
             .map(|s| Password::new(s.expose().to_owned()))
             .transpose()
             .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+        // Sau các kiểm rẻ, trước gói nền (Argon2 và dòng nhật ký của máy nguồn) và trước mọi lần ghi (ADR 0018 mục 8).
+        self.log_source();
         let root = PathBuf::from(dir);
         // Gói nền (hợp đồng P6-3 (a2) mục 2): mở và kiểm **trước** khi lấy bản quét, nên lỗi (sai mật khẩu, trộn mã
         // hóa, thiếu khối) không tiêu lần quét. Argon2 của gói nền chạy ở đây như `ImportFrom` (lead chính đồng ý).

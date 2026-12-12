@@ -59,8 +59,8 @@ pub struct LogDir {
 }
 
 impl LogDir {
-    /// Mở (chưa có thì tạo) `data_dir\logs`. Cần chạy quyền admin. `data_dir` phải là đường dẫn tuyệt đối có ổ; các
-    /// cấp từ gốc ổ phải có sẵn (agent tạo `data_dir` trước).
+    /// Mở (chưa có thì tạo) `data_dir\logs`. Cần chạy quyền admin. `data_dir` phải là đường dẫn tuyệt đối có ổ; cấp
+    /// nào chưa có thì tạo từng cấp từ gốc ổ theo handle, gặp liên kết thì dừng (không tạo gì ở đích của liên kết).
     pub fn open(data_dir: &Path) -> Result<Self> {
         Self::open_with(
             data_dir,
@@ -78,6 +78,12 @@ impl LogDir {
         owners: Vec<String>,
     ) -> Result<Self> {
         let (root, data_rel) = split_volume(data_dir)?;
+        // Không dùng `create_dir_all` (đi theo junction): mỗi cấp mở lại từ gốc ổ, không theo liên kết.
+        let mut level = PathBuf::new();
+        for name in data_rel.components() {
+            level.push(name);
+            open_beneath(&root, &level, Open::DirOrCreate, 0, KEEP_SHARE)?;
+        }
         let rel = data_rel.join(LOGS_DIR);
         let dir = open_beneath(
             &root,
@@ -283,6 +289,26 @@ mod tests {
         junction(&t.0.join(LOGS_DIR), &target.0);
         assert!(open_as_me(&t.0).is_err());
         assert!(fs::read_dir(&target.0).unwrap().next().is_none());
+    }
+
+    /// Junction ở một cấp giữa của `data_dir`, cấp dưới chưa có: không tạo gì ở đích junction.
+    #[test]
+    fn junction_inside_data_dir_creates_nothing_at_target() {
+        let t = data_dir();
+        let target = TempDir::new("logfile-dich-giua").unwrap();
+        junction(&t.0.join("noi"), &target.0);
+        assert!(open_as_me(&t.0.join("noi").join("moi")).is_err());
+        assert!(fs::read_dir(&target.0).unwrap().next().is_none());
+    }
+
+    /// Các cấp của `data_dir` chưa có được tạo (từng cấp, theo handle).
+    #[test]
+    fn missing_data_dir_levels_are_created() {
+        let t = data_dir();
+        let deep = t.0.join("a").join("b");
+        let logs = open_as_me(&deep).unwrap();
+        drop(logs.open_append("agent.log").unwrap().unwrap());
+        assert!(deep.join(LOGS_DIR).join("agent.log").exists());
     }
 
     #[test]

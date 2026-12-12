@@ -131,6 +131,30 @@ fn target_log_has_argon2_but_no_password_or_user_path() {
     assert_clean(&text, &[&pw, &wrong, MARKER]);
 }
 
+/// Đặc tả CP-6 mục 5 test 1, máy đích qua mạng: `Unlock` sai mật khẩu rồi đúng trên gói tăng dần nhận được (có gói
+/// nền). Nhật ký có dòng thời gian Argon2, không có mật khẩu nào.
+#[test]
+fn target_unlock_logs_argon2_but_no_password() {
+    use super::received_tests::{presync_then_incremental, unlock};
+    let mut l = lab();
+    let r = Routed::new(&mut l);
+    let pw = format!("mật-khẩu-mạng-{}", test_password());
+    let wrong = format!("sai-mạng-{}", test_password());
+    presync_then_incremental(&mut l, &pw);
+    let e = error_of(unlock(&mut l, PKG, Some(&wrong)));
+    assert_eq!(e.code, ErrorCode::WrongPassword, "{e:?}");
+    assert!(matches!(
+        unlock(&mut l, PKG, Some(&pw)),
+        Response::Ok { .. }
+    ));
+    let text = r.text();
+    assert!(
+        text.contains("argon2: package unlocked") && text.contains(&format!("package={PKG}")),
+        "{text}"
+    );
+    assert_clean(&text, &[&pw, &wrong]);
+}
+
 /// Đặc tả CP-6 mục 5 test 1 và 2, máy nguồn: `Hello`, `Scan`, `ExportTo` có mật khẩu (thư mục đích có đường dẫn đánh
 /// dấu). Thư mục dữ liệu không có `logs`, thư mục đích không có file nhật ký nào.
 #[test]

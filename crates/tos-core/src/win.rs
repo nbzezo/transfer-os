@@ -388,8 +388,10 @@ impl Staging {
     /// tiến trình khác không thể đang áp nên không có run nào của nó đang dùng bị dọn mất.
     pub fn open(data_dir: &Path, _apply: &crate::FileJournal) -> Result<Self, ModelError> {
         let root = staging::StagingRoot::open(data_dir)?;
-        for e in root.cleanup_stale() {
-            tracing::warn!(error = %e, "stale staging not removed");
+        // Câu lỗi có đường dẫn (có thể dưới hồ sơ người dùng): nhật ký chỉ ghi số mục (ADR 0008, ADR 0018 mục 8).
+        let left = root.cleanup_stale().len();
+        if left > 0 {
+            tracing::warn!(left, "stale staging not removed");
         }
         Ok(Self {
             run: root.new_run()?,
@@ -446,8 +448,9 @@ impl Staging {
 impl Drop for Staging {
     /// Agent dừng: thử dọn lần cuối; còn sót thì lần khởi động sau `cleanup_stale` xóa.
     fn drop(&mut self) {
-        for e in self.retry_pending() {
-            tracing::warn!(error = %e, "staging left behind at shutdown");
+        let left = self.retry_pending().len();
+        if left > 0 {
+            tracing::warn!(left, "staging left behind at shutdown");
         }
     }
 }
@@ -472,9 +475,7 @@ impl Drop for Staged {
         if let Some(task) = self.task.take()
             && let Err(left) = task.remove()
         {
-            for e in &left.errors {
-                tracing::warn!(error = %e, "staging file not removed yet");
-            }
+            tracing::warn!(left = left.errors.len(), "staging file not removed yet");
             lock(&self.pending).push(left);
         }
         // Task kết thúc: thử lại các thư mục còn chờ.

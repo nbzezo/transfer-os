@@ -168,6 +168,73 @@ fn target_then_source_closes_with_fixed_line() {
     );
 }
 
+/// File sát trần: dòng chuyển vai đi qua đường kiểm cỡ (xoay trước), không làm file vượt cỡ.
+#[test]
+fn source_line_respects_file_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        file: 300,
+        ..small()
+    };
+    let log = AgentLog::new(plain_store(tmp.path().into()), limits);
+    log.activate();
+    for _ in 0..40 {
+        emit(&log, 1, "day file");
+        let len = std::fs::metadata(tmp.path().join("logs").join(LOG_FILE))
+            .unwrap()
+            .len();
+        if len + SOURCE_LINE.len() as u64 > 300 {
+            break;
+        }
+    }
+    log.to_source();
+    for name in log_files(tmp.path()) {
+        let len = std::fs::metadata(tmp.path().join("logs").join(&name))
+            .unwrap()
+            .len();
+        assert!(len <= 300, "{name}: {len}");
+    }
+    assert!(read_log(tmp.path(), LOG_FILE).ends_with(SOURCE_LINE));
+}
+
+/// `to_source` lúc luồng khác đang mở file: chờ mở xong rồi đóng (có dòng cố định); sau khi `to_source` trả về,
+/// không còn gì được ghi.
+#[test]
+fn to_source_waits_for_activate_in_progress() {
+    use std::sync::mpsc;
+    let tmp = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let inner = plain_store(tmp.path().into());
+    let gate = std::sync::Mutex::new(Some((entered_tx, go_rx)));
+    let store: OpenStore = Box::new(move || {
+        if let Some((entered, go)) = gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            go.recv().unwrap();
+        }
+        inner()
+    });
+    let log = AgentLog::new(store, small());
+    let opener = {
+        let log = log.clone();
+        std::thread::spawn(move || log.activate())
+    };
+    entered_rx.recv().unwrap();
+    let switcher = {
+        let log = log.clone();
+        std::thread::spawn(move || log.to_source())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!switcher.is_finished(), "to_source phải chờ activate");
+    go_tx.send(()).unwrap();
+    opener.join().unwrap();
+    switcher.join().unwrap();
+    emit(&log, 1, "sau khi sang nguon");
+    let text = read_log(tmp.path(), LOG_FILE);
+    assert!(text.ends_with(SOURCE_LINE), "{text}");
+    assert!(!text.contains("sau khi sang nguon"), "{text}");
+}
+
 #[test]
 fn failed_open_stays_in_ram() {
     let log = AgentLog::new(
@@ -301,4 +368,65 @@ fn debug_level_raises_only_tos_crates() {
     for no in ["TRACE-tos", "DEBUG-ngoai", "INFO-ngoai"] {
         assert!(!text.contains(no), "{no}: {text}");
     }
+}
+
+/// Cần admin: `win_store` thật. `logs` chủ sở hữu Administrators, DACL được bảo vệ chỉ BA + SY;
+/// `agent.log` chủ sở hữu Administrators tường minh; agent sau mở lại và ghi nối.
+/// Chạy: PowerShell "Run as administrator" → `cargo test -p tos-core -- --ignored win_fs_`
+#[cfg(windows)]
+#[test]
+#[ignore = "cần quyền Administrator"]
+fn win_fs_agent_log_real_store_is_admin_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    first.activate();
+    emit(&first, 1, "lan mot");
+    drop(first);
+    let logs = tmp.path().join("logs");
+    let dir = tos_win::walk::read_sddl(&logs).unwrap();
+    assert!(dir.starts_with("O:BA"), "{dir}");
+    let dacl = &dir[dir.find("D:").unwrap()..];
+    assert!(dacl.starts_with("D:P"), "{dir}");
+    let mut sids: Vec<&str> = dacl
+        .split(['(', ')'])
+        .filter(|s| s.contains(';'))
+        .map(|ace| ace.rsplit(';').next().unwrap())
+        .collect();
+    sids.sort();
+    assert_eq!(sids, ["BA", "SY"], "{dir}");
+    let file = tos_win::walk::read_sddl(&logs.join(LOG_FILE)).unwrap();
+    assert!(file.starts_with("O:BA"), "{file}");
+    let second = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    second.activate();
+    emit(&second, 1, "lan hai");
+    drop(second);
+    let text = read_log(tmp.path(), LOG_FILE);
+    assert!(
+        text.contains("lan mot") && text.contains("lan hai"),
+        "{text}"
+    );
+}
+
+/// Cần admin: `agent.log` có sẵn với chủ sở hữu khác Administrators/SYSTEM (ở đây là chính user
+/// đang chạy) → agent chỉ giữ nhật ký trong RAM, không ghi vào, không sửa file.
+#[cfg(windows)]
+#[test]
+#[ignore = "cần quyền Administrator"]
+fn win_fs_agent_log_foreign_owner_stays_in_ram() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    first.activate();
+    emit(&first, 1, "cua admin");
+    drop(first);
+    let path = tmp.path().join("logs").join(LOG_FILE);
+    let me = tos_win::profile::current_user_sid().unwrap();
+    tos_win::backup::set_sddl(&path, &format!("O:{me}")).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let second = AgentLog::new(win_store(tmp.path().into()), Limits::default());
+    second.activate();
+    emit(&second, 1, "khong duoc ghi");
+    drop(second);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let owner = tos_win::walk::read_sddl(&path).unwrap();
+    assert!(owner.starts_with(&format!("O:{me}")), "{owner}");
 }
