@@ -119,13 +119,21 @@ jobs:
       - name: Build và gom exe (kiểm chỉ nạp DLL của Windows)
         run: ./scripts/New-Portable.ps1 -Step Build -OutDir "$env:RUNNER_TEMP\portable"
 
-      # CP-7 (ADR 0018 mục 9): `--data-dir` chỉ có ở bản debug; bản phát hành gặp nó thì thoát 2 trước khi làm gì.
+      # CP-7 (ADR 0018 mục 9): `--data-dir` chỉ có ở bản debug; bản phát hành gặp nó thì thoát 2 ("tham số lạ") trước
+      # khi làm gì. Hạn 15 giây: lỡ nhận tham số thì agent chờ pipe mãi, không treo job. `exit 0` cuối: mã 2 cố ý gọi ra
+      # còn trong $LASTEXITCODE thì bước pwsh hỏng dù kiểm đạt (như #202).
       - name: Bản phát hành không nhận --data-dir
         run: |
           $agent = Join-Path "$env:RUNNER_TEMP\portable\TransferOS-portable" 'tos-agent.exe'
-          $err = & $agent --data-dir "$env:RUNNER_TEMP\khong-dung" 2>&1
-          if ($LASTEXITCODE -ne 2) { throw "tos-agent --data-dir: mã thoát $LASTEXITCODE, cần 2 ($err)" }
-          if (Test-Path -LiteralPath "$env:RUNNER_TEMP\khong-dung") { throw 'tos-agent --data-dir đã tạo thư mục' }
+          $dir = Join-Path $env:RUNNER_TEMP "tos-data-dir-$([guid]::NewGuid().ToString('N'))"
+          $err = Join-Path $env:RUNNER_TEMP 'tos-agent-data-dir.err'
+          $p = Start-Process -FilePath $agent -ArgumentList '--data-dir', "`"$dir`"" -PassThru -NoNewWindow `
+            -RedirectStandardError $err
+          if (-not $p.WaitForExit(15000)) { $p.Kill(); throw 'tos-agent nhận --data-dir (chạy, không thoát)' }
+          $text = Get-Content -LiteralPath $err -Raw
+          if ($p.ExitCode -ne 2) { throw "tos-agent --data-dir: mã thoát $($p.ExitCode), cần 2 ($text)" }
+          if ($text -notmatch '--data-dir') { throw "tos-agent --data-dir: thoát 2 nhưng không vì --data-dir ($text)" }
+          if (Test-Path -LiteralPath $dir) { throw 'tos-agent --data-dir đã tạo thư mục' }
           exit 0
 
       # THIRD-PARTY-NOTICES của cùng lần chạy (không run-id: action lấy run hiện tại), tải đúng tên vào thư mục riêng.
