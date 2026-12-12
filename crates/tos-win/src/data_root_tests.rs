@@ -166,6 +166,51 @@ fn policy_is_canonical_like_sd_read_back() {
     assert!(sd_matches(&read, &p), "{read}");
 }
 
+/// Chuẩn hóa không làm SID khác thành khớp: SID khác ở dạng chuỗi dài vẫn bị từ chối, bí danh khác vẫn bị từ chối.
+#[test]
+fn canonical_policy_still_refuses_other_sids() {
+    let me = me();
+    let domain = &me[..me.rfind('-').unwrap()];
+    let rid500 = format!("{domain}-500");
+    let p = Policy::custom(&format!("O:{rid500}D:P(A;OICI;FA;;;{rid500})"), &[&rid500]);
+    for other in [format!("{domain}-501"), me.clone()] {
+        // Chủ sở hữu và ACE đều là SID khác.
+        let read = canonical_sddl(&format!("O:{other}D:PAI(A;OICI;FA;;;{other})")).unwrap();
+        assert!(!sd_matches(&read, &p), "{read}");
+        // Chỉ chủ sở hữu khác.
+        let read = canonical_sddl(&format!("O:{other}D:PAI(A;OICI;FA;;;{rid500})")).unwrap();
+        assert!(!sd_matches(&read, &p), "{read}");
+        // Chỉ ACE khác.
+        let read = canonical_sddl(&format!("O:{rid500}D:PAI(A;OICI;FA;;;{other})")).unwrap();
+        assert!(!sd_matches(&read, &p), "{read}");
+    }
+    // SD đọc ra chủ sở hữu `BA`, mẫu chỉ nhận `S-1-5-18` (`SY`).
+    let p = Policy::custom(
+        "O:S-1-5-18D:P(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;S-1-5-18)",
+        &["S-1-5-18"],
+    );
+    assert!(!sd_matches(ADMIN_OK, &p), "{ADMIN_OK}");
+}
+
+/// Fail-closed: SDDL mẫu hay chủ sở hữu không chuẩn hóa được → lỗi, không có `Policy`. `open_with` chỉ nhận `&Policy`
+/// nên không có nhánh nào chạy với mẫu lỗi hay coi là khớp.
+#[test]
+fn bad_policy_is_an_error_not_a_match() {
+    for sddl in [
+        "O:XXD:P(A;;FA;;;BA)",
+        "O:BAD:P(A;;FA;;;S-1-X)",
+        "không phải SDDL",
+    ] {
+        assert!(canonical_sddl(sddl).is_err(), "{sddl}");
+        assert!(Policy::new(sddl, &["BA"]).is_err(), "{sddl}");
+    }
+    for owner in ["XX", "S-1-X", "S-1-5-21-abc", ""] {
+        assert!(canonical_owner(owner).is_err(), "{owner:?}");
+        assert!(Policy::new(ADMIN_OK, &[owner]).is_err(), "{owner:?}");
+    }
+    assert!(Policy::new(ADMIN_OK, &["BA", "S-1-X"]).is_err());
+}
+
 #[test]
 fn not_elevated_policy_matches_tos_core_protect_dir() {
     // `WinFs::protect_dir` không admin (tos-core) đặt đúng SDDL này lên `journal`: lần mở sau vẫn khớp.
