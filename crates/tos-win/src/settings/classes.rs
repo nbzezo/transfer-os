@@ -23,6 +23,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tos_model::name::eq_name;
 use tos_model::{
     Applier, ApplyContext, ApplyPhase, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal,
     JournalAction, JournalEntry, LogicalPath, MAX_SETTING_PAYLOAD, ModelError, PathRoot,
@@ -2278,7 +2279,8 @@ fn owning_dir<'a>(path: &str, install_dirs: &'a [PathBuf]) -> Option<&'a PathBuf
         .iter()
         .filter(|d| {
             let d = d.to_string_lossy();
-            is_under(path, &d) || path.eq_ignore_ascii_case(d.trim_end_matches('\\'))
+            // Bậc chặt cho cả "dưới" lẫn "bằng" (trước đây "bằng" chỉ so ASCII; P6-3).
+            is_under(path, &d) || eq_name(path.trim_end_matches('\\'), d.trim_end_matches('\\'))
         })
         .max_by_key(|d| d.components().count())
 }

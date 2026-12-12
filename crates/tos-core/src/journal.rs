@@ -23,6 +23,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 
+use tos_model::name::eq_name_loose;
 use tos_model::{Applier, Journal, JournalAction, JournalEntry, ModelError};
 
 use crate::applier::FsOps;
@@ -442,7 +443,8 @@ fn file_path(action: &JournalAction) -> Option<&str> {
     }
 }
 
-/// Một thành phần đường dẫn để so: không phân biệt hoa thường; `\\?\C:` và `C:` như nhau.
+/// Một thành phần đường dẫn để so (giữ nguyên chữ; so bằng [`is_within`]); `\\?\C:` và `C:` như
+/// nhau, `\\?\UNC\m\s` và `\\m\s` như nhau.
 fn component_key(c: Component) -> Option<String> {
     match c {
         Component::Prefix(p) => Some(match p.kind() {
@@ -451,20 +453,21 @@ fn component_key(c: Component) -> Option<String> {
             }
             Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
                 r"\\{}\{}",
-                server.to_string_lossy().to_lowercase(),
-                share.to_string_lossy().to_lowercase()
+                server.to_string_lossy(),
+                share.to_string_lossy()
             ),
-            _ => p.as_os_str().to_string_lossy().to_lowercase(),
+            _ => p.as_os_str().to_string_lossy().into_owned(),
         }),
         Component::RootDir | Component::CurDir => None,
         Component::ParentDir => Some("..".into()),
-        Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
     }
 }
 
 /// `path` nằm dưới hoặc bằng `keep`, so theo **thành phần** (`C:\App` không chứa `C:\App2`).
 /// Không so chắc được (có `..`, `keep` không tuyệt đối) thì coi là nằm dưới: giữ file thừa an toàn
-/// hơn xóa file thứ khác đang dùng.
+/// hơn xóa file thứ khác đang dùng. Khớp là giữ lại (chặn hoàn tác), nên so từng thành phần theo
+/// bậc **lỏng** của `tos_model::name` (P6-3): không bỏ sót tên NTFS coi là một (`ΑΣ`/`ασ`).
 fn is_within(path: &Path, keep: &Path) -> bool {
     let keys = |p: &Path| p.components().filter_map(component_key).collect::<Vec<_>>();
     let (p, k) = (keys(path), keys(keep));
@@ -472,7 +475,7 @@ fn is_within(path: &Path, keep: &Path) -> bool {
     if dotdot(&p) || dotdot(&k) || !keep.is_absolute() {
         return true;
     }
-    p.starts_with(&k)
+    p.len() >= k.len() && p.iter().zip(&k).all(|(a, b)| eq_name_loose(a, b))
 }
 
 /// Hoàn tác một bước; lỗi thì thêm vào `failures`. Bước bị chặn (`UndoBlocked`) thì trả lý do và
@@ -1081,6 +1084,11 @@ mod tests {
         // Không so chắc được: coi là nằm dưới (giữ).
         assert!(w(r"C:\Other\..\App\x", r"C:\App"));
         assert!(w(r"C:\Other\x", r"App"));
+        // Bậc lỏng (khớp = giữ lại; P6-3): tên NTFS coi là một (`ΑΣ`/`ασ`, mà `to_lowercase` cũ tách vì Σ
+        // cuối) và tên `to_lowercase` cũ gộp (Kelvin) đều giữ.
+        assert!(w(r"C:\ασ\x", r"C:\ΑΣ"));
+        assert!(w("C:\\\u{212A}app\\x", r"C:\kapp"));
+        assert!(w(r"\\?\UNC\Srv\Share\App\x", r"\\srv\share\app"));
     }
 
     /// ADR 0009 mục 4: `ProfileCreated` hoàn tác sau cùng, và chỉ khi các bước khác không lỗi.

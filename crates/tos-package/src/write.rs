@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 
+use tos_model::name::strict_key;
 use tos_model::{
     FileItem, Item, ItemData, ItemKind, Manifest, ModelError, PathRoot, SCHEMA_VERSION,
 };
@@ -53,7 +54,7 @@ pub fn write_package_encrypted<D: ItemData>(
 
 /// Ghi **gói tăng dần** trên gói nền `base` (ADR 0016 mục 4). `manifest` là manifest đầy đủ của lần quét mới với
 /// `manifest.base == Some(base.base_ref())` (bên gọi đặt) và không `presync`. Mục `File` **không đổi** so với gói nền
-/// — gói nền có mục `File` cùng gốc và `rel` (không phân biệt hoa thường), cùng `size`, `modified_ft`, và đoạn luồng
+/// — gói nền có mục `File` cùng gốc và `rel` (không phân biệt hoa thường, bậc chặt `tos_model::name::strict_key`; P6-3), cùng `size`, `modified_ft`, và đoạn luồng
 /// chính trong index nền phủ liền đủ `size` — không bị đọc lại luồng chính: index mượn đoạn của gói nền
 /// (`Segment::base`). `open(item)` chỉ được gọi cho mục còn luồng phải đọc (file đổi/mới, ADS, luồng cài đặt).
 ///
@@ -391,7 +392,9 @@ impl<'b> Reuse<'b> {
                 ok
             }) && next == f.size;
             if covers {
-                let key = (f.path.root.clone(), f.path.rel.to_lowercase());
+                // Tra cứu nội dung để dùng lại: khóa chặt `strict_key` (bắc cầu; P6-3). Khóa hạ chữ từng cho tệp
+                // `\u{212A}.txt` mượn nội dung của `k.txt` cùng kích thước và giờ sửa; tách nhầm chỉ làm mất dùng lại.
+                let key = (f.path.root.clone(), strict_key(&f.path.rel));
                 files.insert(key, (f, segments));
             }
         }
@@ -402,7 +405,7 @@ impl<'b> Reuse<'b> {
     fn segments(&self, f: &FileItem) -> Option<&[&'b Segment]> {
         let (old, segments) = self
             .files
-            .get(&(f.path.root.clone(), f.path.rel.to_lowercase()))?;
+            .get(&(f.path.root.clone(), strict_key(&f.path.rel)))?;
         let hash_differs =
             matches!((&old.blake3, &f.blake3), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b));
         (old.size == f.size && old.modified_ft == f.modified_ft && !hash_differs)

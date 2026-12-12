@@ -25,6 +25,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use tos_model::name::{eq_name, eq_name_loose};
 use tos_model::{SettingItem, SettingKind};
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::Security::Authorization::{
@@ -340,21 +341,6 @@ fn unquote(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-/// Gấp chữ để so tên như bảng hoa/thường của NTFS: mỗi ký tự lấy `to_uppercase()` nếu kết quả
-/// đúng một ký tự, không thì giữ nguyên (`ß`, `İ` giữ nguyên). Chỉ dùng để **so**, không bao giờ
-/// dựng đường dẫn để mở từ bản đã gấp.
-fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let mut up = c.to_uppercase();
-            match (up.next(), up.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
-        })
-        .collect()
-}
-
 /// Tên thiết bị DOS: Win32 đổi `X:\…\CON` thành `\\.\CON` (`GetFullPathNameW` không còn là phép
 /// đồng nhất).
 const DOS_DEVICES: &[&str] = &[
@@ -392,7 +378,7 @@ pub fn normalize_path(raw: &str) -> Option<Vec<String>> {
 /// - mọi thành phần ở dạng thường ([`normal_component`]); được phép đúng một `\` cuối.
 ///
 /// Kết quả: phần tử đầu là `X:`, sau đó các thành phần, **giữ nguyên chữ gốc** (dùng để mở). So
-/// sánh luôn qua [`within`] (gấp chữ bằng [`fold`], theo thành phần). Với dạng thường,
+/// sánh luôn qua [`within`] (bậc chặt của `tos_model::name`, theo thành phần). Với dạng thường,
 /// `GetFullPathNameW` là phép đồng nhất (test vi sai), nên không cần gọi nó hay
 /// `GetLongPathNameW` trong đường quyết định.
 pub fn normalize_path_with(raw: &str, env: Lookup<'_>) -> Option<Vec<String>> {
@@ -426,9 +412,16 @@ fn normal_form(s: &str) -> Option<Vec<String>> {
 }
 
 /// `path` nằm trong hoặc bằng `dir` (cả hai ở dạng thường), so **theo thành phần** (không so
-/// tiền tố chuỗi: `C:\Apple` không nằm trong `C:\App`), gấp chữ bằng [`fold`].
+/// tiền tố chuỗi: `C:\Apple` không nằm trong `C:\App`), bậc **chặt** của `tos_model::name`
+/// ([`eq_name`], như bảng hoa/thường NTFS): dùng ở chỗ "khớp = cấp lòng tin" (P6-3).
 fn within(path: &[String], dir: &[String]) -> bool {
-    path.len() >= dir.len() && path.iter().zip(dir).all(|(a, b)| fold(a) == fold(b))
+    path.len() >= dir.len() && path.iter().zip(dir).all(|(a, b)| eq_name(a, b))
+}
+
+/// Như [`within`], bậc **lỏng** ([`eq_name_loose`]): dùng ở chỗ "khớp = chặn" (`points_into*`:
+/// trỏ vào thư mục cài thì giữ bản ghi, không gỡ), để không bỏ sót tên NTFS coi là một (`ᾀ`/`ᾈ`).
+fn within_loose(path: &[String], dir: &[String]) -> bool {
+    path.len() >= dir.len() && path.iter().zip(dir).all(|(a, b)| eq_name_loose(a, b))
 }
 
 /// Đường dẫn tuyệt đối dựng lại từ các thành phần (chữ gốc).
@@ -472,7 +465,7 @@ fn path_like_arg(t: &str) -> bool {
 /// biến môi trường tạo ra: `from_env`) mà không ở dạng thường, hoặc ở dạng thường và nằm trong
 /// `dir`.
 fn arg_points_into(t: &str, from_env: bool, dir: &[String]) -> bool {
-    (from_env || path_like_arg(t)) && normal_form(unquote(t)).is_none_or(|c| within(&c, dir))
+    (from_env || path_like_arg(t)) && normal_form(unquote(t)).is_none_or(|c| within_loose(&c, dir))
 }
 
 /// Một đường dẫn đơn (không tách: `C:\Other App\tool.exe` là một đường dẫn) trỏ vào (nằm dưới
@@ -486,7 +479,7 @@ pub fn points_into_path_with(path: &str, install_dir: &str, env: Lookup<'_>) -> 
     let Some(dir) = normalize_path_with(install_dir, env) else {
         return true;
     };
-    has_control(path) || normalize_path_with(path, env).is_none_or(|c| within(&c, &dir))
+    has_control(path) || normalize_path_with(path, env).is_none_or(|c| within_loose(&c, &dir))
 }
 
 /// Chuỗi đối số (task `Arguments`) có một đối số trỏ vào `install_dir`: giải biến **một lượt** cho
@@ -564,7 +557,7 @@ pub fn points_into_command_with(cmdline: &str, install_dir: &str, env: Lookup<'_
     let Some(tokens) = split_args_marked(rest, &|i| marks[off + i]) else {
         return true;
     };
-    let inside = |p: &str| normal_form(p).is_none_or(|c| within(&c, &dir));
+    let inside = |p: &str| normal_form(p).is_none_or(|c| within_loose(&c, &dir));
     if inside(exe) {
         return true;
     }
@@ -684,12 +677,12 @@ pub(crate) fn is_pe<R: Read + Seek>(f: &mut R) -> bool {
     matches!(pe_machine(f), Ok(Some(_)))
 }
 
-/// Khóa so của `app_files`: bỏ `\\?\`, `/` → `\`, gấp chữ bằng [`fold`]. Lõi điền `app_files`
-/// đã chữ thường (`service::normalize_file_path`); gấp cả hai bên bằng cùng hàm. Tên mà chữ
-/// thường làm mất thông tin (`İ`) không khớp → `NotCopied` (bảo thủ).
+/// Dạng so của một mục `app_files`: bỏ `\\?\`, `/` → `\`, **giữ nguyên chữ** (chỉ để so bằng
+/// [`eq_name`], không để mở). `app_files` cũ đã chữ thường Unicode vẫn so được theo hướng an toàn:
+/// `kapp.exe` (hạ từ `\u{212A}app.exe`) hay `i̇app` (hạ từ `İApp`) khác tên thật → `NotCopied`.
 fn file_key(raw: &str) -> String {
     let s = raw.replace('/', "\\");
-    fold(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
 /// `(gốc ổ, phần còn lại)` để mở từng cấp từ gốc ổ.
@@ -734,7 +727,10 @@ pub(crate) fn role_scope(
     }
     let wanted = [file_key(raw), file_key(&joined(&comps))];
     if matches!(role, Role::Code | Role::TypeLib | Role::Resource)
-        && !app_files.iter().any(|k| wanted.contains(&file_key(k)))
+        && !app_files.iter().any(|k| {
+            let k = file_key(k);
+            wanted.iter().any(|w| eq_name(w, &k))
+        })
     {
         return Err(RoleError::NotCopied);
     }
@@ -2694,24 +2690,32 @@ mod tests {
         ));
     }
 
+    /// `within` (cấp lòng tin) theo bậc chặt NTFS; `points_into*` (chặn) theo bậc lỏng (P6-3).
     #[test]
-    fn fold_follows_ntfs_upcase() {
-        assert_eq!(fold("abc"), "ABC");
-        assert_eq!(fold("Tiếng Việt"), "TIẾNG VIỆT");
-        // `ß` → "SS" (hai ký tự) và `İ` → giữ nguyên.
-        assert_eq!(fold("ß"), "ß");
-        assert_eq!(fold("İ"), "İ");
-        assert_eq!(fold("i\u{307}"), "I\u{307}");
-        assert_ne!(fold("İApp"), fold("i\u{307}App"));
+    fn within_is_strict_and_points_into_is_loose() {
+        let c = |s: &str| normalize_path(s).unwrap();
+        // Hoa/thường thường: cả hai bậc.
+        assert!(within(&c(r"C:\APP\x.exe"), &c(r"c:\app")));
+        assert!(within(&c(r"C:\ỨNG DỤNG\x.exe"), &c(r"c:\ứng dụng")));
+        // Tên NTFS coi là khác: bậc chặt tách (Kelvin, `İApp`/`i̇App`, `ı`, `ς`).
+        for (p, d) in [
+            ("C:\\\u{212A}app\\x.exe", r"C:\kapp"),
+            (r"C:\İApp\x.exe", "C:\\i\u{307}App"),
+            ("C:\\i\u{307}App\\x.exe", r"C:\İApp"),
+            (r"C:\ıapp\x.exe", r"C:\IAPP"),
+            (r"C:\ας\x.exe", r"C:\ασ"),
+        ] {
+            assert!(!within(&c(p), &c(d)), "{p:?} {d:?}");
+            // Chặn: bậc lỏng coi là trỏ vào.
+            assert!(points_into_path_with(p, d, &lookup), "{p:?} {d:?}");
+        }
+        assert!(within(&c(r"C:\İApp\x.exe"), &c(r"C:\İAPP")));
         let path = |p: &str, dir: &str| points_into_path_with(p, dir, &lookup);
-        // Hoa/thường thường vẫn so được.
         assert!(path(r"C:\APP\x.exe", r"c:\app"));
         assert!(path(r"c:\app\x.exe", r"C:\APP\"));
-        assert!(path(r"C:\ỨNG DỤNG\x.exe", r"c:\ứng dụng"));
-        // `İApp` và `i̇App` là hai tên khác nhau trên NTFS.
-        assert!(!path(r"C:\İApp\x.exe", "C:\\i\u{307}App"));
-        assert!(!path("C:\\i\u{307}App\\x.exe", r"C:\İApp"));
-        assert!(path(r"C:\İApp\x.exe", r"C:\İAPP"));
+        // NTFS coi là một (`ᾀ`/`ᾈ`), bậc chặt tách: chặn vẫn bắt.
+        assert!(path("C:\\\u{1F80}\\x.exe", "C:\\\u{1F88}"));
+        assert!(!path(r"C:\Other\x.exe", r"C:\App"));
     }
 
     /// Đường dẫn để mở dựng từ chữ gốc: `İApp` và `i̇App` (U+0069 U+0307), `Sp` và `Sp ` (tạo qua

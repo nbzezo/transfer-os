@@ -232,6 +232,22 @@ fn incremental_writes_only_changed_data_and_reads_the_new_scan() {
     );
 }
 
+/// Dùng lại theo khóa chặt `strict_key` (P6-3): `a\K.bin` dùng lại `a\k.bin` của gói nền, còn `a\\u{212A}.bin`
+/// (dấu Kelvin, NTFS coi là tệp khác) cùng cỡ và giờ sửa thì không mượn nội dung của `a\k.bin`.
+#[test]
+fn reuse_key_follows_ntfs_names() {
+    let (mut base_mem, _, _) = plain_base(&[f(r"a\k.bin", bytes(100, 1), 10)]);
+    let base = BaseInput::open(&mut base_mem).unwrap();
+    for (rel, reused) in [(r"a\K.bin", true), ("a\\\u{212A}.bin", false)] {
+        let (mut m, data) = scan(INC, 11, &[f(rel, bytes(100, 1), 10)]);
+        m.base = Some(base.base_ref());
+        let counts = Counts::default();
+        let mut inc = Mem::default();
+        let index = write_inc(&m, &data, &mut inc, &base, None, &counts).unwrap();
+        assert_eq!(index.segments.iter().any(|s| s.base), reused, "{rel:?}");
+    }
+}
+
 /// `reused_bytes` khớp đúng gói tăng dần đã ghi: bằng tổng đoạn mượn, và tổng byte trừ nó bằng byte đã đóng gói.
 #[test]
 fn reused_bytes_matches_the_written_incremental_package() {

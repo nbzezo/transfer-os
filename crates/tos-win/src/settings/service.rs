@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tos_model::name::{eq_name, eq_name_loose};
 use tos_model::{
     Applier, ApplyContext, ApplyPhase, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal,
     JournalAction, JournalEntry, LogicalPath, MAX_SETTING_PAYLOAD, ModelError, PathRoot, RegData,
@@ -534,24 +535,36 @@ fn components(s: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// Phần tương đối của `path` bên trong `dir` (so từng thành phần, không phân biệt hoa thường);
-/// `None` nếu không nằm bên trong (kể cả `path == dir`).
+/// Phần tương đối của `path` bên trong `dir` (so từng thành phần, không phân biệt hoa thường theo
+/// bậc **chặt** của `tos_model::name`); `None` nếu không nằm bên trong (kể cả `path == dir`).
 pub(crate) fn rel_under(path: &str, dir: &str) -> Option<String> {
     let (p, d) = (components(path)?, components(dir)?);
-    let inside = p.len() > d.len()
-        && p.iter()
-            .zip(&d)
-            .all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+    let inside = p.len() > d.len() && p.iter().zip(&d).all(|(a, b)| eq_name(a, b));
     inside.then(|| p[d.len()..].join("\\"))
 }
 
-/// `path` nằm **bên trong** `dir` (theo ranh giới thư mục, không phân biệt hoa thường).
+/// `path` nằm **bên trong** `dir` (theo ranh giới thư mục, bậc chặt): chỗ "khớp = cấp lòng tin"
+/// (thu service của app ở nguồn, thư mục cài nằm trong Program Files ở đích; P6-3).
 pub fn is_under(path: &str, dir: &str) -> bool {
     rel_under(path, dir).is_some()
 }
 
+/// Như [`is_under`], bậc **lỏng** (`tos_model::name::eq_name_loose`): chỗ "khớp = chặn" (driver
+/// trong thư mục cài → chặn chép nguyên khối), để không bỏ sót tên NTFS coi là một.
+fn is_under_loose(path: &str, dir: &str) -> bool {
+    let (Some(p), Some(d)) = (components(path), components(dir)) else {
+        return false;
+    };
+    p.len() > d.len() && p.iter().zip(&d).all(|(a, b)| eq_name_loose(a, b))
+}
+
 fn under_any(path: &str, dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|d| is_under(path, &d.to_string_lossy()))
+}
+
+fn under_any_loose(path: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter()
+        .any(|d| is_under_loose(path, &d.to_string_lossy()))
 }
 
 /// Đường dẫn thật của máy nguồn → `LogicalPath` theo gốc sâu nhất chứa nó; `None` nếu không
@@ -584,11 +597,12 @@ pub fn machine_roots() -> Vec<(PathRoot, PathBuf)> {
     .collect()
 }
 
-/// Dạng chuẩn của đường dẫn file để so với `app_files` (ADR 0014 mục 2.2): bỏ `\\?\`, `/` → `\`,
-/// chữ thường. Lõi dùng cùng hàm khi điền `app_files`.
+/// Dạng chuẩn của đường dẫn file cho `app_files`/`install_dir` (ADR 0014 mục 2.2): bỏ `\\?\`,
+/// `/` → `\`, **giữ nguyên chữ** (P6-3). Lõi dùng cùng hàm khi điền `app_files`. So bằng
+/// `tos_model::name::eq_name`; chuỗi này mở được (đúng đối tượng), không bao giờ hạ chữ rồi mở.
 pub fn normalize_file_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('/', "\\");
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
 fn service_type_of(raw: u32) -> Option<ServiceType> {
@@ -1515,7 +1529,7 @@ pub fn kernel_drivers_in(install_dirs: &[PathBuf]) -> crate::Result<Vec<String>>
             tracing::debug!(service = %name, "driver config not readable, skipped");
             continue;
         };
-        if under_any(
+        if under_any_loose(
             &driver_file(&name, &c.binary_path, &env_lookup),
             install_dirs,
         ) {
@@ -2666,8 +2680,14 @@ mod tests {
         );
         assert_eq!(
             normalize_file_path(Path::new(r"\\?\C:\Program Files/Acme\A.EXE")),
-            r"c:\program files\acme\a.exe"
+            r"C:\Program Files\Acme\A.EXE"
         );
+        // Bậc chặt (cấp lòng tin) và bậc lỏng (chặn driver): Kelvin `\u{212A}` khác `K` theo NTFS.
+        let kelvin = "C:\\\u{212A}app\\x.sys";
+        assert!(!is_under(kelvin, r"C:\Kapp"));
+        assert!(is_under_loose(kelvin, r"C:\Kapp"));
+        assert!(under_any_loose(kelvin, &[PathBuf::from(r"C:\kapp")]));
+        assert!(!under_any(kelvin, &[PathBuf::from(r"C:\kapp")]));
     }
 
     // "Trỏ vào thư mục cài": test ở `guard.rs` (W0).
@@ -3286,6 +3306,38 @@ mod tests {
             }
             other => panic!("cần Blocked, có {other:?}"),
         }
+    }
+
+    /// Lỗi P6-3 (`apply_inner` từng `to_lowercase` thư mục cài rồi **mở** chuỗi đó): hàm kiểm ACL
+    /// nhận đúng `…\Acme` như `ApplyContext::install_dir` (không phải `…\acme`, có thể là thư mục
+    /// khác trên NTFS, như `\u{212A}app` và `kapp`), và bản ghi hoàn tác giữ nguyên chữ.
+    #[test]
+    fn install_dir_keeps_case_for_acl_check_and_journal() {
+        let t = target();
+        assert!(t.install_dir.ends_with(r"\Acme"));
+        thread_local! {
+            static SEEN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        }
+        fn tree(d: &Path) -> crate::Result<AclVerdict> {
+            SEEN.with(|s| s.borrow_mut().push(d.to_path_buf()));
+            secure_tree(d)
+        }
+        let env = ServiceEnv {
+            tree: &tree,
+            ..env(&t)
+        };
+        let scm = FakeScm::new();
+        let (o, records) = run_env(&scm, &sample(), &t, &env);
+        assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
+        assert_eq!(
+            SEEN.with(|s| s.borrow().clone()),
+            [PathBuf::from(&t.install_dir)]
+        );
+        assert_eq!(records, [owned(&t)]);
+        let ServiceRecord::Owned(u) = &records[0] else {
+            unreachable!()
+        };
+        assert!(u.install_dir.ends_with(r"\Acme"), "{}", u.install_dir);
     }
 
     #[test]

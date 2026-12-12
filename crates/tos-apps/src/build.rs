@@ -37,9 +37,11 @@
 //! đoán, và planner không cho bỏ chọn tệp trong cây; `sensitive` thì **giữ** (không chép âm thầm thứ nhạy cảm, GUI báo
 //! người dùng); (3) lọc `guessed`/`sensitive` ⊆ `components`.
 //!
-//! **So đường dẫn:** mọi phép so ở module này (dùng lại mã, "nằm dưới", sở hữu, đếm) đổi **cả** `rel` bằng
-//! `str::to_lowercase` (Unicode, `K` và `\u{212A}` cùng thành `k`) rồi so theo thành phần, đúng như `is_under` (riêng tư)
-//! của `tos-model/src/apps.rs` mà `Manifest::check_apps` dùng. `tos-model` không có hàm công khai cho phép so này.
+//! **So đường dẫn** (P6-3): dùng đúng các hàm công khai của [`tos_model::name`] mà `Manifest::check_apps` dùng, không
+//! chép riêng, để mọi manifest dựng ra qua `check_apps`: sở hữu, đếm `install_tree`, "thành phần là cha" theo bậc
+//! **lỏng** (chặn); exe chính dưới thư mục cài theo bậc **chặt** (cấp lòng tin). Dùng lại `ItemId` (tra cứu) theo khóa
+//! chặt [`strict_key`] (bắc cầu); va chạm theo bậc lỏng (`K` và `\u{212A}`) phát hiện bằng ba tập như
+//! `tos_package::validate`, mục sau bị bỏ thay vì tạo hai mục mà gói sẽ từ chối.
 //!
 //! **Outlook:** app đầu tiên khớp quy tắc có `stop_processes` chứa `outlook.exe` nhận `outlook_items`; không có thì app
 //! đầu tiên của quy tắc [`OFFICE_RULE`] (Office Click-to-Run không có khóa Uninstall riêng cho Outlook).
@@ -59,6 +61,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use tos_model::name::{
+    LooseKeys, depth, path_strictly_under_loose, path_under, path_under_loose, same_path_loose,
+    strict_key,
+};
 use tos_model::{
     AppBlock, AppId, AppRecord, AppStrategy, Arch, Collected, InstallScope, InstallTree, Item,
     ItemId, ItemKind, LogicalPath, MAX_APP_NOTE_CHARS, MAX_APP_NOTES, MAX_APP_RULE_CHARS,
@@ -233,7 +239,7 @@ pub fn build_apps(input: &AppsInput, src: &dyn BuildSource) -> AppsBuilt {
     // Thư mục cài của mọi app trong manifest: thành phần tầng B chỉ gắn vào app có thư mục sâu nhất.
     let mut all_dirs: Vec<LogicalPath> = Vec::new();
     for d in work.iter().filter_map(|w| w.install_dir.as_ref()) {
-        if !all_dirs.iter().any(|a| same_path(a, d)) {
+        if !all_dirs.iter().any(|a| same_path_loose(a, d)) {
             all_dirs.push(d.clone());
         }
     }
@@ -528,7 +534,7 @@ fn tier_b_stage(
         w.reclassify(target_arch);
         return;
     }
-    if taken.iter().any(|t| same_path(t, &dir)) {
+    if taken.iter().any(|t| same_path_loose(t, &dir)) {
         w.demote(REASON_SAME_INSTALL_DIR);
         return;
     }
@@ -548,11 +554,11 @@ fn tier_b_stage(
         .items
         .into_iter()
         .filter(|k| matches!(k, ItemKind::File(_) | ItemKind::Directory(_)))
-        .filter(|k| is_under(fs_path(k), &dir))
+        .filter(|k| path_under_loose(fs_path(k), &dir))
         .collect();
     let has_root = tree
         .iter()
-        .any(|k| matches!(k, ItemKind::Directory(d) if same_path(&d.path, &dir)));
+        .any(|k| matches!(k, ItemKind::Directory(d) if same_path_loose(&d.path, &dir)));
     if !has_root {
         return w.demote(REASON_TREE_UNREADABLE);
     }
@@ -580,7 +586,7 @@ fn clear_nested_main_exe(work: &mut [Work]) {
         let nested = dirs.iter().enumerate().any(|(j, d)| {
             j != i
                 && d.as_ref()
-                    .is_some_and(|d| is_under(d, dir) && !same_path(d, dir) && is_under(exe, d))
+                    .is_some_and(|d| path_strictly_under_loose(d, dir) && path_under_loose(exe, d))
         });
         if nested {
             w.clear_main_exe();
@@ -615,7 +621,7 @@ fn add_rule_items(
             Ok(kinds) => {
                 for kind in kinds {
                     if !matches!(kind, ItemKind::File(_) | ItemKind::Directory(_))
-                        || !is_under(fs_path(&kind), &t.path)
+                        || !path_under_loose(fs_path(&kind), &t.path)
                     {
                         continue;
                     }
@@ -698,15 +704,15 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
         .filter(|(_, w)| w.class.strategy == AppStrategy::CopyWhole)
         .filter_map(|(i, w)| w.install_dir.clone().map(|d| (i, d)))
         .collect();
-    let copy_whole_lower: Vec<(usize, PathRoot, String, usize)> = copy_whole
+    let copy_whole_keys: Vec<(usize, PathRoot, LooseKeys, usize)> = copy_whole
         .iter()
-        .map(|(i, d)| (*i, d.root.clone(), d.rel.to_lowercase(), depth(d)))
+        .map(|(i, d)| (*i, d.root.clone(), LooseKeys::new(&d.rel), depth(&d.rel)))
         .collect();
     let mut owned: BTreeMap<ItemId, usize> = BTreeMap::new();
     for e in &items.fs {
-        let deepest = copy_whole_lower
+        let deepest = copy_whole_keys
             .iter()
-            .filter(|(_, root, rel, _)| e.under(root, rel))
+            .filter(|(_, root, keys, _)| e.under(root, keys))
             .max_by_key(|(_, _, _, depth)| *depth);
         if let Some((i, _, _, _)) = deepest {
             owned.insert(e.id, *i);
@@ -742,10 +748,10 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
             w.components.retain(|id| {
                 fs_index
                     .get(id)
-                    .is_none_or(|(p, _)| !p.rel.is_empty() && !model_strict_ancestor(p, &dir))
+                    .is_none_or(|(p, _)| !p.rel.is_empty() && !path_strictly_under_loose(&dir, p))
             });
             let exe_ok = w.main_exe.as_ref().is_some_and(|exe| {
-                is_under(exe, &dir)
+                path_under(exe, &dir)
                     && w.components.order.iter().any(|id| {
                         fs_index
                             .get(id)
@@ -773,10 +779,10 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
         w.guessed_ids.retain(|id| comps.contains(id));
         w.sensitive_ids.retain(|id| comps.contains(id));
         if let Some(dir) = &w.install_dir {
-            let lower = dir.rel.to_lowercase();
+            let keys = LooseKeys::new(&dir.rel);
             let (mut files, mut dirs) = (0u32, 0u32);
             for e in &items.fs {
-                if e.under(&dir.root, &lower) {
+                if e.under(&dir.root, &keys) {
                     if e.is_dir {
                         dirs = dirs.saturating_add(1);
                     } else {
@@ -797,8 +803,10 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
 struct Items {
     next: u64,
     new: Vec<Item>,
-    /// (gốc, `rel` chữ thường) → mã, mục `File`/`Directory` đã có và mới.
+    /// (gốc, [`strict_key`] của `rel`) → mã, mục `File`/`Directory` đã có và mới (tra cứu: khóa chặt, bắc cầu).
     paths: BTreeMap<(PathRoot, String), ItemId>,
+    /// Ba tập khóa lỏng (gốc, khóa thứ i của [`LooseKeys`]): phát hiện va chạm như `tos_package::validate`.
+    loose: [BTreeSet<(PathRoot, String)>; 3],
     /// Khóa registry (hive, nhánh, khóa chữ thường) → mã.
     regs: BTreeMap<String, ItemId>,
     /// Định danh đầy đủ của thành phần tầng B ([`component_identity`], dùng chung với `tier_b::assemble`) → mã.
@@ -807,34 +815,28 @@ struct Items {
     fs: Vec<FsEntry>,
 }
 
-/// Một mục `File`/`Directory` kèm `rel` chữ thường (bước cuối so hàng trăm nghìn mục với từng thư mục cài).
+/// Một mục `File`/`Directory` kèm khóa lỏng tính sẵn (bước cuối so hàng trăm nghìn mục với từng thư mục cài).
 struct FsEntry {
     id: ItemId,
     path: LogicalPath,
     is_dir: bool,
-    lower: String,
+    keys: LooseKeys,
 }
 
 impl FsEntry {
     fn new(id: ItemId, path: LogicalPath, is_dir: bool) -> Self {
-        let lower = path.rel.to_lowercase();
+        let keys = LooseKeys::new(&path.rel);
         Self {
             id,
             path,
             is_dir,
-            lower,
+            keys,
         }
     }
 
-    /// Như [`is_under`] với thư mục đã đổi chữ thường.
-    fn under(&self, root: &PathRoot, dir_lower: &str) -> bool {
-        self.path.root == *root
-            && (dir_lower.is_empty()
-                || self.lower == dir_lower
-                || self
-                    .lower
-                    .strip_prefix(dir_lower)
-                    .is_some_and(|r| r.starts_with('\\')))
+    /// Như [`path_under_loose`] (cùng hàm `check_apps` dùng) với khóa đã tính sẵn.
+    fn under(&self, root: &PathRoot, dir: &LooseKeys) -> bool {
+        self.path.root == *root && self.keys.under(dir)
     }
 }
 
@@ -844,6 +846,7 @@ impl Items {
             next: input.first_item_id,
             new: Vec::new(),
             paths: BTreeMap::new(),
+            loose: Default::default(),
             regs: BTreeMap::new(),
             settings: HashMap::new(),
             fs: Vec::new(),
@@ -852,7 +855,9 @@ impl Items {
         // sở hữu); bảng dùng lại mã chỉ giữ mã đầu tiên làm đại diện.
         for e in input.existing {
             s.paths.entry(path_key(&e.path)).or_insert(e.id);
-            s.fs.push(FsEntry::new(e.id, e.path.clone(), e.is_dir));
+            let entry = FsEntry::new(e.id, e.path.clone(), e.is_dir);
+            s.note_loose(&entry);
+            s.fs.push(entry);
         }
         s
     }
@@ -887,10 +892,29 @@ impl Items {
         if let Some(id) = self.paths.get(&key) {
             return Some(*id);
         }
+        // Khác mọi mục theo bậc chặt nhưng trùng một mục theo bậc lỏng (`K` và `\u{212A}`): gói sẽ từ chối hai mục
+        // này (`tos_package::validate`), nên bỏ mục sau.
+        let mut probe = FsEntry::new(ItemId(0), path, is_dir);
+        if self
+            .loose
+            .iter()
+            .zip(probe.keys.keys())
+            .any(|(set, k)| set.contains(&(probe.path.root.clone(), k.clone())))
+        {
+            return None;
+        }
         let id = self.push(group, RunContext::Admin, owner, kind);
         self.paths.insert(key, id);
-        self.fs.push(FsEntry::new(id, path, is_dir));
+        probe.id = id;
+        self.note_loose(&probe);
+        self.fs.push(probe);
         Some(id)
+    }
+
+    fn note_loose(&mut self, e: &FsEntry) {
+        for (set, k) in self.loose.iter_mut().zip(e.keys.keys()) {
+            set.insert((e.path.root.clone(), k.clone()));
+        }
     }
 
     /// Mục `RegistryKey`: HKCU → `User`, chủ là SID của hive; HKLM → `Admin`, không chủ.
@@ -1012,38 +1036,5 @@ fn profile_owner(path: &LogicalPath) -> Option<Sid> {
 }
 
 fn path_key(p: &LogicalPath) -> (PathRoot, String) {
-    (p.root.clone(), p.rel.to_lowercase())
-}
-
-fn depth(p: &LogicalPath) -> usize {
-    p.rel.split('\\').filter(|s| !s.is_empty()).count()
-}
-
-/// `p` nằm dưới hoặc bằng `dir`: cùng gốc, theo thành phần, không phân biệt hoa thường (như `Manifest::check_apps`).
-fn is_under(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    p.root == dir.root && rel_prefix(&dir.rel, &p.rel)
-}
-
-fn same_path(a: &LogicalPath, b: &LogicalPath) -> bool {
-    a.root == b.root && a.rel.to_lowercase() == b.rel.to_lowercase()
-}
-
-/// `p` là thư mục cha (không bằng) của `dir`, **đúng y** `is_strict_ancestor` (riêng tư) của `tos-model/src/apps.rs`
-/// mà `check_apps` dùng để cấm thành phần là cha của thư mục cài: "bằng" so `eq_ignore_ascii_case` (chỉ ASCII), còn
-/// tiền tố so `to_lowercase` (Unicode). Vì vậy thư mục `\u{212A}app` (dấu Kelvin) với thư mục cài `Kapp` là **cha** theo
-/// tos-model, dù chỗ khác ở module này coi là cùng đường dẫn. Phải khớp `tos-model/src/apps.rs` `is_strict_ancestor`;
-/// đổi bên đó thì đổi bên này.
-fn model_strict_ancestor(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    p.root == dir.root && !p.rel.eq_ignore_ascii_case(&dir.rel) && rel_prefix(&p.rel, &dir.rel)
-}
-
-fn rel_prefix(prefix: &str, rel: &str) -> bool {
-    if prefix.is_empty() {
-        return true;
-    }
-    let (prefix, rel) = (prefix.to_lowercase(), rel.to_lowercase());
-    rel == prefix
-        || rel
-            .strip_prefix(&prefix)
-            .is_some_and(|r| r.starts_with('\\'))
+    (p.root.clone(), strict_key(&p.rel))
 }

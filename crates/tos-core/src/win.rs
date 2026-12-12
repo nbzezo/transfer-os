@@ -258,7 +258,8 @@ type BaseTreeCheck = dyn Fn(&Path) -> tos_win::Result<AclVerdict>;
 /// Không đổi hoa thường (lead chính, PR C): `to_lowercase` theo Unicode khác bảng upcase của NTFS
 /// (`\u{212A}app` ký hiệu Kelvin và `kapp` thành cùng chuỗi mà là hai thư mục), nên gộp có thể cho thư
 /// mục ACL yếu dùng lại kết quả "đạt" của thư mục khác. Hai cách viết hoa thường của cùng thư mục thì
-/// kiểm hai lần. Không dùng `service::normalize_file_path` (có chữ thường, dùng cho `app_files`).
+/// kiểm hai lần. `service::normalize_file_path` nay cũng giữ nguyên chữ (P6-3), nhưng còn đổi chuỗi hỏng
+/// bằng `to_string_lossy`, nên khóa cache vẫn dùng hàm riêng này.
 /// Đường dẫn không phải Unicode hợp lệ (UTF-16 có surrogate lẻ, tên hợp lệ trên NTFS) → `None`:
 /// không cache, vì `to_string_lossy` sẽ đổi mọi surrogate lẻ thành `U+FFFD` và gộp hai thư mục.
 fn tree_cache_key(dir: &Path) -> Option<String> {

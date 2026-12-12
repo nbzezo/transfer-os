@@ -102,7 +102,7 @@
       "type": "object",
       "properties": {
         "app_files": {
-          "description": "Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.",
+          "description": "Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa (giữ nguyên chữ, ADR 0014 mục 2.2b) của file của app\nđã chép xong. Bên nhận từ tiến trình khác bản không dùng để quyết định lòng tin.",
           "type": "array",
           "items": {
             "type": "string"

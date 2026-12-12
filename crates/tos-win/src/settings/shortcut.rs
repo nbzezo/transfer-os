@@ -43,6 +43,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tos_model::name::eq_name;
 use tos_model::{
     Applier, ApplyContext, ApplyPhase, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal,
     JournalAction, JournalEntry, LogicalPath, MAX_SETTING_PAYLOAD, ModelError, PathRoot,
@@ -615,10 +616,11 @@ fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// `path` nằm trong hoặc bằng `dir` (theo thành phần, không phân biệt hoa thường).
+/// `path` nằm trong hoặc bằng `dir` (theo thành phần, không phân biệt hoa thường theo bậc chặt
+/// của `tos_model::name`; P6-3).
 fn within_or_equal(path: &str, dir: &str) -> bool {
-    let trim = |s: &str| s.trim_end_matches('\\').to_lowercase();
-    trim(path) == trim(dir) || is_under(path, dir)
+    let trim = |s: &str| s.trim_end_matches('\\').to_string();
+    eq_name(&trim(path), &trim(dir)) || is_under(path, dir)
 }
 
 /// Thư mục cài sâu nhất chứa `path`.

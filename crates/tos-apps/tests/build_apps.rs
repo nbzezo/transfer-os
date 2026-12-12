@@ -1661,8 +1661,8 @@ fn duplicate_existing_paths_are_all_inventoried() {
     assert!(out.built.items.is_empty());
 }
 
-/// So đường dẫn như `tos-model` (`str::to_lowercase`, Unicode): `K` và `\u{212A}` (dấu Kelvin) là cùng một đường
-/// dẫn; `check_apps` vẫn qua.
+/// So đường dẫn bằng hàm của `tos_model::name` (P6-3): `k.txt` dùng lại mã của `K.txt` (bậc chặt, tra cứu); `\u{212A}.txt`
+/// (dấu Kelvin, NTFS coi khác `K`) dùng lại mã của chính nó; cả hai thuộc app theo bậc lỏng (sở hữu); `check_apps` qua.
 #[test]
 fn path_folding_matches_tos_model() {
     let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
@@ -1693,6 +1693,33 @@ fn path_folding_matches_tos_model() {
     assert!(out.built.items.is_empty());
     assert!(t.components.contains(&ItemId(1)) && t.components.contains(&ItemId(2)));
     assert!(t.install_tree.files >= 2);
+}
+
+/// Mục mới khác mọi mục theo bậc chặt nhưng trùng một mục theo bậc lỏng (`\u{212A}.txt` và `K.txt` đã có): không tạo
+/// mục thứ hai (gói sẽ từ chối hai đường dẫn này), không dùng lại mã của tệp khác.
+#[test]
+fn loose_collision_adds_no_item() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\K.txt")),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof("Documents\\Tool\\\u{212A}.txt")),
+        ],
+    );
+    let out = run(&case, &fake);
+    assert!(out.built.items.is_empty());
+    assert!(out.app("Tool").components.contains(&ItemId(1)));
 }
 
 fn office_rule() -> AppRule {
@@ -1912,9 +1939,13 @@ fn tier_b_identity_same_name_other_class_view() {
     );
 }
 
-/// `check_apps` coi `\u{212A}app` là thư mục **cha** của `Kapp` ("bằng" chỉ so ASCII, tiền tố so Unicode). App chép
-/// nguyên khối không được mang mục đó trong `components`, mà vẫn đếm nó trong `install_tree`.
-fn kelvin_root(install: &str, existing: &str) {
+/// Mục thư mục đã có, chỉ khác thư mục cài về hoa thường theo bậc lỏng, ở **cùng độ sâu** (`existing`), hoặc là thư
+/// mục cha thật sự (`parent`). `build.rs` và `check_apps` dùng cùng hàm `tos_model::name` nên phải cùng kết quả.
+///
+/// Đổi kỳ vọng (P6-3): trước đây `check_apps` coi `\u{212A}app` là thư mục **cha** của `Kapp` vì "bằng" chỉ so ASCII còn
+/// tiền tố so Unicode, nên app không được mang mục đó. Nay "hẳn dưới" xét theo số thành phần: cùng độ sâu thì không phải
+/// cha; mục cùng thư mục theo bậc lỏng thuộc app (sở hữu là chặn: bậc lỏng), và `check_apps` vẫn qua (hàm `run`).
+fn same_dir_loosely(install: &str, existing: &str) {
     let mut a = app(
         "Tool",
         Some(&format!(r"C:\Users\an\Documents\{install}")),
@@ -1935,19 +1966,61 @@ fn kelvin_root(install: &str, existing: &str) {
             file(prof(&format!(r"Documents\{install}\a.txt"))),
         ],
     );
+    // Hai đường cùng hàm: quan hệ `tos_model::name` trực tiếp…
+    let ex = prof(&format!(r"Documents\{existing}"));
+    assert!(tos_model::name::path_under_loose(&ex, &root));
+    assert!(!tos_model::name::path_strictly_under_loose(&root, &ex));
+    // …và `build_apps` + `check_apps` (trong `run`).
     let out = run(&case, &fake);
     let t = out.app("Tool");
     assert_eq!(t.strategy, AppStrategy::CopyWhole);
-    assert!(!t.components.contains(&ItemId(0)));
+    assert!(t.components.contains(&ItemId(0)));
     assert!(t.install_tree.dirs >= 1 && t.install_tree.files >= 1);
 }
 
 #[test]
-fn kelvin_existing_dir_at_install_root_is_not_a_component() {
-    kelvin_root("Kapp", "\u{212A}app");
+fn kelvin_existing_dir_at_install_root_is_owned() {
+    same_dir_loosely("Kapp", "\u{212A}app");
 }
 
 #[test]
-fn kelvin_install_dir_with_ascii_existing_dir_is_not_a_component() {
-    kelvin_root("\u{212A}app", "Kapp");
+fn kelvin_install_dir_with_ascii_existing_dir_is_owned() {
+    same_dir_loosely("\u{212A}app", "Kapp");
+}
+
+#[test]
+fn final_sigma_existing_dir_is_owned() {
+    same_dir_loosely("ΑΣ", "ας");
+}
+
+#[test]
+fn vietnamese_case_existing_dir_is_owned() {
+    same_dir_loosely("Ứng", "ứng");
+}
+
+/// Thư mục cha thật sự theo bậc lỏng (`ας` của thư mục cài `ΑΣ\bin`): `build.rs` bỏ khỏi thành phần, đúng như
+/// `check_apps` cấm (cùng `path_strictly_under_loose`).
+#[test]
+fn loose_parent_of_install_dir_is_not_a_component() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\ΑΣ\bin"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![dir(prof(r"Documents\ας"))],
+        ..Default::default()
+    };
+    let root = prof(r"Documents\ΑΣ\bin");
+    let fake = Fake::default().tree(
+        root.clone(),
+        vec![dir(root.clone()), file(prof(r"Documents\ΑΣ\bin\a.txt"))],
+    );
+    assert!(tos_model::name::path_strictly_under_loose(
+        &root,
+        &prof(r"Documents\ας")
+    ));
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::CopyWhole);
+    assert!(!t.components.contains(&ItemId(0)));
 }
