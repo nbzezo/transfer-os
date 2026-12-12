@@ -55,11 +55,11 @@ use tos_apps::runtime::RuntimeNeeds;
 use tos_apps::scan::{ScanResult, Scope};
 use tos_apps::tier_b::{DriverScan, FoundComponent, TierBSource};
 use tos_apps::winget::WingetMap;
+use tos_model::name;
 use tos_model::{
-    AppRecord, AppStrategy, Arch, Collected, DirItem, InstallScope, InstallTree, Item, ItemId, ItemKind,
-    LogicalPath, Manifest,
-    MAX_APP_NOTE_CHARS, MAX_APP_NOTES, PathRoot, RegHive, SettingItem, SettingKind, Sid,
-    UserProfile,
+    AppRecord, AppStrategy, Arch, Collected, DirItem, InstallScope, InstallTree, Item, ItemId,
+    ItemKind, LogicalPath, MAX_APP_NOTE_CHARS, MAX_APP_NOTES, Manifest, PathRoot, RegHive,
+    SettingItem, SettingKind, Sid, UserProfile,
 };
 use tos_win::profile::{KnownFolder, UserHive};
 use tos_win::regkey::{Limits, SourceHive, collect_key_tree};
@@ -288,7 +288,7 @@ pub(crate) fn pre_scan(
         else {
             continue;
         };
-        if dirs.iter().any(|(d, _)| same_path(d, &dir)) {
+        if dirs.iter().any(|(d, _)| name::same_path(d, &dir)) {
             continue;
         }
         if let Some(real) = roots.real(&dir) {
@@ -518,17 +518,10 @@ fn subdirs(dir: &Path) -> Vec<String> {
 
 fn merge(into: &mut Vec<Entry>, add: Vec<Entry>) {
     for e in add {
-        match into
-            .iter_mut()
-            .find(|x| x.name.to_lowercase() == e.name.to_lowercase())
-        {
+        match into.iter_mut().find(|x| name::eq_name(&x.name, &e.name)) {
             Some(x) => {
                 for c in e.children {
-                    if !x
-                        .children
-                        .iter()
-                        .any(|y| y.to_lowercase() == c.to_lowercase())
-                    {
+                    if !x.children.iter().any(|y| name::eq_name(y, &c)) {
                         x.children.push(c);
                     }
                 }
@@ -762,7 +755,8 @@ impl<'a> WinAppSource<'a> {
     /// Thư mục cài `dir` thuộc app cài theo một user mà đăng ký lớp của user đó không đọc được.
     fn user_classes_missing_for(&self, dir: &LogicalPath) -> bool {
         self.scopes.iter().any(|(d, scope)| {
-            same_path(d, dir) && matches!(scope, Scope::User(sid) if !self.classes_ok(sid))
+            name::same_path_loose(d, dir)
+                && matches!(scope, Scope::User(sid) if !self.classes_ok(sid))
         })
     }
 
@@ -965,12 +959,7 @@ impl<'a> WinAppSource<'a> {
                 };
                 if is_dir {
                     stack.push(e.path());
-                } else if e
-                    .file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .ends_with(".sys")
-                {
+                } else if is_sys_name(&e.file_name().to_string_lossy()) {
                     return Ok(true);
                 }
             }
@@ -1074,6 +1063,12 @@ fn count_over(at: &Path, max: usize) -> bool {
     false
 }
 
+/// Tên tệp có đuôi `.sys`, so bậc lỏng (`name::eq_name_loose`: khớp = chặn chép nguyên khối vì có driver).
+fn is_sys_name(file: &str) -> bool {
+    let n = file.chars().count();
+    n >= 4 && name::eq_name_loose(&file.chars().skip(n - 4).collect::<String>(), ".sys")
+}
+
 /// Mục thường để đi tiếp: `Some(là thư mục)`; reparse point, mục đám mây hay không đọc được thuộc tính → `None`. Thuộc
 /// tính lấy từ dữ liệu liệt kê thư mục (không mở mục), cùng phép thử `walk` dùng (`is_link_or_cloud`).
 fn plain(e: &fs::DirEntry) -> Option<bool> {
@@ -1081,27 +1076,11 @@ fn plain(e: &fs::DirEntry) -> Option<bool> {
     (!is_link_or_cloud(md.file_attributes())).then(|| md.is_dir())
 }
 
-/// `p` nằm dưới hoặc bằng `dir`: cùng gốc, theo thành phần, không phân biệt hoa thường (như `Manifest::check_apps`).
-fn under(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    if p.root != dir.root {
-        return false;
-    }
-    if dir.rel.is_empty() {
-        return true;
-    }
-    let (d, r) = (dir.rel.to_lowercase(), p.rel.to_lowercase());
-    r == d || r.strip_prefix(&d).is_some_and(|x| x.starts_with('\\'))
-}
-
-fn same_path(a: &LogicalPath, b: &LogicalPath) -> bool {
-    a.root == b.root && a.rel.to_lowercase() == b.rel.to_lowercase()
-}
-
 impl TierBSource for WinAppSource<'_> {
     fn components_in(&self, install_dirs: &[LogicalPath]) -> Result<Vec<FoundComponent>, String> {
         let mut key: Vec<String> = install_dirs
             .iter()
-            .map(|d| format!("{:?}\u{1f}{}", d.root, d.rel.to_lowercase()))
+            .map(|d| format!("{:?}\u{1f}{}", d.root, name::strict_key(&d.rel)))
             .collect();
         key.sort();
         key.dedup();
@@ -1162,11 +1141,14 @@ impl TierBSource for WinAppSource<'_> {
     }
 
     fn resolve_under(&self, raw: &str, install_dir: &LogicalPath) -> Option<LogicalPath> {
-        self.roots.logical(raw).filter(|p| under(p, install_dir))
+        self.roots
+            .logical(raw)
+            .filter(|p| name::path_under(p, install_dir))
     }
 
+    /// Bậc chặt (`name::path_under`): `build_apps` dùng cho exe chính (cấp lòng tin chạy thử) và gán thành phần.
     fn is_under(&self, path: &LogicalPath, dir: &LogicalPath) -> bool {
-        under(path, dir)
+        name::path_under(path, dir)
     }
 }
 
@@ -1255,7 +1237,7 @@ fn target_file(at: &Path, path: &LogicalPath) -> Result<Vec<ItemKind>, String> {
     };
     check_walk_root(parent)
         .map_err(|_| "thư mục nằm dưới liên kết hay thư mục đám mây".to_string())?;
-    let (dir_rel, name) = path.rel.rsplit_once('\\').unwrap_or(("", &path.rel));
+    let (dir_rel, file) = path.rel.rsplit_once('\\').unwrap_or(("", &path.rel));
     let join = |n: &str| {
         if dir_rel.is_empty() {
             n.to_string()
@@ -1263,20 +1245,21 @@ fn target_file(at: &Path, path: &LogicalPath) -> Result<Vec<ItemKind>, String> {
             format!(r"{dir_rel}\{n}")
         }
     };
-    let want = join(name).to_lowercase();
+    // Bậc chặt (`name::eq_name`, như NTFS): tệp đúng tên quy tắc; mọi anh em khác bị loại.
+    let want = join(file);
     let siblings: Vec<String> = fs::read_dir(parent)
         .map_err(|_| "không đọc được thư mục".to_string())?
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .map(|n| join(&n))
-        .filter(|r| r.to_lowercase() != want)
+        .filter(|r| !name::eq_name(r, &want))
         .collect();
     let logical = LogicalPath::new(path.root.clone(), dir_rel).map_err(|e| e.to_string())?;
     let w = walk(parent, &logical, &Exclusions::new(siblings))
         .map_err(|_| "không duyệt được".to_string())?;
     Ok(w.items
         .into_iter()
-        .filter(|k| matches!(k, ItemKind::File(f) if f.path.rel.to_lowercase() == want))
+        .filter(|k| matches!(k, ItemKind::File(f) if name::eq_name(&f.path.rel, &want)))
         .collect())
 }
 
@@ -1293,7 +1276,7 @@ pub(crate) fn apply_class_gaps(
         let was_refused = r
             .install_dir
             .as_ref()
-            .is_some_and(|d| refused.iter().any(|x| same_path(x, d)));
+            .is_some_and(|d| refused.iter().any(|x| name::same_path_loose(x, d)));
         if was_refused
             && r.strategy == AppStrategy::ManualOnly
             && r.reasons.last().map(String::as_str) == Some(REASON_TREE_UNREADABLE)
@@ -1379,7 +1362,11 @@ pub(crate) fn drop_app_item(
         .filter(|&i| {
             let a = &m.apps[i];
             a.strategy == AppStrategy::CopyWhole
-                && path.is_some_and(|p| a.install_dir.as_ref().is_some_and(|d| under(p, d)))
+                && path.is_some_and(|p| {
+                    a.install_dir
+                        .as_ref()
+                        .is_some_and(|d| name::path_under_loose(p, d))
+                })
         })
         .collect();
     let paths: Vec<LogicalPath> = path.cloned().into_iter().collect();
@@ -1399,8 +1386,8 @@ pub(crate) fn drop_app_item(
                 continue;
             }
             let tree_or_tier_b = match &item.kind {
-                ItemKind::File(f) => under(&f.path, &dir),
-                ItemKind::Directory(d) => under(&d.path, &dir),
+                ItemKind::File(f) => name::path_under_loose(&f.path, &dir),
+                ItemKind::Directory(d) => name::path_under_loose(&d.path, &dir),
                 ItemKind::Setting(s) => s.kind.is_tier_b(),
                 _ => false,
             };
@@ -1438,8 +1425,8 @@ pub(crate) fn tree_count(items: &[Item], dir: &LogicalPath) -> InstallTree {
     let mut t = InstallTree::default();
     for i in items {
         match &i.kind {
-            ItemKind::File(f) if under(&f.path, dir) => t.files += 1,
-            ItemKind::Directory(d) if under(&d.path, dir) => t.dirs += 1,
+            ItemKind::File(f) if name::path_under_loose(&f.path, dir) => t.files += 1,
+            ItemKind::Directory(d) if name::path_under_loose(&d.path, dir) => t.dirs += 1,
             _ => {}
         }
     }
@@ -1453,7 +1440,10 @@ pub(crate) fn assert_install_trees(m: &Manifest) {
         if a.strategy != AppStrategy::CopyWhole {
             continue;
         }
-        let dir = a.install_dir.as_ref().expect("CopyWhole phải có thư mục cài");
+        let dir = a
+            .install_dir
+            .as_ref()
+            .expect("CopyWhole phải có thư mục cài");
         assert_eq!(
             a.install_tree,
             tree_count(&m.items, dir),
@@ -1791,7 +1781,7 @@ mod tests {
             None
         }
         fn is_under(&self, p: &LogicalPath, d: &LogicalPath) -> bool {
-            under(p, d)
+            name::path_under(p, d)
         }
     }
 
@@ -1817,7 +1807,7 @@ mod tests {
             .logical(loc)
         }
         fn walk_install(&self, dir: &LogicalPath, _: usize) -> Result<WalkedTree, WalkError> {
-            if self.0.iter().any(|d| same_path(d, dir)) {
+            if self.0.iter().any(|d| name::same_path_loose(d, dir)) {
                 return Err(WalkError::Failed("từ chối".into()));
             }
             Ok(WalkedTree {
@@ -2176,8 +2166,13 @@ mod tests {
             outlook_items: &[],
         };
         let read = |p: &LogicalPath| Some(PathBuf::from(format!(r"X:\{}", p.rel)));
-        let (mut records, first) =
-            build_into(&parts, &Fake(vec![]), &read, &mut scan, &mut Quiet::default());
+        let (mut records, first) = build_into(
+            &parts,
+            &Fake(vec![]),
+            &read,
+            &mut scan,
+            &mut Quiet::default(),
+        );
         // Tệp quy tắc của app (ngoài thư mục cài).
         let rc = ItemId(scan.items.len() as u64);
         scan.items.push(Item {
