@@ -2,7 +2,8 @@
 
 Mọi việc cần VM Hyper-V hay máy thật của Transfer OS, chạy **một lượt** (quyết định 2026-12-09: máy dev không đủ tài
 nguyên chạy VM thường xuyên). Thứ tự dưới đây xếp theo **lượt dựng máy**, để một lần dựng hay khôi phục máy dùng được
-cho nhiều mục. Cổng phát hành CP-1 và tồn đọng VM của P6-1, P6-7 đều chờ lượt này.
+cho nhiều mục. Cổng phát hành CP-1, phần máy thật của CP-6 và CP-7, và tồn đọng VM của P6-1, P6-7 đều chờ lượt
+này.
 
 Nguồn: `docs/TIEN-DO.md` (mục "Lượt chạy VM/máy thật", "Cổng phát hành", các dòng task "chờ máy thật"),
 `docs/TON-DONG.md` (T0-x..T3-x), ghi chú VM của Lead-P6 và Lead-P5, các test `#[ignore]` trong mã. Dựng lab và cách
@@ -301,6 +302,115 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
   4. **SAP GUI** (Secure Login/SNC, `HKCU\SOFTWARE\SAP`): chỉ khi có bộ cài SAP; không thì ghi "chưa có bộ cài".
 - **Hỏng thì:** 1 lệch bảng mã → P4-6 (làn A); 2–4 → P4-7 / P5-1 (làn A).
 
+### V-A9 Tên hiển thị của iTaxViewer và phần mềm ký số cổng thuế (P4-7 đợt 2, #214)
+
+- **Máy:** TOS-SRC (có thể dùng lại máy của V-A8), có Internet. Lặp ở lượt C nếu máy thật (máy kế toán) có sẵn các app
+  này.
+- **Cách:** tay.
+  1. Tải và cài iTaxViewer và phần mềm ký số (eSigner, TCT SigningHub) **chỉ từ nguồn chính thức** của Tổng cục Thuế
+     (gdt.gov.vn, mục hỗ trợ của dichvucong.gdt.gov.vn). Không cần token, không cài chứng thư.
+  2. Đọc tên hiển thị thật trong khóa Uninstall:
+
+     ```powershell
+     Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+         Where-Object { $_.DisplayName -match 'iTax|eSigner|Signing|TCT' } | Select-Object DisplayName, DisplayVersion, Publisher
+     ```
+
+  3. Đối chiếu với `display_match` của `rules/apps/itaxviewer.json` (`iTaxViewer`, `iTaxViewer *`) và
+     `rules/apps/tct-esigner.json` (`eSigner`, `eSigner 1.*`, `eSigner 2.*`, `TCT SigningHub`, `TCT SigningHub *`).
+     Bộ cài kéo theo mục khác (Java, plugin trình duyệt) thì ghi cả tên đó.
+- **Mong đợi:** mỗi app khớp đúng quy tắc của nó; không khớp HTKK, `VN CA Token Manager` hay quy tắc khác.
+- **Hỏng thì:** tên iTaxViewer sai → sửa `rules/apps/itaxviewer.json` và `crates/tos-apps/tests/rule_itaxviewer.rs`;
+  tên eSigner/TCT SigningHub sai → `rules/apps/tct-esigner.json` và `rule_tct_esigner.rs` (P4-7, làn A). Ghi tên thật
+  vào test (thay tên giả định).
+
+### V-A10 CP-6: nhật ký agent và tos-cli trên máy thật (ADR 0018 mục 8)
+
+- **Máy:** TOS-SRC và TOS-DST khôi phục `clean`. Chạy cùng V-A7: bước 1 trước V-A7, bước 2–6 sau V-A7 bước 1. Mật
+  khẩu thử là mật khẩu gói của V-A7.
+- **Cách:** tay, cửa sổ PowerShell admin (trừ bước 5).
+  1. **Trước V-A7**, trên cả hai máy:
+
+     ```powershell
+     Test-Path C:\ProgramData\TransferOS\logs
+     ```
+
+     **Mong đợi:** `False`.
+  2. **Máy cũ, sau khi gửi xong** (V-A7 bước 1): lặp lệnh trên. **Mong đợi:** `False`, máy nguồn không có `logs`;
+     `Get-ChildItem $env:TEMP -Filter 'agent*.log' -Recurse -ErrorAction SilentlyContinue` không có gì.
+  3. **Máy mới: chỉ xuất hiện sau lần làm máy đích đầu tiên, quyền đúng.** Sau V-A7 bước 1:
+
+     ```powershell
+     Get-ChildItem C:\ProgramData\TransferOS\logs
+     (Get-Acl C:\ProgramData\TransferOS\logs).Sddl
+     (Get-Acl C:\ProgramData\TransferOS\logs\agent.log).Sddl
+     ```
+
+     **Mong đợi:**
+     - có `agent.log`;
+     - SDDL của `logs` bắt đầu bằng `O:BA`; phần sau `D:` có cờ `P` (được bảo vệ) và đúng hai ACE
+       `(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`, tức chỉ Administrators và SYSTEM;
+     - SDDL của `agent.log` bắt đầu bằng `O:BA` (chủ sở hữu Administrators); phần sau `D:` có cờ `P` và đúng hai ACE
+       `(A;;FA;;;BA)(A;;FA;;;SY)`.
+
+     So bằng SDDL, không theo tên tài khoản, nên đúng cả ở lượt B (vi-VN).
+  4. **Nội dung:** không mật khẩu, không đường dẫn hồ sơ user, có thời gian Argon2. Gõ mật khẩu thử bằng `Read-Host`
+     (không vào lịch sử lệnh):
+
+     ```powershell
+     $pw = Read-Host 'Mật khẩu thử của V-A7'
+     $logs = 'C:\ProgramData\TransferOS\logs\agent*.log'
+     Select-String -Path $logs -SimpleMatch -Pattern $pw, '\Users\'
+     Select-String -Path $logs -SimpleMatch -Pattern 'argon2:'
+     Remove-Variable pw
+     ```
+
+     **Mong đợi:** lệnh thứ nhất không in gì; lệnh thứ hai có dòng `argon2: package unlocked` hoặc `argon2: drive package
+     unlocked` kèm `ms`.
+  5. **User thường không ghi được:** đăng nhập `newuser` (không admin) trên TOS-DST, PowerShell thường:
+
+     ```powershell
+     [IO.File]::Open('C:\ProgramData\TransferOS\logs\agent.log', 'Append', 'Write')
+     ```
+
+     **Mong đợi:** lỗi từ chối truy cập (`UnauthorizedAccessException`); đọc thử bằng `Get-Content` cũng bị từ chối.
+  6. **Xoay vòng ≤ 3 × 10 MiB** (kiểm tay; khó làm thì ghi BỎ QUA, test tự động `agent_log` đã kiểm): đóng GUI máy mới
+     (agent thoát), trong cửa sổ admin làm đầy file rồi mở lại GUI và làm một việc máy đích ("Mở gói" hay nhận gói):
+
+     ```powershell
+     [IO.File]::AppendAllText('C:\ProgramData\TransferOS\logs\agent.log', ('x' * 1023 + "`n") * 10240)
+     ```
+
+     Lặp 3 lần. **Mong đợi:** chỉ có `agent.log`, `agent.1.log`, `agent.2.log`; mỗi file ≤ 10 MiB
+     (`Get-ChildItem C:\ProgramData\TransferOS\logs | Select-Object Name, Length`).
+  7. **tos-cli không đọc `RUST_LOG`, `--log-debug` chỉ nâng `tos-*`:** trên TOS-SRC, cửa sổ admin, thư mục bộ chạy:
+
+     ```powershell
+     .\tos-cli.exe scan 2>&1 | Out-File scan-thuong.txt
+     $env:RUST_LOG = 'trace'; .\tos-cli.exe scan 2>&1 | Out-File scan-trace.txt; Remove-Item Env:RUST_LOG
+     .\tos-cli.exe --log-debug scan 2>&1 | Out-File scan-debug.txt
+     Select-String -Path scan-thuong.txt, scan-trace.txt -Pattern ' (DEBUG|TRACE) '
+     Select-String -Path scan-debug.txt -Pattern ' DEBUG ' | Where-Object { $_.Line -notmatch ' tos_' }
+     ```
+
+     **Mong đợi:** hai lệnh `Select-String` cuối không in gì (không có dòng `DEBUG`/`TRACE` khi không có cờ, kể cả
+     với `RUST_LOG=trace`; với `--log-debug` mọi dòng `DEBUG` đều của `tos_*`). `scan-debug.txt` thường có dòng
+     ` DEBUG tos_` (ví dụ `tos_win::regkey`, `tos_win::settings::service`); máy sạch không có dòng nào thì ghi lại, không
+     tính hỏng. Xóa ba file txt sau khi ghi kết quả.
+- **Hỏng thì:** 1–6 → CP-6 (làn C, `tos-core::agent_log`, `tos-win::logfile`); 7 → CP-6 (`tos-core::run`, tos-cli).
+
+### V-A11 CP-7: gốc dữ liệu `%ProgramData%\TransferOS` (khung; P6-5 điền khi PR CP-7 gộp)
+
+- **Máy:** TOS-DST khôi phục `clean`. Chỉ chạy khi bộ chạy dựng từ commit **sau** khi PR CP-7 gộp (`vm-kit.json`);
+  trước đó ghi "chưa có CP-7".
+- **Cách:** tay. P6-5 điền lệnh và mong đợi chi tiết theo PR CP-7. Khung:
+  1. junction cài sẵn ở `C:\ProgramData\TransferOS\incoming` (trỏ sang thư mục khác) → agent và tos-cli từ chối, không
+     ghi gì ở đích junction;
+  2. `tos-agent.exe --data-dir <thư mục>` chạy từ gói portable (bản phát hành) → thoát **mã 2**;
+  3. máy từng chạy bản thử trước CP-7: phải xóa `C:\ProgramData\TransferOS` trước khi chạy bản có CP-7; ghi lại bản
+     có CP-7 báo gì khi gốc cũ còn.
+- **Hỏng thì:** CP-7 (P6-5).
+
 ## Lượt B. Win11 tiếng Việt (vi-VN)
 
 Máy khách hàng thật dùng vi-VN, nên lượt này quan trọng nhất cho winget, tên task và chuỗi hệ thống. Sau khi ghi xong
@@ -433,6 +543,9 @@ lượt sau khi P5-1b gộp.
 | V-A6 | UAC No, over-the-shoulder, biến mật khẩu qua UAC | T0-3, T0-4, P6-2 | tay | | P3-6, P6-2 |
 | V-A7 | GUI thật: Argon2, gửi trước, bàn giao, CP-2, CP-3, ổ rời | P6-1, CP-2, CP-3, T3-1 | tay | | P6-1, CP-2, CP-3 |
 | V-A8 | winget, 7-Zip, Foxit, đếm `~`, SAP | P4-6, P4-7, P5-1 | tay | | P4-6, P4-7 |
+| V-A9 | Tên hiển thị iTaxViewer, eSigner, TCT SigningHub | P4-7 đợt 2, #214 | tay | | P4-7 (quy tắc tương ứng) |
+| V-A10 | CP-6 nhật ký agent, tos-cli `RUST_LOG`/`--log-debug` | CP-6, #211 | tay | | CP-6 |
+| V-A11 | CP-7 gốc `ProgramData\TransferOS` (khung) | CP-7 | tay | | CP-7 (P6-5) |
 | V-B1 | Tự động trên vi-VN | P4-6, P5-3 | tự động | | như lượt A |
 | V-B2 | winget vi-VN | P4-6 | tay | | P4-6 |
 | V-B3 | icacls theo SID | P6-7 | tay | | P6-7 |
