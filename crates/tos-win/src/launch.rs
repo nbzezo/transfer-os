@@ -28,10 +28,13 @@
 //! 8. **Trước khi trả (mọi nhánh sau khi đã tạo tiến trình)**: giết và chờ chết hẳn.
 //!    `TerminateProcess`/`TerminateJobObject` là bất đồng bộ, nên hàm chờ handle tiến trình chính,
 //!    handle mọi tiến trình đang trong Job (mở trước khi giết, kiểm `IsProcessInJob`), rồi bộ đếm
-//!    `ActiveProcesses` của Job về 0; trần chung [`KILL_WAIT`] (10 giây). Quá trần mà còn tiến trình
-//!    sống: vẫn trả kết quả của bước trước (`Running`/`Exited`/`StartFailed`), không treo, và ghi log
-//!    `warn` "still alive after kill" (không đường dẫn); Job đóng khi hàm trả nên tiến trình sót vẫn
-//!    bị hệ thống giết.
+//!    `ActiveProcesses` của Job về 0; trần chung [`KILL_WAIT`] (30 giây; không chờ vô hạn để GUI
+//!    không treo). Nhánh trước khi gán Job (bước 5, 6) chờ tiến trình chính với cùng trần. **Quá trần
+//!    mà chưa xác nhận chết hết → `StartFailed { win32: ERROR_TIMEOUT (1460) }`** thay cho mọi kết
+//!    quả khác, kể cả `Running` hay `Exited { 0 }` ([`final_outcome`]): không chứng minh được tiến
+//!    trình đã chết thì bên gọi phải coi là không đạt. Log `warn` chỉ ghi loại lỗi (không đường dẫn).
+//!    Handle Job giữ đến cuối hàm; Job đóng thì `KILL_ON_JOB_CLOSE` để kernel kết thúc tiến trình còn
+//!    sót khi I/O xong.
 //!
 //! Mọi handle đóng bằng RAII (`OwnedHandle`, `File`). Không `Command::new`, không shell, không
 //! `ShellExecute`. `CreateProcessW` cấm ở clippy.toml, chỉ cho phép tại chỗ gọi ở đây. Log không
@@ -50,6 +53,7 @@
 //! | `CreateProcessW` lỗi | mã Win32 của nó (193 sai định dạng, 740 cần nâng quyền...) |
 //! | file ảnh của tiến trình không phải file đã kiểm | 1006 `ERROR_FILE_INVALID` |
 //! | lỗi Job Object, gán Job, `ResumeThread`, chờ | mã Win32 của API lỗi |
+//! | đã giết nhưng quá [`KILL_WAIT`] (30 giây) chưa xác nhận mọi tiến trình đã chết (thay mọi kết quả khác) | 1460 `ERROR_TIMEOUT` |
 //!
 //! Thời gian chờ: `0 → LAUNCH_TIMEOUT_SECS (15)`, `1..=120` giữ nguyên, `> 120 → 120`; không bao
 //! giờ vì vậy mà trả `StartFailed`.
@@ -66,8 +70,8 @@ use std::time::{Duration, Instant};
 use tos_model::{LAUNCH_TIMEOUT_SECS, LaunchOutcome};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_INVALID, ERROR_INVALID_PARAMETER, ERROR_INVALID_SID,
-    ERROR_PATH_NOT_FOUND, ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WPARAM,
+    ERROR_PATH_NOT_FOUND, ERROR_REPARSE_POINT_ENCOUNTERED, ERROR_TIMEOUT, HANDLE, HWND, LPARAM,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
@@ -111,8 +115,8 @@ const DRIVE_NO_ROOT_DIR: u32 = 1;
 const DRIVE_REMOTE: u32 = 4;
 /// Mã thoát đặt cho tiến trình bị giết (hết giờ, sai file ảnh, gán Job lỗi).
 const KILLED_EXIT_CODE: u32 = 1;
-/// Trần chờ mọi tiến trình chết hẳn sau khi yêu cầu giết (bước 8).
-pub const KILL_WAIT: Duration = Duration::from_secs(10);
+/// Trần chờ mọi tiến trình chết hẳn sau khi yêu cầu giết (bước 8). Quá trần → `ERROR_TIMEOUT`.
+pub const KILL_WAIT: Duration = Duration::from_secs(30);
 /// `SECURITY_MANDATORY_HIGH_RID` (`winnt.h`): integrity High, mức của token admin.
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
 /// SYSTEM, LocalService, NetworkService.
@@ -424,18 +428,31 @@ fn wide_z(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+/// Kết quả cuối sau bước dọn dẹp: đã xác nhận mọi tiến trình chết (`cleaned`) thì giữ `observed`;
+/// chưa thì `StartFailed { ERROR_TIMEOUT }` thay cho mọi kết quả (kể cả `Running`, `Exited { 0 }`).
+fn final_outcome(observed: LaunchOutcome, cleaned: bool) -> LaunchOutcome {
+    if cleaned {
+        observed
+    } else {
+        LaunchOutcome::StartFailed {
+            win32: ERROR_TIMEOUT.0,
+        }
+    }
+}
+
 /// Giết tiến trình còn treo **chưa ở trong Job** (sai file ảnh, gán Job lỗi), chờ nó chết hẳn
-/// (trần [`KILL_WAIT`]) rồi trả `StartFailed { win32 }`. Tiến trình đang treo từ lúc tạo nên chưa
-/// sinh tiến trình con nào.
+/// (trần [`KILL_WAIT`]) rồi trả `StartFailed { win32 }`; quá trần → `StartFailed { ERROR_TIMEOUT }`.
+/// Tiến trình đang treo từ lúc tạo nên chưa sinh tiến trình con nào.
 fn kill(process: OwnedHandle, win32: u32) -> Launched {
     let ph = HANDLE(process.as_raw_handle());
     // SAFETY: the process handle is open and has PROCESS_TERMINATE (we created the process).
     let _ = unsafe { TerminateProcess(ph, KILLED_EXIT_CODE) };
-    if !wait_until(ph, Instant::now() + KILL_WAIT) {
-        tracing::warn!("launch check: process still alive after kill");
+    let cleaned = wait_until(ph, Instant::now() + KILL_WAIT);
+    if !cleaned {
+        tracing::warn!("launch check: process still alive after kill (timeout)");
     }
     Launched {
-        outcome: LaunchOutcome::StartFailed { win32 },
+        outcome: final_outcome(LaunchOutcome::StartFailed { win32 }, cleaned),
         process: Some(process),
     }
 }
@@ -592,12 +609,14 @@ fn launch(exe: &Path, timeout_secs: u32, denied: &dyn Fn() -> bool, extra: Extra
         wait(&process, &job, timeout)
     };
     drop(thread);
-    if !end_job(jh, ph) {
-        tracing::warn!("launch check: processes still alive after kill");
+    let cleaned = end_job(jh, ph);
+    if !cleaned {
+        tracing::warn!("launch check: processes still alive after kill (timeout)");
     }
+    // Job giữ tới đây (cuối hàm): đóng thì `KILL_ON_JOB_CLOSE` để kernel kết thúc phần còn sót.
     drop(job);
     Launched {
-        outcome,
+        outcome: final_outcome(outcome, cleaned),
         process: Some(process),
     }
 }
@@ -783,6 +802,24 @@ mod tests {
     fn win32_code_from_hresult() {
         let e = windows::core::Error::from(ERROR_FILE_NOT_FOUND.to_hresult());
         assert_eq!(win32_of(&e), 2);
+    }
+
+    /// Chưa xác nhận dọn xong → mọi kết quả thành `StartFailed { 1460 }`; xong → giữ nguyên.
+    #[test]
+    fn final_outcome_table() {
+        let timeout = LaunchOutcome::StartFailed { win32: 1460 };
+        for observed in [
+            LaunchOutcome::Running,
+            LaunchOutcome::Exited { code: 0 },
+            LaunchOutcome::Exited { code: 3 },
+            LaunchOutcome::StartFailed { win32: 1006 },
+            LaunchOutcome::StartFailed { win32: 1460 },
+        ] {
+            assert_eq!(final_outcome(observed, false), timeout, "{observed:?}");
+            assert_eq!(final_outcome(observed, true), observed);
+        }
+        assert_eq!(ERROR_TIMEOUT.0, 1460);
+        assert_eq!(KILL_WAIT, Duration::from_secs(30));
     }
 
     /// Bảng quyết định của bước 1.
