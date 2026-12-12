@@ -59,5 +59,9 @@
             Why = 'cần người bấm "Có" ở UAC'; Where = 'V-A6' }
         @{ Name = 'user_task::tests::real_collect_in_this_session'; Source = 'apps/gui/src-tauri/src/user_task.rs'
             Why = 'cần phiên đăng nhập tương tác (PowerShell Direct không phải phiên đó)'; Where = 'V-A7' }
+        @{ Name = 'launch::tests::gui_app_gets_wm_close'; Source = 'crates/tos-win/src/launch.rs'
+            Why = 'cần phiên user tương tác không elevated (launch_check từ chối token admin)'; Where = 'V-A7' }
+        @{ Name = 'launch::tests::public_launch_in_user_session'; Source = 'crates/tos-win/src/launch.rs'
+            Why = 'cần phiên user tương tác không elevated (launch_check từ chối token admin)'; Where = 'V-A7' }
     )
 }

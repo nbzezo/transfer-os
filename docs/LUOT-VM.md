@@ -130,7 +130,7 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
   Mặc định chạy trên TOS-DST dưới `newuser`.
 - **Mong đợi:**
   - 14 dòng `V-A3-01`..`V-A3-14` ĐẠT, mã 0;
-  - 4 dòng TAY (máy in, OneDrive, UAC của pipe, `user_task`) làm ở V-A6, V-A7, V-C5;
+  - 6 dòng TAY (máy in, OneDrive, UAC của pipe, `user_task`, 2 test `launch`) làm ở V-A6, V-A7, V-C5;
   - dòng BỎ QUA làm mã thoát 1. Lý do in kèm: thiếu Internet cho `real_winget_export`, hoặc fixture trỏ về ổ VM
     không có.
 - **Ghi:** cột "Hỏng thì" của từng dòng lấy từ trường `Reopen` trong `vm-tests.psd1`.
@@ -273,7 +273,11 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
   7. **Test TAY `user_task::tests::real_collect_in_this_session`:** đăng nhập tương tác `newuser`, chạy binary test
      của `apps/gui/src-tauri` (dựng riêng: `cargo test --no-run` trong `apps\gui\src-tauri`, cùng cờ CRT tĩnh), lệnh
      `--ignored --exact user_task::tests::real_collect_in_this_session`.
-- **Hỏng thì:** 1–3, 6 → P6-1 (GUI làn U, agent làn C); 4 → CP-2; 5 → CP-3; 7 → làn U.
+  8. **Test TAY chạy thử exe (P5-6, #161):** vẫn đăng nhập tương tác `newuser` (không elevated), chạy binary test
+     `lib/tos_win` của bộ chạy với `--ignored --exact launch::tests::gui_app_gets_wm_close`, rồi
+     `--ignored --exact launch::tests::public_launch_in_user_session`. **Mong đợi:** cả hai ĐẠT; `winver` tự đóng sau
+     `WM_CLOSE` (không bị giết), `whoami` chạy và `launch_check` không từ chối token.
+- **Hỏng thì:** 1–3, 6 → P6-1 (GUI làn U, agent làn C); 4 → CP-2; 5 → CP-3; 7 → làn U; 8 → P5-6 (làn W).
 
 ### V-A8 Ứng dụng trên máy cài thật (P4-1, P4-6, P4-7)
 
