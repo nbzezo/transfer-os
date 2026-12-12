@@ -2,7 +2,7 @@
 
 Bản USB là một thư mục, không có bộ cài: `tos.exe` (giao diện), `tos-agent.exe` (phần xử lý nền, quyền admin),
 `tos-cli.exe`, `README-USB.txt`, `SHA256SUMS.txt`, `LICENSE.txt`, `NOTICE.md`, `THIRD-PARTY-NOTICES.txt`,
-`RUST-STD-COPYRIGHT.html`. Chỉ x64, chỉ Windows 11.
+`RUST-STD-COPYRIGHT.html` và thư mục `rules\` (bộ quy tắc ứng dụng). Chỉ x64, chỉ Windows 11.
 
 ## Build
 
@@ -43,8 +43,11 @@ Redistributable, không cần `WebView2Loader.dll`. `tos-cli`/`tos-agent` build 
 này (biến `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS` và `--target`), nên `.cargo/config.toml` không đổi và build
 dev/test không bị build lại. `tos.exe` được tauri-build link vcruntime tĩnh sẵn (`build.windows.staticVCRuntime`).
 
-`rules/` không nằm trong gói: chưa exe nào đọc `rules/` lúc chạy (chỉ test của `tos-apps`). Khi có, thêm vào bước
-gom của `scripts/New-Portable.ps1`.
+`rules\` trong gói: `rules\apps\*.json`, `excluded.json`, `winget-map.json` chép từ `rules/` của repo ở bước Build.
+`tos-agent`/`tos-cli` đọc thư mục `rules` cạnh exe khi quét app ở máy nguồn (P5-1b); thiếu hay hỏng thì chỉ cảnh báo
+và bỏ qua mọi app, nên bước Package dừng khi `rules\` trong gói lệch `rules/` của repo (thiếu, thừa hay khác hash một
+file); cấu trúc quy tắc của repo do test `tos-apps` (`repo_rules.rs`) kiểm. `runtimes.json` nhúng
+sẵn trong exe, `tools/` là script sinh: không chép. `SHA256SUMS.txt` có từng file trong `rules\`.
 
 ## Ký số
 

@@ -7,7 +7,11 @@
 
     -Step Build    build bản release rồi gom exe vào <OutDir>\TransferOS-portable\ và kiểm từng exe chỉ nạp DLL
                    của Windows (không cần VC++ Redistributable, không cần WebView2Loader.dll).
-    -Step Package  kiểm và chép THIRD-PARTY-NOTICES từ -NoticesDir, ghi README-USB.txt, SHA256SUMS.txt và nén
+                   Chép bộ quy tắc ứng dụng vào <OutDir>\TransferOS-portable\rules\ (rules\apps\*.json,
+                   excluded.json, winget-map.json): tos-agent/tos-cli đọc thư mục `rules` cạnh exe khi quét app.
+    -Step Package  kiểm và chép THIRD-PARTY-NOTICES từ -NoticesDir, kiểm rules\ trong gói trùng rules/ của repo
+                   (đủ file, không thừa, cùng hash; lệch là dừng), ghi README-USB.txt,
+                   SHA256SUMS.txt (exe, notices và từng file trong rules\) và nén
                    thành <OutDir>\<tên>.zip. Tên và README ghi "CHUA-KY"/"BẢN CHƯA KÝ" khi có exe chưa mang chữ ký
                    Authenticode hợp lệ. Thiếu notices hoặc notices không qua scripts/Test-ThirdPartyNotices.ps1
                    (-NoticesDir, -Exe với 3 exe của gói) thì dừng, không tạo gói.
@@ -58,6 +62,9 @@ $NoticesDir = [IO.Path]::GetFullPath($NoticesDir)
 $NoticeFiles = 'THIRD-PARTY-NOTICES.txt', 'RUST-STD-COPYRIGHT.html'
 $Triple = 'x86_64-pc-windows-msvc'
 $Exes = 'tos.exe', 'tos-agent.exe', 'tos-cli.exe'
+# Bộ quy tắc ứng dụng chép vào gói, cùng bố cục với rules/ của repo (AppScanConfig::in_rules_dir của tos-core):
+# rules\apps\*.json và hai file dưới. runtimes.json nhúng sẵn trong exe (tos_apps::runtime), tools\ là script sinh.
+$RuleFiles = 'excluded.json', 'winget-map.json'
 
 function Invoke-Checked([string]$what, [scriptblock]$cmd) {
     Write-Host "== $what"
@@ -180,6 +187,11 @@ function Invoke-Build {
     # (THIRD-PARTY-NOTICES) chép ở bước Package, sau khi kiểm.
     Copy-Item -LiteralPath (Join-Path $Repo 'LICENSE') -Destination (Join-Path $Stage 'LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $Repo 'rules\NOTICE.md') -Destination (Join-Path $Stage 'NOTICE.md')
+    $rules = Join-Path $Stage 'rules'
+    New-Item -ItemType Directory -Force -Path (Join-Path $rules 'apps') | Out-Null
+    Copy-Item -Path (Join-Path $Repo 'rules\apps\*.json') -Destination (Join-Path $rules 'apps')
+    foreach ($f in $RuleFiles) { Copy-Item -LiteralPath (Join-Path $Repo "rules\$f") -Destination $rules }
+    Write-Host ("rules\: {0} quy tắc app" -f @(Get-ChildItem -LiteralPath (Join-Path $rules 'apps') -Filter *.json -File).Count)
 
     foreach ($e in $Exes) {
         $p = Join-Path $Stage $e
@@ -210,6 +222,35 @@ function Assert-Notices {
     }
 }
 
+# Các file của rules\ trong gói (đường dẫn tương đối, dấu `/`), sau khi đối chiếu với rules/ của repo (cùng checkout
+# đã build): phải đúng tập file bước Build chép, không thiếu, không thừa (agent đọc mọi *.json trong rules\apps), từng
+# file trùng hash. Agent gặp bộ quy tắc hỏng chỉ cảnh báo và bỏ qua mọi app (P5-1b), thiếu một quy tắc thì mất nhận
+# diện app đó, nên gói lệch repo phải hỏng ở đây. Cấu trúc quy tắc của repo do test tos-apps (repo_rules.rs) kiểm
+# bằng chính loader của agent.
+function Get-PackagedRules {
+    $rules = Join-Path $Stage 'rules'
+    $repoRules = Join-Path $Repo 'rules'
+    $want = @(@($RuleFiles | ForEach-Object { "rules/$_" }) +
+        @(Get-ChildItem -LiteralPath (Join-Path $repoRules 'apps') -Filter *.json -File | ForEach-Object { "rules/apps/$($_.Name)" }) |
+            Sort-Object)
+    $have = @(if (Test-Path -LiteralPath $rules -PathType Container) {
+            Get-ChildItem -LiteralPath $rules -Recurse -File |
+                ForEach-Object { 'rules/' + [IO.Path]::GetRelativePath($rules, $_.FullName).Replace('\', '/') } | Sort-Object
+        })
+    $missing = @($want | Where-Object { $_ -notin $have })
+    $extra = @($have | Where-Object { $_ -notin $want })
+    if ($missing.Count) {
+        throw ("Thiếu bộ quy tắc ứng dụng trong {0}: thiếu {1} file ({2}); chạy -Step Build trước" -f
+            $rules, $missing.Count, (@($missing | Select-Object -First 5) -join ', '))
+    }
+    if ($extra.Count) { throw "rules\ trong gói có file không thuộc rules/ của repo: $($extra -join ', ')" }
+    $changed = @($want | Where-Object {
+            (Get-FileHash -LiteralPath (Join-Path $Stage $_)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Repo $_)).Hash
+        })
+    if ($changed.Count) { throw "Quy tắc ứng dụng trong gói khác rules/ của repo: $($changed -join ', ')" }
+    $want
+}
+
 function Test-Signed([string]$path) {
     (Get-AuthenticodeSignature -LiteralPath $path).Status -eq [Management.Automation.SignatureStatus]::Valid
 }
@@ -220,6 +261,7 @@ function Invoke-Package {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $e))) { throw "Thiếu $e trong $Stage; chạy -Step Build trước" }
     }
     Assert-Notices
+    $ruleFiles = Get-PackagedRules
     foreach ($f in $NoticeFiles) { Copy-Item -LiteralPath (Join-Path $NoticesDir $f) -Destination $Stage -Force }
     $signed = -not @($Exes | Where-Object { -not (Test-Signed (Join-Path $Stage $_)) }).Count
     $name = "TransferOS-portable-$version-x64" + $(if ($signed) { '' } else { '-CHUA-KY' })
@@ -260,8 +302,10 @@ function Invoke-Package {
         '  tos.exe          giao diện, mở file này',
         '  tos-agent.exe    phần xử lý nền; tos.exe tự mở khi cần, không mở tay',
         '  tos-cli.exe      công cụ dòng lệnh cho IT',
-        '  SHA256SUMS.txt   mã SHA-256 của các file .exe và file giấy phép bên thứ ba, để kiểm file không bị đổi',
+        '  SHA256SUMS.txt   mã SHA-256 của các file .exe, file giấy phép bên thứ ba và file quy tắc, để kiểm file',
+        '                   không bị đổi',
         '  LICENSE.txt      giấy phép MIT của Transfer OS',
+        '  rules\           bộ quy tắc nhận diện ứng dụng; tos-agent.exe đọc khi quét máy cũ, để nguyên cạnh các file .exe',
         '  NOTICE.md        ghi công bên thứ ba (dữ liệu quy tắc ứng dụng)',
         '  THIRD-PARTY-NOTICES.txt   giấy phép của các thành phần mã nguồn mở và của Microsoft nằm trong các file .exe',
         '  RUST-STD-COPYRIGHT.html   giấy phép của thư viện chuẩn Rust (THIRD-PARTY-NOTICES.txt dẫn tới)'
@@ -269,7 +313,7 @@ function Invoke-Package {
     # UTF-8 có BOM, xuống dòng CRLF: Notepad nào cũng hiện đúng tiếng Việt.
     $utf8Bom = [Text.UTF8Encoding]::new($true)
     [IO.File]::WriteAllText((Join-Path $Stage 'README-USB.txt'), ($readme -join "`r`n") + "`r`n", $utf8Bom)
-    $sums = foreach ($e in @($Exes) + $NoticeFiles) {
+    $sums = foreach ($e in @($Exes) + $NoticeFiles + $ruleFiles) {
         '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Stage $e)).Hash.ToLowerInvariant(), $e
     }
     [IO.File]::WriteAllText((Join-Path $Stage 'SHA256SUMS.txt'), ($sums -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
