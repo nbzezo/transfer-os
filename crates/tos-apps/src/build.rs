@@ -30,8 +30,16 @@
 //! thuộc app `CopyWhole` có thư mục **sâu nhất** chứa nó: có trong `components` của app đó, bị bỏ khỏi `components` của
 //! mọi app khác. App cài trong `Documents` vì vậy nhận lại các mục thư mục dữ liệu đã có, không nhân đôi. App
 //! `CopyWhole` không giữ thành phần là gốc hay thư mục cha của thư mục cài. `install_tree` của **mọi** app có thư mục
-//! cài = max(giá trị của `assemble`, số mục thật trong manifest cuối dưới thư mục đó). Phép "nằm dưới" ở bước này so
-//! như `Manifest::check_apps` (cùng gốc, theo thành phần, không phân biệt hoa thường), vì `check_apps` là bên kiểm.
+//! cài = max(giá trị của `assemble`, số mục thật trong manifest cuối dưới thư mục đó). Bảng kiểm kê giữ mọi `ItemId`,
+//! kể cả mục đã có trùng đường dẫn. Cờ `sensitive`/`guessed` đi theo `ItemId`: mục đã nhạy cảm hay đoán ở bất kỳ app
+//! nào thì vẫn thế ở mọi app giữ nó cuối cùng.
+//!
+//! **So đường dẫn:** mọi phép so ở module này (dùng lại mã, "nằm dưới", sở hữu, đếm) đổi **cả** `rel` bằng
+//! `str::to_lowercase` (Unicode, `K` và `\u{212A}` cùng thành `k`) rồi so theo thành phần, đúng như `is_under` (riêng tư)
+//! của `tos-model/src/apps.rs` mà `Manifest::check_apps` dùng. `tos-model` không có hàm công khai cho phép so này.
+//!
+//! **Outlook:** app đầu tiên khớp quy tắc có `stop_processes` chứa `outlook.exe` nhận `outlook_items`; không có thì app
+//! đầu tiên của quy tắc [`OFFICE_RULE`] (Office Click-to-Run không có khóa Uninstall riêng cho Outlook).
 //!
 //! **Ngữ cảnh mục (ADR 0014 mục 2.8):** cây thư mục cài và tệp quy tắc: `Admin`, chủ là user khi ở gốc `Profile`;
 //! service, task: `Admin` (task có chủ là user khi principal là user trong gói, ADR 0014 mục 4); shortcut, class có chủ:
@@ -46,12 +54,13 @@
 //! Chưa làm: quy tắc `always` (P5-1c); `AppBlock::Antivirus`, `AppBlock::MachineLicense` chưa có nguồn dữ liệu.
 //! `warnings` là câu cố định, không có tên app, hãng, mã winget hay đường dẫn (ADR 0008, ADR 0013 mục 9).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tos_model::{
     AppBlock, AppId, AppRecord, AppStrategy, Arch, Collected, InstallScope, InstallTree, Item,
     ItemId, ItemKind, LogicalPath, MAX_APP_NOTE_CHARS, MAX_APP_NOTES, MAX_APP_RULE_CHARS,
-    MAX_APP_RUNTIMES, PathRoot, RegHive, RegView, RunContext, SettingKind, Sid, UserProfile,
+    MAX_APP_RUNTIMES, PathRoot, RegHive, RegView, RunContext, SettingItem, SettingKind, Sid,
+    UserProfile,
 };
 
 use crate::classify::{Classification, ClassifyInput, classify, scan_blocks};
@@ -90,6 +99,11 @@ pub const NOTE_RULE_UNRESOLVED: &str =
 /// Duyệt tệp hay đọc khóa registry của quy tắc lỗi.
 pub const NOTE_SETTINGS_UNREADABLE: &str =
     "Không đọc được một phần cài đặt của ứng dụng trên máy cũ: phần đó không được mang sang.";
+
+/// `AppRule::name` của quy tắc Office (`rules/apps/microsoft-office-365.json`): Office Click-to-Run chỉ có một khóa
+/// Uninstall nên Outlook đi kèm không có app riêng. Không app nào khớp quy tắc Outlook thì app đầu tiên có quy tắc này
+/// nhận `outlook_items`.
+pub const OFFICE_RULE: &str = "Microsoft Office 365";
 
 /// Bỏ app cài cho tài khoản không có trong gói.
 pub const WARN_OTHER_USER: &str = "Bỏ qua ứng dụng cài riêng cho tài khoản không được chuyển.";
@@ -238,16 +252,9 @@ pub fn build_apps(input: &AppsInput, src: &dyn BuildSource) -> AppsBuilt {
             items.fs_item(kind.clone(), group, owner);
         }
     }
-    let mut outlook_done = false;
     for w in work.iter_mut() {
         add_rule_items(w, src, &mut items, &mut warnings);
         add_tier_b_items(w, &user_sids, &mut items);
-        if w.outlook && !outlook_done {
-            outlook_done = true;
-            for id in input.outlook_items {
-                push_unique(&mut w.components, *id);
-            }
-        }
         if w.class.strategy == AppStrategy::CopyWhole
             && let Some(dir) = &w.install_dir
         {
@@ -261,6 +268,16 @@ pub fn build_apps(input: &AppsInput, src: &dyn BuildSource) -> AppsBuilt {
                 }
             }
             w.runtime_notes = needs.notes;
+        }
+    }
+    // Outlook: app đầu tiên khớp quy tắc Outlook; không có thì app đầu tiên của quy tắc Office.
+    let outlook_app = work.iter().position(|w| w.outlook).or_else(|| {
+        work.iter()
+            .position(|w| w.rule.as_deref() == Some(OFFICE_RULE))
+    });
+    if let Some(i) = outlook_app {
+        for id in input.outlook_items {
+            work[i].components.push(*id);
         }
     }
     settle_ownership(&mut work, &items);
@@ -307,9 +324,9 @@ struct Work<'a> {
     tier_b: Vec<Collected>,
     main_exe: Option<LogicalPath>,
     install_tree: InstallTree,
-    components: Vec<ItemId>,
-    guessed_ids: Vec<ItemId>,
-    sensitive_ids: Vec<ItemId>,
+    components: IdList,
+    guessed_ids: IdList,
+    sensitive_ids: IdList,
     runtimes: Vec<String>,
     runtime_notes: Vec<String>,
 }
@@ -366,7 +383,7 @@ impl Work<'_> {
             tier: self.class.tier,
             reasons: self.class.reasons,
             strategy: self.class.strategy,
-            components: self.components,
+            components: self.components.order,
             scope: Some(match &self.app.scope {
                 Scope::Machine => InstallScope::Machine,
                 Scope::User(sid) => InstallScope::User(sid.clone()),
@@ -374,8 +391,8 @@ impl Work<'_> {
             arch: self.arch,
             winget_match: self.winget.as_ref().map(WingetCandidate::to_match),
             rule: self.rule,
-            guessed: self.guessed_ids,
-            sensitive: self.sensitive_ids,
+            guessed: self.guessed_ids.order,
+            sensitive: self.sensitive_ids.order,
             blocks: self.class.blocks,
             notes,
             runtimes: self.runtimes,
@@ -479,9 +496,9 @@ fn prepare<'a>(
         tier_b: Vec::new(),
         main_exe: None,
         install_tree: InstallTree::default(),
-        components: Vec::new(),
-        guessed_ids: Vec::new(),
-        sensitive_ids: Vec::new(),
+        components: IdList::default(),
+        guessed_ids: IdList::default(),
+        sensitive_ids: IdList::default(),
         runtimes: Vec::new(),
         runtime_notes: Vec::new(),
     };
@@ -589,7 +606,7 @@ fn add_rule_items(
         return;
     };
     let group = w.app.name.clone();
-    let mut ids: Vec<ItemId> = Vec::new();
+    let mut ids = IdList::default();
     let mut unreadable = false;
     for t in &targets.files {
         match src.walk_target(t, &targets.excludes) {
@@ -601,7 +618,7 @@ fn add_rule_items(
                         continue;
                     }
                     if let Some(id) = items.fs_item(kind, &group, t.owner.clone()) {
-                        push_unique(&mut ids, id);
+                        ids.push(id);
                     }
                 }
             }
@@ -623,7 +640,7 @@ fn add_rule_items(
                         warn(warnings, WARN_FORBIDDEN_KEY);
                         continue;
                     }
-                    push_unique(&mut ids, items.reg_item(kind, &group));
+                    ids.push(items.reg_item(kind, &group));
                 }
             }
             Err(_) => unreadable = true,
@@ -632,13 +649,13 @@ fn add_rule_items(
     if unreadable {
         push_notes(&mut w.notes, &[NOTE_SETTINGS_UNREADABLE.to_string()]);
     }
-    for id in ids {
-        push_unique(&mut w.components, id);
+    for id in ids.order {
+        w.components.push(id);
         if w.guessed {
-            push_unique(&mut w.guessed_ids, id);
+            w.guessed_ids.push(id);
         }
         if targets.sensitive {
-            push_unique(&mut w.sensitive_ids, id);
+            w.sensitive_ids.push(id);
         }
     }
 }
@@ -666,7 +683,7 @@ fn add_tier_b_items(w: &mut Work, users: &BTreeSet<&Sid>, items: &mut Items) {
             },
         };
         if let Some(id) = items.setting_item(c.kind, &group, context, owner) {
-            push_unique(&mut w.components, id);
+            w.components.push(id);
         }
     }
 }
@@ -693,6 +710,16 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
             owned.insert(e.id, *i);
         }
     }
+    // Cờ đi theo `ItemId`: mục đã nhạy cảm/đoán ở bất kỳ app nào thì vẫn thế ở mọi app giữ nó cuối cùng (kể cả app
+    // `CopyWhole` vừa nhận mục từ app khác), để GUI không mặc định tích.
+    let sensitive_all: HashSet<ItemId> = work
+        .iter()
+        .flat_map(|w| w.sensitive_ids.order.iter().copied())
+        .collect();
+    let guessed_all: HashSet<ItemId> = work
+        .iter()
+        .flat_map(|w| w.guessed_ids.order.iter().copied())
+        .collect();
     let fs_index: BTreeMap<ItemId, (&LogicalPath, bool)> = items
         .fs
         .iter()
@@ -706,7 +733,7 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
         {
             for (id, o) in &owned {
                 if *o == i {
-                    push_unique(&mut w.components, *id);
+                    w.components.push(*id);
                 }
             }
             // `check_apps`: app `CopyWhole` không có thành phần là gốc hay thư mục cha của thư mục cài.
@@ -717,7 +744,7 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
             });
             let exe_ok = w.main_exe.as_ref().is_some_and(|exe| {
                 is_under(exe, &dir)
-                    && w.components.iter().any(|id| {
+                    && w.components.order.iter().any(|id| {
                         fs_index
                             .get(id)
                             .is_some_and(|(p, is_dir)| !is_dir && *p == exe)
@@ -727,9 +754,17 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
                 w.clear_main_exe();
             }
         }
-        let comps: BTreeSet<ItemId> = w.components.iter().copied().collect();
+        let comps = &w.components;
         w.guessed_ids.retain(|id| comps.contains(id));
         w.sensitive_ids.retain(|id| comps.contains(id));
+        for id in &w.components.order {
+            if sensitive_all.contains(id) {
+                w.sensitive_ids.push(*id);
+            }
+            if guessed_all.contains(id) {
+                w.guessed_ids.push(*id);
+            }
+        }
         if let Some(dir) = &w.install_dir {
             let lower = dir.rel.to_lowercase();
             let (mut files, mut dirs) = (0u32, 0u32);
@@ -759,7 +794,8 @@ struct Items {
     paths: BTreeMap<(PathRoot, String), ItemId>,
     /// Khóa registry (hive, nhánh, khóa chữ thường) → mã.
     regs: BTreeMap<String, ItemId>,
-    settings: HashMap<(SettingKind, String), ItemId>,
+    /// Định danh đầy đủ của thành phần tầng B ([`setting_identity`]) → mã.
+    settings: HashMap<String, ItemId>,
     /// Mọi mục `File`/`Directory` (đã có trước, rồi mới) cho bước sở hữu.
     fs: Vec<FsEntry>,
 }
@@ -805,13 +841,11 @@ impl Items {
             settings: HashMap::new(),
             fs: Vec::new(),
         };
+        // Bảng kiểm kê (`fs`) giữ **mọi** mục đã có, kể cả mục trùng đường dẫn khác `ItemId` (đếm `install_tree`,
+        // sở hữu); bảng dùng lại mã chỉ giữ mã đầu tiên làm đại diện.
         for e in input.existing {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                s.paths.entry(path_key(&e.path))
-            {
-                slot.insert(e.id);
-                s.fs.push(FsEntry::new(e.id, e.path.clone(), e.is_dir));
-            }
+            s.paths.entry(path_key(&e.path)).or_insert(e.id);
+            s.fs.push(FsEntry::new(e.id, e.path.clone(), e.is_dir));
         }
         s
     }
@@ -874,7 +908,8 @@ impl Items {
         id
     }
 
-    /// Thành phần tầng B: mỗi (loại, tên) một mục, thuộc đúng một app; gặp lại → `None` (không gắn lần hai).
+    /// Thành phần tầng B: mỗi định danh đầy đủ ([`setting_identity`]) một mục, thuộc đúng một app; gặp lại → `None`
+    /// (không gắn lần hai).
     fn setting_item(
         &mut self,
         kind: ItemKind,
@@ -885,7 +920,7 @@ impl Items {
         let ItemKind::Setting(s) = &kind else {
             return None;
         };
-        let key = (s.kind, s.name.to_lowercase());
+        let key = setting_identity(s, context, owner.as_ref());
         if self.settings.contains_key(&key) {
             return None;
         }
@@ -904,10 +939,59 @@ fn warn(warnings: &mut Vec<String>, msg: &str) {
     }
 }
 
-fn push_unique<T: PartialEq>(v: &mut Vec<T>, x: T) {
-    if !v.contains(&x) {
-        v.push(x);
+/// Danh sách `ItemId` giữ thứ tự thêm, kiểm trùng bằng tập (cây thư mục cài tới 100 000 mục: không `Vec::contains`).
+#[derive(Default)]
+struct IdList {
+    order: Vec<ItemId>,
+    set: HashSet<ItemId>,
+}
+
+impl IdList {
+    fn push(&mut self, id: ItemId) {
+        if self.set.insert(id) {
+            self.order.push(id);
+        }
     }
+
+    fn contains(&self, id: &ItemId) -> bool {
+        self.set.contains(id)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&ItemId) -> bool) {
+        let set = &mut self.set;
+        self.order.retain(|id| {
+            let k = keep(id);
+            if !k {
+                set.remove(id);
+            }
+            k
+        });
+    }
+}
+
+/// Định danh đầy đủ của một thành phần tầng B để bỏ trùng giữa các app: loại, ngữ cảnh, chủ, `name` **nguyên văn**
+/// và phần định danh trong payload mà applier dùng (`location` của shortcut, `scope`/`view` của class; ADR 0014 mục 5,
+/// 6). Hai shortcut `Tool.lnk`/`tool.lnk` của hai user là hai mục. (`tier_b::assemble` bỏ trùng trong **một** app theo
+/// (loại, `name` nguyên văn).)
+fn setting_identity(s: &SettingItem, context: RunContext, owner: Option<&Sid>) -> String {
+    let field = |k: &str| {
+        s.payload
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let sep = '\u{1f}';
+    format!(
+        "{:?}{sep}{:?}{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}",
+        s.kind,
+        context,
+        owner.map_or("", |o| o.0.as_str()),
+        s.name,
+        field("location"),
+        field("scope"),
+        field("view"),
+    )
 }
 
 fn push_notes(notes: &mut Vec<String>, add: &[String]) {

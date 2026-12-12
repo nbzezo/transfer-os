@@ -86,6 +86,23 @@ fn setting(kind: SettingKind, name: &str, owner: Option<Sid>) -> Collected {
     }
 }
 
+fn setting_with(
+    kind: SettingKind,
+    name: &str,
+    owner: Option<Sid>,
+    payload: serde_json::Value,
+) -> Collected {
+    Collected {
+        owner,
+        kind: ItemKind::Setting(SettingItem {
+            kind,
+            name: name.into(),
+            payload,
+            streams: vec![],
+        }),
+    }
+}
+
 fn app(name: &str, location: Option<&str>, icon: Option<&str>) -> ScannedApp {
     ScannedApp {
         name: name.into(),
@@ -339,6 +356,8 @@ struct Case {
     /// Mục đã có (thư mục dữ liệu), mã 0..n.
     existing: Vec<ItemKind>,
     outlook: Vec<ItemId>,
+    /// User thêm ngoài `user()`.
+    extra_users: Vec<UserProfile>,
 }
 
 struct Out {
@@ -403,7 +422,8 @@ fn machine() -> MachineInfo {
 }
 
 fn run(case: &Case, fake: &Fake) -> Out {
-    let users = vec![user()];
+    let mut users = vec![user()];
+    users.extend(case.extra_users.iter().cloned());
     let scan = ScanResult {
         apps: case.apps.clone(),
         winget_installed: case.exported.clone(),
@@ -1180,15 +1200,21 @@ fn copy_whole_app_inside_documents_owns_existing_items_once() {
         Some(r"C:\Users\an\Documents\Tool\tool.exe"),
     );
     a.scope = Scope::User(sid());
+    // App thứ hai có quy tắc `sensitive` cùng thu `tool.exe` (mục đã có): mục chỉ thuộc app chép nguyên khối, và vẫn
+    // mang cờ nhạy cảm.
+    let mut vault = rule(
+        "Vault",
+        "Vault",
+        &[r"%USERPROFILE%\Documents\Tool\tool.exe"],
+        &[],
+    );
+    vault.sensitive = true;
     let case = Case {
-        apps: vec![a],
-        // Quy tắc thứ hai trỏ cả `Documents`: mục trong thư mục cài vẫn chỉ thuộc app chép nguyên khối.
-        rules: vec![rule(
-            "Tool",
-            "Tool",
-            &[r"%USERPROFILE%\Documents\Tool\"],
-            &[],
-        )],
+        apps: vec![a, app("Vault", None, None)],
+        rules: vec![
+            rule("Tool", "Tool", &[r"%USERPROFILE%\Documents\Tool\"], &[]),
+            vault,
+        ],
         existing: vec![
             dir(prof("Documents")),
             dir(prof(r"Documents\Tool")),
@@ -1214,6 +1240,12 @@ fn copy_whole_app_inside_documents_owns_existing_items_once() {
     assert_eq!(out.built.items.len(), 1);
     assert!(t.components.contains(&ItemId(1)) && t.components.contains(&ItemId(2)));
     assert!(!t.components.contains(&ItemId(3)));
+    // Thu hồi khỏi app kia, cờ nhạy cảm đi theo mục sang chủ cuối.
+    let v = out.app("Vault");
+    assert!(!v.components.contains(&ItemId(2)));
+    assert!(v.sensitive.is_empty());
+    assert_eq!(t.sensitive, [ItemId(2)]);
+    assert!(t.guessed.is_empty());
     let new = &out.built.items[0];
     assert_eq!(
         (new.context, new.owner.clone()),
@@ -1447,4 +1479,240 @@ fn walk_failing_midway_is_not_copied_whole() {
         assert!(a.components.is_empty());
         assert!(out.built.items.is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sau soát #234
+
+/// Mục đoán của app khác nằm trong thư mục cài của app chép nguyên khối: mục sang app chép nguyên khối, vẫn là "đoán".
+#[test]
+fn guessed_flag_follows_item_to_final_owner() {
+    let mut launcher = app("Foo Launcher", Some(r"C:\Users\an\AppData\Local\Foo"), None);
+    launcher.scope = Scope::User(sid());
+    let mut foo = app("Foo", None, None);
+    foo.publisher = Some("Bar Labs".into());
+    let case = Case {
+        apps: vec![launcher, foo],
+        rules: vec![rule("Foo Launcher", "Foo Launcher", &[], &[])],
+        listing: Listing {
+            local: vec![Entry::new("Foo", &[])],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"AppData\Local\Foo"),
+        vec![
+            dir(prof(r"AppData\Local\Foo")),
+            file(prof(r"AppData\Local\Foo\foo.exe")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let l = out.app("Foo Launcher");
+    assert_eq!(l.strategy, AppStrategy::CopyWhole);
+    let root = out.id_of(&prof(r"AppData\Local\Foo")).unwrap();
+    assert!(l.components.contains(&root));
+    assert_eq!(l.guessed, [root]);
+    let f = out.app("Foo");
+    assert!(f.components.is_empty() && f.guessed.is_empty());
+}
+
+/// Hai shortcut chỉ khác hoa thường, của hai user: hai mục, không gộp.
+#[test]
+fn tier_b_identity_keeps_case_and_owner() {
+    let sid2 = Sid("S-1-5-21-1-2-3-1002".into());
+    let binh = UserProfile {
+        sid: sid2.clone(),
+        account: r"MAY\binh".into(),
+        profile_dir: r"C:\Users\binh".into(),
+        is_domain: false,
+    };
+    let case = Case {
+        apps: vec![app("Acme", Some(r"C:\Program Files\Acme"), None)],
+        rules: vec![rule("Acme", "Acme", &[], &[])],
+        extra_users: vec![binh],
+        ..Default::default()
+    };
+    let at = [pf(r"Acme\acme.exe")];
+    let fake = Fake::default()
+        .component(
+            setting_with(
+                SettingKind::Shortcut,
+                "Tool.lnk",
+                Some(sid()),
+                json!({ "location": "user_desktop", "rel": "Tool.lnk" }),
+            ),
+            &at,
+        )
+        .component(
+            setting_with(
+                SettingKind::Shortcut,
+                "tool.lnk",
+                Some(sid2.clone()),
+                json!({ "location": "user_desktop", "rel": "tool.lnk" }),
+            ),
+            &at,
+        );
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    let got: Vec<(String, Option<Sid>)> = a
+        .components
+        .iter()
+        .filter_map(|id| {
+            let i = out.item(*id);
+            match &i.kind {
+                ItemKind::Setting(s) => Some((s.name.clone(), i.owner.clone())),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Tool.lnk".to_string(), Some(sid())),
+            ("tool.lnk".to_string(), Some(sid2)),
+        ]
+    );
+}
+
+/// Hai mục đã có khác `ItemId` mà cùng đường dẫn, dưới thư mục cài của app chép nguyên khối: cả hai được đếm và thuộc
+/// app đó.
+#[test]
+fn duplicate_existing_paths_are_all_inventoried() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\dup.txt")),
+            file(prof(r"Documents\Tool\dup.txt")),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\dup.txt")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::CopyWhole);
+    assert!(t.components.contains(&ItemId(1)) && t.components.contains(&ItemId(2)));
+    assert_eq!(t.install_tree, InstallTree { files: 2, dirs: 1 });
+    assert!(out.built.items.is_empty());
+}
+
+/// So đường dẫn như `tos-model` (`str::to_lowercase`, Unicode): `K` và `\u{212A}` (dấu Kelvin) là cùng một đường
+/// dẫn; `check_apps` vẫn qua.
+#[test]
+fn path_folding_matches_tos_model() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let kelvin = prof("Documents\\Tool\\\u{212A}.txt");
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\K.txt")),
+            file(kelvin.clone()),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\k.txt")),
+            file(kelvin),
+        ],
+    );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::CopyWhole);
+    // Không mục mới: `k.txt` và `\u{212A}.txt` dùng lại mã của mục đã có.
+    assert!(out.built.items.is_empty());
+    assert!(t.components.contains(&ItemId(1)) && t.components.contains(&ItemId(2)));
+    assert!(t.install_tree.files >= 2);
+}
+
+fn office_rule() -> AppRule {
+    rule("Microsoft Office 365", "*Microsoft 365*", &[], &[])
+}
+
+fn outlook_rule() -> AppRule {
+    let mut r = rule("Microsoft Outlook", "*Outlook*", &[], &[]);
+    r.stop_processes = vec!["outlook.exe".into()];
+    r
+}
+
+#[test]
+fn office_gets_outlook_items_without_outlook_app() {
+    let case = Case {
+        apps: vec![
+            app("Acme", None, None),
+            app("Microsoft 365 Apps for enterprise - en-us", None, None),
+        ],
+        rules: vec![office_rule()],
+        existing: vec![file(prof(r"Documents\Outlook Files\a.pst"))],
+        outlook: vec![ItemId(0)],
+        ..Default::default()
+    };
+    let out = run(&case, &Fake::default());
+    let o = out.app("Microsoft 365 Apps for enterprise - en-us");
+    assert_eq!(o.rule.as_deref(), Some(tos_apps::build::OFFICE_RULE));
+    assert!(o.components.contains(&ItemId(0)));
+    assert!(!out.app("Acme").components.contains(&ItemId(0)));
+}
+
+#[test]
+fn outlook_app_wins_over_office() {
+    let case = Case {
+        apps: vec![
+            app("Microsoft 365 Apps for enterprise - en-us", None, None),
+            app("Microsoft Outlook 2016", None, None),
+        ],
+        rules: vec![office_rule(), outlook_rule()],
+        existing: vec![file(prof(r"Documents\Outlook Files\a.pst"))],
+        outlook: vec![ItemId(0)],
+        ..Default::default()
+    };
+    let out = run(&case, &Fake::default());
+    assert!(
+        out.app("Microsoft Outlook 2016")
+            .components
+            .contains(&ItemId(0))
+    );
+    assert!(
+        !out.app("Microsoft 365 Apps for enterprise - en-us")
+            .components
+            .contains(&ItemId(0))
+    );
+}
+
+/// Cây lớn (50 000 tệp): gắn mục và sở hữu không được bậc hai (`IdList`, bảng chữ thường dựng một lần).
+#[test]
+fn large_tree_is_handled() {
+    let mut tree = vec![dir(pf("Big"))];
+    tree.extend((0..50_000).map(|n| file(pf(&format!(r"Big\f{n}.dat")))));
+    let case = Case {
+        apps: vec![app("Big", Some(r"C:\Program Files\Big"), None)],
+        rules: vec![rule("Big", "Big", &[], &[])],
+        ..Default::default()
+    };
+    let out = run(&case, &Fake::default().tree(pf("Big"), tree));
+    let b = out.app("Big");
+    assert_eq!(b.strategy, AppStrategy::CopyWhole);
+    assert_eq!(b.components.len(), 50_001);
+    assert_eq!(
+        b.install_tree,
+        InstallTree {
+            files: 50_000,
+            dirs: 1
+        }
+    );
 }
