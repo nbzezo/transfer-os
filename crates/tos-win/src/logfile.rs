@@ -253,13 +253,19 @@ mod tests {
         let t = data_dir();
         fs::create_dir_all(t.0.join(LOGS_DIR)).unwrap();
         fs::write(t.0.join(LOGS_DIR).join("agent.log"), b"cua user").unwrap();
-        // Chủ sở hữu file là user đang chạy, không phải Administrators/SYSTEM.
+        // Chủ sở hữu mặc định tùy token: user đang chạy, hay Administrators khi đã nâng quyền (runner CI). Đọc chủ thật
+        // rồi chỉ nhận một chủ khác nó (SYSTEM), để test không phụ thuộc cách chạy.
+        let owner = crate::hive_copy::owner_of(
+            &fs::File::open(t.0.join(LOGS_DIR).join("agent.log")).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(owner, SYSTEM);
         let me = crate::profile::current_user_sid().unwrap();
         let logs = LogDir::open_with(
             &t.0,
             &format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)"),
             &format!("O:{me}D:P(A;;FA;;;{me})(A;;FA;;;SY)"),
-            vec![ADMINS.into(), SYSTEM.into()],
+            vec![SYSTEM.into()],
         )
         .unwrap();
         let err = logs.open_append("agent.log").unwrap_err();
@@ -273,7 +279,16 @@ mod tests {
     #[test]
     fn hardlinked_file_is_refused() {
         let t = data_dir();
-        let logs = open_as_me(&t.0).unwrap();
+        // File tạo bằng `fs::write` có chủ là user hay Administrators (token đã nâng quyền): nhận cả hai, để chỉ bước kiểm
+        // liên kết cứng quyết định.
+        let me = crate::profile::current_user_sid().unwrap();
+        let logs = LogDir::open_with(
+            &t.0,
+            &format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)"),
+            &format!("O:{me}D:P(A;;FA;;;{me})(A;;FA;;;SY)"),
+            vec![me, ADMINS.into()],
+        )
+        .unwrap();
         let other = t.0.join("khac.txt");
         fs::write(&other, b"bi mat").unwrap();
         fs::hard_link(&other, t.0.join(LOGS_DIR).join("agent.log")).unwrap();
