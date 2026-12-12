@@ -1,5 +1,5 @@
 // Types and error shared by the IPC module and its backends (kept apart so backends don't import index.ts).
-import type { Event, IpcError, Reply, Request } from "./types";
+import type { AppId, Event, IpcError, ItemId, Reply, Request } from "./types";
 
 /** Must equal `tos_ipc::PROTOCOL_VERSION` (crates/tos-ipc/src/lib.rs); tests/ipc-mock.test.ts checks it. */
 export const PROTOCOL = 1;
@@ -34,6 +34,12 @@ export interface Backend {
   /** Agent events (progress, pairing code, user tasks...); returns the unsubscribe function. */
   onEvent(listener: (e: Event) => void): () => void;
 }
+
+/**
+ * Every `File`/`Directory` under (or equal to) one app's `install_dir`, from src-tauri (`install_trees_of`): the same
+ * loose NTFS comparison as `Manifest::narrowed` (ADR 0014 mục 8 bước 3), which TypeScript cannot do.
+ */
+export type AppTree = { app: AppId; items: ItemId[] };
 
 /** The agent answered with an error; `message` is Vietnamese, fit to show the user. */
 export class IpcFailure extends Error {

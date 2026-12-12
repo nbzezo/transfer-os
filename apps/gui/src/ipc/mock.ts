@@ -1,5 +1,13 @@
 // Mock agent: answers calls and pushes events like tos-agent would, from sample data. No Tauri, no pipe.
-import { IpcFailure, PROTOCOL, type Backend, type Call, type UiState, type UiStateStore } from "./core.ts";
+import {
+  IpcFailure,
+  PROTOCOL,
+  type AppTree,
+  type Backend,
+  type Call,
+  type UiState,
+  type UiStateStore,
+} from "./core.ts";
 import type {
   BaseCandidate,
   Check,
@@ -13,7 +21,7 @@ import type {
   ReceivedPackage,
   Reply,
 } from "./types";
-import { MANIFEST, report } from "./mock-data.ts";
+import { MANIFEST, TREE_MANIFEST, report } from "./mock-data.ts";
 
 const fail = (code: ErrorCode, message: string) => Promise.reject(new IpcFailure({ code, message }));
 
@@ -181,6 +189,33 @@ export interface MockBackend extends Backend {
   setBaseCandidates(list: BaseCandidate[]): void;
 }
 
+/**
+ * sessionStorage key: when set before the page loads, scans bring MISA's install folder with a sensitive licence key
+ * (`TREE_MANIFEST`). The first scan starts as Chọn opens, so a call made later would come too late.
+ */
+export const TREE_SAMPLE = "tos.mock.tree";
+
+/**
+ * Stand-in for `install_trees_of` of src-tauri, for the sample data only: a plain case-insensitive prefix test. The
+ * real app never runs this (src-tauri compares names the NTFS way); the sample has no name that would differ.
+ */
+export function mockInstallTrees(m: Manifest): AppTree[] {
+  const key = (p: { root: { kind: string; value?: string }; rel: string }) =>
+    `${p.root.kind}:${p.root.value ?? ""}:${p.rel.toLowerCase()}`;
+  return m.apps.flatMap((a) => {
+    if (!a.install_dir) return [];
+    const dir = key(a.install_dir);
+    const items = m.items
+      .filter((i) => {
+        if (i.kind.type !== "file" && i.kind.type !== "directory") return false;
+        const k = key(i.kind.path);
+        return k === dir || k.startsWith(`${dir}\\`);
+      })
+      .map((i) => i.id);
+    return [{ app: a.id, items }];
+  });
+}
+
 type Role = "source" | "target";
 /** Agent state by role (ADR 0011 mục 1). */
 type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | "applying";
@@ -270,6 +305,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   let next: NextPackage = {};
   let unlockFailures = 0;
   let candidates: BaseCandidate[] = [];
+  const sample = storage()?.getItem(TREE_SAMPLE) ? TREE_MANIFEST : MANIFEST;
   const exportsSeen: ExportSeen[] = [];
   const importsSeen: ImportSeen[] = [];
   /** Wrong passwords per pre-sync id (lower case), counted apart from the package's own like the agent's. */
@@ -440,7 +476,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           run(["scanning"], 0, MANIFEST.items.length, () => {
             // One scan, one package id: choosing again after sending means scanning again (ADR 0011 mục 1).
             const id = scans++ ? `${MANIFEST.package_id}-${scans}` : MANIFEST.package_id;
-            const m: Manifest = { ...MANIFEST, package_id: id };
+            const m: Manifest = { ...sample, package_id: id };
             manifest = m;
             state = "scanned";
             plan = null;

@@ -170,7 +170,15 @@
       "notes": "Ghi chú",
       "guessed": "đoán",
       "guessedHint": "Mục này được đoán là thuộc ứng dụng, không có trong quy tắc. Chỉ tích nếu bạn biết nó cần chuyển.",
-      "sensitive": "Có thể chứa bí mật như khóa hay token. Chỉ tích nếu bạn tin máy mới."
+      "sensitive": "Có thể chứa bí mật như khóa hay token. Chỉ tích nếu bạn tin máy mới.",
+      "treeLocked": "Nằm trong thư mục cài: luôn được chép khi chép nguyên khối.",
+      "treeSensitive": "Nằm trong thư mục cài: muốn chép nguyên khối thì phải tích mục này. Không muốn chép thì đổi cách chuyển ứng dụng."
+    },
+    "tree": {
+      "unreadable": "Không đọc được thư mục cài của các ứng dụng ({detail}). Mở lại Transfer OS rồi thử lại.",
+      "appRow": "Còn {n} mục nhạy cảm trong thư mục cài chưa tích",
+      "blocked": "{apps}: chép nguyên khối phải mang đủ thư mục cài. Mở ứng dụng để tích các mục nhạy cảm còn lại, hoặc đổi sang cài lại, làm tay hay bỏ qua.",
+      "refused": "Chưa xuất được: thư mục cài của {app} còn mục chưa tích. Tích các mục nhạy cảm của ứng dụng này, hoặc đổi sang cài lại."
     },
     "method": {
       "reinstall": "Cài lại bằng winget ({id}), rồi chép cài đặt bên dưới.",

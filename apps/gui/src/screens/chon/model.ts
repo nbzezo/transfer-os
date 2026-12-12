@@ -126,13 +126,59 @@ export const wingetUnverified = (a: AppRecord) =>
     a.winget_match.confidence < WINGET_CONFIDENT ||
     a.winget_match.confidence > 100);
 
-/** Default choice: everything, except the parts of apps that will not be moved and the opt-in parts. */
-export function initial(m: Manifest) {
+/**
+ * Items under each app's install folder (`AppTree` from src-tauri, ADR 0014 mục 8 bước 3). An app moved whole
+ * (`copy_whole`) must carry all of them: the old machine refuses to export otherwise (`Manifest::narrowed`), and the
+ * new one stops before the app's services, tasks and shortcuts.
+ */
+export type Trees = Map<AppId, ItemId[]>;
+export const NO_TREES: Trees = new Map();
+export const treesOf = (list: { app: AppId; items: ItemId[] }[]): Trees => new Map(list.map((t) => [t.app, t.items]));
+
+const sensitiveParts = (m: Manifest) => new Set(m.apps.flatMap((a) => a.sensitive ?? []));
+const copiedWhole = (a: AppRecord, strategies: Record<AppId, AppStrategy>) =>
+  (strategies[a.id] ?? a.strategy) === "copy_whole";
+
+/**
+ * Items the user cannot untick: the install trees of the apps moved whole, guessed parts included (the tree is not
+ * a guess). Sensitive items stay out: they are never ticked for the user, so `incompleteTrees` holds the export
+ * until they are ticked by hand or the app is moved another way (ADR 0013 mục 1).
+ */
+export function lockedParts(m: Manifest, strategies: Record<AppId, AppStrategy>, trees: Trees) {
+  const sensitive = sensitiveParts(m);
+  return new Set(m.apps.filter((a) => copiedWhole(a, strategies)).flatMap((a) => treeParts(a, trees, sensitive)));
+}
+
+const treeParts = (a: AppRecord, trees: Trees, sensitive: Set<ItemId>) =>
+  (trees.get(a.id) ?? []).filter((id) => !sensitive.has(id));
+
+/** Apps moved whole with part of their install tree unticked, and those items, in manifest order. */
+export function incompleteTrees(
+  m: Manifest,
+  { selected, strategies }: Pick<Choice, "selected" | "strategies">,
+  trees: Trees,
+) {
+  return m.apps
+    .filter((a) => copiedWhole(a, strategies))
+    .map((app) => ({ app, missing: (trees.get(app.id) ?? []).filter((id) => !selected.has(id)) }))
+    .filter((t) => t.missing.length > 0);
+}
+
+/** Copy of `set` with `ids` added (`on`) or removed, except that the locked ones are never removed. */
+export const withIdsKept = <T>(set: Set<T>, ids: T[], on: boolean, locked: Set<T>) =>
+  withIds(set, on ? ids : ids.filter((id) => !locked.has(id)), on);
+
+/**
+ * Default choice: everything, except the parts of apps that will not be moved and the opt-in parts; the install
+ * trees of the apps moved whole are ticked whole, except their sensitive items.
+ */
+export function initial(m: Manifest, trees: Trees = NO_TREES) {
   const strategies = Object.fromEntries(m.apps.map((a) => [a.id, a.strategy])) as Record<AppId, AppStrategy>;
   const behind = leftBehind(m, strategies);
   const off = optIn(m);
+  const locked = lockedParts(m, strategies, trees);
   return {
-    selected: new Set(m.items.map((i) => i.id).filter((id) => !behind.has(id) && !off.has(id))),
+    selected: new Set(m.items.map((i) => i.id).filter((id) => locked.has(id) || (!behind.has(id) && !off.has(id)))),
     strategies,
     targets: Object.fromEntries(m.users.map((u) => [u.sid, accountName(u.account)])) as Record<Sid, string>,
   };
@@ -163,13 +209,15 @@ export function withIds<T>(set: Set<T>, ids: T[], on: boolean) {
 
 /**
  * Move `a` by `to`. Data follows `selected`: an app that stops moving takes out the parts no moving app shares, and
- * puts them back when it moves again, except the opt-in parts (ADR 0011 mục 1, ADR 0013 mục 1).
+ * puts them back when it moves again, except the opt-in parts (ADR 0011 mục 1, ADR 0013 mục 1). Moved whole again,
+ * its install tree is ticked back, except the sensitive items.
  */
 export function withStrategy(
   m: Manifest,
   { selected, strategies }: Pick<Choice, "selected" | "strategies">,
   a: AppRecord,
   to: AppStrategy,
+  trees: Trees = NO_TREES,
 ) {
   const next = { ...strategies, [a.id]: to };
   let s = selected;
@@ -189,16 +237,16 @@ export function withStrategy(
       false,
     );
   }
+  if (to === "copy_whole") s = withIds(s, treeParts(a, trees, sensitiveParts(m)), true);
   return { selected: s, strategies: next };
 }
 
-/** A bulk checkbox (a user's items): ticking it leaves the opt-in parts alone, unticking takes everything out. */
-export const withBulk = <T>(set: Set<T>, ids: T[], on: boolean, off: Set<T>) =>
-  withIds(
-    set,
-    on ? ids.filter((id) => !off.has(id)) : ids,
-    on,
-  );
+/**
+ * A bulk checkbox (a user's items): ticking it leaves the opt-in parts alone, unticking takes everything out but
+ * the locked parts (`lockedParts`).
+ */
+export const withBulk = <T>(set: Set<T>, ids: T[], on: boolean, off: Set<T>, locked: Set<T> = new Set()) =>
+  withIdsKept(set, on ? ids.filter((id) => !off.has(id)) : ids, on, locked);
 
 /** Users the selected items belong to: owner, or the profile their path sits in. */
 export function usersOf(m: Manifest, selected: Set<ItemId>) {
@@ -220,7 +268,10 @@ export function buildPlan(
   m: Manifest,
   role: Role,
   { selected, strategies, targets, onConflict = "keep_both" }: Choice,
+  trees: Trees = NO_TREES,
 ): Plan {
+  const incomplete = incompleteTrees(m, { selected, strategies }, trees);
+  if (incomplete.length) throw new TreeIncomplete(incomplete.map((t) => t.app.name));
   const users = role === "target" ? usersOf(m, selected) : new Set<Sid>();
   return {
     package_id: m.package_id,
@@ -231,6 +282,31 @@ export function buildPlan(
       .map((u) => ({ source: u.sid, target_account: (targets[u.sid] ?? "").trim() })),
     on_conflict: onConflict,
   };
+}
+
+/** `buildPlan` with an app moved whole whose install tree is not all ticked: a screen bug, never sent. */
+export class TreeIncomplete extends Error {
+  readonly apps: string[];
+  constructor(apps: string[]) {
+    super(`install tree not all selected: ${apps.join(", ")}`);
+    this.apps = apps;
+  }
+}
+
+/**
+ * Words of `Manifest::narrowed` when an app moved whole lacks part of its install tree (`INSTALL_TREE_INCOMPLETE` of
+ * tos-model, ADR 0014 mục 8 bước 3), as `set_plan` wraps them: "Lựa chọn không hợp lệ: <app>: chưa chọn đủ tệp
+ * trong thư mục cài; …". Copied by hand: keep equal to narrow.rs.
+ */
+const TREE_REFUSED = ": chưa chọn đủ tệp trong thư mục cài";
+const PLAN_REFUSED = "Lựa chọn không hợp lệ: ";
+
+/** The app named by the agent's install-tree refusal, or `null` for any other message. */
+export function treeRefusal(message: string) {
+  const end = message.lastIndexOf(TREE_REFUSED);
+  if (end < 0) return null;
+  const start = message.startsWith(PLAN_REFUSED) ? PLAN_REFUSED.length : 0;
+  return message.slice(start, end).trim() || null;
 }
 
 export type Choice = {
