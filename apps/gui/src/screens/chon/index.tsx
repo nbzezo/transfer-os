@@ -16,6 +16,7 @@ import {
 import {
   call,
   expect,
+  installTrees,
   IpcFailure,
   type AppRecord,
   type AppStrategy,
@@ -48,14 +49,20 @@ import {
   keeps,
   leftBehind,
   needByDrive,
+  incompleteTrees,
+  lockedParts,
   optIn,
   partFlags,
   strategyChoices,
+  treeRefusal,
+  treesOf,
   wingetUnverified,
   withBulk,
   withIds,
+  withIdsKept,
   withStrategy,
   type Group,
+  type Trees,
 } from "./model";
 import { ExportSheet } from "./ExportSheet";
 import { SendSheet } from "./SendSheet";
@@ -89,6 +96,20 @@ export function Select() {
   const [manifest, setManifest] = useState(() => (role === "source" ? scanned() : null));
   const [error, setError] = useState<string | null>(null);
   const [, setApplied] = useState(0);
+  // Install trees of this manifest's apps, from src-tauri (ADR 0014 mục 8 bước 3): the choice waits for them.
+  const [trees, setTrees] = useState<{ of: Manifest; trees: Trees } | null>(null);
+
+  useEffect(() => {
+    if (!manifest || trees?.of === manifest) return;
+    let live = true;
+    installTrees(manifest).then(
+      (list) => live && setTrees({ of: manifest, trees: treesOf(list) }),
+      (e) => live && setError(t("select.tree.unreadable", { detail: String(e) })),
+    );
+    return () => {
+      live = false;
+    };
+  }, [manifest, trees]);
 
   useEffect(() => {
     if (manifest) return;
@@ -117,7 +138,7 @@ export function Select() {
         }}
       />
     );
-  if (manifest) return <Chooser m={manifest} role={role} />;
+  if (manifest && trees?.of === manifest) return <Chooser m={manifest} role={role} trees={trees.trees} />;
   return (
     <Panel title={t("select.title")}>
       <p className={error ? "select__error" : "muted"} role={error ? "alert" : "status"}>
@@ -129,8 +150,8 @@ export function Select() {
 
 type Row = { user: Sid } | { app: AppRecord } | { group: Group; expanded: boolean } | { item: Item };
 
-function Chooser({ m, role }: { m: Manifest; role: Role }) {
-  const [start] = useState(() => initial(m));
+function Chooser({ m, role, trees }: { m: Manifest; role: Role; trees: Trees }) {
+  const [start] = useState(() => initial(m, trees));
   const [selected, setSelected] = useState(start.selected);
   const [strategies, setStrategies] = useState(start.strategies);
   const [targets, setTargets] = useState(start.targets);
@@ -173,6 +194,14 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
   // Guessed and sensitive parts: only their own checkbox in the app sheet ticks them.
   const optInParts = useMemo(() => optIn(m), [m]);
   const userIds = (sid: Sid) => (data.owned.get(sid) ?? []).filter((id) => !offParts.has(id));
+  // Install trees of the apps moved whole (ADR 0014 mục 8 bước 3): locked ticked, and the choice waits while a
+  // sensitive item of one is unticked.
+  const locked = useMemo(() => lockedParts(m, strategies, trees), [m, strategies, trees]);
+  const incomplete = useMemo(
+    () => incompleteTrees(m, { selected, strategies }, trees),
+    [m, selected, strategies, trees],
+  );
+  const missingOf = (a: AppRecord) => incomplete.find((x) => x.app.id === a.id)?.missing ?? [];
 
   const total = useMemo(() => m.items.reduce((s, i) => s + (selected.has(i.id) ? fileSize(i) : 0), 0), [m, selected]);
   const [target, setTarget] = useState<TargetInfo | null>(null);
@@ -216,10 +245,10 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
     }
   }, [m, data, section, q, open]);
 
-  const set = (ids: ItemId[], on: boolean) => setSelected((s) => withIds(s, ids, on));
+  const set = (ids: ItemId[], on: boolean) => setSelected((s) => withIdsKept(s, ids, on, locked));
   /** Data follows `selected`: an app that stops moving takes its own parts out, and back in when it moves again. */
   const setStrategy = (a: AppRecord, to: AppStrategy) => {
-    const next = withStrategy(m, { selected, strategies }, a, to);
+    const next = withStrategy(m, { selected, strategies }, a, to, trees);
     setStrategies(next.strategies);
     setSelected(next.selected);
   };
@@ -247,9 +276,9 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
         ref={(el) => {
           if (el) el.indeterminate = n > 0 && n < ids.length;
         }}
-        disabled={disabled || ids.length === 0}
+        disabled={disabled || ids.length === 0 || ids.every((i) => locked.has(i))}
         onChange={(e) =>
-          bulk ? setSelected((s) => withBulk(s, ids, e.target.checked, optInParts)) : set(ids, e.target.checked)
+          bulk ? setSelected((s) => withBulk(s, ids, e.target.checked, optInParts, locked)) : set(ids, e.target.checked)
         }
       />
     );
@@ -313,6 +342,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       const a = row.app;
       const on = keeps(strategyOf(a));
       const parts = a.components.filter((id) => selected.has(id)).length;
+      const missing = missingOf(a).length;
       return (
         <>
           <input
@@ -329,7 +359,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
           <button
             className="row--button select__app"
             aria-haspopup="dialog"
-            aria-describedby={`why-${a.id}`}
+            aria-describedby={missing ? `tree-${a.id} why-${a.id}` : `why-${a.id}`}
             title={a.reasons.join("\n")}
             onClick={() => setOpenApp(a)}
           >
@@ -339,6 +369,11 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
             <span className="row__main">
               <span className="row__title select__line">{a.name}</span>
               <span className="row__sub">{[a.publisher, a.version].filter(Boolean).join(" · ")}</span>
+              {missing > 0 && (
+                <span id={`tree-${a.id}`} className="row__sub select__error">
+                  {t("select.tree.appRow", { n: formatNumber(missing) })}
+                </span>
+              )}
             </span>
             <Tag color={a.tier} />
             <span className="row__meta select__size">{appBytes(a) ? formatBytes(appBytes(a)) : "—"}</span>
@@ -394,11 +429,18 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
     );
   }
 
+  /** The agent's answer: an install-tree refusal of `narrowed` in our words, naming the app; the rest as before. */
+  const refusalText = (e: IpcFailure, where?: Parameters<typeof failureText>[2]) => {
+    const app = treeRefusal(e.message);
+    return app ? t("select.tree.refused", { app }) : failureText(e, e.message, where);
+  };
+
   const rowKey = (row: Row) =>
     "user" in row ? row.user : "app" in row ? `a${row.app.id}` : "group" in row ? row.group.key : row.item.id;
 
   async function next() {
-    const plan = buildPlan(m, role, { selected, strategies, targets, onConflict });
+    if (incomplete.length) return; // the button is off; `buildPlan` would refuse too
+    const plan = buildPlan(m, role, { selected, strategies, targets, onConflict }, trees);
     const missing = plan.user_map.find((u) => !u.target_account);
     if (missing) {
       setError(t("select.targetRequired", { name: accountName(data.users.get(missing.source)!.account) }));
@@ -423,7 +465,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       step("chon", 1);
     } catch (e) {
       if (!(e instanceof IpcFailure)) throw e;
-      setError(failureText(e, e.message));
+      setError(refusalText(e));
       setBusy(false);
     }
   }
@@ -436,7 +478,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
     try {
       await call({
         method: "set_plan",
-        params: { plan: buildPlan(m, role, { selected, strategies, targets, onConflict }) },
+        params: { plan: buildPlan(m, role, { selected, strategies, targets, onConflict }, trees) },
       });
       await call(c);
       go("dang-gui");
@@ -445,7 +487,7 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
       if (!(e instanceof IpcFailure)) throw e;
       // A hand-over to the drive: the agent's password and base errors are about the pre-sync folder.
       const handover = c.method === "export_to" && c.params.base_dir != null;
-      return failureText(e, e.message, handover ? "drive-export" : "network");
+      return refusalText(e, handover ? "drive-export" : "network");
     }
   }
 
@@ -536,6 +578,11 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
                   {error}
                 </span>
               )}
+              {incomplete.length > 0 && (
+                <span id="select-tree" role="status" className="select__error">
+                  {t("select.tree.blocked", { apps: incomplete.map((x) => x.app.name).join(", ") })}
+                </span>
+              )}
             </p>
             {role === "source" && (
               <button className="btn" onClick={() => step("chon", -1)}>
@@ -544,7 +591,8 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
             )}
             <button
               className="btn btn--primary"
-              disabled={busy || (selected.size === 0 && counts.apps === 0)}
+              disabled={busy || (selected.size === 0 && counts.apps === 0) || incomplete.length > 0}
+              aria-describedby={incomplete.length > 0 ? "select-tree" : undefined}
               onClick={next}
             >
               {role === "target" ? t("common.continue") : link === "drive" ? t("select.export") : t("select.send")}
@@ -658,7 +706,9 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
                     const f = partFlags(openApp, id);
                     const guess = `guess-${openApp.id}-${id}`;
                     const warn = `warn-${openApp.id}-${id}`;
-                    const about = [f.guessed && guess, f.sensitive && warn].filter(Boolean).join(" ");
+                    const lock = `lock-${openApp.id}-${id}`;
+                    const inTree = strategyOf(openApp) === "copy_whole" && (trees.get(openApp.id) ?? []).includes(id);
+                    const about = [f.guessed && guess, f.sensitive && warn, inTree && lock].filter(Boolean).join(" ");
                     return (
                       <li key={id} className="row select__part">
                         {itemRow(data.byId.get(id)!, about || undefined)}
@@ -672,6 +722,11 @@ function Chooser({ m, role }: { m: Manifest; role: Role }) {
                           <p id={warn} className="select__warn">
                             <TriangleAlert size={14} aria-hidden="true" />
                             {t("select.sheet.sensitive")}
+                          </p>
+                        )}
+                        {inTree && (
+                          <p id={lock} className={f.sensitive ? "select__warn" : "faint"}>
+                            {t(f.sensitive ? "select.sheet.treeSensitive" : "select.sheet.treeLocked")}
                           </p>
                         )}
                       </li>
