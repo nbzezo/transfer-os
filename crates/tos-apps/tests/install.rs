@@ -10,8 +10,8 @@ use tos_apps::install::*;
 use tos_apps::rules::{AppRule, RuleSet};
 use tos_apps::winget::WingetMap;
 use tos_model::{
-    AppId, AppOutcome, AppRecord, AppSource, AppStrategy, Arch, InstallScope, InstallTree, JournalAction, Sid, Tier,
-    UninstallEntry,
+    AppId, AppOutcome, AppRecord, AppSource, AppStrategy, Arch, InstallScope, InstallTree,
+    JournalAction, Sid, Tier, UninstallEntry,
 };
 
 const OK: i32 = 0;
@@ -742,10 +742,7 @@ fn user_install_is_never_reversible() {
         &[Some(NOT_FOUND), Some(OK), Some(OK)],
         vec![Some(vec![other_app()]), Some(vec![other_app(), writer()])],
     );
-    let (r, j) = run_install(
-        &mut fake,
-        &request(user(), None, codes(&["AcmeWriter"])),
-    );
+    let (r, j) = run_install(&mut fake, &request(user(), None, codes(&["AcmeWriter"])));
     assert_eq!((r.outcome, r.reversible), (AppOutcome::Installed, false));
     assert_eq!(kinds(&j), ["started"]);
     assert!(fake.ran.iter().all(|a| a.last().unwrap() == "user"));
@@ -1660,10 +1657,7 @@ fn lost_or_failed_probe_after_install_is_uncertain() {
     for end in [RunEnd::TimedOut, RunEnd::Lost, RunEnd::NotStarted] {
         let mut fake = Fake::ends(
             &[RunEnd::Exited(NOT_FOUND), RunEnd::Exited(OK), end],
-            vec![
-                Some(vec![other_app()]),
-                Some(vec![other_app(), writer()]),
-            ],
+            vec![Some(vec![other_app()]), Some(vec![other_app(), writer()])],
         );
         let (r, j) = run_install(
             &mut fake,
@@ -1770,12 +1764,19 @@ fn f_on(machine: Arch, installers: Vec<ManifestInstaller>, new_key: &str) -> Ins
 fn f_same_codes_on_every_runnable_installer_passes() {
     let r = f_on(
         Arch::X64,
-        vec![machine_inst(Arch::X64, &["KeyA"]), machine_inst(Arch::X86, &["KeyA"])],
+        vec![
+            machine_inst(Arch::X64, &["KeyA"]),
+            machine_inst(Arch::X86, &["KeyA"]),
+        ],
         "KeyA",
     );
     assert_eq!((r.outcome, r.reversible), (AppOutcome::Installed, true));
     // ARM64 chỉ có installer arm64.
-    let r = f_on(Arch::Arm64, vec![machine_inst(Arch::Arm64, &["KeyA"])], "KeyA");
+    let r = f_on(
+        Arch::Arm64,
+        vec![machine_inst(Arch::Arm64, &["KeyA"])],
+        "KeyA",
+    );
     assert!(r.reversible);
 }
 
@@ -1784,7 +1785,10 @@ fn f_differing_runnable_installers_fail_whichever_key_appears() {
     for key in ["KeyA", "KeyB"] {
         let r = f_on(
             Arch::X64,
-            vec![machine_inst(Arch::X64, &["KeyA"]), machine_inst(Arch::X86, &["KeyB"])],
+            vec![
+                machine_inst(Arch::X64, &["KeyA"]),
+                machine_inst(Arch::X86, &["KeyB"]),
+            ],
             key,
         );
         assert_eq!(
@@ -1807,7 +1811,10 @@ fn f_neutral_or_user_only_manifest_fails() {
     // `neutral` không khai scope cũng mơ hồ (winget có thể chọn nó cho `--scope machine`).
     let r = f_on(
         Arch::X64,
-        vec![machine_inst(Arch::X64, &["KeyA"]), inst(None, None, &["KeyA"])],
+        vec![
+            machine_inst(Arch::X64, &["KeyA"]),
+            inst(None, None, &["KeyA"]),
+        ],
         "KeyA",
     );
     assert!(!r.reversible);
@@ -1839,7 +1846,10 @@ fn f_neutral_or_user_only_manifest_fails() {
 fn f_ignores_installers_the_machine_cannot_run() {
     let r = f_on(
         Arch::X64,
-        vec![machine_inst(Arch::X64, &["KeyA"]), machine_inst(Arch::Arm64, &["KeyZ"])],
+        vec![
+            machine_inst(Arch::X64, &["KeyA"]),
+            machine_inst(Arch::Arm64, &["KeyZ"]),
+        ],
         "KeyA",
     );
     assert!(r.reversible);
@@ -1893,6 +1903,7 @@ fn rule_set(rules: &[(&str, &[&str], Option<&str>)]) -> RuleSet {
                 serde_json::from_value::<AppRule>(serde_json::json!({
                     "name": name,
                     "category": "Office",
+                    "source": "tos",
                     "display_match": display,
                     "winget_id": id,
                 }))
@@ -1903,15 +1914,21 @@ fn rule_set(rules: &[(&str, &[&str], Option<&str>)]) -> RuleSet {
 }
 
 fn map() -> WingetMap {
-    WingetMap::from_json(r#"{"Beta Draw": "Beta.Draw", "beta draw pro": "Beta.Draw", "Acme Writer": "Acme.Writer"}"#)
-        .expect("bảng mẫu")
+    WingetMap::from_json(
+        r#"{"Beta Draw": "Beta.Draw", "beta draw pro": "Beta.Draw", "Acme Writer": "Acme.Writer"}"#,
+    )
+    .expect("bảng mẫu")
 }
 
 #[test]
 fn verify_by_target_rule_uses_its_display_match() {
     let rules = rule_set(&[("Acme", &["Acme Writer*"], Some("acme.writer"))]);
     let v = verify(
-        &record(Some("Acme"), Some("Acme.Writer"), Some(InstallScope::Machine)),
+        &record(
+            Some("Acme"),
+            Some("Acme.Writer"),
+            Some(InstallScope::Machine),
+        ),
         &rules,
         &WingetMap::default(),
     );
@@ -1954,14 +1971,22 @@ fn verify_unknown_id_or_missing_rule_is_unverified() {
     let rules = rule_set(&[("Acme", &["Acme Writer*"], Some("Acme.Writer"))]);
     // Mã lạ (không trong quy tắc lẫn bảng).
     let v = verify(
-        &record(Some("Acme"), Some("Other.Tool"), Some(InstallScope::Machine)),
+        &record(
+            Some("Acme"),
+            Some("Other.Tool"),
+            Some(InstallScope::Machine),
+        ),
         &rules,
         &map(),
     );
     assert_eq!((v.verified, v.match_names.len()), (false, 1));
     // Quy tắc của gói không có trên máy đích ⇒ như không có quy tắc; bảng vẫn xác minh được.
     let v = verify(
-        &record(Some("Missing"), Some("Acme.Writer"), Some(InstallScope::Machine)),
+        &record(
+            Some("Missing"),
+            Some("Acme.Writer"),
+            Some(InstallScope::Machine),
+        ),
         &rules,
         &map(),
     );
@@ -1973,7 +1998,11 @@ fn verify_unknown_id_or_missing_rule_is_unverified() {
         }
     );
     let v = verify(
-        &record(Some("Missing"), Some("Acme.Writer"), Some(InstallScope::Machine)),
+        &record(
+            Some("Missing"),
+            Some("Acme.Writer"),
+            Some(InstallScope::Machine),
+        ),
         &rules,
         &WingetMap::default(),
     );
@@ -2039,7 +2068,7 @@ fn prepare_accepts_version_only_with_matching_manifest() {
             ..Fetch::default()
         };
         let req = prepare_request(&rec, ok_verified(), Some(Arch::X64), &mut f).unwrap();
-        assert_eq!((req.version, req.manifest), (None, None));
+        assert_eq!((&req.version, &req.manifest), (&None, &None));
         let mut fake = Fake::new(
             &[Some(NOT_FOUND), Some(OK), Some(OK)],
             vec![Some(vec![other_app()]), Some(vec![other_app(), writer()])],
@@ -2053,7 +2082,10 @@ fn prepare_accepts_version_only_with_matching_manifest() {
 #[test]
 fn prepare_fetches_only_for_verified_machine_apps_with_valid_version() {
     let mut cases = vec![
-        (record(None, Some("Acme.Writer"), Some(user())), ok_verified()),
+        (
+            record(None, Some("Acme.Writer"), Some(user())),
+            ok_verified(),
+        ),
         (
             record(None, Some("Acme.Writer"), Some(InstallScope::Machine)),
             Verified {
@@ -2075,7 +2107,7 @@ fn prepare_fetches_only_for_verified_machine_apps_with_valid_version() {
         };
         let req = prepare_request(&rec, v, Some(Arch::X64), &mut f).unwrap();
         assert!(f.asked.is_empty(), "{rec:?}");
-        assert_eq!((req.version, req.manifest), (None, None));
+        assert_eq!((&req.version, &req.manifest), (&None, &None));
     }
 }
 

@@ -1150,16 +1150,15 @@ pub fn prepare_request(
     let scope = rec.scope.clone().ok_or(PrepareError::NoScope)?;
     let mut version = None;
     let mut manifest = None;
-    if scope.is_machine() && verified.verified {
-        if let Some(v) = rec.version.as_deref().filter(|v| is_winget_version(v)) {
-            if let Some(m) = fetch
-                .manifest(id, v)
-                .and_then(|yaml| read_manifest_codes(&yaml, id, v))
-            {
-                version = Some(v.to_string());
-                manifest = Some(m);
-            }
-        }
+    if scope.is_machine()
+        && verified.verified
+        && let Some(v) = rec.version.as_deref().filter(|v| is_winget_version(v))
+        && let Some(m) = fetch
+            .manifest(id, v)
+            .and_then(|yaml| read_manifest_codes(&yaml, id, v))
+    {
+        version = Some(v.to_string());
+        manifest = Some(m);
     }
     Ok(InstallRequest {
         winget_id: id.to_string(),
