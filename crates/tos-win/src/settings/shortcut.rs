@@ -15,12 +15,17 @@
 //!   phiên đang chạy, nên Desktop chuyển hướng OneDrive vẫn đúng), `common_*` bằng quyền admin.
 //!   Kiểm vai trò bằng `guard::check_role`: đích `Code`, biểu tượng `Resource`, thư mục làm việc
 //!   `Dir`, token `path` `ArgPath`. Shortcut không chạy quyền cao: không kiểm mục 2.2a.
-//! - Mọi thao tác file đi qua **handle** (bài học TOCTOU của W1): thư mục vị trí mở theo đường dẫn
-//!   (gốc tin cậy), từ đó mỗi cấp mở/tạo bằng `nofollow` và giữ handle (không chia sẻ xóa); file
-//!   tạm tạo tương đối handle thư mục cha (`FILE_CREATE`); đổi tên tạm → đích không ghi đè **trên
-//!   chính handle file tạm** (`FileRenameInformation`, `RootDirectory` = handle thư mục cha).
+//! - Mọi thao tác file đi qua **handle** (bài học TOCTOU của W1): thư mục vị trí (đường dẫn
+//!   `SHGetKnownFolderPath` lúc áp, ghi vào bản ghi) mở **từ gốc ổ**, từng cấp không đi theo liên
+//!   kết và giữ handle (không chia sẻ xóa); cấp nào là junction/symlink — kể cả chính thư mục vị
+//!   trí — → `Failed` khi áp, lỗi khi hoàn tác ([`open_location`]). Từ đó mỗi cấp mở/tạo bằng
+//!   `nofollow`, giữ handle; file tạm tạo **rỗng** tương đối handle thư mục cha (`FILE_CREATE`,
+//!   tên đã có → `Failed`, không đụng) **trước** bản ghi file; đổi tên tạm → đích không ghi đè
+//!   **trên chính handle file tạm** (`FileRenameInformation`, `RootDirectory` = handle thư mục cha).
 //! - Hoàn tác: mở đích bằng `nofollow`, băm **từ chính handle đó** (mở không chia sẻ ghi/xóa), khớp
-//!   thì xóa đúng handle đó (`nofollow::delete_opened`); thư mục rỗng cũng xóa qua handle.
+//!   thì xóa đúng handle đó (`nofollow::delete_opened`); thư mục rỗng cũng xóa qua handle. File tạm
+//!   chỉ xóa khi rỗng hay đúng băm `.lnk` đầy đủ (từ chính handle); khác (ghi dở, của bên khác) →
+//!   giữ.
 //! - Phần COM (`IShellLinkW`) và vị trí đi qua trait [`LinkShell`] để test logic bằng bản giả; bản
 //!   thật là [`Win32Shell`].
 //! - Log chỉ mã mục, loại và tên (ADR 0008): không log đối số, mô tả, đường dẫn.
@@ -31,6 +36,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 
@@ -45,8 +51,10 @@ use windows::Wdk::Storage::FileSystem::{
 };
 use windows::Win32::Foundation::{HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, RtlNtStatusToDosError};
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_LIST_DIRECTORY, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_WRITE_DATA,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_DATA, FileAttributeTagInfo,
+    GetFileInformationByHandleEx,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{
@@ -66,7 +74,7 @@ use windows::core::{GUID, HSTRING, Interface};
 use super::common::{decode, encode, setting_of, target_user, to_result, undo_of};
 use super::guard::{Role, RoleError, check_role, join_args, normalize_path};
 use super::service::{ArgToken, arg_tokens, expand_env, is_under, marker_for, to_logical};
-use crate::nofollow::{Open, Remove, delete_opened, list_children, open_beneath, open_child};
+use crate::nofollow::{Open, delete_opened, list_children, open_child, split_volume};
 use crate::walk::SHARE_ALL;
 use crate::{Ctx, WinError};
 
@@ -877,15 +885,82 @@ fn hash_file(mut f: &File) -> io::Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
-/// Mở thư mục vị trí (gốc tin cậy, theo đường dẫn) rồi từng cấp `dirs` bằng `nofollow`, giữ
-/// handle. Một cấp không có → `Ok(None)`; một cấp là liên kết → lỗi.
+/// `IsReparseTagNameSurrogate` (`winnt.h`): reparse point "trỏ sang tên khác" (junction, symlink,
+/// mount point...).
+const NAME_SURROGATE_TAG: u32 = 0x2000_0000;
+
+/// Mở thư mục vị trí `root` (đường dẫn `SHGetKnownFolderPath` lúc áp, ghi trong bản ghi) **từ gốc
+/// ổ**, từng cấp theo đường dẫn với `FILE_FLAG_OPEN_REPARSE_POINT` (không đi theo liên kết), và
+/// giữ handle mọi cấp không chia sẻ xóa: khi đang giữ, không cấp nào đổi tên hay bị thay được, nên
+/// đường dẫn cấp sau vẫn trỏ đúng thư mục đã kiểm. Cấp nào — **kể cả chính thư mục vị trí** — là
+/// liên kết tên (junction, symlink, mount point: reparse tag có bit name surrogate) hay không phải
+/// thư mục → `WinError::Invalid` (như `nofollow`). Reparse không chuyển hướng (thư mục OneDrive
+/// Files On-Demand) được nhận: mở nó là mở chính thư mục đó.
+fn open_location(root: &Path) -> crate::Result<(Vec<File>, File)> {
+    let (vol, rel) = split_volume(root)?;
+    let open = |p: &Path, share: u32| {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(p)
+            .ctx("mở thư mục vị trí lối tắt")
+    };
+    let mut path = vol.clone();
+    let mut cur = open(&vol, SHARE_ALL)?;
+    let mut held = Vec::new();
+    for c in rel.components() {
+        let Component::Normal(name) = c else {
+            return Err(WinError::Invalid("thư mục vị trí không hợp lệ".into()));
+        };
+        path.push(name);
+        let next = open(&path, HOLD_SHARE)?;
+        check_location_dir(&next)?;
+        held.push(std::mem::replace(&mut cur, next));
+    }
+    Ok((held, cur))
+}
+
+/// Cấp của thư mục vị trí: phải là thư mục, không phải liên kết tên.
+fn check_location_dir(f: &File) -> crate::Result<()> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `info` is a writable FILE_ATTRIBUTE_TAG_INFO of the size passed; the handle is open
+    // with FILE_READ_ATTRIBUTES.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(f.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .map_err(|source| WinError::Api {
+        what: "đọc thuộc tính thư mục vị trí".into(),
+        source,
+    })?;
+    let link = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        && info.ReparseTag & NAME_SURROGATE_TAG != 0;
+    if link {
+        return Err(WinError::Invalid(
+            "thư mục vị trí là liên kết (junction/symlink)".into(),
+        ));
+    }
+    if !f.metadata().ctx("đọc thư mục vị trí")?.is_dir() {
+        return Err(WinError::Invalid(
+            "thư mục vị trí không phải thư mục".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Mở thư mục vị trí ([`open_location`]) rồi từng cấp `dirs` bằng `nofollow`, giữ handle. Một cấp
+/// không có → `Ok(None)`; một cấp (kể cả thư mục vị trí) là liên kết → lỗi.
 fn open_dirs(root: &Path, dirs: &[&OsStr]) -> crate::Result<Option<(Vec<File>, File)>> {
-    let mut cur = match open_beneath(root, Path::new(""), Open::Dir, FILE_TRAVERSE.0, SHARE_ALL) {
-        Ok(f) => f,
+    let (mut held, mut cur) = match open_location(root) {
+        Ok(h) => h,
         Err(e) if is_not_found(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut held = Vec::with_capacity(dirs.len());
     for name in dirs {
         let next = match open_child(&cur, name, Open::Dir, FILE_TRAVERSE.0, HOLD_SHARE) {
             Ok(f) => f,
@@ -947,7 +1022,9 @@ enum Step {
     DirRecorded(usize),
     /// Sau khi tạo thư mục thứ n.
     DirCreated(usize),
-    /// Sau bản ghi file, trước khi tạo file tạm.
+    /// Sau khi tạo file tạm rỗng, trước bản ghi file.
+    TempCreated,
+    /// Sau bản ghi file, trước khi ghi nội dung file tạm.
     FileRecorded,
     /// Sau khi ghi xong file tạm, trước khi đổi tên.
     TempWritten,
@@ -1038,9 +1115,9 @@ fn prepare(
 /// Thứ tự: kiểm payload → giải và kiểm vai trò (`Failed` nếu không đạt) → giải thư mục vị trí →
 /// mở từng cấp cha bằng `nofollow` (cấp là liên kết → `Failed`) → **file đích đã có → `Skipped`**
 /// (mục 2.3) → mỗi cấp cha thiếu: `record(Dir)` rồi tạo, giữ handle → dựng `.lnk` vào file của
-/// `reserve()`, flush, băm blake3 → `record(File)` → tạo file tạm `~tos-<run_id>.lnk.tmp` tương đối
-/// handle cha (`FILE_CREATE`), ghi, flush → đổi tên trên handle file tạm, không ghi đè; đích vừa
-/// xuất hiện → xóa file tạm qua handle, `Skipped`.
+/// `reserve()`, flush, băm blake3 → tạo file tạm **rỗng** `~tos-<run_id>.lnk.tmp` tương đối handle
+/// cha (`FILE_CREATE`; tên đã có → `Failed`, không bản ghi) → `record(File)` → ghi, flush → đổi tên
+/// trên handle file tạm, không ghi đè; đích vừa xuất hiện → xóa file tạm qua handle, `Skipped`.
 pub fn apply_shortcut<L: LinkShell + ?Sized>(
     shell: &L,
     payload: &ShortcutPayload,
@@ -1096,15 +1173,17 @@ fn apply_inner<L: LinkShell + ?Sized>(
     let Some((last, dirs)) = all.split_last() else {
         return Err(bad_payload());
     };
-    let mut cur = open_beneath(&root, Path::new(""), Open::Dir, FILE_TRAVERSE.0, SHARE_ALL)
-        .map_err(|_| {
+    let (mut held, mut cur) = open_location(&root).map_err(|e| {
+        if is_link(&e) {
+            link_failed(rel)
+        } else {
             invalid(format!(
                 "Không mở được {}, nên Transfer OS không tạo lối tắt {rel}.",
                 p.location.shown()
             ))
-        })?;
+        }
+    })?;
     // Mở các cấp cha có sẵn (giữ handle, không chia sẻ xóa).
-    let mut held = Vec::new();
     let mut existing = 0;
     for name in dirs {
         match open_child(&cur, name, Open::Dir, FILE_TRAVERSE.0, HOLD_SHARE) {
@@ -1178,22 +1257,45 @@ fn apply_inner<L: LinkShell + ?Sized>(
         .chain(std::iter::once(tmp.as_str().into()))
         .collect::<Vec<_>>()
         .join("\\");
-    sink.record(ShortcutRecord::File(ShortcutUndo {
-        root: root_s,
-        path: rel.clone(),
-        temp: temp_rel,
-        blake3,
-    }))?;
-    if hooks.hit(Step::FileRecorded) {
-        return Ok(outcome(ItemStatus::Failed, "dừng giả".into()));
-    }
-    let mut temp = open_child(
+    // File tạm tạo **rỗng** trước bản ghi (`FILE_CREATE`): bản ghi chỉ nhắc file tạm do chính lần
+    // áp này tạo. Tên đã có (của ai đó, hay lần chạy dở cùng `run_id`) → không đụng, `Failed`.
+    let mut temp = match open_child(
         &cur,
         OsStr::new(&tmp),
         Open::NewFile,
         FILE_WRITE_DATA.0 | DELETE.0,
         0,
-    )?;
+    ) {
+        Ok(f) => f,
+        Err(e) if io_kind(&e) == Some(ErrorKind::AlreadyExists) => {
+            tracing::warn!(shortcut = %rel, "temp file name already taken: not created");
+            return Ok(outcome(
+                ItemStatus::Failed,
+                format!(
+                    "Thư mục của lối tắt {rel} đã có tệp tạm cùng tên của Transfer OS; Transfer OS \
+                     không ghi đè và không tạo lối tắt này."
+                ),
+            ));
+        }
+        Err(e) if is_link(&e) => return Err(link_failed(rel)),
+        Err(e) => return Err(e.into()),
+    };
+    if hooks.hit(Step::TempCreated) {
+        return Ok(outcome(ItemStatus::Failed, "dừng giả".into()));
+    }
+    let recorded = sink.record(ShortcutRecord::File(ShortcutUndo {
+        root: root_s,
+        path: rel.clone(),
+        temp: temp_rel,
+        blake3,
+    }));
+    if let Err(e) = recorded {
+        let _ = delete_opened(&temp);
+        return Err(e);
+    }
+    if hooks.hit(Step::FileRecorded) {
+        return Ok(outcome(ItemStatus::Failed, "dừng giả".into()));
+    }
     let written = temp.write_all(&bytes).and_then(|()| temp.sync_all());
     if let Err(e) = written {
         let _ = delete_opened(&temp);
@@ -1262,6 +1364,14 @@ pub fn undo_shortcut(record: &ShortcutRecord) -> Result<(), ModelError> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Móc test: chạy giữa lúc băm và lúc xóa của [`undo_file`] (handle file và các cấp cha đang
+    /// giữ), để thử thay file hay thư mục cha đúng lúc đó.
+    static BEFORE_UNDO_DELETE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn undo_file(u: &ShortcutUndo) -> Result<(), ModelError> {
     let all = names(&u.path);
     let Some((last, dirs)) = all.split_last() else {
@@ -1275,7 +1385,7 @@ fn undo_file(u: &ShortcutUndo) -> Result<(), ModelError> {
     };
     let temp = names(&u.temp);
     if let Some(t) = temp.last() {
-        crate::nofollow::remove_child(&parent, t, Remove::File)?;
+        undo_temp(&parent, t, u)?;
     }
     let file = match open_child(
         &parent,
@@ -1297,8 +1407,44 @@ fn undo_file(u: &ShortcutUndo) -> Result<(), ModelError> {
         tracing::warn!(shortcut = %u.path, "shortcut changed since created, left untouched");
         return Ok(());
     }
+    #[cfg(test)]
+    BEFORE_UNDO_DELETE.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f();
+        }
+    });
     delete_opened(&file).ctx("xóa lối tắt")?;
     tracing::info!(shortcut = %u.path, "shortcut removed");
+    Ok(())
+}
+
+/// File tạm của bản ghi: chỉ xóa khi chứng minh được là của lần áp này — rỗng (vừa tạo, chưa ghi)
+/// hay đúng băm `.lnk` đầy đủ, băm **từ chính handle** mở bằng `nofollow` (không chia sẻ ghi/xóa)
+/// rồi xóa qua handle đó. Ghi dở hay nội dung khác (của ai đó) → giữ, `warn` (không đường dẫn):
+/// tên mang `run_id` nên không trùng file người dùng.
+fn undo_temp(parent: &File, name: &OsStr, u: &ShortcutUndo) -> Result<(), ModelError> {
+    let f = match open_child(
+        parent,
+        name,
+        Open::File,
+        FILE_READ_DATA.0 | DELETE.0,
+        FILE_SHARE_READ.0,
+    ) {
+        Ok(f) => f,
+        Err(e) if is_not_found(&e) => return Ok(()),
+        Err(e) if is_link(&e) => {
+            tracing::warn!(shortcut = %u.path, "temp file replaced by a link, left untouched");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let empty = f.metadata().ctx("đọc tệp tạm của lối tắt")?.len() == 0;
+    if !empty && hash_file(&f).ctx("đọc tệp tạm của lối tắt")? != u.blake3.to_ascii_lowercase()
+    {
+        tracing::warn!(shortcut = %u.path, "temp file not proven ours, left untouched");
+        return Ok(());
+    }
+    delete_opened(&f).ctx("xóa tệp tạm của lối tắt")?;
     Ok(())
 }
 
@@ -1959,7 +2105,8 @@ mod tests {
         );
         // Không còn file tạm.
         assert_eq!(t.tree(), r"Acme|Acme\Acme.lnk");
-        // Bản ghi thư mục trước khi tạo thư mục; bản ghi file trước khi có file.
+        // Bản ghi thư mục trước khi tạo thư mục; bản ghi file sau khi tạo file tạm rỗng (của lần
+        // áp này) và trước khi có file.
         assert_eq!(sink.records.len(), 2);
         let (ShortcutRecord::Dir(d), before_dir) = &sink.records[0] else {
             panic!("cần bản ghi thư mục trước")
@@ -1970,7 +2117,7 @@ mod tests {
         let (ShortcutRecord::File(u), before_file) = &sink.records[1] else {
             panic!("cần bản ghi file")
         };
-        assert_eq!(before_file, "Acme");
+        assert_eq!(*before_file, format!(r"Acme|Acme\~tos-{RUN}.lnk.tmp"));
         assert_eq!(u.path, r"Acme\Acme.lnk");
         assert_eq!(u.temp, format!(r"Acme\~tos-{RUN}.lnk.tmp"));
         assert_eq!(u.blake3, blake3::hash(body.as_bytes()).to_hex().to_string());
@@ -2046,6 +2193,7 @@ mod tests {
             Step::DirCreated(0),
             Step::DirRecorded(1),
             Step::DirCreated(1),
+            Step::TempCreated,
             Step::FileRecorded,
             Step::TempWritten,
         ] {
@@ -2056,11 +2204,23 @@ mod tests {
                 ..Default::default()
             };
             apply_hooks(&t, &p, &mut sink, &hooks);
-            if step == Step::TempWritten {
-                assert!(t.tree().contains("~tos-"), "{step:?}: {}", t.tree());
+            let temp = format!(r"Acme\Tools\{}", temp_name(RUN));
+            if matches!(
+                step,
+                Step::TempCreated | Step::FileRecorded | Step::TempWritten
+            ) {
+                assert!(t.tree().contains(&temp), "{step:?}: {}", t.tree());
             }
             sink.undo_all();
-            assert_eq!(t.tree(), "", "{step:?}");
+            if step == Step::TempCreated {
+                // Mất điện giữa lúc tạo file tạm rỗng và lúc ghi bản ghi: file tạm chưa có trong
+                // journal nên không chứng minh được là của lần áp này → ở lại (rỗng, tên mang
+                // `run_id`), và hai thư mục chứa nó không rỗng nên cũng ở lại.
+                assert_eq!(t.tree(), format!(r"Acme|Acme\Tools|{temp}"), "{step:?}");
+                assert_eq!(fs::metadata(t.loc.join(&temp)).unwrap().len(), 0);
+            } else {
+                assert_eq!(t.tree(), "", "{step:?}");
+            }
             // Lặp lại được.
             sink.undo_all();
         }
@@ -2199,35 +2359,110 @@ mod tests {
         fs::remove_dir(t.loc.join("Acme")).unwrap();
     }
 
-    /// Hoàn tác mở đích chỉ chia sẻ đọc: giữa lúc băm và lúc xóa không ai thay, ghi hay đổi tên
-    /// được file (hay thư mục cha), nên không bao giờ xóa nhầm file mới.
+    /// Hoàn tác mở đích chỉ chia sẻ đọc: giữa lúc băm và lúc xóa (móc chạy **trong** `undo_file`
+    /// thật) không ai thay, ghi hay đổi tên được file, thư mục cha hay thư mục vị trí, nên không
+    /// bao giờ xóa nhầm file mới.
     #[test]
     fn undo_handle_blocks_replacement_between_hash_and_delete() {
         let t = target();
         let mut sink = Sink::new(&t);
         assert_eq!(apply_t(&t, &sample(), &mut sink).status, ItemStatus::Done);
-        let (held, parent) = open_dirs(&t.loc, &[OsStr::new("Acme")]).unwrap().unwrap();
-        let f = open_child(
-            &parent,
-            OsStr::new("Acme.lnk"),
-            Open::File,
-            FILE_READ_DATA.0 | DELETE.0,
-            FILE_SHARE_READ.0,
-        )
-        .unwrap();
-        assert!(fs::write(t.lnk(), "mới").is_err(), "ghi đè");
-        assert!(
-            fs::rename(t.lnk(), t.loc.join(r"Acme\x.lnk")).is_err(),
-            "đổi tên"
-        );
-        assert!(fs::remove_file(t.lnk()).is_err(), "xóa");
-        assert!(
-            fs::rename(t.loc.join("Acme"), t.loc.join("Moved")).is_err(),
-            "đổi tên cha"
-        );
-        drop((f, parent, held));
+        let tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (lnk, loc, flag) = (t.lnk(), t.loc.clone(), tried.clone());
+        BEFORE_UNDO_DELETE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                assert!(fs::write(&lnk, "mới").is_err(), "ghi đè");
+                assert!(
+                    fs::rename(&lnk, loc.join(r"Acme\x.lnk")).is_err(),
+                    "đổi tên"
+                );
+                assert!(fs::remove_file(&lnk).is_err(), "xóa");
+                assert!(
+                    fs::rename(loc.join("Acme"), loc.join("Moved")).is_err(),
+                    "đổi tên cha"
+                );
+                let away = loc.with_file_name("LOC-moved");
+                assert!(fs::rename(&loc, &away).is_err(), "đổi tên thư mục vị trí");
+                flag.set(true);
+            }));
+        });
         sink.undo_all();
+        BEFORE_UNDO_DELETE.with(|h| *h.borrow_mut() = None);
+        assert!(tried.get(), "móc không chạy");
         assert_eq!(t.tree(), "");
+    }
+
+    /// File tạm không chứng minh được là của lần áp này thì áp không ghi đè và hoàn tác không xóa:
+    /// có sẵn trước khi áp (rỗng hay có nội dung), bị bên khác thay sau bản ghi, hay ghi dở.
+    #[test]
+    fn foreign_or_partial_temp_is_never_deleted() {
+        let tmp_rel = format!(r"Acme\{}", temp_name(RUN));
+        // Có sẵn trước khi áp: `Failed`, không bản ghi file, không đụng nội dung.
+        for content in ["", "của người khác"] {
+            let t = target();
+            fs::create_dir(t.loc.join("Acme")).unwrap();
+            fs::write(t.loc.join(&tmp_rel), content).unwrap();
+            let mut sink = Sink::new(&t);
+            let o = apply_t(&t, &sample(), &mut sink);
+            assert_eq!(o.status, ItemStatus::Failed, "{content:?}");
+            assert!(o.message.contains("tệp tạm"), "{}", o.message);
+            assert!(
+                !sink
+                    .records
+                    .iter()
+                    .any(|(r, _)| matches!(r, ShortcutRecord::File(_)))
+            );
+            sink.undo_all();
+            assert_eq!(fs::read_to_string(t.loc.join(&tmp_rel)).unwrap(), content);
+            assert!(!t.lnk().exists());
+        }
+        // Mất điện sau bản ghi (file tạm rỗng), rồi bên khác thay file tạm; hay ghi dở (nội dung
+        // không phải bản `.lnk` đầy đủ): hoàn tác giữ nguyên.
+        for foreign in ["của bên khác", "\0\0\0\0"] {
+            let t = target();
+            let mut sink = Sink::new(&t);
+            let hooks = Hooks {
+                crash: Some(Step::FileRecorded),
+                ..Default::default()
+            };
+            apply_hooks(&t, &sample(), &mut sink, &hooks);
+            assert_eq!(fs::metadata(t.loc.join(&tmp_rel)).unwrap().len(), 0);
+            fs::write(t.loc.join(&tmp_rel), foreign).unwrap();
+            sink.undo_all();
+            assert_eq!(fs::read_to_string(t.loc.join(&tmp_rel)).unwrap(), foreign);
+            assert_eq!(t.tree(), format!("Acme|{tmp_rel}"));
+        }
+    }
+
+    /// Chính thư mục vị trí bị thay bằng junction (sau khi áp) trỏ tới thư mục có bản giống từng
+    /// byte: hoàn tác không xóa gì bên đích junction; áp cũng không đi qua.
+    #[test]
+    fn location_root_replaced_by_junction_is_not_followed() {
+        let t = target();
+        let mut sink = Sink::new(&t);
+        assert_eq!(apply_t(&t, &sample(), &mut sink).status, ItemStatus::Done);
+        let bytes = fs::read(t.lnk()).unwrap();
+        let elsewhere = t.tmp.0.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("Acme")).unwrap();
+        fs::write(elsewhere.join(r"Acme\Acme.lnk"), &bytes).unwrap();
+        fs::rename(&t.loc, t.tmp.0.join("LOC-old")).unwrap();
+        crate::walk::tests::junction(&t.loc, &elsewhere);
+        for (r, _) in sink.records.iter().rev() {
+            let e = undo_shortcut(r).unwrap_err().to_string();
+            assert!(e.contains("liên kết"), "{e}");
+        }
+        assert_eq!(fs::read(elsewhere.join(r"Acme\Acme.lnk")).unwrap(), bytes);
+        assert!(t.loc.join("Acme").exists());
+        // Áp vào vị trí là junction: `Failed`, không ghi gì bên đích.
+        fs::remove_file(elsewhere.join(r"Acme\Acme.lnk")).unwrap();
+        fs::remove_dir(elsewhere.join("Acme")).unwrap();
+        let mut sink = Sink::new(&t);
+        let o = apply_t(&t, &sample(), &mut sink);
+        assert_eq!(o.status, ItemStatus::Failed);
+        assert!(o.message.contains("liên kết"), "{}", o.message);
+        assert!(sink.records.is_empty());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        fs::remove_dir(&t.loc).unwrap();
     }
 
     // ---- applier ----
