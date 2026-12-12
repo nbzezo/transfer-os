@@ -119,7 +119,7 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
   - qua mạng: bản gửi trước được giữ, chưa chép; `send --base` qua 2 lần ngắt mạng → mã 0, verify ĐẠT.
 - **Hỏng thì:** P6-1 (mở lại, CLI → P6-3 làn C). Sai ở I-U6 → CP-4.
 
-### V-A3 Test `#[ignore]` cần VM (T2-6, P5-2, P5-3, P2-3, P2-10, P2-11, P2-13, R-P1-15, P4-1, P4-12)
+### V-A3 Test `#[ignore]` cần VM (T2-6, P5-1, P5-2, P5-3, P2-3, P2-10, P2-11, P2-13, R-P1-15, P4-1, P4-12)
 
 - **Cách:** tự động. Danh sách ở `testlab/vm-tests.psd1`; CI kiểm danh sách khớp mã nguồn.
 
@@ -129,7 +129,7 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
 
   Mặc định chạy trên TOS-DST dưới `newuser`.
 - **Mong đợi:**
-  - 14 dòng `V-A3-01`..`V-A3-14` ĐẠT, mã 0;
+  - 15 dòng `V-A3-01`..`V-A3-15` ĐẠT, mã 0;
   - 6 dòng TAY (máy in, OneDrive, UAC của pipe, `user_task`, 2 test `launch`) làm ở V-A6, V-A7, V-C5;
   - dòng BỎ QUA làm mã thoát 1. Lý do in kèm: thiếu Internet cho `real_winget_export`, hoặc fixture trỏ về ổ VM
     không có.
@@ -550,7 +550,7 @@ lượt sau khi P5-1b gộp.
 | V-0.3 | New-Lab trên host khác tiếng Anh | T1-8 | tay | | làn Q |
 | V-A1 | E2E ổ rời + mạng | P1-12, T1-1..T1-5, T1-7 | tự động | | P1-12 |
 | V-A2 | Gói tăng dần ổ rời + mạng, CP-4 | P6-1 (a2), CP-4 | tự động | | P6-1 / P6-3 |
-| V-A3 | 14 test `#[ignore]` cần VM | T2-6, P2-x, P5-2, P5-3, R-P1-15, P4-1, P4-12 | tự động | | theo `Reopen` |
+| V-A3 | 15 test `#[ignore]` cần VM | T2-6, P2-x, P5-1, P5-2, P5-3, R-P1-15, P4-1, P4-12 | tự động | | theo `Reopen` |
 | V-A4 | SCM đánh dấu xóa, `IRegisteredTask` | Lead-P5, #150 | tay | | P5-2, P5-3 |
 | V-A5 | CP-1 lịch sử lệnh (conhost, Terminal) | CP-1, #144 | tay | | làn W, CP-1 |
 | V-A6 | UAC No, over-the-shoulder, biến mật khẩu qua UAC | T0-3, T0-4, P6-2 | tay | | P3-6, P6-2 |
