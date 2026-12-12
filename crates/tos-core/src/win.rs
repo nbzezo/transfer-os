@@ -254,6 +254,21 @@ pub fn current_user() -> Result<(Sid, String), ModelError> {
 /// Hàm kiểm ACL cây chương trình gốc của [`TreeCache`] (bản thật: `guard::program_tree_secure`).
 type BaseTreeCheck = dyn Fn(&Path) -> tos_win::Result<AclVerdict>;
 
+/// Khóa của [`TreeCache`]: đường dẫn **nguyên văn**, chỉ bỏ tiền tố `\\?\` và đổi `/` thành `\`.
+/// Không đổi hoa thường (lead chính, PR C): `to_lowercase` theo Unicode khác bảng upcase của NTFS
+/// (`\u{212A}app` ký hiệu Kelvin và `kapp` thành cùng chuỗi mà là hai thư mục), nên gộp có thể cho thư
+/// mục ACL yếu dùng lại kết quả "đạt" của thư mục khác. Hai cách viết hoa thường của cùng thư mục thì
+/// kiểm hai lần. Không dùng `service::normalize_file_path` (có chữ thường, dùng cho `app_files`).
+/// Đường dẫn không phải Unicode hợp lệ (UTF-16 có surrogate lẻ, tên hợp lệ trên NTFS) → `None`:
+/// không cache, vì `to_string_lossy` sẽ đổi mọi surrogate lẻ thành `U+FFFD` và gộp hai thư mục.
+fn tree_cache_key(dir: &Path) -> Option<String> {
+    let s = dir.to_str()?.replace('/', "\\");
+    Some(match s.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => s,
+    })
+}
+
 /// Kết quả kiểm ACL cây chương trình theo thư mục cài, trong **một** bảng applier, tức một lần áp
 /// (ADR 0014 mục 2.2a; Lead-P5 cho PR C): service, task và đăng ký lớp của cùng app chung một lần
 /// kiểm. Mỗi lần gọi [`setting_appliers`] dựng cache mới, nên không dùng lại giữa các lần chạy, và
@@ -262,19 +277,6 @@ type BaseTreeCheck = dyn Fn(&Path) -> tos_win::Result<AclVerdict>;
 /// khi đã chép thư mục cài. Khóa: [`tree_cache_key`] của thư mục cài. Verdict (đạt hay
 /// không) được nhớ; lỗi khi kiểm không nhớ (lần sau kiểm lại). Pha bật không dùng cache này: lõi
 /// gọi kiểm mới ngay trước khi bật (ADR 0014 mục 2.10).
-/// Khóa của [`TreeCache`]: đường dẫn **nguyên văn**, chỉ bỏ tiền tố `\\?\` và đổi `/` thành `\`.
-/// Không đổi hoa thường (lead chính, PR C): `to_lowercase` theo Unicode khác bảng upcase của NTFS
-/// (`\u{212A}app` ký hiệu Kelvin và `kapp` thành cùng chuỗi mà là hai thư mục), nên gộp có thể cho thư
-/// mục ACL yếu dùng lại kết quả "đạt" của thư mục khác. Hai cách viết hoa thường của cùng thư mục thì
-/// kiểm hai lần. Không dùng `service::normalize_file_path` (có chữ thường, dùng cho `app_files`).
-fn tree_cache_key(dir: &Path) -> String {
-    let s = dir.to_string_lossy().replace('/', "\\");
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) => rest.to_string(),
-        None => s,
-    }
-}
-
 #[derive(Clone)]
 struct TreeCache {
     verdicts: Arc<Mutex<HashMap<String, AclVerdict>>>,
@@ -296,7 +298,9 @@ impl TreeCache {
     }
 
     fn verdict(&self, dir: &Path) -> tos_win::Result<AclVerdict> {
-        let key = tree_cache_key(dir);
+        let Some(key) = tree_cache_key(dir) else {
+            return (self.base)(dir);
+        };
         if let Some(v) = lock(&self.verdicts).get(&key) {
             return Ok(*v);
         }
@@ -1252,9 +1256,39 @@ mod tests {
             assert!(check(Path::new(dir)).unwrap().secure);
         }
         assert_eq!(*lock(&calls), 5);
-        assert_eq!(tree_cache_key(Path::new(r"\\?\C:\X")), r"C:\X");
-        assert_eq!(tree_cache_key(Path::new("C:/X")), r"C:\X");
-        assert_eq!(tree_cache_key(Path::new("C:/Kapp")), r"C:\Kapp");
+        assert_eq!(
+            tree_cache_key(Path::new(r"\\?\C:\X")).as_deref(),
+            Some(r"C:\X")
+        );
+        assert_eq!(tree_cache_key(Path::new("C:/X")).as_deref(), Some(r"C:\X"));
+        assert_eq!(
+            tree_cache_key(Path::new("C:/Kapp")).as_deref(),
+            Some(r"C:\Kapp")
+        );
+    }
+
+    /// Tên có UTF-16 surrogate lẻ (hợp lệ trên NTFS): hai thư mục khác surrogate không gộp chung một
+    /// kết quả (`to_string_lossy` sẽ đổi cả hai thành `U+FFFD`); cùng một tên như vậy cũng kiểm lại mỗi
+    /// lần (không cache).
+    #[test]
+    fn tree_cache_skips_paths_with_lone_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let dir = |s: u16| {
+            let mut w: Vec<u16> = r"C:\Program Files\A".encode_utf16().collect();
+            w.push(s);
+            PathBuf::from(OsString::from_wide(&w))
+        };
+        let (a, b) = (dir(0xD800), dir(0xD801));
+        assert_ne!(a, b);
+        assert_eq!(tree_cache_key(&a), None);
+        let (base, calls) = counting(vec![]);
+        let check = TreeCache::new(base).check();
+        assert!(check(&a).unwrap().secure);
+        assert!(check(&b).unwrap().secure);
+        assert_eq!(*lock(&calls), 2, "hai surrogate lẻ khác nhau: kiểm riêng");
+        assert!(check(&a).unwrap().secure);
+        assert_eq!(*lock(&calls), 3, "không cache");
     }
 
     /// Hai lần áp (hai bảng): ACL đổi giữa hai lần thì lần sau thấy kết quả mới.
