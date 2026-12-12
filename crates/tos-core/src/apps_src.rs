@@ -56,7 +56,8 @@ use tos_apps::scan::{ScanResult, Scope};
 use tos_apps::tier_b::{DriverScan, FoundComponent, TierBSource};
 use tos_apps::winget::WingetMap;
 use tos_model::{
-    AppRecord, AppStrategy, Arch, Collected, DirItem, InstallScope, ItemId, ItemKind, LogicalPath,
+    AppRecord, AppStrategy, Arch, Collected, DirItem, InstallScope, InstallTree, Item, ItemId, ItemKind,
+    LogicalPath, Manifest,
     MAX_APP_NOTE_CHARS, MAX_APP_NOTES, PathRoot, RegHive, SettingItem, SettingKind, Sid,
     UserProfile,
 };
@@ -114,6 +115,14 @@ pub const REASON_USER_CLASSES_UNREADABLE: &str = "Không đọc được đăng 
 /// Ghi chú app cài cho cả máy chép nguyên khối khi không đọc được đăng ký lớp của một số user.
 pub const NOTE_USER_CLASSES_MISSING: &str = "Không đọc được đăng ký lớp (liên kết tệp, COM) của một số người dùng: \
      kiểm tra và đặt lại bằng tay trên máy mới nếu thiếu.";
+
+/// Lý do hạ app khỏi chép nguyên khối khi một mục trong cây thư mục cài bị bỏ khỏi gói lúc đóng gói (đọc lỗi): cổng ở máy
+/// đích (C3) cần số mục của cây trong gói **bằng** `install_tree`.
+pub const REASON_INSTALL_TREE_INCOMPLETE: &str = "Không đọc được toàn bộ thư mục cài nên không chép nguyên khối \
+     được: cài lại bằng tay.";
+/// Ghi chú app khi một mục của app ngoài cây thư mục cài (tệp của quy tắc) bị bỏ khỏi gói vì đọc lỗi.
+pub const NOTE_APP_ITEM_UNREADABLE: &str = "Có tệp cài đặt của ứng dụng không đọc được nên không mang sang: kiểm \
+     tra và đặt lại bằng tay trên máy mới.";
 
 /// Trần số mục khi tìm tệp `.sys` trong một thư mục cài (C1). Vượt → không kiểm hết → coi như có driver.
 pub const MAX_SYS_SCAN: usize = 5 * MAX_INSTALL_ITEMS;
@@ -1347,10 +1356,117 @@ pub(crate) fn forget_items(
     }
 }
 
+/// Mục `id` (đường dẫn `path` nếu là tệp/thư mục) **đã bị bỏ** khỏi `m.items` sau `build_apps` (đọc lỗi khi đóng gói).
+/// Giữ bất biến cổng máy đích (C3: số mục của cây cài trong gói bằng `install_tree` với mọi app `CopyWhole`):
+/// - mọi app `CopyWhole` có thư mục cài chứa `path` (app sở hữu và các app tổ tiên, vì `install_tree` của chúng đều
+///   đếm mục này) bị hạ như `build_apps` hạ (`strategy = ManualOnly`, câu lý do cuối thay bằng
+///   [`REASON_INSTALL_TREE_INCOMPLETE`], bỏ cây và thành phần tầng B, `main_exe = None`); mục cây và tầng B của app
+///   bị hạ mà do bước dựng app thêm (mã ≥ `built_from`) bị bỏ khỏi gói, mục đã có trước (thư mục dữ liệu) giữ lại;
+///   `install_tree` = số mục còn lại dưới thư mục (như `build_apps` làm với app không chép nguyên khối);
+/// - app khác có mục trong `components` (tệp của quy tắc): chỉ gỡ mục, thêm [`NOTE_APP_ITEM_UNREADABLE`].
+///
+/// Trả các mục đã bỏ thêm khỏi `m.items` (bên gọi bỏ đường đọc, luồng, byte).
+pub(crate) fn drop_app_item(
+    m: &mut Manifest,
+    id: ItemId,
+    path: Option<&LogicalPath>,
+    built_from: u64,
+) -> Vec<Item> {
+    let owners: Vec<usize> = (0..m.apps.len())
+        .filter(|&i| m.apps[i].components.contains(&id))
+        .collect();
+    let victims: Vec<usize> = (0..m.apps.len())
+        .filter(|&i| {
+            let a = &m.apps[i];
+            a.strategy == AppStrategy::CopyWhole
+                && path.is_some_and(|p| a.install_dir.as_ref().is_some_and(|d| under(p, d)))
+        })
+        .collect();
+    let paths: Vec<LogicalPath> = path.cloned().into_iter().collect();
+    forget_items(&mut m.apps, &BTreeSet::from([id]), &paths);
+    let mut gone: BTreeSet<ItemId> = BTreeSet::new();
+    for &v in &victims {
+        let a = &mut m.apps[v];
+        let Some(dir) = a.install_dir.clone() else {
+            continue;
+        };
+        a.strategy = AppStrategy::ManualOnly;
+        a.reasons.pop();
+        a.reasons.push(REASON_INSTALL_TREE_INCOMPLETE.into());
+        a.main_exe = None;
+        for item in &m.items {
+            if !a.components.contains(&item.id) {
+                continue;
+            }
+            let tree_or_tier_b = match &item.kind {
+                ItemKind::File(f) => under(&f.path, &dir),
+                ItemKind::Directory(d) => under(&d.path, &dir),
+                ItemKind::Setting(s) => s.kind.is_tier_b(),
+                _ => false,
+            };
+            if tree_or_tier_b {
+                gone.insert(item.id);
+            }
+        }
+    }
+    forget_items(&mut m.apps, &gone, &[]);
+    let (removed, kept): (Vec<Item>, Vec<Item>) = std::mem::take(&mut m.items)
+        .into_iter()
+        .partition(|i| gone.contains(&i.id) && i.id.0 >= built_from);
+    m.items = kept;
+    for &v in &victims {
+        let Some(dir) = m.apps[v].install_dir.clone() else {
+            continue;
+        };
+        m.apps[v].install_tree = tree_count(&m.items, &dir);
+    }
+    for o in owners {
+        if !victims.contains(&o) {
+            add_notes(&mut m.apps[o], &[NOTE_APP_ITEM_UNREADABLE.to_string()]);
+        }
+    }
+    tracing::warn!(
+        demoted = victims.len(),
+        removed = removed.len(),
+        "app item unreadable, app records adjusted"
+    );
+    removed
+}
+
+/// Số `File`/`Directory` trong `items` nằm dưới (hoặc bằng) `dir`, cùng cách `build_apps` và `Manifest::check_apps` đếm.
+pub(crate) fn tree_count(items: &[Item], dir: &LogicalPath) -> InstallTree {
+    let mut t = InstallTree::default();
+    for i in items {
+        match &i.kind {
+            ItemKind::File(f) if under(&f.path, dir) => t.files += 1,
+            ItemKind::Directory(d) if under(&d.path, dir) => t.dirs += 1,
+            _ => {}
+        }
+    }
+    t
+}
+
+/// Khẳng định cho test: mọi app còn `CopyWhole` có `install_tree` **bằng** số mục của cây trong gói (cổng máy đích, C3).
+#[cfg(test)]
+pub(crate) fn assert_install_trees(m: &Manifest) {
+    for a in &m.apps {
+        if a.strategy != AppStrategy::CopyWhole {
+            continue;
+        }
+        let dir = a.install_dir.as_ref().expect("CopyWhole phải có thư mục cài");
+        assert_eq!(
+            a.install_tree,
+            tree_count(&m.items, dir),
+            "install_tree của app số {} khác số mục của cây trong gói",
+            a.id.0
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tos_apps::scan::ScannedApp;
-    use tos_model::{AppSource, FileItem, Item, MachineInfo, Manifest, RunContext, SCHEMA_VERSION};
+    use tos_model::{AppSource, FileItem, MachineInfo, RunContext, SCHEMA_VERSION};
     use tos_win::settings::task::{TaskAction, TaskLogonType, TaskRunLevel};
 
     use super::*;
@@ -2038,5 +2154,109 @@ mod tests {
                 .iter()
                 .any(|k| matches!(k, ItemKind::File(f) if f.path.rel.ends_with("a.exe")))
         );
+    }
+
+    /// Dựng gói một app `CopyWhole` (`Fake`: gốc, `acme.exe`, `data.bin`, một service) trên một tệp dữ liệu có sẵn và một
+    /// tệp quy tắc giả của app ngoài thư mục cài.
+    fn built_package() -> (Manifest, u64, ItemId) {
+        let users = [user(1001, r"C:\Users\an")];
+        let mut scan = Scanned::default();
+        let apps = ScanResult {
+            apps: vec![scanned("Acme", r"C:\PF\Acme", Scope::Machine)],
+            winget_installed: Default::default(),
+            warnings: vec![],
+        };
+        let parts = BuildParts {
+            scan: &apps,
+            rules: &RuleSet::default(),
+            winget_map: &WingetMap::default(),
+            users: &users,
+            known: &BTreeMap::new(),
+            listing: &Listing::default(),
+            outlook_items: &[],
+        };
+        let read = |p: &LogicalPath| Some(PathBuf::from(format!(r"X:\{}", p.rel)));
+        let (mut records, first) =
+            build_into(&parts, &Fake(vec![]), &read, &mut scan, &mut Quiet::default());
+        // Tệp quy tắc của app (ngoài thư mục cài).
+        let rc = ItemId(scan.items.len() as u64);
+        scan.items.push(Item {
+            id: rc,
+            group: "Acme".into(),
+            context: RunContext::User,
+            owner: Some(sid(1001)),
+            kind: ItemKind::File(FileItem {
+                path: LogicalPath::new(PathRoot::Profile(sid(1001)), ".acmerc").unwrap(),
+                size: 1,
+                attributes: 0x20,
+                created_ft: 0,
+                modified_ft: 0,
+                sddl: None,
+                alt_streams: vec![],
+                blake3: None,
+            }),
+        });
+        records[0].components.push(rc);
+        let m = manifest(&users, &scan, records);
+        m.check_apps().unwrap();
+        assert_install_trees(&m);
+        assert_eq!(m.apps[0].strategy, AppStrategy::CopyWhole);
+        (m, first, rc)
+    }
+
+    fn take(m: &mut Manifest, rel: &str) -> (ItemId, LogicalPath) {
+        let pos = m
+            .items
+            .iter()
+            .position(|i| matches!(&i.kind, ItemKind::File(f) if f.path.rel == rel))
+            .unwrap();
+        let item = m.items.remove(pos);
+        let ItemKind::File(f) = item.kind else {
+            unreachable!()
+        };
+        (item.id, f.path)
+    }
+
+    /// Yêu cầu bổ sung soát #241: một tệp trong cây cài không đọc được → app hạ khỏi `CopyWhole` (lý do cố định), bỏ cây
+    /// và service của app khỏi gói, `install_tree` = số mục còn lại; gói vẫn qua `check_apps`. Tệp ngoài cây (quy tắc) giữ.
+    #[test]
+    fn unreadable_tree_file_demotes_copy_whole() {
+        let (mut m, first, rc) = built_package();
+        let (id, path) = take(&mut m, r"Acme\data.bin");
+        let removed = drop_app_item(&mut m, id, Some(&path), first);
+        let a = &m.apps[0];
+        assert_eq!(a.strategy, AppStrategy::ManualOnly);
+        assert_eq!(
+            a.reasons.last().map(String::as_str),
+            Some(REASON_INSTALL_TREE_INCOMPLETE)
+        );
+        assert_eq!(a.main_exe, None);
+        assert_eq!(a.components, [rc], "chỉ còn tệp quy tắc");
+        assert_eq!(removed.len(), 3, "gốc, acme.exe, service");
+        assert!(
+            !m.items
+                .iter()
+                .any(|i| matches!(&i.kind, ItemKind::Setting(s) if s.kind.is_tier_b()))
+        );
+        assert_eq!(a.install_tree, InstallTree::default());
+        m.check_apps().unwrap();
+        assert_install_trees(&m);
+    }
+
+    /// Tệp của app ngoài cây cài không đọc được → chỉ gỡ khỏi bản ghi, thêm ghi chú; app vẫn chép nguyên khối, cây giữ.
+    #[test]
+    fn unreadable_rule_file_only_noted() {
+        let (mut m, first, rc) = built_package();
+        let before = m.apps[0].install_tree;
+        let (id, path) = take(&mut m, ".acmerc");
+        assert_eq!(id, rc);
+        assert!(drop_app_item(&mut m, id, Some(&path), first).is_empty());
+        let a = &m.apps[0];
+        assert_eq!(a.strategy, AppStrategy::CopyWhole);
+        assert!(!a.components.contains(&rc));
+        assert!(a.notes.iter().any(|n| n == NOTE_APP_ITEM_UNREADABLE));
+        assert_eq!(a.install_tree, before);
+        m.check_apps().unwrap();
+        assert_install_trees(&m);
     }
 }

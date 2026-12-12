@@ -383,6 +383,8 @@ pub struct Prepared {
     pub skipped: usize,
     /// File đọc lỗi khi đóng gói (đã bỏ khỏi manifest): đường dẫn trong hồ sơ.
     pub unreadable: Vec<String>,
+    /// Mã mục đầu tiên do bước dựng app thêm (mục từ mã này là của app, P5-1b).
+    app_items_from: u64,
 }
 
 impl Prepared {
@@ -466,13 +468,25 @@ impl Prepared {
         }
         let item = self.manifest.items.remove(pos);
         self.paths.remove(&id);
-        // P5-1b: mục của app (cây thư mục cài, tệp của quy tắc) cũng ra khỏi bản ghi app, để gói vẫn qua kiểm
-        // (`check_apps`); app chép nguyên khối thiếu tệp thì cổng ở máy đích đóng (ADR 0014 mục 8).
+        // P5-1b: mục thuộc cây thư mục cài của app chép nguyên khối → hạ app đó (và app tổ tiên) khỏi `CopyWhole`, bỏ cây
+        // và thành phần tầng B của nó (cổng máy đích C3: số mục của cây bằng `install_tree`); mục khác của app chỉ gỡ khỏi
+        // bản ghi, kèm ghi chú. Gói vẫn qua `check_apps`.
         let path = match &item.kind {
-            ItemKind::File(f) => vec![f.path.clone()],
-            _ => vec![],
+            ItemKind::File(f) => Some(f.path.clone()),
+            ItemKind::Directory(d) => Some(d.path.clone()),
+            _ => None,
         };
-        crate::apps_src::forget_items(&mut self.manifest.apps, &BTreeSet::from([id]), &path);
+        let removed = crate::apps_src::drop_app_item(
+            &mut self.manifest,
+            id,
+            path.as_ref(),
+            self.app_items_from,
+        );
+        for r in &removed {
+            self.paths.remove(&r.id);
+            self.streams.remove(&r.id);
+            self.total_bytes = self.total_bytes.saturating_sub(item_bytes(r));
+        }
         if let Some(name) = crate::outlook::pst_name(&item) {
             // P4-9: tệp `.pst` thường bị Outlook giữ (không có bản chụp); câu cố định, không đường dẫn, không lỗi gốc.
             tracing::warn!(item = id.0, "outlook data file unreadable, skipped");
@@ -663,6 +677,7 @@ pub fn prepare(
         total_bytes: scan.total_bytes,
         skipped,
         unreadable: vec![],
+        app_items_from: first_app_item,
     })
 }
 
@@ -1059,6 +1074,7 @@ mod tests {
         let mut notes = Steps::default();
         let src = find_roots(vec![(user, vec![])], vec![], &mut notes);
         let prep = prepare(src, vec![], true, "goi-vss".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         let created = notes.0.len();
         assert!(created >= 3, "{:?}", notes.0);
         assert_eq!(notes.0[0].index, 1);
@@ -1165,6 +1181,7 @@ mod tests {
         };
         let gathered = vec![("Cá nhân hóa".to_string(), RunContext::User, wallpaper)];
         let mut prep = prepare(src, gathered, false, "goi-2".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         assert_eq!(prep.total_bytes, 14);
         assert_eq!(data_bytes(&prep.manifest), 14);
         assert!(prep.drives().contains(&drive_letter(tmp.path()).unwrap()));
@@ -1260,6 +1277,7 @@ mod tests {
             notes.warned
         );
         let mut prep = prepare(src, vec![], false, "goi-1".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         assert_eq!(prep.total_bytes, 17);
         let files = prep
             .manifest
@@ -1314,6 +1332,7 @@ mod tests {
                 &mut notes,
             )
             .unwrap();
+            crate::apps_src::assert_install_trees(&prep.manifest);
             (prep, notes)
         };
         let (off, off_notes) = run(None);
@@ -1380,6 +1399,7 @@ mod tests {
         let src = find_roots(profiles, vec![], &mut notes)
             .with_apps(Some(AppScanConfig::in_rules_dir(rules.path(), None)));
         let prep = prepare(src, vec![], true, "goi-app-vm".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         prep.manifest.check_apps().unwrap();
         let app = prep
             .manifest
@@ -1450,6 +1470,7 @@ mod tests {
         let mut notes = Collect::default();
         let src = find_roots(vec![(u, folders)], vec![], &mut notes);
         let mut prep = prepare(src, vec![], false, "goi-ol".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         let pst = outlook_pst(&prep, "thu.pst");
         assert_eq!(pst.len(), 1, "một file một mục");
         let pst_id = pst[0].id;
@@ -1498,6 +1519,7 @@ mod tests {
         let mut notes = Collect::default();
         let src = find_roots(vec![(u, vec![])], vec![], &mut notes);
         let prep = prepare(src, vec![], true, "goi-ol-vss".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         let pst = outlook_pst(&prep, "a.pst");
         assert_eq!(pst.len(), 1, "{:?}", notes.warned);
         let id = pst[0].id;
