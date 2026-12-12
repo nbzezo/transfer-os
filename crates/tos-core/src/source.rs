@@ -543,9 +543,7 @@ pub fn prepare(
         .as_ref()
         .map(AppsPrepared::snapshot_paths)
         .unwrap_or_default();
-    let mut drives = src.drives();
-    drives.extend(extra.iter().filter_map(|p| drive_letter(p)));
-    drives.extend(app_paths.iter().filter_map(|p| drive_letter(p)));
+    let drives = read_drives(src.drives(), &extra, &app_paths);
     let snapshot = if vss && !src.profiles.is_empty() {
         notes.say("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
         let mut at = src.snapshot_paths();
@@ -679,6 +677,18 @@ pub fn prepare(
         unreadable: vec![],
         app_items_from: first_app_item,
     })
+}
+
+/// Ổ máy nguồn được đọc (`Prepared::drives`, cũng là tập ổ **cấm ghi gói**): ổ của thư mục dữ liệu, của file luồng cài
+/// đặt (`extra`) và của thư mục cài app (`apps`, P5-1b). Bên ghi gói kiểm ổ đích với tập này **sau** `prepare` (agent:
+/// `check_export_dir` dùng bản quét), nên thư mục cài ở ổ khác (Program Files trên D:) cũng bị chặn.
+pub(crate) fn read_drives(
+    mut base: BTreeSet<char>,
+    extra: &[PathBuf],
+    apps: &[PathBuf],
+) -> BTreeSet<char> {
+    base.extend(extra.iter().chain(apps).filter_map(|p| drive_letter(p)));
+    base
 }
 
 /// [`crate::outlook::add_items`] trên máy thật: đọc trong bản chụp nếu có; HKCU của user qua `UserHive` (không bao giờ
@@ -1311,6 +1321,21 @@ mod tests {
         prep.finish(&mut notes);
     }
 
+    /// Soát #241 lần 2: ổ của thư mục cài app (Program Files trên D:) vào tập ổ cấm ghi gói, cùng ổ dữ liệu và ổ của file
+    /// luồng.
+    #[test]
+    fn app_drive_is_forbidden_for_package() {
+        let d = read_drives(
+            BTreeSet::from(['C']),
+            &[PathBuf::from(r"E:\Fonts\a.ttf")],
+            &[
+                PathBuf::from(r"D:\Program Files\Acme"),
+                PathBuf::from(r"\\?\f:\Apps\X"),
+            ],
+        );
+        assert_eq!(d, BTreeSet::from(['C', 'D', 'E', 'F']));
+    }
+
     /// P5-1b: bật quét app mà không có bộ quy tắc → không quét (không chạy winget, không đọc khóa Uninstall), `apps`
     /// rỗng, đúng một cảnh báo cố định, các mục khác như khi tắt quét app.
     #[test]
@@ -1401,6 +1426,10 @@ mod tests {
         let prep = prepare(src, vec![], true, "goi-app-vm".into(), &mut notes).unwrap();
         crate::apps_src::assert_install_trees(&prep.manifest);
         prep.manifest.check_apps().unwrap();
+        assert!(
+            prep.drives().contains(&drive_letter(&pf_dir).unwrap()),
+            "ổ của thư mục cài app phải nằm trong tập cấm ghi gói"
+        );
         let app = prep
             .manifest
             .apps

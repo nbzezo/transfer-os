@@ -46,8 +46,8 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use tos_apps::build::{
-    AppsInput, BuildSource, ExistingItem, MAX_INSTALL_ITEMS, REASON_TREE_UNREADABLE, WalkError,
-    WalkedTree, build_apps,
+    AppsInput, BuildSource, ExistingItem, LOSS_WARNINGS, MAX_INSTALL_ITEMS, REASON_TREE_UNREADABLE,
+    WalkError, WalkedTree, build_apps, cap_notes_with,
 };
 use tos_apps::heuristic::{Entry, Listing};
 use tos_apps::rules::{AppDataDirs, FileTarget, KnownFolders, RegTarget, RuleSet};
@@ -91,22 +91,9 @@ pub const WARN_APPS_INVALID: &str = "Danh sách ứng dụng dựng ra không h�
 /// Bước quét app (lời nhắn thông tin).
 pub const SAY_SCANNING: &str = "Đang quét ứng dụng đã cài (có thể mất vài phút)...";
 
-/// Ghi chú app: dịch vụ quá lớn để mang sang (ADR 0014 mục 2.6).
-pub const NOTE_RECREATE_SERVICE: &str =
-    "Tạo lại bằng tay trên máy mới dịch vụ quá lớn để mang sang:";
-/// Ghi chú app: tác vụ định kỳ quá lớn để mang sang.
-pub const NOTE_RECREATE_TASK: &str =
-    "Tạo lại bằng tay trên máy mới tác vụ định kỳ quá lớn để mang sang:";
-/// Ghi chú app: lối tắt quá lớn để mang sang.
-pub const NOTE_RECREATE_SHORTCUT: &str =
-    "Tạo lại bằng tay trên máy mới lối tắt quá lớn để mang sang:";
-/// Ghi chú app: lối tắt trỏ vào thư mục cài mà không mang sang được (đường dẫn không đổi được, thư mục làm việc hay
-/// biểu tượng ngoài thư mục cài, giá trị lạ).
-pub const NOTE_RECREATE_SHORTCUT_SKIPPED: &str =
-    "Có lối tắt của ứng dụng không mang sang được: tạo lại bằng tay trên máy mới.";
-/// Ghi chú app: đăng ký lớp hay liên kết đuôi tệp quá lớn để mang sang.
-pub const NOTE_RECREATE_CLASS: &str =
-    "Đặt lại bằng tay trên máy mới đăng ký lớp hay liên kết đuôi tệp quá lớn để mang sang:";
+/// Đầu câu ghi chú app (một câu cho mọi loại, ADR 0014 mục 2.6, C8): thành phần tầng B trỏ vào thư mục cài mà không
+/// mang sang được (quá lớn; lối tắt không đổi được đường dẫn hay trỏ ra ngoài thư mục cài). Sau đó là danh sách theo loại.
+pub const NOTE_RECREATE_HEAD: &str = "Không mang sang được, tạo lại bằng tay trên máy mới:";
 
 /// Lý do hạ app cài theo user khỏi chép nguyên khối khi không đọc được đăng ký lớp (`UsrClass.dat`) của user đó: liên
 /// kết tệp, COM của app có thể nằm ở đó mà không mang sang được.
@@ -400,16 +387,20 @@ pub(crate) fn build_into(
 /// Thêm ghi chú "tạo lại bằng tay" vào `notes` của app (≤ `MAX_APP_NOTES` câu, mỗi câu ≤ `MAX_APP_NOTE_CHARS` ký tự).
 /// Đã đủ câu thì câu cuối (thường là `post` của quy tắc) nhường chỗ.
 pub(crate) fn add_notes(record: &mut AppRecord, add: &[String]) {
-    for n in add {
-        let n = clip(n);
-        if record.notes.contains(&n) {
-            continue;
-        }
-        if record.notes.len() >= MAX_APP_NOTES {
-            record.notes.pop();
-        }
-        record.notes.push(n);
-    }
+    const _: () = assert!(LOSS_WARNINGS.len() + CORE_LOSS_KINDS <= MAX_APP_NOTES);
+    record.notes = cap_notes_with(record.notes.iter().chain(add), is_core_loss);
+}
+
+/// Số loại câu báo mất dữ liệu mà module này thêm (mỗi loại tối đa một câu mỗi app): [`NOTE_RECREATE_HEAD`],
+/// [`NOTE_APP_ITEM_UNREADABLE`], [`NOTE_USER_CLASSES_MISSING`].
+const CORE_LOSS_KINDS: usize = 3;
+
+/// Câu báo mất dữ liệu do module này thêm sau `build_apps`: giữ như `LOSS_WARNINGS` của `tos-apps` (ghi chú khác,
+/// trước tiên của quy tắc, nhường chỗ).
+fn is_core_loss(n: &str) -> bool {
+    n == NOTE_APP_ITEM_UNREADABLE
+        || n == NOTE_USER_CLASSES_MISSING
+        || n.starts_with(NOTE_RECREATE_HEAD)
 }
 
 fn clip(s: &str) -> String {
@@ -419,11 +410,6 @@ fn clip(s: &str) -> String {
     let mut out: String = s.chars().take(MAX_APP_NOTE_CHARS - 1).collect();
     out.push('…');
     out
-}
-
-/// Câu ghi chú kèm tên (đã cắt sau).
-fn note_with_names(head: &str, names: &[String]) -> String {
-    format!("{head} {}.", names.join(", "))
 }
 
 /// `AppDataDirs` theo SID từ Known Folder đã đọc (vị trí thật khi khác mặc định).
@@ -648,21 +634,26 @@ impl Issues {
     }
 
     /// Ghi chú "tạo lại bằng tay" của app.
+    /// Ghi chú "tạo lại bằng tay" của app: **một** câu ([`NOTE_RECREATE_HEAD`] rồi từng loại kèm tên), cắt
+    /// `MAX_APP_NOTE_CHARS` ký tự; không có vấn đề → rỗng.
     pub(crate) fn notes(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut named = |head: &str, names: &[String]| {
+        let mut parts = Vec::new();
+        let mut named = |what: &str, names: &[String]| {
             if !names.is_empty() {
-                out.push(clip(&note_with_names(head, names)));
+                parts.push(format!("{what} {}", names.join(", ")));
             }
         };
-        named(NOTE_RECREATE_SERVICE, &self.services);
-        named(NOTE_RECREATE_TASK, &self.tasks);
-        named(NOTE_RECREATE_SHORTCUT, &self.shortcuts);
-        named(NOTE_RECREATE_CLASS, &self.classes);
+        named("dịch vụ", &self.services);
+        named("tác vụ định kỳ", &self.tasks);
+        named("lối tắt", &self.shortcuts);
+        named("đăng ký lớp hay liên kết đuôi tệp", &self.classes);
         if self.shortcuts_skipped > 0 {
-            out.push(NOTE_RECREATE_SHORTCUT_SKIPPED.to_string());
+            parts.push(format!("{} lối tắt khác", self.shortcuts_skipped));
         }
-        out
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        vec![clip(&format!("{NOTE_RECREATE_HEAD} {}.", parts.join("; ")))]
     }
 }
 
@@ -1697,16 +1688,21 @@ mod tests {
             classes: vec![],
         };
         let n = issues.notes();
-        assert_eq!(n.len(), 3);
-        assert!(n[0].starts_with(NOTE_RECREATE_SERVICE) && n[0].contains("AcmeSvc"));
-        assert!(n.iter().all(|s| s.chars().count() <= MAX_APP_NOTE_CHARS));
-        assert_eq!(n[2], NOTE_RECREATE_SHORTCUT_SKIPPED);
+        assert_eq!(n.len(), 1, "một câu cho mọi loại");
+        assert!(n[0].starts_with(NOTE_RECREATE_HEAD) && n[0].contains("AcmeSvc"));
+        assert_eq!(n[0].chars().count(), MAX_APP_NOTE_CHARS, "cắt");
+        let short = Issues {
+            shortcuts_skipped: 2,
+            ..Issues::default()
+        }
+        .notes();
+        assert_eq!(short, [format!("{NOTE_RECREATE_HEAD} 2 lối tắt khác.")]);
         let mut r = record(vec![]);
         r.notes = (0..MAX_APP_NOTES).map(|i| format!("câu {i}")).collect();
         add_notes(&mut r, &n);
         assert_eq!(r.notes.len(), MAX_APP_NOTES);
-        assert_eq!(r.notes.last(), Some(&n[2]));
-        add_notes(&mut r, &n[2..]);
+        assert!(r.notes.contains(&n[0]));
+        add_notes(&mut r, &n);
         assert_eq!(r.notes.len(), MAX_APP_NOTES, "không thêm trùng");
         assert!(!Issues::default().any());
         assert!(Issues::default().notes().is_empty());
@@ -2251,6 +2247,42 @@ mod tests {
         assert!(!a.components.contains(&rc));
         assert!(a.notes.iter().any(|n| n == NOTE_APP_ITEM_UNREADABLE));
         assert_eq!(a.install_tree, before);
+        m.check_apps().unwrap();
+        assert_install_trees(&m);
+    }
+
+    /// Yêu cầu sau #248: app đã đủ `MAX_APP_NOTES` ghi chú (có cảnh báo mất dữ liệu của `tos-apps`) cộng một mục không
+    /// đọc được, thiếu đăng ký lớp và thành phần phải tạo lại → mọi câu báo mất dữ liệu còn, ghi chú của quy tắc nhường
+    /// chỗ, không vượt trần, gói vẫn qua `check_apps`.
+    #[test]
+    fn full_notes_keep_loss_warnings() {
+        let (mut m, first, rc) = built_package();
+        let mut notes: Vec<String> = (0..MAX_APP_NOTES - 1)
+            .map(|i| format!("quy tắc {i}"))
+            .collect();
+        notes.insert(2, LOSS_WARNINGS[0].to_string());
+        m.apps[0].notes = notes;
+        let (id, path) = take(&mut m, ".acmerc");
+        assert_eq!(id, rc);
+        drop_app_item(&mut m, id, Some(&path), first);
+        apply_class_gaps(&mut m.apps, &[], true);
+        let recreate = Issues {
+            services: vec!["AcmeSvc".into()],
+            ..Issues::default()
+        }
+        .notes();
+        add_notes(&mut m.apps[0], &recreate);
+        let n = &m.apps[0].notes;
+        assert_eq!(n.len(), MAX_APP_NOTES);
+        for must in [
+            LOSS_WARNINGS[0],
+            NOTE_APP_ITEM_UNREADABLE,
+            NOTE_USER_CLASSES_MISSING,
+            recreate[0].as_str(),
+        ] {
+            assert!(n.iter().any(|x| x == must), "thiếu {must}");
+        }
+        assert_eq!(n[0], "quy tắc 0", "thứ tự giữ");
         m.check_apps().unwrap();
         assert_install_trees(&m);
     }
