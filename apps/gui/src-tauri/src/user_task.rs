@@ -1423,6 +1423,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two source SIDs both paired with this user (one person had two accounts on the old machine): only the
+    /// item's owner gets a profile root, so a path under the other source profile does not resolve.
+    #[test]
+    fn session_roots_with_two_sources_paired_with_me_map_only_the_items_owner() {
+        let (src, src2) = (Sid(SOURCE.into()), Sid(OTHER.into()));
+        let map = BTreeMap::from([
+            (src.clone(), Sid(ME.into())),
+            (src2.clone(), Sid(ME.into())),
+        ]);
+        let roots = session_roots(Some(&src), &map, &me(), &known(&[]));
+        let profiles: Vec<_> = roots
+            .keys()
+            .filter(|r| matches!(r, PathRoot::Profile(_)))
+            .collect();
+        assert_eq!(profiles, [&PathRoot::Profile(src.clone())]);
+        let ctx = ApplyContext {
+            roots,
+            sid_map: map,
+            ..ApplyContext::default()
+        };
+        assert_eq!(
+            ctx.resolve(&lp(PathRoot::Profile(src), r"AppData\x"))
+                .unwrap(),
+            std::path::Path::new(r"C:\Users\lan\AppData\x")
+        );
+        assert!(
+            ctx.resolve(&lp(PathRoot::Profile(src2), r"AppData\x"))
+                .is_err()
+        );
+    }
+
     /// The undo of a service or scheduled task step never runs in the session, whether found by its owner or by
     /// the kind it records; no applier is called.
     #[test]
