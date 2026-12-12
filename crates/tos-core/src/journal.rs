@@ -497,7 +497,7 @@ fn undo_step(
             Some((reason, keep))
         }
         Err(e) => {
-            tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
+            tracing::error!(step = i, owner = %entry.owner, os_code = ?crate::received::os_code(&e), "undo failed");
             failures.push(format!("bước {i}: {e}"));
             None
         }

@@ -76,8 +76,8 @@ trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó
 | 10 | Gửi qua mạng: ghim, mã ghép đôi | transport | Không: chỉ trong bộ nhớ | Giữ |
 | 11 | Privilege trên token, `AwakeGuard`, named pipe, UAC | agent, CLI, GUI | Không ghi đĩa | — |
 
-Log: agent không cài subscriber ghi file; GUI chỉ `eprintln`; tos-cli vai gửi chỉ in màn hình. Không có file log trên máy
-nguồn. Giữ như vậy: thêm log file cho vai gửi phải đặt trên ổ đích của gói hoặc qua ADR khác.
+Log: agent ghi nhật ký **mở trễ theo vai** (mục 8): máy nguồn chỉ trong RAM. GUI chỉ `eprintln`; tos-cli vai gửi chỉ in
+màn hình. Không có file log trên máy nguồn. Thêm log file cho vai gửi phải đặt trên ổ đích của gói hoặc qua ADR khác.
 
 ### 4. Điều kiện cho bản chép hive (ngoại lệ tạm, mục 3 dòng 4)
 
@@ -124,6 +124,46 @@ Thư mục OneDrive/Google Drive nằm trên ổ của máy nguồn, nên xuất
 Dòng cấm "Ghi lên máy nguồn. Máy nguồn chỉ được đọc." thêm: "Ngoại lệ và việc mở trễ theo vai: ADR 0018." Ngoại lệ mới
 phải qua ADR sửa đổi ADR 0018.
 
+### 8. Nhật ký agent mở trễ theo vai (CP-6, 2026-12-12)
+
+Bổ sung ADR 0008 (không mật khẩu, không đường dẫn người dùng, không dữ liệu mục trong nhật ký). Trước CP-6 agent không
+dựng subscriber nào, nên mọi dòng `tracing` của agent (kể cả thời gian Argon2) mất. tos-agent **không phải service**:
+GUI mở nó qua UAC mỗi lần chạy, trước khi biết vai, nên không được mở file nhật ký lúc khởi động (như staging, mục 2).
+
+- **Vùng đệm RAM trước.** Subscriber dựng ở đầu `win::run` (sau `take_env_var_at_startup`, `harden_dll_search` và đọc
+  tham số), ghi vào vùng đệm RAM 256 KiB (đầy thì bỏ dòng cũ nhất). Mã: `tos_core::agent_log::AgentLog`.
+- **File mở ở lần đầu agent làm việc của máy đích**, sau khi lệnh đã qua kiểm vai và trạng thái, trước lần ghi đĩa
+  đầu của lệnh đó: `Pair { role: Target }` (trước khi `NetPairing::start` tạo `incoming`), `Unlock` (đã tìm thấy gói
+  nhận qua mạng), `ImportFrom` (mở được gói, máy chưa ở vai nguồn), `Start` máy đích (đã có gói), `Rollback` (có
+  journal của gói). Lệnh bị từ chối trước đó không mở file. Mở xong thì xả vùng đệm vào file theo thứ tự.
+- **Vai nguồn khóa vĩnh viễn trong tiến trình.** `Scan`, `ExportTo`, `Pair { role: Source }` (sau kiểm của chúng): file
+  đang mở thì ghi một dòng cố định "agent chuyển sang vai máy nguồn, ngừng ghi nhật ký" rồi đóng; chưa mở thì không mở
+  chỉ để ghi dòng này. Từ đó tới khi agent thoát chỉ RAM, kể cả khi sau đó có lệnh máy đích: dòng của vai nguồn đang
+  trong RAM không bao giờ ra đĩa. Agent hôm nay không chặn đổi vai trong một tiến trình.
+- **Vị trí và quyền.** `%ProgramData%\TransferOS\logs\agent.log` (`--data-dir` thì dưới thư mục đó). `logs` mở từng cấp từ
+  gốc ổ theo handle, không đi qua liên kết; chủ sở hữu Administrators, DACL được bảo vệ Administrators + SYSTEM (như
+  `staging`). File mới tạo với security descriptor gắn lúc tạo, chủ sở hữu Administrators **tường minh**. File có sẵn
+  chỉ dùng khi không phải liên kết, chủ sở hữu là Administrators hoặc SYSTEM, và có đúng một liên kết cứng; không thì
+  chỉ RAM, không xóa, không sửa. Mở ghi nối, chia sẻ chỉ đọc: quản trị viên đọc được khi agent chạy; agent thứ hai (hai
+  GUI) không mở được → chỉ RAM, không tạo file thứ hai. Mã: `tos_win::logfile`.
+- **Cỡ.** Tối đa 3 file × 10 MiB (`agent.log`, `agent.1.log`, `agent.2.log`), xoay vòng lúc mở và trước khi một dòng
+  làm vượt cỡ; mọi lần ghi (cả xả RAM) qua một đường kiểm cỡ. Mỗi dòng tối đa 4 KiB kể cả dấu cắt, cắt không giữa một
+  ký tự UTF-8. Xoay không được (người khác đang mở file cũ không cho xóa) → chỉ RAM, không ghi vượt cỡ. File cũ khi xoay
+  chỉ đổi tên/xóa (không ghi vào), nên không kiểm chủ sở hữu.
+- **Mức cố định, không `RUST_LOG`.** Agent thừa hưởng môi trường của GUI (người dùng kiểm soát) và mức debug/trace của
+  crate bên thứ ba có thể ghi dữ liệu khung hay header. Crate `tos-*` mức `info`, crate khác `warn`. `--log-debug` (chỉ
+  bản debug, như `--no-elevate`) nâng `tos-*` lên `debug`. Không có đường nào từ GUI hay IPC đổi mức. tos-cli dùng cùng
+  bộ lọc (`tos_core::agent_log::log_filter`): file `info`, màn hình `warn`, `--log-debug` (có ở bản phát hành vì
+  tos-cli chạy bằng quyền người gõ lệnh và ghi ra nơi họ chọn) chỉ nâng `tos-*`.
+- **Panic hook** thay hook mặc định: chỉ vị trí (file:dòng) và một câu cố định, không đọc payload (có thể chứa giá trị
+  đã format). Panic ngay trong lúc giữ khóa nhật ký thì bỏ qua (tránh tự khóa).
+- **Nội dung.** Dòng lỗi phía máy đích không ghi câu lỗi có đường dẫn: chỉ mã mục, mã gói, mã OS (rà ở CP-6:
+  `applier` "apply failed", `journal` "undo failed", hoàn tác thư mục, `regkey` áp/hoàn tác khóa, staging, file sao lưu
+  phiên user). Thời gian Argon2 máy đích: `Unlock` ("package unlocked") và `ImportFrom` ổ rời ("drive package
+  unlocked"); máy nguồn vẫn đo bằng bấm giờ.
+- **Ngoài phạm vi.** Lệnh "xuất nhật ký" ở máy nguồn ra thư mục người dùng chọn: nếu cần thì đưa người dùng quyết, như
+  một ngoại lệ sửa ADR này.
+
 ## Ảnh hưởng
 
 | Làn | Việc |
@@ -147,6 +187,13 @@ Không đổi hợp đồng `tos-model`, `tos-ipc`, schema.
 - GUI (làn U): không còn `%LOCALAPPDATA%\com.transferos.gui\EBWebView` sau khi chạy từ máy sạch; thư mục dữ liệu nằm
   trong `%TEMP%\tos-wv-*` và bị xóa sau khi đóng app; giết tiến trình thì lần mở sau dọn; mở hai GUI cùng lúc không xóa
   thư mục của nhau (kiểm bằng tay trên máy thật, ghi trong PR); không còn `sessionStorage` trong mã.
+- CP-6 (mục 8): `tos-core` `agent_log` (vùng đệm trước khi mở, xoay vòng ≤ 3 file, dòng dài bị cắt, agent thứ hai chỉ
+  RAM, vai nguồn trước/sau vai đích, panic không ghi payload, `RUST_LOG=trace` không có tác dụng, `--log-debug` không
+  nâng crate ngoài; panic và `RUST_LOG` chạy trong tiến trình con); `tos-win` `logfile` (junction ở `logs`, file có sẵn
+  chủ khác, hardlink, agent thứ hai, xoay tên); `tos-agent` `log_tests` (máy đích: `ImportFrom` sai mật khẩu gói và gói
+  nền rồi đúng, gói dưới thư mục đánh dấu → có dòng Argon2, không mật khẩu, không đường dẫn; máy nguồn: `Hello`, `Scan`,
+  `ExportTo` có mật khẩu → không có `logs`, thư mục xuất không có `*.log`; đổi vai hai chiều; lệnh máy đích bị từ chối
+  không mở file; hàm kiểm "không lộ" có test bắt lộ).
 
 ## Hệ quả
 

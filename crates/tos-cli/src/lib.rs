@@ -173,18 +173,19 @@ pub struct TestMachine {
 }
 
 impl Env {
-    /// Máy thật: dữ liệu của tos-cli trong `%ProgramData%\TransferOS`.
-    pub fn real(ask: Ask) -> Self {
+    /// Máy thật: dữ liệu của tos-cli trong `%ProgramData%\TransferOS`. `log_debug`: `--log-debug` (crate `tos-*` mức
+    /// DEBUG; mức không bao giờ lấy từ `RUST_LOG`).
+    pub fn real(ask: Ask, log_debug: bool) -> Self {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
         Self {
             data_dir: PathBuf::from(base).join("TransferOS"),
             test: None,
             ask,
             warn: Box::new(|m| eprintln!("{m}")),
-            log: Box::new(|file| {
+            log: Box::new(move |file| {
                 let r = match file {
-                    Some(f) => tos_core::init_file_log(f),
-                    None => tos_core::init_screen_log(),
+                    Some(f) => tos_core::init_file_log(f, log_debug),
+                    None => tos_core::init_screen_log(log_debug),
                 };
                 if let Err(e) = r {
                     eprintln!("Cảnh báo: {e}");

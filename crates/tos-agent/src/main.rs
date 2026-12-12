@@ -6,6 +6,10 @@
 //! - `--no-elevate`: chế độ test (`launch_agent(.., false)`), **chỉ có ở bản debug**: không đòi quyền
 //!   admin, không kiểm thư mục exe của client (test chạy từ `target\debug\deps`).
 //! - `--data-dir`: thư mục dữ liệu (mặc định `%ProgramData%\TransferOS`, chung với `tos-cli`).
+//! - `--log-debug`: nhật ký mức debug cho crate `tos-*`, **chỉ có ở bản debug**. Mức không đọc từ `RUST_LOG`.
+//!
+//! Nhật ký (CP-6, ADR 0018 mục 8): vùng đệm RAM từ đầu; `data_dir\logs\agent.log` chỉ mở ở lần đầu agent làm việc của
+//! máy đích; máy nguồn không bao giờ ghi nhật ký ra đĩa.
 //!
 //! Mã thoát: 0 = client ngắt bình thường; 2 = sai tham số hoặc không đủ quyền; 1 = lỗi khác.
 
@@ -40,6 +44,7 @@ mod win {
 
     use tos_agent::real::{NetPairing, WinMachine};
     use tos_agent::{Agent, Config, deliver_to, pairing_channel};
+    use tos_core::agent_log::{AgentLog, Limits, win_store};
     use tos_ipc::Frame;
     use tos_win::pipe::{
         AGENT_TO_GUI_MAX_FRAME, FrameReader, GUI_TO_AGENT_MAX_FRAME, Peer, PipeServer, write_frame,
@@ -50,11 +55,13 @@ mod win {
         client_pid: u32,
         no_elevate: bool,
         data_dir: Option<PathBuf>,
+        log_debug: bool,
     }
 
     fn args() -> Result<Args, String> {
         let mut it = std::env::args().skip(1);
         let (mut pipe, mut pid, mut no_elevate, mut data_dir) = (None, None, false, None);
+        let mut log_debug = false;
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--pipe" => pipe = it.next(),
@@ -62,6 +69,8 @@ mod win {
                 // Chỉ bản debug (test): bản phát hành không bỏ kiểm tra client được (review PR #3).
                 "--no-elevate" if cfg!(debug_assertions) => no_elevate = true,
                 "--data-dir" => data_dir = it.next().map(PathBuf::from),
+                // Chỉ bản debug, như `--no-elevate`: bản phát hành không có đường nào nâng mức nhật ký.
+                "--log-debug" if cfg!(debug_assertions) => log_debug = true,
                 // Không có `--user-sid`: SID lấy từ token của client (review PR #3).
                 _ => return Err(format!("tham số lạ {a:?}")),
             }
@@ -71,12 +80,24 @@ mod win {
             client_pid: pid.ok_or("thiếu hoặc sai --client-pid")?,
             no_elevate,
             data_dir,
+            log_debug,
         })
     }
 
     pub fn run() -> Result<(), (i32, String)> {
         tos_win::pipe::harden_dll_search().map_err(|e| (1, e.to_string()))?;
         let a = args().map_err(|e| (2, e))?;
+        let data_dir = a.data_dir.clone().unwrap_or_else(|| {
+            let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+            PathBuf::from(base).join("TransferOS")
+        });
+        // Nhật ký: RAM trước, file mở khi biết là máy đích (`Agent::log_target`). Panic hook không ghi payload.
+        let log = AgentLog::new(win_store(data_dir.clone()), Limits::default());
+        if let Err(e) = log.install(a.log_debug) {
+            eprintln!("tos-agent: {e}");
+        }
+        std::panic::set_hook(AgentLog::panic_hook());
+        tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-agent start");
         let elevated = tos_win::privilege::is_elevated().map_err(|e| (1, e.to_string()))?;
         if !elevated && !a.no_elevate {
             return Err((2, "cần chạy với quyền quản trị".into()));
@@ -93,10 +114,6 @@ mod win {
             .and_then(|s| s.accept(&peer))
             .map_err(|e| (1, e.to_string()))?;
         let pipe = Arc::new(pipe);
-        let data_dir = a.data_dir.unwrap_or_else(|| {
-            let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-            PathBuf::from(base).join("TransferOS")
-        });
 
         // Một khóa cho mọi lần ghi để khung trả lời và khung sự kiện không xen nhau.
         let writer = Arc::new(Mutex::new(()));
@@ -150,6 +167,7 @@ mod win {
         let mut agent = Agent::new(cfg, machine, Box::new(pairing), emit);
         agent.set_session(gui_user, Some(staging));
         agent.set_user_backups(Arc::new(backups));
+        agent.set_log(log);
         // Máy nguồn (ADR 0011 phần C): `scan` trả lời trễ; token GUI cho AccessCheck luồng của mục
         // phiên user (ADR 0010 mục 4) lấy từ client của pipe này.
         let respond = {

@@ -198,7 +198,7 @@ pub fn scan(env: &mut Env, users: &[String]) -> Result<()> {
     }
     print_settings_summary(&p.manifest);
     println!(
-        "\nTổng: {} mục, {}. Bỏ qua {} mục (cache, file tạm, liên kết, file OneDrive chưa tải; đặt RUST_LOG=info để xem từng mục).",
+        "\nTổng: {} mục, {}. Bỏ qua {} mục (cache, file tạm, liên kết, file OneDrive chưa tải; chạy lại với --log-debug để xem từng mục).",
         p.manifest.items.len(),
         fmt_bytes(p.total_bytes),
         p.skipped

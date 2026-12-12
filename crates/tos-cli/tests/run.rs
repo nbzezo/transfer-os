@@ -454,7 +454,7 @@ fn summary_and_logs_never_contain_password() {
     let real_log = || -> tos_cli::OpenLog {
         Box::new(|f| {
             if let Some(f) = f {
-                let _ = tos_core::init_file_log(f);
+                let _ = tos_core::init_file_log(f, false);
             }
             tracing::info!("tos-cli start");
         })

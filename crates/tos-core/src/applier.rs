@@ -258,7 +258,8 @@ impl Applier for FileApplier<'_> {
             )),
         };
         let (status, message) = result.unwrap_or_else(|e| {
-            tracing::warn!(id = item.id.0, error = %e, "apply failed");
+            // Nhật ký không có câu lỗi (có đường dẫn người dùng, ADR 0008): chỉ mã mục và mã OS.
+            tracing::warn!(id = item.id.0, os_code = ?crate::received::os_code(&e), "apply failed");
             (ItemStatus::Failed, Some(e.to_string()))
         });
         ItemResult {
@@ -581,7 +582,7 @@ fn remove_file_force(path: &Path) -> Result<(), ModelError> {
 fn remove_dir_if_empty(path: &Path) -> Result<(), ModelError> {
     match disk::remove_empty_dir(path) {
         Err(ModelError::Io(e)) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
-            tracing::warn!(path = %path.display(), "undo: directory not empty, kept");
+            tracing::warn!("undo: directory not empty, kept");
             Ok(())
         }
         r => r,

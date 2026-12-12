@@ -3424,15 +3424,15 @@ fn staging_reopens_for_each_apply() {
 
 // ---- Mật khẩu gói qua IPC (ADR 0015 mục 7, P6-2b) --------------------------------------------
 
-/// Mật khẩu thử sinh lúc chạy: không có mật khẩu hằng số trong mã (ADR 0015).
-/// Chạy `f` và trả kết quả cùng chữ `tracing` đã log trên luồng hiện tại trong lúc chạy. Subscriber toàn cục, đặt một
-/// lần cho cả tệp test, ghi vào bộ đệm theo luồng: `with_default` theo luồng đua với bộ nhớ đệm interest của callsite
-/// khi test chạy song song (callsite gặp lần đầu ở luồng không có subscriber bị nhớ là tắt).
-fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
-    use std::cell::RefCell;
-    thread_local! {
-        static BUF: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
-    }
+thread_local! {
+    static BUF: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Nhật ký agent (CP-6) của test đang chạy trong `log_tests`: mọi sự kiện, từ mọi luồng, cũng ghi vào đó.
+static ROUTE: Mutex<Option<tos_core::agent_log::AgentLog>> = Mutex::new(None);
+
+/// Subscriber toàn cục duy nhất của tệp test: ghi vào bộ đệm theo luồng (`capture_logs`) và vào `ROUTE`.
+fn global_log() {
     struct ThreadBuf;
     impl std::io::Write for ThreadBuf {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -3441,6 +3441,10 @@ fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
                     v.extend_from_slice(b);
                 }
             });
+            if let Some(log) = ROUTE.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                use tracing_subscriber::fmt::MakeWriter;
+                let _ = log.make_writer().write_all(b);
+            }
             Ok(b.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -3456,6 +3460,14 @@ fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
             .finish();
         tracing::subscriber::set_global_default(sub).expect("chưa có subscriber toàn cục");
     });
+}
+
+/// Mật khẩu thử sinh lúc chạy: không có mật khẩu hằng số trong mã (ADR 0015).
+/// Chạy `f` và trả kết quả cùng chữ `tracing` đã log trên luồng hiện tại trong lúc chạy. Subscriber toàn cục, đặt một
+/// lần cho cả tệp test, ghi vào bộ đệm theo luồng: `with_default` theo luồng đua với bộ nhớ đệm interest của callsite
+/// khi test chạy song song (callsite gặp lần đầu ở luồng không có subscriber bị nhớ là tắt).
+fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+    global_log();
     BUF.with(|b| *b.borrow_mut() = Some(Vec::new()));
     let r = f();
     let bytes = BUF.with(|b| b.borrow_mut().take()).unwrap_or_default();
@@ -4221,4 +4233,5 @@ fn outgoing_holds_no_password() {
 }
 
 mod drive_tests;
+mod log_tests;
 mod received_tests;

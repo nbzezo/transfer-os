@@ -33,6 +33,7 @@ pub mod disk;
 pub mod firewall;
 mod hive_copy;
 pub mod locks;
+pub mod logfile;
 pub mod net;
 pub mod nofollow;
 pub mod onedrive;
