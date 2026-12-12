@@ -1,0 +1,1450 @@
+//! P5-1b (1/2): `build::build_apps` trên dữ liệu giả, mọi nền tảng. Mọi ca dựng manifest đều gọi
+//! `Manifest::check_apps()` (gồm `check_tier_b`) và phải qua.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use serde_json::json;
+use tos_apps::build::{
+    AppsBuilt, AppsInput, BuildSource, ExistingItem, MAX_INSTALL_ITEMS, NOTE_RULE_UNRESOLVED,
+    NOTE_SETTINGS_UNREADABLE, REASON_NO_INSTALL_DIR, REASON_NOT_SNAPSHOTTED,
+    REASON_SAME_INSTALL_DIR, REASON_TREE_TOO_LARGE, REASON_TREE_UNREADABLE, WARN_FORBIDDEN_KEY,
+    WARN_OTHER_USER, WalkError, WalkedTree, build_apps, forbidden_app_key,
+};
+use tos_apps::heuristic::{Entry, Listing};
+use tos_apps::rules::{AppRule, FileTarget, RegTarget, RuleSet};
+use tos_apps::runtime::RuntimeNeeds;
+use tos_apps::scan::{ScanResult, ScannedApp, Scope};
+use tos_apps::tier_b::{
+    DriverScan, FoundComponent, NOTE_DRIVERS_UNREADABLE, NOTE_NO_INSTALL_DIR, NOTE_NO_MAIN_EXE,
+    NOTE_SHARED_COMPONENT, TierBSource,
+};
+use tos_apps::winget::WingetMap;
+use tos_model::{
+    AppBlock, AppRecord, AppSource, AppStrategy, Arch, Collected, DirItem, FileItem, InstallScope,
+    InstallTree, Item, ItemId, ItemKind, LogicalPath, MAX_APP_NOTE_CHARS, MAX_APP_NOTES,
+    MachineInfo, Manifest, PathRoot, RegHive, RegistryItem, RunContext, SCHEMA_VERSION,
+    SettingItem, SettingKind, Sid, Tier, UserProfile, WingetHow,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Dữ liệu
+
+const SID: &str = "S-1-5-21-1-2-3-1001";
+
+fn sid() -> Sid {
+    Sid(SID.into())
+}
+
+fn user() -> UserProfile {
+    UserProfile {
+        sid: sid(),
+        account: r"MAY\an".into(),
+        profile_dir: r"C:\Users\an".into(),
+        is_domain: false,
+    }
+}
+
+fn pf(rel: &str) -> LogicalPath {
+    LogicalPath::new(PathRoot::ProgramFiles, rel).unwrap()
+}
+
+fn prof(rel: &str) -> LogicalPath {
+    LogicalPath::new(PathRoot::Profile(sid()), rel).unwrap()
+}
+
+fn file(p: LogicalPath) -> ItemKind {
+    ItemKind::File(FileItem {
+        path: p,
+        size: 1,
+        attributes: 0,
+        created_ft: 0,
+        modified_ft: 0,
+        sddl: None,
+        alt_streams: vec![],
+        blake3: None,
+    })
+}
+
+fn dir(p: LogicalPath) -> ItemKind {
+    ItemKind::Directory(DirItem {
+        path: p,
+        attributes: 0,
+        sddl: None,
+    })
+}
+
+fn setting(kind: SettingKind, name: &str, owner: Option<Sid>) -> Collected {
+    Collected {
+        owner,
+        kind: ItemKind::Setting(SettingItem {
+            kind,
+            name: name.into(),
+            payload: json!({ "token": "SECRET-123" }),
+            streams: vec![],
+        }),
+    }
+}
+
+fn app(name: &str, location: Option<&str>, icon: Option<&str>) -> ScannedApp {
+    ScannedApp {
+        name: name.into(),
+        version: Some("1.0".into()),
+        publisher: Some("Acme Corp".into()),
+        install_location: location.map(String::from),
+        sources: vec![AppSource::UninstallKey],
+        scope: Scope::Machine,
+        arch: Some(Arch::X64),
+        uninstall_keys: vec![],
+        uninstall_string: None,
+        msi_product_code: None,
+        package_full_name: None,
+        package_family: None,
+        estimated_size_kb: None,
+        display_icon: icon.map(String::from),
+    }
+}
+
+fn rule(name: &str, pattern: &str, files: &[&str], registry: &[&str]) -> AppRule {
+    AppRule {
+        name: name.into(),
+        category: "Test".into(),
+        display_match: vec![pattern.into()],
+        always: false,
+        winget_id: None,
+        files: files.iter().map(|s| s.to_string()).collect(),
+        exclude: vec![],
+        registry: registry.iter().map(|s| s.to_string()).collect(),
+        sensitive: false,
+        stop_processes: vec![],
+        notes: vec![],
+        license: None,
+        post: vec!["Đăng nhập lại.".into()],
+        source: "tos".into(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bản giả
+
+fn rel_under(prefix: &str, rel: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let p: Vec<String> = prefix.split('\\').map(str::to_lowercase).collect();
+    let r: Vec<String> = rel.split('\\').map(str::to_lowercase).collect();
+    r.len() >= p.len() && r[..p.len()] == p[..]
+}
+
+fn under(path: &LogicalPath, dir: &LogicalPath) -> bool {
+    path.root == dir.root && rel_under(&dir.rel, &path.rel)
+}
+
+fn same(a: &LogicalPath, b: &LogicalPath) -> bool {
+    under(a, b) && under(b, a)
+}
+
+/// Đường dẫn thật giả định → `LogicalPath` (chỉ vài gốc của bản giả).
+fn to_lp(raw: &str) -> Option<LogicalPath> {
+    let roots = [
+        (r"c:\program files (x86)", PathRoot::ProgramFilesX86),
+        (r"c:\program files", PathRoot::ProgramFiles),
+        (r"c:\users\an", PathRoot::Profile(sid())),
+        (r"d:", PathRoot::Drive('D')),
+    ];
+    let trimmed = raw.trim_end_matches('\\');
+    let lower = trimmed.to_lowercase();
+    for (p, root) in roots {
+        if lower == p {
+            return LogicalPath::new(root, "").ok();
+        }
+        if lower.starts_with(p) && lower[p.len()..].starts_with('\\') {
+            return LogicalPath::new(root, &trimmed[p.len() + 1..]).ok();
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Fake {
+    trees: Vec<(LogicalPath, Result<WalkedTree, WalkError>)>,
+    targets: Vec<(LogicalPath, Result<Vec<ItemKind>, String>)>,
+    /// Khóa đích (chữ thường) → các khóa (kể cả khóa con) `reg_tree` trả.
+    regs: Vec<(String, Result<Vec<String>, String>)>,
+    components: Vec<(Collected, Vec<LogicalPath>)>,
+    drivers: Vec<(LogicalPath, Result<DriverScan, String>)>,
+    pe: Vec<(LogicalPath, Arch)>,
+    runtimes: Vec<(LogicalPath, RuntimeNeeds)>,
+    walked: RefCell<Vec<LogicalPath>>,
+}
+
+impl Fake {
+    fn tree(mut self, d: LogicalPath, items: Vec<ItemKind>) -> Self {
+        self.trees.push((
+            d,
+            Ok(WalkedTree {
+                items,
+                ..Default::default()
+            }),
+        ));
+        self
+    }
+
+    fn walk(mut self, d: LogicalPath, r: Result<WalkedTree, WalkError>) -> Self {
+        self.trees.push((d, r));
+        self
+    }
+
+    fn target(mut self, p: LogicalPath, items: Vec<ItemKind>) -> Self {
+        self.targets.push((p, Ok(items)));
+        self
+    }
+
+    fn component(mut self, c: Collected, targets: &[LogicalPath]) -> Self {
+        self.components.push((c, targets.to_vec()));
+        self
+    }
+
+    fn driver(mut self, d: LogicalPath, r: Result<DriverScan, String>) -> Self {
+        self.drivers.push((d, r));
+        self
+    }
+
+    fn walked(&self) -> Vec<LogicalPath> {
+        self.walked.borrow().clone()
+    }
+}
+
+impl TierBSource for Fake {
+    fn components_in(&self, install_dirs: &[LogicalPath]) -> Result<Vec<FoundComponent>, String> {
+        let mut out = Vec::new();
+        for (item, targets) in &self.components {
+            for d in install_dirs {
+                if targets.iter().any(|t| under(t, d)) {
+                    out.push(FoundComponent {
+                        item: item.clone(),
+                        install_dir: d.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn drivers_in(&self, install_dir: &LogicalPath) -> Result<DriverScan, String> {
+        self.drivers
+            .iter()
+            .find(|(d, _)| same(d, install_dir))
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| Ok(DriverScan::default()))
+    }
+
+    fn pe_arch(&self, f: &LogicalPath) -> Option<Arch> {
+        self.pe.iter().find(|(p, _)| same(p, f)).map(|(_, a)| *a)
+    }
+
+    fn resolve_under(&self, raw: &str, install_dir: &LogicalPath) -> Option<LogicalPath> {
+        to_lp(raw).filter(|p| under(p, install_dir))
+    }
+
+    fn is_under(&self, path: &LogicalPath, dir: &LogicalPath) -> bool {
+        under(path, dir)
+    }
+}
+
+impl BuildSource for Fake {
+    fn to_logical(&self, install_location: &str, _scope: &Scope) -> Option<LogicalPath> {
+        to_lp(install_location)
+    }
+
+    fn walk_install(&self, d: &LogicalPath, max_items: usize) -> Result<WalkedTree, WalkError> {
+        assert_eq!(max_items, MAX_INSTALL_ITEMS);
+        self.walked.borrow_mut().push(d.clone());
+        self.trees
+            .iter()
+            .find(|(t, _)| same(t, d))
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| {
+                Ok(WalkedTree {
+                    items: vec![dir(d.clone())],
+                    ..Default::default()
+                })
+            })
+    }
+
+    fn walk_target(
+        &self,
+        t: &FileTarget,
+        excludes: &[LogicalPath],
+    ) -> Result<Vec<ItemKind>, String> {
+        let items = match self.targets.iter().find(|(p, _)| same(p, &t.path)) {
+            Some((_, r)) => r.clone()?,
+            None if t.is_dir => vec![dir(t.path.clone())],
+            None => vec![file(t.path.clone())],
+        };
+        Ok(items
+            .into_iter()
+            .filter(|k| {
+                let p = match k {
+                    ItemKind::File(f) => &f.path,
+                    ItemKind::Directory(d) => &d.path,
+                    _ => return true,
+                };
+                !excludes.iter().any(|x| under(p, x))
+            })
+            .collect())
+    }
+
+    fn reg_tree(&self, t: &RegTarget) -> Result<Vec<ItemKind>, String> {
+        let keys = match self
+            .regs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&t.key))
+        {
+            Some((_, r)) => r.clone()?,
+            None => vec![t.key.clone()],
+        };
+        Ok(keys
+            .into_iter()
+            .map(|key| {
+                ItemKind::RegistryKey(RegistryItem {
+                    hive: t.hive.clone(),
+                    key,
+                    view: t.view,
+                    sddl: None,
+                    values: vec![],
+                })
+            })
+            .collect())
+    }
+
+    fn runtimes(&self, d: &LogicalPath) -> RuntimeNeeds {
+        self.runtimes
+            .iter()
+            .find(|(p, _)| same(p, d))
+            .map(|(_, r)| r.clone())
+            .unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chạy
+
+#[derive(Default)]
+struct Case {
+    apps: Vec<ScannedApp>,
+    rules: Vec<AppRule>,
+    exported: BTreeSet<String>,
+    listing: Listing,
+    /// Mục đã có (thư mục dữ liệu), mã 0..n.
+    existing: Vec<ItemKind>,
+    outlook: Vec<ItemId>,
+}
+
+struct Out {
+    built: AppsBuilt,
+    manifest: Manifest,
+    first: u64,
+}
+
+impl Out {
+    fn app(&self, name: &str) -> &AppRecord {
+        self.built
+            .records
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("không có app {name}"))
+    }
+
+    fn item(&self, id: ItemId) -> &Item {
+        self.manifest.items.iter().find(|i| i.id == id).unwrap()
+    }
+
+    fn id_of(&self, p: &LogicalPath) -> Option<ItemId> {
+        self.manifest.items.iter().find_map(|i| match &i.kind {
+            ItemKind::File(f) if f.path == *p => Some(i.id),
+            ItemKind::Directory(d) if d.path == *p => Some(i.id),
+            _ => None,
+        })
+    }
+
+    fn settings(&self, a: &AppRecord) -> Vec<(SettingKind, String)> {
+        a.components
+            .iter()
+            .filter_map(|id| match &self.item(*id).kind {
+                ItemKind::Setting(s) => Some((s.kind, s.name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Đường dẫn `File`/`Directory` trong `components` của app.
+    fn paths(&self, a: &AppRecord) -> Vec<LogicalPath> {
+        a.components
+            .iter()
+            .filter_map(|id| match &self.item(*id).kind {
+                ItemKind::File(f) => Some(f.path.clone()),
+                ItemKind::Directory(d) => Some(d.path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn machine() -> MachineInfo {
+    MachineInfo {
+        hostname: "MAY".into(),
+        os_product: "Windows 11 Pro".into(),
+        os_build: 26100,
+        os_display_version: "24H2".into(),
+        arch: tos_model::Arch::X64,
+        locale: "vi-VN".into(),
+    }
+}
+
+fn run(case: &Case, fake: &Fake) -> Out {
+    let users = vec![user()];
+    let scan = ScanResult {
+        apps: case.apps.clone(),
+        winget_installed: case.exported.clone(),
+        warnings: vec![],
+    };
+    let rules = RuleSet::from(case.rules.clone());
+    let map = WingetMap::default();
+    let existing_items: Vec<Item> = case
+        .existing
+        .iter()
+        .enumerate()
+        .map(|(n, kind)| Item {
+            id: ItemId(n as u64),
+            group: "Tài liệu".into(),
+            context: RunContext::Admin,
+            owner: Some(sid()),
+            kind: kind.clone(),
+        })
+        .collect();
+    let existing: Vec<ExistingItem> = existing_items
+        .iter()
+        .map(|i| match &i.kind {
+            ItemKind::File(f) => ExistingItem {
+                id: i.id,
+                path: f.path.clone(),
+                is_dir: false,
+            },
+            ItemKind::Directory(d) => ExistingItem {
+                id: i.id,
+                path: d.path.clone(),
+                is_dir: true,
+            },
+            _ => panic!("mục đã có chỉ là File/Directory"),
+        })
+        .collect();
+    let first = existing.len() as u64 + 10;
+    let input = AppsInput {
+        scan: &scan,
+        rules: &rules,
+        winget_map: &map,
+        users: &users,
+        known: None,
+        listing: &case.listing,
+        target_arch: None,
+        first_item_id: first,
+        existing: &existing,
+        outlook_items: &case.outlook,
+    };
+    let built = build_apps(&input, fake);
+    // Mã mục mới tuần tự từ `first_item_id`.
+    for (n, item) in built.items.iter().enumerate() {
+        assert_eq!(item.id, ItemId(first + n as u64));
+    }
+    let mut items = existing_items;
+    items.extend(built.items.iter().cloned());
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        package_id: "0123456789abcdef".into(),
+        created_unix: 0,
+        source: machine(),
+        users,
+        items,
+        apps: built.records.clone(),
+        base: None,
+        presync: false,
+    };
+    if let Err(e) = manifest.check_apps() {
+        panic!("check_apps: {e}");
+    }
+    let ids: BTreeSet<ItemId> = manifest.items.iter().map(|i| i.id).collect();
+    for a in &manifest.apps {
+        assert!(a.components.iter().all(|id| ids.contains(id)), "{}", a.name);
+        assert!(a.notes.len() <= MAX_APP_NOTES);
+        assert!(
+            a.notes
+                .iter()
+                .all(|n| n.chars().count() <= MAX_APP_NOTE_CHARS)
+        );
+    }
+    Out {
+        built,
+        manifest,
+        first,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tổ hợp
+
+#[test]
+fn every_combination_passes_check_apps() {
+    let mut alpha = rule(
+        "Alpha",
+        "Alpha*",
+        &[r"%APPDATA%\Alpha\"],
+        &[r"HKCU\Software\Alpha"],
+    );
+    alpha.winget_id = Some("Alpha.Alpha".into());
+    let mut beta = rule("Beta", "Beta*", &[r"%PROGRAMDATA%\Beta\"], &[]);
+    beta.notes = vec!["Ghi chú của Beta.".into()];
+    let case = Case {
+        apps: vec![
+            app("Alpha Reinstall", Some(r"C:\Program Files\Alpha"), None),
+            app(
+                "Beta Copy",
+                Some(r"C:\Program Files\Beta"),
+                Some(r#""C:\Program Files\Beta\beta.exe",0"#),
+            ),
+            {
+                let mut a = app("Gamma Tool", Some(r"C:\Program Files\Gamma"), None);
+                a.publisher = Some("Gamma Soft".into());
+                a
+            },
+            app("Delta Driver", Some(r"C:\Program Files\Delta"), None),
+            app("Epsilon NoDir", None, None),
+            app("Zeta Root", Some(r"C:\Program Files"), None),
+            app("Eta Huge", Some(r"C:\Program Files\Eta"), None),
+            {
+                let mut a = app(
+                    "Theta Store",
+                    Some(r"C:\Program Files\WindowsApps\Theta"),
+                    None,
+                );
+                a.sources = vec![AppSource::Appx];
+                a.arch = None;
+                a
+            },
+        ],
+        rules: vec![
+            alpha,
+            beta,
+            rule("Delta", "Delta*", &[], &[]),
+            rule("Epsilon", "Epsilon*", &[], &[]),
+            rule("Zeta", "Zeta*", &[], &[]),
+            rule("Eta", "Eta*", &[], &[]),
+        ],
+        exported: ["Alpha.Alpha".to_string()].into(),
+        listing: Listing {
+            roaming: vec![Entry::new("Gamma Tool", &[])],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut fake = Fake::default()
+        .tree(
+            pf("Beta"),
+            vec![
+                dir(pf("Beta")),
+                file(pf(r"Beta\beta.exe")),
+                file(pf(r"Beta\unins000.exe")),
+                dir(pf(r"Beta\bin")),
+                file(pf(r"Beta\bin\x.dll")),
+            ],
+        )
+        .tree(
+            pf("Gamma"),
+            vec![dir(pf("Gamma")), file(pf(r"Gamma\gamma.exe"))],
+        )
+        .walk(
+            pf("Eta"),
+            Ok(WalkedTree {
+                items: vec![dir(pf("Eta"))],
+                over_limit: true,
+                skipped: 0,
+            }),
+        )
+        .driver(
+            pf("Delta"),
+            Ok(DriverScan {
+                drivers: vec![],
+                has_sys_file: true,
+            }),
+        )
+        .component(
+            setting(SettingKind::Service, "BetaSvc", None),
+            &[pf(r"Beta\beta.exe")],
+        );
+    fake.pe.push((pf(r"Beta\beta.exe"), Arch::Arm64));
+    fake.runtimes.push((
+        pf("Beta"),
+        RuntimeNeeds {
+            winget_ids: vec!["Microsoft.VCRedist.2015+.x64".into(), "bad id".into()],
+            notes: vec![],
+        },
+    ));
+    let out = run(&case, &fake);
+    assert_eq!(out.built.records.len(), 8);
+    // Chỉ app sơ bộ `CopyWhole` có thư mục cài ánh xạ được mới bị duyệt cây.
+    assert_eq!(fake.walked(), vec![pf("Beta"), pf("Gamma"), pf("Eta")]);
+
+    let a = out.app("Alpha Reinstall");
+    assert_eq!((a.tier, a.strategy), (Tier::Green, AppStrategy::Reinstall));
+    assert_eq!(a.winget_id.as_deref(), Some("Alpha.Alpha"));
+    assert_eq!(a.winget_match.unwrap().how, WingetHow::Catalog);
+    assert_eq!(a.rule.as_deref(), Some("Alpha"));
+    assert_eq!(a.scope, Some(InstallScope::Machine));
+    assert_eq!(a.install_dir, Some(pf("Alpha")));
+    assert_eq!(a.main_exe, None);
+    assert_eq!(a.install_tree, InstallTree::default());
+    assert!(a.guessed.is_empty() && a.sensitive.is_empty());
+    assert_eq!(a.components.len(), 2);
+    assert!(out.paths(a).contains(&prof(r"AppData\Roaming\Alpha")));
+
+    let b = out.app("Beta Copy");
+    assert_eq!((b.tier, b.strategy), (Tier::Green, AppStrategy::CopyWhole));
+    assert_eq!(b.winget_id, None);
+    assert!(b.blocks.is_empty());
+    assert_eq!(b.main_exe, Some(pf(r"Beta\beta.exe")));
+    assert_eq!(b.arch, Some(Arch::Arm64));
+    assert_eq!(b.install_tree, InstallTree { files: 3, dirs: 2 });
+    assert_eq!(b.runtimes, ["Microsoft.VCRedist.2015+.x64"]);
+    assert_eq!(
+        out.settings(b),
+        [(SettingKind::Service, "BetaSvc".to_string())]
+    );
+    assert!(b.notes.contains(&"Ghi chú của Beta.".to_string()));
+    for p in [pf("Beta"), pf(r"Beta\beta.exe"), pf(r"Beta\bin\x.dll")] {
+        assert!(out.paths(b).contains(&p), "{p:?}");
+    }
+
+    let g = out.app("Gamma Tool");
+    assert_eq!((g.tier, g.strategy), (Tier::Yellow, AppStrategy::CopyWhole));
+    assert_eq!(g.rule, None);
+    assert!(!g.guessed.is_empty());
+    assert!(g.guessed.iter().all(|id| g.components.contains(id)));
+    assert_eq!(g.main_exe, Some(pf(r"Gamma\gamma.exe")));
+
+    let d = out.app("Delta Driver");
+    assert_eq!((d.tier, d.strategy), (Tier::Red, AppStrategy::ManualOnly));
+    assert_eq!(d.blocks, [AppBlock::Driver]);
+    assert_eq!(d.main_exe, None);
+
+    let e = out.app("Epsilon NoDir");
+    assert_eq!(e.strategy, AppStrategy::ManualOnly);
+    assert_eq!(e.tier, Tier::Green);
+    assert!(e.blocks.is_empty());
+    assert_eq!(
+        e.reasons.last().map(String::as_str),
+        Some(REASON_NO_INSTALL_DIR)
+    );
+    assert!(e.notes.contains(&NOTE_NO_INSTALL_DIR.to_string()));
+    assert_eq!(e.install_dir, None);
+
+    let z = out.app("Zeta Root");
+    assert_eq!(z.strategy, AppStrategy::ManualOnly);
+    assert_eq!(z.blocks, [AppBlock::InstallDirUnmapped]);
+    // `install_tree` của app ở gốc đếm mọi mục dưới gốc trong manifest (`check_apps`).
+    assert_eq!(z.install_tree, InstallTree { files: 4, dirs: 3 });
+
+    let h = out.app("Eta Huge");
+    assert_eq!(h.strategy, AppStrategy::ManualOnly);
+    assert!(h.blocks.is_empty());
+    assert_eq!(
+        h.reasons.last().map(String::as_str),
+        Some(REASON_TREE_TOO_LARGE)
+    );
+    assert_eq!(h.install_tree, InstallTree::default());
+    assert_eq!(out.id_of(&pf("Eta")), None);
+
+    let t = out.app("Theta Store");
+    assert_eq!(t.strategy, AppStrategy::ManualOnly);
+    assert_eq!(t.blocks, [AppBlock::Packaged]);
+
+    // Không app nào chép nguyên khối mà không có cây.
+    for a in &out.built.records {
+        if a.strategy == AppStrategy::CopyWhole {
+            assert!(
+                a.install_tree.files > 0 && a.install_tree.dirs > 0,
+                "{}",
+                a.name
+            );
+        } else {
+            assert_eq!(a.main_exe, None, "{}", a.name);
+            assert!(out.settings(a).is_empty(), "{}", a.name);
+        }
+    }
+}
+
+#[test]
+fn guessed_and_sensitive_are_subsets() {
+    let mut keys = rule(
+        "Keys",
+        "Keys*",
+        &[r"%USERPROFILE%\.keys\"],
+        &[r"HKCU\Software\Keys"],
+    );
+    keys.sensitive = true;
+    let case = Case {
+        apps: vec![app("Keys Vault", None, None), {
+            let mut a = app("Foo Tool", None, None);
+            a.publisher = Some("Bar Labs".into());
+            a
+        }],
+        rules: vec![keys],
+        listing: Listing {
+            roaming: vec![Entry::new("Foo Tool", &[])],
+            hkcu_software: vec![Entry::new("Bar Labs", &["Foo Tool"])],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let fake = Fake::default().target(
+        prof(".keys"),
+        vec![dir(prof(".keys")), file(prof(r".keys\id"))],
+    );
+    let out = run(&case, &fake);
+    let k = out.app("Keys Vault");
+    assert_eq!(k.components.len(), 3);
+    assert_eq!(k.sensitive, k.components);
+    assert!(k.guessed.is_empty());
+    let f = out.app("Foo Tool");
+    assert_eq!(f.rule, None);
+    assert_eq!(f.guessed, f.components);
+    assert_eq!(f.components.len(), 2, "thư mục Roaming và khóa HKCU đoán");
+    assert!(f.sensitive.is_empty());
+}
+
+#[test]
+fn shared_component_of_unnested_dirs_belongs_to_nobody() {
+    let case = Case {
+        apps: vec![
+            app("Acme", Some(r"C:\Program Files\Acme"), None),
+            app("Beta", Some(r"C:\Program Files\Beta"), None),
+        ],
+        rules: vec![
+            rule("Acme", "Acme", &[], &[]),
+            rule("Beta", "Beta", &[], &[]),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .component(
+            setting(SettingKind::Service, "Shared", None),
+            &[pf(r"Acme\a.exe"), pf(r"Beta\b.dll")],
+        )
+        .component(
+            setting(SettingKind::Shortcut, "Acme.lnk", None),
+            &[pf(r"Acme\a.exe")],
+        );
+    let out = run(&case, &fake);
+    for name in ["Acme", "Beta"] {
+        let a = out.app(name);
+        assert_eq!(a.strategy, AppStrategy::CopyWhole);
+        assert!(
+            a.notes.contains(&NOTE_SHARED_COMPONENT.to_string()),
+            "{name}"
+        );
+        assert!(
+            !out.settings(a).iter().any(|(_, n)| n == "Shared"),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        out.settings(out.app("Acme")),
+        [(SettingKind::Shortcut, "Acme.lnk".to_string())]
+    );
+    assert!(!out.manifest.items.iter().any(|i| matches!(
+        &i.kind,
+        ItemKind::Setting(s) if s.name == "Shared"
+    )));
+}
+
+#[test]
+fn blocked_app_has_no_main_exe_nor_tree() {
+    let case = Case {
+        apps: vec![app(
+            "Acme",
+            Some(r"C:\Program Files\Acme"),
+            Some(r"C:\Program Files\Acme\acme.exe"),
+        )],
+        rules: vec![rule("Acme", "Acme", &[], &[])],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .tree(
+            pf("Acme"),
+            vec![dir(pf("Acme")), file(pf(r"Acme\acme.exe"))],
+        )
+        .driver(
+            pf("Acme"),
+            Ok(DriverScan {
+                drivers: vec!["acmedrv".into()],
+                has_sys_file: false,
+            }),
+        )
+        .component(
+            setting(SettingKind::Service, "AcmeSvc", None),
+            &[pf(r"Acme\acme.exe")],
+        );
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    assert_eq!((a.tier, a.strategy), (Tier::Red, AppStrategy::ManualOnly));
+    assert_eq!(a.main_exe, None);
+    assert_eq!(a.install_tree, InstallTree::default());
+    assert!(a.components.is_empty());
+    assert!(fake.walked().is_empty());
+    assert!(out.built.items.is_empty());
+}
+
+/// `.sys` chỉ thấy khi duyệt cây (`assemble`) → phân loại lại thành Đỏ, bỏ cây và thành phần tầng B.
+#[test]
+fn sys_file_in_tree_reclassifies_to_red() {
+    let case = Case {
+        apps: vec![app(
+            "Acme",
+            Some(r"C:\Program Files\Acme"),
+            Some(r"C:\Program Files\Acme\acme.exe"),
+        )],
+        rules: vec![rule("Acme", "Acme", &[], &[])],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .tree(
+            pf("Acme"),
+            vec![
+                dir(pf("Acme")),
+                file(pf(r"Acme\acme.exe")),
+                file(pf(r"Acme\drv\acme.sys")),
+            ],
+        )
+        .component(
+            setting(SettingKind::Service, "AcmeSvc", None),
+            &[pf(r"Acme\acme.exe")],
+        );
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    assert_eq!((a.tier, a.strategy), (Tier::Red, AppStrategy::ManualOnly));
+    assert_eq!(a.blocks, [AppBlock::Driver]);
+    assert_eq!(a.main_exe, None);
+    assert!(a.components.is_empty());
+    assert!(out.built.items.is_empty());
+    assert_eq!(fake.walked(), vec![pf("Acme")]);
+}
+
+#[test]
+fn existing_items_are_reused() {
+    let case = Case {
+        apps: vec![app("Acme", None, None)],
+        rules: vec![rule("Acme", "Acme", &[r"%APPDATA%\Acme\"], &[])],
+        existing: vec![
+            dir(prof(r"AppData\Roaming\Acme")),
+            file(prof(r"AppData\Roaming\ACME\settings.json")),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default().target(
+        prof(r"AppData\Roaming\Acme"),
+        vec![
+            dir(prof(r"AppData\Roaming\Acme")),
+            file(prof(r"AppData\Roaming\Acme\settings.json")),
+            file(prof(r"AppData\Roaming\Acme\new.json")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    assert_eq!(a.components.len(), 3);
+    assert!(a.components.contains(&ItemId(0)));
+    assert!(a.components.contains(&ItemId(1)));
+    assert!(a.components.contains(&ItemId(out.first)));
+    assert_eq!(out.built.items.len(), 1);
+    let new = &out.built.items[0];
+    assert_eq!(new.group, "Acme");
+    assert_eq!(
+        (new.context, new.owner.clone()),
+        (RunContext::Admin, Some(sid()))
+    );
+}
+
+#[test]
+fn class_service_task_cache_keys_never_become_registry_items() {
+    for (k, bad) in [
+        (r"Software\Classes\AcmeFile", true),
+        (r"SOFTWARE\WOW6432Node\Classes\CLSID\{1}", true),
+        (r"SYSTEM\CurrentControlSet\Services\Acme", true),
+        (r"SYSTEM\ControlSet001\Services\Acme\Parameters", true),
+        (
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\Acme",
+            true,
+        ),
+        (r"Software\Acme", false),
+        (r"Software\ClassesX", false),
+        (r"SOFTWARE\Acme\Classes", false),
+    ] {
+        assert_eq!(forbidden_app_key(k), bad, "{k}");
+    }
+
+    let case = Case {
+        apps: vec![app("Acme", None, None)],
+        rules: vec![rule(
+            "Acme",
+            "Acme",
+            &[],
+            &[
+                r"HKCU\Software\Acme",
+                r"HKCU\Software\Classes\AcmeFile",
+                r"HKLM\SYSTEM\CurrentControlSet\Services\Acme",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\Acme",
+                r"HKLM\SOFTWARE",
+            ],
+        )],
+        ..Default::default()
+    };
+    let mut fake = Fake::default();
+    fake.regs.push((
+        "SOFTWARE".into(),
+        Ok(vec![
+            r"SOFTWARE".into(),
+            r"SOFTWARE\Acme".into(),
+            r"SOFTWARE\Classes\.acme".into(),
+            r"SOFTWARE\WOW6432Node\Classes\CLSID".into(),
+        ]),
+    ));
+    let out = run(&case, &fake);
+    let keys: Vec<(RegHive, String, RunContext, Option<Sid>)> = out
+        .built
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::RegistryKey(r) => {
+                Some((r.hive.clone(), r.key.clone(), i.context, i.owner.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (
+                RegHive::User(sid()),
+                r"Software\Acme".to_string(),
+                RunContext::User,
+                Some(sid())
+            ),
+            (
+                RegHive::LocalMachine,
+                "SOFTWARE".to_string(),
+                RunContext::Admin,
+                None
+            ),
+            (
+                RegHive::LocalMachine,
+                r"SOFTWARE\Acme".to_string(),
+                RunContext::Admin,
+                None
+            ),
+        ]
+    );
+    assert_eq!(out.app("Acme").components.len(), 3);
+    assert_eq!(out.built.warnings, [WARN_FORBIDDEN_KEY]);
+}
+
+#[test]
+fn outlook_app_gets_outlook_items() {
+    let mut outlook = rule(
+        "Microsoft Outlook",
+        "*Outlook*",
+        &[r"%APPDATA%\Microsoft\Signatures\"],
+        &[],
+    );
+    outlook.stop_processes = vec!["outlook.exe".into()];
+    let case = Case {
+        apps: vec![
+            app("Microsoft Outlook 2016", None, None),
+            app("Outlook Helper", None, None),
+        ],
+        rules: vec![outlook],
+        existing: vec![
+            file(prof(r"Documents\Outlook Files\a.pst")),
+            file(prof(r"AppData\Local\Microsoft\Outlook\b.pst")),
+        ],
+        outlook: vec![ItemId(0), ItemId(1)],
+        ..Default::default()
+    };
+    let out = run(&case, &Fake::default());
+    let o = out.app("Microsoft Outlook 2016");
+    assert_eq!(o.rule.as_deref(), Some("Microsoft Outlook"));
+    assert!(o.components.contains(&ItemId(0)) && o.components.contains(&ItemId(1)));
+    assert!(o.guessed.is_empty() && o.sensitive.is_empty());
+    // Mục Outlook chỉ gắn vào app Outlook đầu tiên.
+    let h = out.app("Outlook Helper");
+    assert!(!h.components.contains(&ItemId(0)));
+}
+
+#[test]
+fn notes_are_capped_in_count_and_length() {
+    let mut r = rule("Acme", "Acme", &[], &[]);
+    r.license = Some("Bản quyền gắn tài khoản.".into());
+    r.notes = (1..=4).map(|n| format!("Ghi chú {n}.")).collect();
+    r.post = (1..=8).map(|n| format!("Việc sau {n}.")).collect();
+    let case = Case {
+        apps: vec![app("Acme", Some(r"C:\Program Files\Acme"), None)],
+        rules: vec![r],
+        ..Default::default()
+    };
+    let mut fake = Fake::default().tree(pf("Acme"), vec![dir(pf("Acme")), file(pf(r"Acme\a.exe"))]);
+    fake.runtimes.push((
+        pf("Acme"),
+        RuntimeNeeds {
+            winget_ids: vec![],
+            notes: vec!["Rất dài ".repeat(100)],
+        },
+    ));
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    assert_eq!(a.strategy, AppStrategy::CopyWhole);
+    assert_eq!(a.notes.len(), MAX_APP_NOTES);
+    assert_eq!(a.notes[0], "Bản quyền gắn tài khoản.");
+    let long = a.notes.iter().find(|n| n.starts_with("Rất dài")).unwrap();
+    assert_eq!(long.chars().count(), MAX_APP_NOTE_CHARS);
+    assert!(long.ends_with('…'));
+}
+
+#[test]
+fn warnings_and_fixed_texts_carry_no_names_or_paths() {
+    let mut r = rule(
+        "Lambda",
+        "Lambda*",
+        &[r"%APPDATA%\SECRETDIR\"],
+        &[r"HKCU\Software\Classes\SECRETKEY"],
+    );
+    r.winget_id = Some("Secret.Name".into());
+    r.post = vec![];
+    r.files.push(r"%PROGRAMDATA%\SECRETDATA\".into());
+    let case = Case {
+        apps: vec![
+            {
+                let mut a = app(
+                    "Lambda SECRETNAME",
+                    Some(r"C:\Program Files\SECRETDIR"),
+                    None,
+                );
+                a.publisher = Some("SECRETPUB".into());
+                a
+            },
+            {
+                let mut a = app("Other SECRETNAME", Some(r"C:\Users\x\SECRETDIR"), None);
+                a.scope = Scope::User(Sid("S-1-5-21-9-9-9-1009".into()));
+                a
+            },
+        ],
+        rules: vec![r],
+        ..Default::default()
+    };
+    let mut fake = Fake::default().driver(pf("SECRETDIR"), Err("denied SECRETDIR".into()));
+    fake.targets.push((
+        LogicalPath::new(PathRoot::ProgramData, "SECRETDATA").unwrap(),
+        Err("SECRETDATA".into()),
+    ));
+    let out = run(&case, &fake);
+    assert_eq!(out.built.records.len(), 1);
+    let a = out.app("Lambda SECRETNAME");
+    assert_eq!(a.tier, Tier::Red);
+    assert!(a.notes.contains(&NOTE_DRIVERS_UNREADABLE.to_string()));
+    assert!(a.notes.contains(&NOTE_SETTINGS_UNREADABLE.to_string()));
+    assert_eq!(out.built.warnings, [WARN_OTHER_USER, WARN_FORBIDDEN_KEY]);
+    let texts = out.built.warnings.iter().chain(&a.notes).chain(&a.reasons);
+    for t in texts {
+        for bad in ["SECRET", "Secret.Name", "Lambda", r"C:\", "S-1-5"] {
+            assert!(!t.contains(bad), "{t}");
+        }
+    }
+}
+
+/// `build.rs` không ghi log: tên app, hãng, mã winget, đường dẫn không thể lọt vào log (ADR 0008, C4).
+#[test]
+fn build_module_does_not_log() {
+    let code = include_str!("../src/build.rs");
+    for bad in ["tracing", "println!", "eprintln!", "log::", "dbg!"] {
+        assert!(!code.contains(bad), "{bad}");
+    }
+}
+
+#[test]
+fn rule_that_fails_to_resolve_gives_a_note() {
+    // Biến lạ: `validate` của quy tắc lỗi khi giải.
+    let bad = rule("Acme", "Acme", &[r"%WINDIR%\Acme\"], &[]);
+    let case = Case {
+        apps: vec![app("Acme", None, None)],
+        rules: vec![bad],
+        ..Default::default()
+    };
+    let out = run(&case, &Fake::default());
+    let a = out.app("Acme");
+    assert!(a.notes.contains(&NOTE_RULE_UNRESOLVED.to_string()));
+    assert!(a.components.is_empty());
+    assert_eq!(a.rule.as_deref(), Some("Acme"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// C9
+
+#[test]
+fn confident_winget_with_driver_is_red_not_reinstall() {
+    let mut r = rule("Acme", "Acme", &[], &[]);
+    r.winget_id = Some("Acme.Acme".into());
+    let case = Case {
+        apps: vec![
+            app("Acme", Some(r"C:\Program Files\Acme"), None),
+            app("Acme2", Some(r"C:\Program Files\Acme2"), None),
+        ],
+        rules: vec![r.clone(), {
+            let mut r2 = r;
+            r2.name = "Acme2".into();
+            r2.display_match = vec!["Acme2".into()];
+            r2
+        }],
+        exported: ["Acme.Acme".to_string()].into(),
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .driver(
+            pf("Acme"),
+            Ok(DriverScan {
+                drivers: vec![],
+                has_sys_file: true,
+            }),
+        )
+        .driver(pf("Acme2"), Err("lỗi".into()));
+    let out = run(&case, &fake);
+    for name in ["Acme", "Acme2"] {
+        let a = out.app(name);
+        assert_eq!(
+            (a.tier, a.strategy),
+            (Tier::Red, AppStrategy::ManualOnly),
+            "{name}"
+        );
+        assert_eq!(a.blocks, [AppBlock::Driver]);
+        assert!(a.winget_match.is_some());
+    }
+    assert!(
+        out.app("Acme2")
+            .notes
+            .contains(&NOTE_DRIVERS_UNREADABLE.to_string())
+    );
+    assert!(fake.walked().is_empty());
+}
+
+#[test]
+fn blocked_app_inside_documents_passes_check_apps() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![
+            dir(prof("Documents")),
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\tool.exe")),
+            file(prof(r"Documents\Tool\drv.sys")),
+            file(prof(r"Documents\report.docx")),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default().driver(
+        prof(r"Documents\Tool"),
+        Ok(DriverScan {
+            drivers: vec![],
+            has_sys_file: true,
+        }),
+    );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!((t.tier, t.strategy), (Tier::Red, AppStrategy::ManualOnly));
+    assert_eq!(t.scope, Some(InstallScope::User(sid())));
+    assert_eq!(t.install_tree, InstallTree { files: 2, dirs: 1 });
+    assert!(t.components.is_empty());
+}
+
+#[test]
+fn copy_whole_app_inside_documents_owns_existing_items_once() {
+    let mut a = app(
+        "Tool",
+        Some(r"C:\Users\an\Documents\Tool"),
+        Some(r"C:\Users\an\Documents\Tool\tool.exe"),
+    );
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        // Quy tắc thứ hai trỏ cả `Documents`: mục trong thư mục cài vẫn chỉ thuộc app chép nguyên khối.
+        rules: vec![rule(
+            "Tool",
+            "Tool",
+            &[r"%USERPROFILE%\Documents\Tool\"],
+            &[],
+        )],
+        existing: vec![
+            dir(prof("Documents")),
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\tool.exe")),
+            file(prof(r"Documents\report.docx")),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\tool.exe")),
+            file(prof(r"Documents\Tool\lib.dll")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::CopyWhole);
+    assert_eq!(t.main_exe, Some(prof(r"Documents\Tool\tool.exe")));
+    assert_eq!(t.install_tree, InstallTree { files: 2, dirs: 1 });
+    // Không nhân đôi: chỉ `lib.dll` là mục mới.
+    assert_eq!(out.built.items.len(), 1);
+    assert!(t.components.contains(&ItemId(1)) && t.components.contains(&ItemId(2)));
+    assert!(!t.components.contains(&ItemId(3)));
+    let new = &out.built.items[0];
+    assert_eq!(
+        (new.context, new.owner.clone()),
+        (RunContext::Admin, Some(sid()))
+    );
+}
+
+#[test]
+fn same_install_dir_keeps_the_first_app_only() {
+    let case = Case {
+        apps: vec![
+            app("Acme", Some(r"C:\Program Files\Acme"), None),
+            app("Acme Extra", Some(r"C:\Program Files\ACME\"), None),
+        ],
+        rules: vec![
+            rule("Acme", "Acme", &[], &[]),
+            rule("Acme Extra", "Acme Extra", &[], &[]),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .tree(
+            pf("Acme"),
+            vec![dir(pf("Acme")), file(pf(r"Acme\acme.exe"))],
+        )
+        .component(
+            setting(SettingKind::Service, "AcmeSvc", None),
+            &[pf(r"Acme\acme.exe")],
+        );
+    let out = run(&case, &fake);
+    let first = out.app("Acme");
+    assert_eq!(first.strategy, AppStrategy::CopyWhole);
+    assert_eq!(out.settings(first).len(), 1);
+    let second = out.app("Acme Extra");
+    assert_eq!(
+        (second.tier, second.strategy),
+        (Tier::Green, AppStrategy::ManualOnly)
+    );
+    assert!(second.blocks.is_empty());
+    assert_eq!(
+        second.reasons.last().map(String::as_str),
+        Some(REASON_SAME_INSTALL_DIR)
+    );
+    assert!(second.components.is_empty());
+    assert_eq!(second.main_exe, None);
+    assert_eq!(second.install_tree, InstallTree { files: 1, dirs: 1 });
+    assert_eq!(fake.walked(), vec![pf("Acme")]);
+}
+
+#[test]
+fn nested_apps_sharing_an_exe() {
+    let exe = r"C:\Program Files\Acme\Tool\tool.exe";
+    let case = Case {
+        apps: vec![
+            app("Acme", Some(r"C:\Program Files\Acme"), Some(exe)),
+            app("Acme Tool", Some(r"C:\Program Files\Acme\Tool"), Some(exe)),
+        ],
+        rules: vec![
+            rule("Acme", "Acme", &[], &[]),
+            rule("Acme Tool", "Acme Tool", &[], &[]),
+        ],
+        ..Default::default()
+    };
+    let child = vec![
+        dir(pf(r"Acme\Tool")),
+        file(pf(r"Acme\Tool\tool.exe")),
+        file(pf(r"Acme\Tool\t.dll")),
+    ];
+    let mut parent = vec![dir(pf("Acme")), file(pf(r"Acme\readme.txt"))];
+    parent.extend(child.clone());
+    let fake = Fake::default()
+        .tree(pf("Acme"), parent)
+        .tree(pf(r"Acme\Tool"), child)
+        .component(
+            setting(SettingKind::Service, "ToolSvc", None),
+            &[pf(r"Acme\Tool\tool.exe")],
+        );
+    let out = run(&case, &fake);
+    let p = out.app("Acme");
+    let c = out.app("Acme Tool");
+    assert_eq!(p.strategy, AppStrategy::CopyWhole);
+    assert_eq!(c.strategy, AppStrategy::CopyWhole);
+    assert_eq!(p.main_exe, None);
+    assert!(p.notes.contains(&NOTE_NO_MAIN_EXE.to_string()));
+    assert_eq!(c.main_exe, Some(pf(r"Acme\Tool\tool.exe")));
+    // Tệp trong thư mục con chỉ thuộc app con; app cha đếm cả cây.
+    assert_eq!(out.paths(p), [pf("Acme"), pf(r"Acme\readme.txt")]);
+    assert_eq!(out.paths(c).len(), 3);
+    assert_eq!(p.install_tree, InstallTree { files: 3, dirs: 2 });
+    assert_eq!(c.install_tree, InstallTree { files: 2, dirs: 1 });
+    // Thành phần trỏ vào thư mục sâu nhất thuộc app con.
+    assert!(out.settings(p).is_empty());
+    assert_eq!(
+        out.settings(c),
+        [(SettingKind::Service, "ToolSvc".to_string())]
+    );
+}
+
+#[test]
+fn tier_b_item_context_and_owner() {
+    let other = Sid("S-1-5-21-9-9-9-1009".into());
+    let case = Case {
+        apps: vec![app("Acme", Some(r"C:\Program Files\Acme"), None)],
+        rules: vec![rule("Acme", "Acme", &[], &[])],
+        ..Default::default()
+    };
+    let at = [pf(r"Acme\acme.exe")];
+    let fake = Fake::default()
+        .component(setting(SettingKind::Service, "Svc", None), &at)
+        .component(
+            setting(SettingKind::ScheduledTask, r"\Acme\User", Some(sid())),
+            &at,
+        )
+        .component(
+            setting(
+                SettingKind::ScheduledTask,
+                r"\Acme\Other",
+                Some(other.clone()),
+            ),
+            &at,
+        )
+        .component(
+            setting(SettingKind::ScheduledTask, r"\Acme\System", None),
+            &at,
+        )
+        .component(setting(SettingKind::Shortcut, "user.lnk", Some(sid())), &at)
+        .component(setting(SettingKind::Shortcut, "common.lnk", None), &at)
+        .component(
+            setting(SettingKind::Shortcut, "other.lnk", Some(other)),
+            &at,
+        )
+        .component(
+            setting(SettingKind::ClassRegistration, "AcmeFile", Some(sid())),
+            &at,
+        )
+        .component(setting(SettingKind::ClassRegistration, "CLSID", None), &at);
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    let got: Vec<(String, RunContext, Option<Sid>)> = a
+        .components
+        .iter()
+        .filter_map(|id| {
+            let i = out.item(*id);
+            match &i.kind {
+                ItemKind::Setting(s) => Some((s.name.clone(), i.context, i.owner.clone())),
+                _ => None,
+            }
+        })
+        .collect();
+    let want = [
+        ("Svc", RunContext::Admin, None),
+        (r"\Acme\User", RunContext::Admin, Some(sid())),
+        (r"\Acme\Other", RunContext::Admin, None),
+        (r"\Acme\System", RunContext::Admin, None),
+        ("user.lnk", RunContext::User, Some(sid())),
+        ("common.lnk", RunContext::Admin, None),
+        ("AcmeFile", RunContext::User, Some(sid())),
+        ("CLSID", RunContext::Admin, None),
+    ];
+    let want: Vec<(String, RunContext, Option<Sid>)> = want
+        .into_iter()
+        .map(|(n, c, o)| (n.to_string(), c, o))
+        .collect();
+    assert_eq!(got, want);
+    for i in &out.built.items {
+        assert_eq!(i.group, "Acme");
+    }
+}
+
+#[test]
+fn install_dir_on_unsnapshotted_drive_is_not_copied_whole() {
+    let mut a = app(
+        "Kappa",
+        Some(r"C:\Users\an\AppData\Local\Programs\Kappa"),
+        None,
+    );
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Kappa", "Kappa", &[], &[])],
+        ..Default::default()
+    };
+    let fake = Fake::default().walk(
+        prof(r"AppData\Local\Programs\Kappa"),
+        Err(WalkError::NotSnapshotted),
+    );
+    let out = run(&case, &fake);
+    let k = out.app("Kappa");
+    assert_eq!((k.tier, k.strategy), (Tier::Green, AppStrategy::ManualOnly));
+    assert!(k.blocks.is_empty());
+    assert_eq!(
+        k.reasons.last().map(String::as_str),
+        Some(REASON_NOT_SNAPSHOTTED)
+    );
+    assert!(k.components.is_empty());
+    assert!(out.built.items.is_empty());
+}
+
+#[test]
+fn walk_failing_midway_is_not_copied_whole() {
+    let cases: Vec<Result<WalkedTree, WalkError>> = vec![
+        Err(WalkError::Failed("lỗi giữa chừng".into())),
+        Ok(WalkedTree {
+            items: vec![dir(pf("Acme")), file(pf(r"Acme\a.exe"))],
+            over_limit: false,
+            skipped: 1,
+        }),
+        // Thiếu mục gốc: cây không đúng hợp đồng.
+        Ok(WalkedTree {
+            items: vec![file(pf(r"Acme\a.exe"))],
+            ..Default::default()
+        }),
+    ];
+    for walked in cases {
+        let case = Case {
+            apps: vec![app("Acme", Some(r"C:\Program Files\Acme"), None)],
+            rules: vec![rule("Acme", "Acme", &[], &[])],
+            ..Default::default()
+        };
+        let fake = Fake::default().walk(pf("Acme"), walked).component(
+            setting(SettingKind::Service, "AcmeSvc", None),
+            &[pf(r"Acme\a.exe")],
+        );
+        let out = run(&case, &fake);
+        let a = out.app("Acme");
+        assert_eq!(a.strategy, AppStrategy::ManualOnly);
+        assert_eq!(
+            a.reasons.last().map(String::as_str),
+            Some(REASON_TREE_UNREADABLE)
+        );
+        assert!(a.components.is_empty());
+        assert!(out.built.items.is_empty());
+    }
+}

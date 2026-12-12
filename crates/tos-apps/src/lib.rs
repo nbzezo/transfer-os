@@ -24,6 +24,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod browser;
+pub mod build;
 pub mod classify;
 pub mod heuristic;
 pub mod install;
