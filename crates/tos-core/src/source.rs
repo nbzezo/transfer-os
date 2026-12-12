@@ -39,6 +39,9 @@ use tos_win::settings::wifi::WifiCollector;
 use tos_win::vss::{Snapshot, SnapshotOptions, VssProgress};
 use tos_win::walk::{Exclusions, walk};
 
+pub use crate::apps_src::AppScanConfig;
+use crate::apps_src::{self, AppsPrepared, BuildParts, WinAppSource};
+
 /// Nơi nhận lời nhắn khi quét/đóng gói. `say`: thông tin; `warn`: cảnh báo (không kèm tiền tố
 /// "Cảnh báo:", bên nhận tự thêm nếu cần).
 pub trait Notes {
@@ -126,12 +129,22 @@ pub struct Sources {
     roots: Vec<(usize, &'static str, &'static str, PathBuf, LogicalPath)>,
     /// Thư mục đồng bộ đám mây của các user đã chọn (P2-14): không chép, chỉ nhắc đăng nhập lại.
     cloud: Vec<CloudFolder>,
+    /// Known Folder của từng user, cùng thứ tự `profiles` (AppData cho quy tắc app, vị trí lối tắt).
+    folders: Vec<Vec<KnownFolder>>,
+    /// Quét app (P5-1b); `None` = không quét, `Manifest.apps` rỗng (test, chạy không có quy tắc).
+    apps: Option<AppScanConfig>,
 }
 
 impl Sources {
     /// User sẽ chuyển.
     pub fn profiles(&self) -> &[UserProfile] {
         &self.profiles
+    }
+
+    /// Bật (`Some`) hay tắt (`None`, mặc định của [`find_roots`]) quét app đã cài khi [`prepare`] (P5-1b).
+    pub fn with_apps(mut self, apps: Option<AppScanConfig>) -> Self {
+        self.apps = apps;
+        self
     }
 
     /// Chữ ổ chứa dữ liệu được chuyển (thư mục dữ liệu và hồ sơ, nơi có cấu hình lập trình):
@@ -234,10 +247,13 @@ pub fn find_roots(
             roots.push((ui, name, group, path, at));
         }
     }
+    let (profiles, folders) = profiles.into_iter().unzip();
     Sources {
-        profiles: profiles.into_iter().map(|(u, _)| u).collect(),
+        profiles,
         roots,
         cloud,
+        folders,
+        apps: None,
     }
 }
 
@@ -367,6 +383,8 @@ pub struct Prepared {
     pub skipped: usize,
     /// File đọc lỗi khi đóng gói (đã bỏ khỏi manifest): đường dẫn trong hồ sơ.
     pub unreadable: Vec<String>,
+    /// Mã mục đầu tiên do bước dựng app thêm (mục từ mã này là của app, P5-1b).
+    app_items_from: u64,
 }
 
 impl Prepared {
@@ -450,6 +468,25 @@ impl Prepared {
         }
         let item = self.manifest.items.remove(pos);
         self.paths.remove(&id);
+        // P5-1b: mục thuộc cây thư mục cài của app chép nguyên khối → hạ app đó (và app tổ tiên) khỏi `CopyWhole`, bỏ cây
+        // và thành phần tầng B của nó (cổng máy đích C3: số mục của cây bằng `install_tree`); mục khác của app chỉ gỡ khỏi
+        // bản ghi, kèm ghi chú. Gói vẫn qua `check_apps`.
+        let path = match &item.kind {
+            ItemKind::File(f) => Some(f.path.clone()),
+            ItemKind::Directory(d) => Some(d.path.clone()),
+            _ => None,
+        };
+        let removed = crate::apps_src::drop_app_item(
+            &mut self.manifest,
+            id,
+            path.as_ref(),
+            self.app_items_from,
+        );
+        for r in &removed {
+            self.paths.remove(&r.id);
+            self.streams.remove(&r.id);
+            self.total_bytes = self.total_bytes.saturating_sub(item_bytes(r));
+        }
         if let Some(name) = crate::outlook::pst_name(&item) {
             // P4-9: tệp `.pst` thường bị Outlook giữ (không có bản chụp); câu cố định, không đường dẫn, không lỗi gốc.
             tracing::warn!(item = id.0, "outlook data file unreadable, skipped");
@@ -483,6 +520,11 @@ impl Prepared {
 
 /// Quét `src` thành manifest gói `package_id`, kèm mục cài đặt `gathered`. `vss`: đọc từ bản chụp
 /// (cần admin; file đang mở như PST vẫn đọc được).
+///
+/// Thứ tự: quét app (nếu [`Sources::with_apps`] bật; gồm `winget export`, **trước** khi chụp để không giữ bản chụp
+/// lâu, C6) → chụp (thêm ổ của mọi thư mục cài đổi được) → thư mục dữ liệu → Outlook → cài đặt → app
+/// (`tos_apps::build::build_apps`, mục của app dùng lại mã của mục đã có cùng đường dẫn). Cài đặt đi **trước** app để
+/// tệp cấu hình lập trình (`.gitconfig`, `.ssh`…) mà quy tắc app cũng chép thành một mục, không trùng đường dẫn trong gói.
 pub fn prepare(
     src: Sources,
     gathered: Gathered,
@@ -490,14 +532,38 @@ pub fn prepare(
     package_id: String,
     notes: &mut dyn Notes,
 ) -> Result<Prepared, ModelError> {
+    // C6: quét app (winget export tới 300 giây) trước khi chụp.
+    let apps_pre = src
+        .apps
+        .as_ref()
+        .and_then(|cfg| apps_src::pre_scan(cfg, &src.profiles, notes));
+    prepare_scanned(src, gathered, vss, package_id, apps_pre, notes)
+}
+
+/// [`prepare`] sau bước quét app (`apps_pre`: kết quả của `apps_src::pre_scan`, `None` khi tắt hay quét lỗi).
+fn prepare_scanned(
+    src: Sources,
+    gathered: Gathered,
+    vss: bool,
+    package_id: String,
+    apps_pre: Option<AppsPrepared>,
+    notes: &mut dyn Notes,
+) -> Result<Prepared, ModelError> {
     // Cài đặt đã thu trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
     let extra: Vec<PathBuf> = stream_sources(&gathered, &src.profiles).collect();
-    let mut drives = src.drives();
-    drives.extend(extra.iter().filter_map(|p| drive_letter(p)));
+    // Thư mục cài đang có trên máy vào danh sách chụp; ổ của **mọi** thư mục cài vào `drives` (tập ổ cấm ghi gói).
+    let app_paths: Vec<PathBuf> = apps_pre
+        .as_ref()
+        .map(AppsPrepared::snapshot_paths)
+        .unwrap_or_default();
+    let no_apps = BTreeSet::new();
+    let app_drives = apps_pre.as_ref().map_or(&no_apps, |p| &p.drives);
+    let drives = read_drives(src.drives(), &extra, app_drives);
     let snapshot = if vss && !src.profiles.is_empty() {
         notes.say("Đang chụp ổ đĩa (VSS) để đọc cả file đang mở...");
         let mut at = src.snapshot_paths();
         at.extend(extra.iter().map(PathBuf::as_path));
+        at.extend(app_paths.iter().map(PathBuf::as_path));
         // WMI dự phòng tắt (`wmi_fallback: None`): chờ người dùng quyết (P4-12).
         let s = Snapshot::create_with(&at, &SnapshotOptions::default(), &mut |p| notes.vss(p))
             .map_err(|e| ModelError::Other(format!("chụp ổ đĩa (VSS): {e}")))?;
@@ -510,6 +576,8 @@ pub fn prepare(
         profiles,
         roots,
         cloud: clouds,
+        folders,
+        apps: _,
     } = src;
     for t in cloud::manual_tasks(&clouds) {
         notes.say(&format!(
@@ -571,11 +639,26 @@ pub fn prepare(
             });
         }
     }
-    // P4-9: dữ liệu Outlook quét trên bản chụp (một lời gọi riêng). P5-1b đưa các mã mục này vào
-    // `AppRecord::components` của app Outlook khi thay `apps: vec![]` bên dưới.
-    let _outlook_items = add_outlook(&profiles, snapshot.as_ref(), &mut scan, notes);
+    // P4-9: dữ liệu Outlook quét trên bản chụp (một lời gọi riêng); P5-1b đưa các mã mục này vào
+    // `AppRecord::components` của app Outlook.
+    let outlook_items = add_outlook(&profiles, snapshot.as_ref(), &mut scan, notes);
     add_settings(gathered, &profiles, snapshot.as_ref(), &mut scan, notes)?;
-    let manifest = Manifest {
+    let (apps, first_app_item) = match &apps_pre {
+        Some(pre) => add_apps(
+            pre,
+            &AppsEnv {
+                profiles: &profiles,
+                folders: &folders,
+                clouds: &clouds,
+                snapshot: snapshot.as_ref(),
+            },
+            &outlook_items,
+            &mut scan,
+            notes,
+        ),
+        None => (vec![], scan.items.len() as u64),
+    };
+    let mut manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         base: None,
         presync: false,
@@ -584,8 +667,20 @@ pub fn prepare(
         source: tos_win::system::machine_info()?,
         users: profiles,
         items: scan.items,
-        apps: vec![],
+        apps,
     };
+    // Lưới an toàn: danh sách app không qua kiểm của gói (lỗi nội bộ) thì bỏ cả danh sách và mục của app (luôn ở cuối),
+    // để lần chạy vẫn đóng gói được dữ liệu và cài đặt.
+    if !manifest.apps.is_empty() && manifest.check_apps().is_err() {
+        tracing::warn!(apps = manifest.apps.len(), "app records invalid, dropped");
+        notes.warn(apps_src::WARN_APPS_INVALID);
+        let dropped = manifest.items.split_off(first_app_item as usize);
+        for item in &dropped {
+            scan.paths.remove(&item.id);
+            scan.total_bytes = scan.total_bytes.saturating_sub(item_bytes(item));
+        }
+        manifest.apps.clear();
+    }
     Ok(Prepared {
         manifest,
         paths: scan.paths,
@@ -595,7 +690,22 @@ pub fn prepare(
         total_bytes: scan.total_bytes,
         skipped,
         unreadable: vec![],
+        app_items_from: first_app_item,
     })
+}
+
+/// Ổ máy nguồn được đọc (`Prepared::drives`, cũng là tập ổ **cấm ghi gói**): ổ của thư mục dữ liệu, của file luồng cài
+/// đặt (`extra`) và ổ của mọi `InstallLocation` app (`apps`, P5-1b: `AppsPrepared::drives`, kể cả thư mục không chép
+/// được). Bên ghi gói kiểm ổ đích với tập này **sau** `prepare` (agent: `check_export_dir` dùng bản quét), nên thư mục
+/// cài ở ổ khác (Program Files trên D:) cũng bị chặn.
+fn read_drives(
+    mut base: BTreeSet<char>,
+    extra: &[PathBuf],
+    apps: &BTreeSet<char>,
+) -> BTreeSet<char> {
+    base.extend(extra.iter().filter_map(|p| drive_letter(p)));
+    base.extend(apps);
+    base
 }
 
 /// [`crate::outlook::add_items`] trên máy thật: đọc trong bản chụp nếu có; HKCU của user qua `UserHive` (không bao giờ
@@ -628,6 +738,64 @@ fn add_outlook(
         snapshot: snapshot.is_some(),
     };
     crate::outlook::add_items(profiles, &env, scan, notes)
+}
+
+/// Phần máy nguồn mà bước dựng app cần.
+struct AppsEnv<'a> {
+    profiles: &'a [UserProfile],
+    folders: &'a [Vec<KnownFolder>],
+    clouds: &'a [CloudFolder],
+    snapshot: Option<&'a Snapshot>,
+}
+
+/// P5-1b: dựng `Manifest.apps` và mục của app (`apps_src::build_into`) trên bản chụp nếu có, rồi thêm ghi chú "tạo lại
+/// bằng tay" cho app chép nguyên khối. Trả bản ghi app và mã mục app đầu tiên (mục từ mã đó là của app).
+fn add_apps(
+    pre: &AppsPrepared,
+    env: &AppsEnv,
+    outlook_items: &[ItemId],
+    scan: &mut Scanned,
+    notes: &mut dyn Notes,
+) -> (Vec<tos_model::AppRecord>, u64) {
+    let snapshot = env.snapshot;
+    let read = |p: &Path| match snapshot {
+        Some(s) => s.map(p).ok(),
+        None => Some(p.to_path_buf()),
+    };
+    let listing = apps_src::listing(env.profiles, env.folders, &read, snapshot);
+    let known = apps_src::known_folders(env.profiles, env.folders);
+    let scopes = pre
+        .scan
+        .apps
+        .iter()
+        .filter_map(|a| {
+            let dir = pre.roots.logical(a.install_location.as_deref()?)?;
+            Some((dir, a.scope.clone()))
+        })
+        .collect();
+    let src = WinAppSource::new(
+        env.profiles,
+        env.folders,
+        env.clouds,
+        &pre.roots,
+        &pre.dirs,
+        &read,
+    )
+    .with_user_classes(scopes, snapshot);
+    let read_file = |p: &LogicalPath| pre.roots.real(p).and_then(|r| read(&r));
+    let parts = BuildParts {
+        scan: &pre.scan,
+        rules: &pre.rules,
+        winget_map: &pre.winget_map,
+        users: env.profiles,
+        known: &known,
+        listing: &listing,
+        outlook_items,
+    };
+    let (mut records, first) = apps_src::build_into(&parts, &src, &read_file, scan, notes);
+    apps_src::class_gaps(&mut records, &src);
+    apps_src::add_recreate_notes(&mut records, &src);
+    (records, first)
 }
 
 /// Tổng byte dữ liệu gốc của `m`: file (luồng chính + ADS) và luồng của mục cài đặt.
@@ -933,6 +1101,7 @@ mod tests {
         let mut notes = Steps::default();
         let src = find_roots(vec![(user, vec![])], vec![], &mut notes);
         let prep = prepare(src, vec![], true, "goi-vss".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         let created = notes.0.len();
         assert!(created >= 3, "{:?}", notes.0);
         assert_eq!(notes.0[0].index, 1);
@@ -1039,6 +1208,7 @@ mod tests {
         };
         let gathered = vec![("Cá nhân hóa".to_string(), RunContext::User, wallpaper)];
         let mut prep = prepare(src, gathered, false, "goi-2".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         assert_eq!(prep.total_bytes, 14);
         assert_eq!(data_bytes(&prep.manifest), 14);
         assert!(prep.drives().contains(&drive_letter(tmp.path()).unwrap()));
@@ -1134,6 +1304,7 @@ mod tests {
             notes.warned
         );
         let mut prep = prepare(src, vec![], false, "goi-1".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         assert_eq!(prep.total_bytes, 17);
         let files = prep
             .manifest
@@ -1167,6 +1338,190 @@ mod tests {
         prep.finish(&mut notes);
     }
 
+    /// Soát #241 lần 2 và 3: ổ của **mọi** `InstallLocation` trong bản quét app vào tập ổ cấm ghi gói, đi qua
+    /// `prepare` (không gọi thẳng `read_drives`), kể cả thư mục không đổi được sang `LogicalPath` hay không tồn tại
+    /// (không chép, không chụp). UNC và chuỗi không phân tích được không thêm ổ.
+    #[test]
+    fn app_drive_is_forbidden_for_package() {
+        use crate::apps_src::tests::scanned;
+        use tos_apps::scan::{ScanResult, Scope};
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.txt"), b"abc").unwrap();
+        let u = user(tmp.path());
+        let folders = profile::known_folders(None, &u);
+        let base = drive_letter(tmp.path()).unwrap();
+        let run = |locs: &[&str]| {
+            let mut notes = Collect::default();
+            let src = find_roots(vec![(u.clone(), folders.clone())], vec![], &mut notes);
+            let scan = ScanResult {
+                apps: locs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| scanned(&format!("App{i}"), l, Scope::Machine))
+                    .collect(),
+                ..ScanResult::default()
+            };
+            let pre = crate::apps_src::prepared_from(
+                scan,
+                Default::default(),
+                Default::default(),
+                std::slice::from_ref(&u),
+            );
+            let prep =
+                prepare_scanned(src, vec![], false, "goi-o".into(), Some(pre), &mut notes).unwrap();
+            crate::apps_src::assert_install_trees(&prep.manifest);
+            prep.drives().clone()
+        };
+        let want = BTreeSet::from([base, 'D']);
+        // Không tồn tại, ngoài mọi gốc đã biết: bị lọc khỏi danh sách chép/chụp, ổ vẫn bị cấm.
+        assert_eq!(run(&[r"D:\Apps\Acme-khong-co-that"]), want);
+        // Tiền tố thiết bị, chữ thường: guard W0 không nhận, ổ vẫn bị cấm.
+        assert_eq!(run(&[r"\\?\d:\Program Files\Acme"]), want);
+        // UNC, chuỗi không phân tích được: không có ổ cục bộ nào được đọc.
+        let other = [
+            r"\\server\share\Acme",
+            r"\\?\UNC\server\share\Acme",
+            r"%KHONG_CO_BIEN_NAY%\Acme",
+            r"Acme",
+        ];
+        assert_eq!(run(&other), BTreeSet::from([base]));
+    }
+
+    /// P5-1b: bật quét app mà không có bộ quy tắc → không quét (không chạy winget, không đọc khóa Uninstall), `apps`
+    /// rỗng, đúng một cảnh báo cố định, các mục khác như khi tắt quét app.
+    #[test]
+    fn prepare_apps_without_rules_warns_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.txt"), b"abc").unwrap();
+        let u = user(tmp.path());
+        let folders = profile::known_folders(None, &u);
+        let run = |apps: Option<AppScanConfig>| {
+            let mut notes = Collect::default();
+            let src = find_roots(vec![(u.clone(), folders.clone())], vec![], &mut notes);
+            let prep = prepare(
+                src.with_apps(apps),
+                vec![],
+                false,
+                "goi-app".into(),
+                &mut notes,
+            )
+            .unwrap();
+            crate::apps_src::assert_install_trees(&prep.manifest);
+            (prep, notes)
+        };
+        let (off, off_notes) = run(None);
+        let missing = tmp.path().join("khong-co-rules");
+        let (on, on_notes) = run(Some(AppScanConfig::in_rules_dir(&missing, None)));
+        assert!(on.manifest.apps.is_empty());
+        assert_eq!(on.manifest.items, off.manifest.items);
+        assert_eq!(on.total_bytes, off.total_bytes);
+        let extra: Vec<&String> = on_notes
+            .warned
+            .iter()
+            .filter(|w| !off_notes.warned.contains(w))
+            .collect();
+        assert_eq!(extra, [apps_src::WARN_NO_RULES]);
+        assert!(!on_notes.said.iter().any(|s| s == apps_src::SAY_SCANNING));
+        for n in on_notes.warned.iter().chain(&on_notes.said) {
+            assert!(!n.contains(&*missing.to_string_lossy()), "{n}");
+        }
+    }
+
+    /// P5-1b trên máy thật: app giả (khóa Uninstall HKLM + thư mục trong Program Files, không quy tắc, không winget) được
+    /// quét trước khi chụp, chép nguyên khối từ bản chụp (đường đọc không phải đường thật), manifest qua `check_apps`
+    /// và đóng gói được. Ghi HKLM và Program Files của máy chạy test (dọn khi xong).
+    #[test]
+    #[ignore = "chỉ chạy trên VM: cần admin (VSS), ghi HKLM Uninstall và Program Files"]
+    fn vm_prepare_builds_copy_whole_app() {
+        use std::process::Command;
+        struct Cleanup(String, PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = Command::new("reg").args(["delete", &self.0, "/f"]).status();
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let tag = format!("{:08x}", std::process::id());
+        let name = format!("TosVmTestApp{tag}");
+        let pf_dir = PathBuf::from(std::env::var("ProgramFiles").unwrap()).join(&name);
+        let key = format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{name}");
+        let _cleanup = Cleanup(key.clone(), pf_dir.clone());
+        fs::create_dir_all(pf_dir.join("lib")).unwrap();
+        fs::write(pf_dir.join("tosvm.exe"), b"MZ").unwrap();
+        fs::write(pf_dir.join(r"lib\a.dll"), b"dll").unwrap();
+        for (v, d) in [
+            ("DisplayName", name.as_str()),
+            ("DisplayVersion", "1.0"),
+            ("InstallLocation", &*pf_dir.to_string_lossy()),
+        ] {
+            let ok = Command::new("reg")
+                .args(["add", &key, "/v", v, "/t", "REG_SZ", "/d", d, "/f"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "reg add {v}");
+        }
+        let rules = tempfile::tempdir().unwrap();
+        fs::create_dir_all(rules.path().join("apps")).unwrap();
+        fs::write(rules.path().join("excluded.json"), b"[]").unwrap();
+        fs::write(rules.path().join("winget-map.json"), b"{}").unwrap();
+        let me = profile::current_user_sid().unwrap();
+        let mut notes = Collect::default();
+        let mut profiles = real_profiles(&mut notes).unwrap();
+        profiles.retain(|(u, _)| u.sid.0 == me);
+        assert_eq!(profiles.len(), 1, "hồ sơ của user chạy test");
+        let src = find_roots(profiles, vec![], &mut notes)
+            .with_apps(Some(AppScanConfig::in_rules_dir(rules.path(), None)));
+        let prep = prepare(src, vec![], true, "goi-app-vm".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
+        prep.manifest.check_apps().unwrap();
+        assert!(
+            prep.drives().contains(&drive_letter(&pf_dir).unwrap()),
+            "ổ của thư mục cài app phải nằm trong tập cấm ghi gói"
+        );
+        let app = prep
+            .manifest
+            .apps
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("{:?}", notes.warned));
+        assert_eq!(
+            app.strategy,
+            tos_model::AppStrategy::CopyWhole,
+            "{:?}",
+            app.reasons
+        );
+        let dir = LogicalPath::new(PathRoot::ProgramFiles, name.as_str()).unwrap();
+        assert_eq!(app.install_dir.as_ref(), Some(&dir));
+        assert_eq!(
+            app.main_exe,
+            Some(LogicalPath::new(PathRoot::ProgramFiles, format!(r"{name}\tosvm.exe")).unwrap())
+        );
+        assert_eq!((app.install_tree.files, app.install_tree.dirs), (2, 2));
+        let files: Vec<&Item> = prep
+            .manifest
+            .items
+            .iter()
+            .filter(|i| app.components.contains(&i.id) && matches!(i.kind, ItemKind::File(_)))
+            .collect();
+        assert_eq!(files.len(), 2);
+        for f in &files {
+            assert!(
+                !prep.paths[&f.id].starts_with(&pf_dir),
+                "đọc trong bản chụp"
+            );
+        }
+        pack(&prep, &mut Mem::default(), None, None, &mut |_, _, _| {}).unwrap();
+        prep.finish(&mut notes);
+        for n in notes.warned.iter().chain(&notes.said) {
+            assert!(!n.contains(&name), "lời nhắn không có tên app: {n}");
+        }
+    }
+
     /// Mục `.pst` (nhóm Outlook) có tên `name` trong `prep`.
     fn outlook_pst<'a>(prep: &'a Prepared, name: &str) -> Vec<&'a Item> {
         prep.manifest
@@ -1197,6 +1552,7 @@ mod tests {
         let mut notes = Collect::default();
         let src = find_roots(vec![(u, folders)], vec![], &mut notes);
         let mut prep = prepare(src, vec![], false, "goi-ol".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         let pst = outlook_pst(&prep, "thu.pst");
         assert_eq!(pst.len(), 1, "một file một mục");
         let pst_id = pst[0].id;
@@ -1245,6 +1601,7 @@ mod tests {
         let mut notes = Collect::default();
         let src = find_roots(vec![(u, vec![])], vec![], &mut notes);
         let prep = prepare(src, vec![], true, "goi-ol-vss".into(), &mut notes).unwrap();
+        crate::apps_src::assert_install_trees(&prep.manifest);
         let pst = outlook_pst(&prep, "a.pst");
         assert_eq!(pst.len(), 1, "{:?}", notes.warned);
         let id = pst[0].id;

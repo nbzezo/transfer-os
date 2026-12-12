@@ -106,12 +106,19 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
     // Thu cài đặt trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
     let gathered = collect_settings(env, src.profiles());
     Ok(source::prepare(
-        src,
+        src.with_apps(cli_app_scan()),
         gathered,
         vss,
         package_id,
         &mut Screen,
     )?)
+}
+
+/// Quét app khi đóng gói bằng tos-cli: **luôn tắt**. CLI chưa có bước chọn mục app; bật lại khi CLI có cấu hình chọn
+/// (làn C). Quét app dựng mục `sensitive` (mật khẩu đã lưu…) và `guessed`; CLI đóng gói không qua bước chọn nên sẽ mang
+/// theo hết, trái ADR 0013 mục 1 (không tích hộ). Đường GUI (tos-agent) có màn Chọn và `Prepared::narrow`.
+fn cli_app_scan() -> Option<source::AppScanConfig> {
+    None
 }
 
 /// Chạy các collector cài đặt cho các user đã chọn. Máy cũ thu đủ mục của user (GUI áp sau); khi
@@ -995,6 +1002,12 @@ mod tests {
 
     /// Từ chối `open`/`prune` theo trạng thái gói ở máy mới → dừng hẳn (kể cả khi bọc qua `ModelError`, như đường
     /// `pack`); mất kết nối → thử lại.
+    /// Soát #241 lần 2: CLI không quét app (không có bước chọn mục `sensitive`/`guessed`), ở mọi đường của CLI.
+    #[test]
+    fn cli_never_scans_apps() {
+        assert_eq!(cli_app_scan(), None);
+    }
+
     #[test]
     fn target_refusals_stop_sending() {
         use tos_transport::net::{OpenRefusal, PruneRefusal};

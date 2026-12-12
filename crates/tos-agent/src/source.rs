@@ -77,6 +77,11 @@ pub trait SourceEnv: Send + Sync {
     fn pending_uploads(&self, _user: &UserProfile) -> Vec<Result<PendingUploads, String>> {
         Vec::new()
     }
+    /// Quét app đã cài khi quét máy (P5-1b). Mặc định không quét (test không cần winget hay app thật); máy thật:
+    /// quy tắc trong `rules\` cạnh chương trình.
+    fn apps(&self) -> Option<core_src::AppScanConfig> {
+        None
+    }
 }
 
 /// Một bản quét: dữ liệu đã chuẩn bị (kèm bản chụp) và vật giữ của [`SourceEnv::hold`].
@@ -384,7 +389,7 @@ fn scan_inner(cx: &Ctx, users: Option<Vec<Sid>>, package_id: String) -> Result<S
     let list: Vec<UserProfile> = profiles.iter().map(|(u, _)| u.clone()).collect();
     warn_pending_uploads(cx.env.as_ref(), &list, &mut notes);
     let cloud = cx.env.cloud(&list);
-    let src = core_src::find_roots(profiles, cloud, &mut notes);
+    let src = core_src::find_roots(profiles, cloud, &mut notes).with_apps(cx.env.apps());
 
     let (session, local): (Vec<_>, Vec<_>) =
         cx.env.collectors().into_iter().partition(|c| {
@@ -904,6 +909,9 @@ impl SourceEnv for RealSource {
     }
     fn pending_uploads(&self, user: &UserProfile) -> Vec<Result<PendingUploads, String>> {
         core_src::real_pending_uploads(user)
+    }
+    fn apps(&self) -> Option<core_src::AppScanConfig> {
+        core_src::AppScanConfig::beside_exe()
     }
     fn system_drive(&self) -> Option<char> {
         std::env::var("SystemDrive")

@@ -1054,6 +1054,8 @@ fn user_settings_become_manual_tasks() {
         manifest.contains("JAVA_HOME"),
         "máy cũ vẫn thu mục của user"
     );
+    let m: tos_model::Manifest = serde_json::from_str(&manifest).unwrap();
+    assert!(m.apps.is_empty(), "CLI không quét app (chưa có bước chọn)");
 
     target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
     check_transferred(&lab);
