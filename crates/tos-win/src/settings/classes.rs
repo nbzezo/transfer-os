@@ -10,9 +10,10 @@
 //!   cho máy đang chạy, [`user_class_sources`] cho `UsrClass.dat` của user), chỉ lấy gốc có giá trị
 //!   `path` trỏ vào thư mục cài hoặc được một gốc như thế tham chiếu.
 //! - Áp: [`ClassApplier`] (đăng ký bởi PR C). Gốc chưa có: bản ghi sở hữu → `RegCreateKeyExW` →
-//!   giá trị `TransferOSMarker` đầu tiên → mỗi khóa một bản ghi rồi mới tạo. Gốc đã có: giống →
-//!   `Skipped`, khác → `Manual` (có `path` thì kèm bản ghi bảo vệ); đuôi file đã có thì chỉ thêm
-//!   tên vào `OpenWithProgids`.
+//!   giá trị `TransferOSMarker` đầu tiên → mỗi khóa một bản ghi rồi mới tạo. Gốc đã có (mở không
+//!   theo liên kết): bản ghi bảo vệ quyết định **trước mọi kiểm khác** theo nội dung thật của gốc
+//!   (còn trỏ vào thư mục cài) hoặc payload có `path`; rồi giống hai chiều → `Skipped`, khác hay có
+//!   bản ghi bảo vệ → `Manual`; đuôi file đã có thì chỉ thêm tên vào `OpenWithProgids`.
 //! - Hoàn tác: mọi thao tác trên handle đã mở (không theo liên kết registry) và đã kiểm dấu; gốc
 //!   chỉ bị xóa khi chỉ còn dấu, bằng `NtDeleteKey` trên chính handle đó. Không bao giờ xóa cả cây.
 
@@ -798,6 +799,14 @@ impl fmt::Debug for ClassAdded {
     }
 }
 
+/// Bản ghi khóa `OpenWithProgids` Transfer OS tạo dưới đuôi file có sẵn (chưa có khóa đó):
+/// `{"added_key":[scope, view, gốc]}`, ghi **trước** khi tạo. Hoàn tác xóa khóa khi rỗng.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClassAddedKey {
+    pub added_key: (ClassScope, ClassView, String),
+}
+
 /// Một bản ghi journal của `class_registration`, phân biệt theo trường.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(untagged)]
@@ -806,6 +815,7 @@ pub enum ClassRecord {
     Key(ClassKeyUndo),
     Guard(ClassGuard),
     Added(ClassAdded),
+    AddedKey(ClassAddedKey),
 }
 
 fn check_key_path(path: &str) -> bool {
@@ -836,6 +846,10 @@ impl ClassRecord {
             Self::Added(a) => {
                 let (_, view, root, name, _) = &a.added;
                 is_file_ext(root) && *view == ClassView::Native && is_prog_id(name)
+            }
+            Self::AddedKey(a) => {
+                let (_, view, root) = &a.added_key;
+                is_file_ext(root) && *view == ClassView::Native
             }
         };
         ok.then_some(())
@@ -1026,7 +1040,8 @@ pub(crate) fn string_points_into(s: &str, install_dir: &str) -> bool {
     }
 }
 
-/// Cây dưới `key` (không theo liên kết) có chuỗi trỏ vào `install_dir`. Vượt trần → `true`.
+/// Cây dưới `key` (không theo liên kết) có chuỗi trỏ vào `install_dir`. Vượt trần hay gặp khóa
+/// liên kết (giá trị `REG_LINK`: không biết đích trỏ đi đâu) → `true`.
 fn tree_points_into(
     key: &RegKey,
     install_dir: &str,
@@ -1040,9 +1055,10 @@ fn tree_points_into(
     }
     for v in key.enum_values() {
         let (_, v) = v?;
-        if strings_of(&v)
-            .iter()
-            .any(|s| string_points_into(s, install_dir))
+        if v.vtype == RegType::REG_LINK
+            || strings_of(&v)
+                .iter()
+                .any(|s| string_points_into(s, install_dir))
         {
             return Ok(true);
         }
@@ -1066,8 +1082,9 @@ fn tree_points_into(
     Ok(false)
 }
 
+/// Gốc `root` dưới `base`, mở từng cấp **không theo liên kết** (chỉ đọc); không có → `None`.
 fn exists(base: &RegKey, root: &str, view: ClassView) -> io::Result<Option<RegKey>> {
-    match base.open_subkey_with_flags(root, KEY_READ | view.flag()) {
+    match open_nolink(base, root, KEY_READ, view) {
         Ok(k) => Ok(Some(k)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -1161,6 +1178,8 @@ pub(crate) enum Step {
     KeyRecorded(usize),
     /// Khóa thứ n đã tạo, chưa ghi giá trị.
     KeyCreated(usize),
+    /// Bản ghi `added_key` đã ghi, chưa tạo khóa `OpenWithProgids`.
+    AddedKeyRecorded,
     /// Bản ghi `added` thứ n đã ghi, chưa ghi giá trị.
     AddedRecorded(usize),
 }
@@ -1372,13 +1391,15 @@ fn prog_id_exists(reg: &ClassRegistry, scope: ClassScope, user: Option<&Sid>, na
         )
 }
 
-/// Mọi khóa/giá trị đã dựng có mặt với dữ liệu trùng (REG_SZ).
+/// Gốc có sẵn **giống** bản đã dựng, hai chiều: mọi khóa/giá trị đã dựng có mặt với dữ liệu trùng
+/// (REG_SZ), và gốc không có khóa hay giá trị nào ngoài bản đã dựng ([`only_built`]). Mở không
+/// theo liên kết.
 fn same_as(existing: &RegKey, built: &[BuiltKey], view: ClassView) -> io::Result<bool> {
     for k in built {
         let key = if k.path.is_empty() {
             None
         } else {
-            match existing.open_subkey_with_flags(&k.path, KEY_READ | view.flag()) {
+            match open_nolink(existing, &k.path, KEY_READ, view) {
                 Ok(c) => Some(c),
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(e),
@@ -1389,6 +1410,67 @@ fn same_as(existing: &RegKey, built: &[BuiltKey], view: ClassView) -> io::Result
             if read_raw(key, name)?.as_ref().and_then(sz_of).as_deref() != Some(data.as_str()) {
                 return Ok(false);
             }
+        }
+    }
+    only_built(existing, "", built, view, 0, &mut 0)
+}
+
+/// Khóa `key` (đường dẫn `path` tính từ gốc) và cây dưới nó chỉ có khóa và giá trị của bản đã
+/// dựng. Khóa trung gian không có trong bản dựng (cha của một khóa đã dựng) phải không có giá trị.
+/// Vượt trần → `false` (không giống).
+fn only_built(
+    key: &RegKey,
+    path: &str,
+    built: &[BuiltKey],
+    view: ClassView,
+    depth: usize,
+    seen: &mut usize,
+) -> io::Result<bool> {
+    *seen += 1;
+    if *seen > MAX_SCAN_KEYS || depth > MAX_SCAN_DEPTH {
+        return Ok(false);
+    }
+    let own = built.iter().find(|k| k.path.eq_ignore_ascii_case(path));
+    if own.is_none() {
+        let prefix = format!("{path}\\");
+        let ancestor = path.is_empty()
+            || built.iter().any(|k| {
+                k.path.len() > prefix.len()
+                    && k.path
+                        .get(..prefix.len())
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&prefix))
+            });
+        if !ancestor {
+            return Ok(false);
+        }
+    }
+    for v in key.enum_values() {
+        let (name, _) = v?;
+        let known =
+            own.is_some_and(|k| k.values.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)));
+        if !known {
+            return Ok(false);
+        }
+    }
+    let names: Vec<String> = key.enum_keys().collect::<io::Result<_>>()?;
+    for name in names {
+        let child_path = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("{path}\\{name}")
+        };
+        match key.open_subkey_with_options_flags(
+            &name,
+            REG_OPTION_OPEN_LINK,
+            KEY_READ | view.flag(),
+        ) {
+            Ok(child) => {
+                if !only_built(&child, &child_path, built, view, depth + 1, seen)? {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(true)
@@ -1404,7 +1486,9 @@ fn write_failed(root: &str, e: &io::Error) -> ModelError {
 }
 
 /// Đuôi file đã có ở phạm vi đang ghi: chỉ thêm tên còn thiếu vào `OpenWithProgids` (ProgID phải
-/// có trên máy đích), mỗi tên một bản ghi `added` trước khi ghi. Không đổi mặc định, không ghi dấu.
+/// có trên máy đích), mỗi tên một bản ghi `added` trước khi ghi. Chưa có khóa `OpenWithProgids` →
+/// bản ghi `added_key` trước khi tạo. Ngay trước khi ghi một tên, kiểm lại **trên chính handle
+/// ghi**: tên đã có (bên khác vừa thêm) → bỏ tên đó. Không đổi mặc định, không ghi dấu.
 fn add_open_with(
     reg: &ClassRegistry,
     p: &ClassPayload,
@@ -1420,10 +1504,9 @@ fn add_open_with(
         .flat_map(|k| k.values.iter().map(|v| v.name.as_str()))
         .collect();
     let base = reg.open_apply(p.scope, p.view, user, KEY_READ | KEY_WRITE)?;
-    let ext = base
-        .open_subkey_with_flags(root, KEY_READ | p.view.flag())
+    let ext = open_nolink(&base, root, KEY_READ | KEY_WRITE, p.view)
         .map_err(|e| write_failed(root, &e))?;
-    let current = match ext.open_subkey_with_flags("OpenWithProgids", KEY_READ | p.view.flag()) {
+    let current = match open_nolink(&ext, "OpenWithProgids", KEY_READ | KEY_SET_VALUE, p.view) {
         Ok(k) => Some(k),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(write_failed(root, &e)),
@@ -1446,9 +1529,23 @@ fn add_open_with(
             format!("Máy mới đã có đuôi {root}; không có gì để thêm."),
         ));
     }
-    let (owp, _) = ext
-        .create_subkey_with_flags("OpenWithProgids", KEY_READ | KEY_WRITE | p.view.flag())
-        .map_err(|e| write_failed(root, &e))?;
+    let owp = match current {
+        Some(k) => k,
+        None => {
+            sink(ClassRecord::AddedKey(ClassAddedKey {
+                added_key: (p.scope, p.view, root.to_string()),
+            }))?;
+            if hooks.hit(Step::AddedKeyRecorded) {
+                return Ok(crashed());
+            }
+            // Bên khác vừa tạo khóa (`REG_OPENED_EXISTING_KEY`): dùng chính khóa đó; hoàn tác chỉ
+            // xóa nó khi rỗng.
+            ext.create_subkey_with_flags("OpenWithProgids", KEY_READ | KEY_WRITE | p.view.flag())
+                .map_err(|e| write_failed(root, &e))?
+                .0
+        }
+    };
+    let mut written = 0usize;
     for (i, name) in todo.iter().enumerate() {
         sink(ClassRecord::Added(ClassAdded {
             added: (
@@ -1462,25 +1559,41 @@ fn add_open_with(
         if hooks.hit(Step::AddedRecorded(i)) {
             return Ok(crashed());
         }
+        // Kiểm lại trên chính handle ghi: bên khác vừa thêm tên này → không ghi đè.
+        if read_raw(&owp, name)
+            .map_err(|e| write_failed(root, &e))?
+            .is_some()
+        {
+            tracing::warn!(root = %root, "open-with name appeared before write; kept");
+            continue;
+        }
         write_raw(&owp, name, &RawValue::sz("")).map_err(|e| write_failed(root, &e))?;
+        written += 1;
+    }
+    if written == 0 {
+        return Ok(outcome(
+            ItemStatus::Skipped,
+            format!("Máy mới đã có đuôi {root}; không có gì để thêm."),
+        ));
     }
     Ok(outcome(
         ItemStatus::Done,
-        format!(
-            "Đã thêm ứng dụng vào danh sách \"Mở bằng\" của đuôi {root} ({} mục).",
-            todo.len()
-        ),
+        format!("Đã thêm ứng dụng vào danh sách \"Mở bằng\" của đuôi {root} ({written} mục)."),
     ))
 }
 
 /// Áp một gốc Classes (ADR 0014 mục 6). Thứ tự:
-/// 1. kiểm payload theo bảng ([`ClassPayload::plan`]); giải và kiểm giá trị `path` theo vai trò
-///    (mục 2.2), kiến trúc PE, mục 2.2a khi `scope = machine` ([`prepare`]);
-/// 2. gốc đã có (phạm vi đang ghi, rồi HKLM với `user`): `file_ext` → [`add_open_with`] (chỉ khi
-///    có ở đúng phạm vi đang ghi; chỉ có ở HKLM với `user` → `Skipped`, để không che đăng ký
-///    máy); payload có `path` → bản ghi bảo vệ + `Manual`; giống → `Skipped`; khác → `Manual`;
-/// 3. `file_ext` mới: bỏ giá trị mặc định khi ProgID đó chưa có trên máy đích;
-/// 4. bản ghi sở hữu → `RegCreateKeyExW` gốc (`REG_OPENED_EXISTING_KEY` → bản ghi bảo vệ +
+/// 1. kiểm payload theo bảng ([`ClassPayload::plan`]);
+/// 2. tra gốc đích (phạm vi đang ghi, rồi HKLM với `user`; mở không theo liên kết). Có gốc mà
+///    cây của nó trỏ vào thư mục cài (đọc thật, [`tree_points_into`]) hoặc payload có `path` →
+///    bản ghi bảo vệ **trước mọi nhánh trả sớm** (kể cả `Failed`/`Skipped`/`Manual` của bước 3);
+/// 3. giải và kiểm giá trị `path` theo vai trò (mục 2.2), kiến trúc PE, mục 2.2a khi
+///    `scope = machine` ([`prepare`]);
+/// 4. gốc đã có: `file_ext` → [`add_open_with`] (chỉ khi có ở đúng phạm vi đang ghi; chỉ có ở
+///    HKLM với `user` → `Skipped`, để không che đăng ký máy); có bản ghi bảo vệ → `Manual`; giống
+///    hai chiều ([`same_as`]) → `Skipped`; khác → `Manual`;
+/// 5. `file_ext` mới: bỏ giá trị mặc định khi ProgID đó chưa có trên máy đích;
+/// 6. bản ghi sở hữu → `RegCreateKeyExW` gốc (`REG_OPENED_EXISTING_KEY` → bản ghi bảo vệ +
 ///    `Manual`) → dấu `TransferOSMarker` (giá trị đầu tiên) → mỗi khóa (cha trước con) một bản
 ///    ghi rồi tạo (`REG_OPENED_EXISTING_KEY` → `Failed`) và ghi giá trị.
 ///
@@ -1512,21 +1625,35 @@ fn apply_inner(
     let root = p.root.as_str();
     let plan = p.plan()?;
     let marker = marker_for(env.run_id)?;
-    let mut built = match prepare(p, &plan, ctx, env)? {
-        Ok(b) => b,
-        Err(o) => return Ok(o),
-    };
-    let guard = || {
+    let guard = |scope: ClassScope| {
         ClassRecord::Guard(ClassGuard {
             guard: ClassGuardTarget {
-                scope: p.scope,
+                scope,
                 view: p.view,
                 root: root.to_string(),
             },
             install_dir: env.install_dir.to_string(),
         })
     };
-    if let Some((found, key)) = find_existing(reg, p, user)? {
+    // Bản ghi bảo vệ quyết định trước mọi nhánh trả sớm của `prepare` (ADR 0014 mục 2.3): gốc có
+    // sẵn mà cây thật của nó trỏ vào thư mục cài (lỗi khi đọc cũng tính là trỏ vào) hoặc payload
+    // có `path`.
+    let existing = find_existing(reg, p, user)?;
+    let guarded = match &existing {
+        Some((found, key)) => {
+            let points = tree_points_into(key, env.install_dir, p.view, 0, &mut 0).unwrap_or(true);
+            if points || p.has_path() {
+                sink(guard(*found))?;
+            }
+            points || p.has_path()
+        }
+        None => false,
+    };
+    let mut built = match prepare(p, &plan, ctx, env)? {
+        Ok(b) => b,
+        Err(o) => return Ok(o),
+    };
+    if let Some((found, key)) = existing {
         if p.class == ClassKind::FileExt {
             return if found == p.scope {
                 add_open_with(reg, p, user, sink, hooks)
@@ -1540,15 +1667,7 @@ fn apply_inner(
                 ))
             };
         }
-        if p.has_path() {
-            sink(ClassRecord::Guard(ClassGuard {
-                guard: ClassGuardTarget {
-                    scope: found,
-                    view: p.view,
-                    root: root.to_string(),
-                },
-                install_dir: env.install_dir.to_string(),
-            }))?;
+        if guarded {
             return Ok(conflict(root));
         }
         let same = same_as(&key, &built, p.view).map_err(|e| {
@@ -1587,7 +1706,7 @@ fn apply_inner(
         .create_subkey_with_flags(root, KEY_READ | KEY_WRITE | p.view.flag())
         .map_err(|e| write_failed(root, &e))?;
     if matches!(disp, RegDisposition::REG_OPENED_EXISTING_KEY) {
-        sink(guard())?;
+        sink(guard(p.scope))?;
         return Ok(conflict(root));
     }
     if hooks.hit(Step::RootCreated) {
@@ -1820,6 +1939,30 @@ pub(crate) fn undo_class(
             let cur = read_raw(&owp, name).map_err(|e| undo_io(root, &e))?;
             if cur.as_ref().and_then(sz_of).as_deref() == Some(data.as_str()) {
                 delete_value(&owp, name).map_err(|e| undo_io(root, &e))?;
+            }
+            Ok(())
+        }
+        ClassRecord::AddedKey(a) => {
+            let (scope, view, root) = &a.added_key;
+            let ext = match open_root_undo(reg, *scope, *view, user, root, KEY_READ) {
+                Ok(Some(k)) => k,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    return Err(ClassUndoError::Invalid(ModelError::Other(format!(
+                        "không hoàn tác được đuôi {root}: {e}"
+                    ))));
+                }
+            };
+            let owp = match open_nolink(&ext, "OpenWithProgids", KEY_READ | DELETE, *view) {
+                Ok(k) => k,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(undo_io(root, &e)),
+            };
+            let info = owp.query_info().map_err(|e| undo_io(root, &e))?;
+            if info.sub_keys == 0 && info.values == 0 {
+                delete_opened_key(&owp).map_err(|e| undo_io(root, &e))?;
+            } else {
+                tracing::warn!(root = %root, "open-with key still has content; kept");
             }
             Ok(())
         }
@@ -3232,6 +3375,9 @@ mod tests {
                 String::new(),
             ),
         });
+        let added_key = ClassRecord::AddedKey(ClassAddedKey {
+            added_key: (ClassScope::Machine, ClassView::Native, ".acme".into()),
+        });
         let forms = [
             (
                 &owner,
@@ -3251,6 +3397,10 @@ mod tests {
             (
                 &added,
                 json!({"added":["user","native",".acme","Acme.Doc",""]}),
+            ),
+            (
+                &added_key,
+                json!({"added_key":["machine","native",".acme"]}),
             ),
         ];
         for (r, j) in forms {
@@ -3289,6 +3439,12 @@ mod tests {
                     "Acme.Doc".into(),
                     String::new(),
                 ),
+            }),
+            ClassRecord::AddedKey(ClassAddedKey {
+                added_key: (ClassScope::Machine, ClassView::Native, "Acme.Doc".into()),
+            }),
+            ClassRecord::AddedKey(ClassAddedKey {
+                added_key: (ClassScope::Machine, ClassView::Wow32, ".acme".into()),
             }),
         ];
         let f = fix();
@@ -3705,6 +3861,244 @@ mod tests {
         assert_eq!(o.status, ItemStatus::Skipped, "{}", o.message);
         assert!(recs.is_empty());
         assert_eq!(f.user(), "");
+    }
+
+    #[test]
+    fn existing_root_guard_comes_before_elevated_checks() {
+        // Gốc có sẵn trỏ vào thư mục cài; payload bị chặn ở 2.2a hay vai trò → vẫn có bản ghi bảo
+        // vệ (ghi trước mọi nhánh trả sớm), hoàn tác → Blocked (applier đổi sang UndoBlocked).
+        let f = fix();
+        let root = clsid_root();
+        let m = f.base("M");
+        let (srv, _) = m.create_subkey(format!(r"{root}\InprocServer32")).unwrap();
+        srv.set_value("", &f.real(r"Acme\acme.dll")).unwrap();
+        let before = f.machine();
+        let guard_only = |recs: &[Rec]| {
+            assert_eq!(recs.len(), 1, "{recs:?}");
+            let ClassRecord::Guard(g) = &recs[0].0 else {
+                panic!("cần bản ghi bảo vệ, có {:?}", recs[0].0)
+            };
+            assert_eq!(g.guard.root, root);
+            assert_eq!(g.guard.scope, ClassScope::Machine);
+            assert_eq!(g.install_dir, f.install_dir);
+            is_blocked(
+                undo_class(&f.reg, &recs[0].0, None),
+                "không chứng minh được",
+                &f,
+            );
+        };
+        let p = clsid(ClassScope::Machine, ClassView::Native, "acme.dll");
+        // ACL yếu.
+        let (o, recs) = f.run(
+            &p,
+            Opts {
+                tree: &weak,
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert!(o.message.contains("người dùng thường sửa"), "{}", o.message);
+        guard_only(&recs);
+        // Thư mục cài ngoài Program Files.
+        let mut ctx = f.ctx.clone();
+        let pf_dir = ctx.roots.remove(&PathRoot::ProgramFiles).unwrap();
+        ctx.roots.insert(PathRoot::ProgramData, pf_dir);
+        let mut pd = p.clone();
+        if let ClassValue::Path { path, .. } = &mut pd.keys[1].values[0].value {
+            *path = LogicalPath::new(PathRoot::ProgramData, r"Acme\acme.dll").unwrap();
+        }
+        let (o, recs) = f.run(
+            &pd,
+            Opts {
+                ctx: Some(&ctx),
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert!(o.message.contains("Program Files"), "{}", o.message);
+        guard_only(&recs);
+        // Vai trò sai (`Failed`) và sai kiến trúc (`Skipped`).
+        let (o, recs) = f.apply(&clsid(ClassScope::Machine, ClassView::Native, "other.exe"));
+        assert_eq!(o.status, ItemStatus::Failed, "{}", o.message);
+        guard_only(&recs);
+        let (o, recs) = f.apply(&clsid(ClassScope::Machine, ClassView::Native, "acme32.dll"));
+        assert_eq!(o.status, ItemStatus::Skipped, "{}", o.message);
+        guard_only(&recs);
+        assert_eq!(f.machine(), before, "không ghi gì vào gốc có sẵn");
+    }
+
+    #[test]
+    fn guard_follows_real_target_content() {
+        let f = fix();
+        let root = clsid_root();
+        let m = f.base("M");
+        let (r, _) = m.create_subkey(&root).unwrap();
+        r.set_value("", &"Acme Viewer").unwrap();
+        let (srv, _) = r.create_subkey("InprocServer32").unwrap();
+        srv.set_value("", &f.real(r"Acme\acme.dll")).unwrap();
+        // Payload chỉ có tên hiển thị; đích có InprocServer32 trỏ vào thư mục cài → bảo vệ, Manual.
+        let p = ClassPayload {
+            scope: ClassScope::Machine,
+            view: ClassView::Native,
+            class: ClassKind::Clsid,
+            root: root.clone(),
+            keys: vec![key("", vec![text("", "Acme Viewer")])],
+        };
+        assert!(!p.has_path());
+        let (o, recs) = f.apply(&p);
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert_eq!(recs.len(), 1);
+        assert!(matches!(recs[0].0, ClassRecord::Guard(_)));
+        is_blocked(
+            undo_class(&f.reg, &recs[0].0, None),
+            "không chứng minh được",
+            &f,
+        );
+        // Khóa thừa không trỏ vào → không bảo vệ, nhưng khác hai chiều → Manual.
+        srv.set_value("", &r"C:\Windows\System32\other.dll")
+            .unwrap();
+        let (o, recs) = f.apply(&p);
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert!(recs.is_empty());
+        // Bỏ khóa thừa → giống hai chiều → Skipped.
+        r.delete_subkey_all("InprocServer32").unwrap();
+        let (o, recs) = f.apply(&p);
+        assert_eq!(o.status, ItemStatus::Skipped, "{}", o.message);
+        assert!(recs.is_empty());
+        // Giá trị thừa ở gốc → Manual.
+        r.set_value("AppID", &GUID).unwrap();
+        let (o, recs) = f.apply(&p);
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert!(recs.is_empty());
+        r.delete_value("AppID").unwrap();
+        // Giá trị REG_LINK (không biết trỏ đi đâu) → coi như trỏ vào: bảo vệ.
+        r.set_raw_value(
+            "Link",
+            &RegValue {
+                bytes: b"\\\0R\0".to_vec().into(),
+                vtype: RegType::REG_LINK,
+            },
+        )
+        .unwrap();
+        let (o, recs) = f.apply(&p);
+        assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
+        assert!(matches!(&recs[..], [(ClassRecord::Guard(_), _)]));
+    }
+
+    #[test]
+    fn open_with_name_appearing_after_journal_is_not_overwritten() {
+        let f = fix();
+        let m = f.base("M");
+        m.create_subkey("Acme.Doc").unwrap();
+        m.create_subkey("Beta.Doc").unwrap();
+        let (ext, _) = m.create_subkey(".acme").unwrap();
+        let (owp, _) = ext.create_subkey("OpenWithProgids").unwrap();
+        let other = || owp.set_value("Acme.Doc", &"bên khác").unwrap();
+        let hooks = Hooks {
+            at: Some((Step::AddedRecorded(0), &other)),
+            ..Default::default()
+        };
+        // Hai tên: tên đầu bị bên khác thêm giữa bản ghi và lúc ghi → giữ của họ; tên sau ghi.
+        let p = file_ext(ClassScope::Machine, &["Acme.Doc", "Beta.Doc"]);
+        let (o, recs) = f.run(
+            &p,
+            Opts {
+                hooks: Some(&hooks),
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
+        assert!(o.message.contains("(1 mục)"), "{}", o.message);
+        assert_eq!(recs.len(), 2);
+        let t = f.machine();
+        assert!(
+            t.contains(r".acme\OpenWithProgids|Acme.Doc=bên khác"),
+            "{t}"
+        );
+        assert!(t.contains(r".acme\OpenWithProgids|Beta.Doc="), "{t}");
+        f.undo_all(&recs);
+        let t = f.machine();
+        assert!(
+            t.contains(r".acme\OpenWithProgids|Acme.Doc=bên khác"),
+            "{t}"
+        );
+        assert!(!t.contains("OpenWithProgids|Beta.Doc"), "{t}");
+        // Một tên, bị chen → Skipped, không ghi đè.
+        owp.delete_value("Acme.Doc").unwrap();
+        let p = file_ext(ClassScope::Machine, &["Acme.Doc"]);
+        let (o, recs) = f.run(
+            &p,
+            Opts {
+                hooks: Some(&hooks),
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.status, ItemStatus::Skipped, "{}", o.message);
+        assert_eq!(recs.len(), 1);
+        assert!(f.machine().contains("OpenWithProgids|Acme.Doc=bên khác"));
+    }
+
+    #[test]
+    fn open_with_key_is_recorded_before_it_is_created() {
+        let f = fix();
+        let m = f.base("M");
+        m.create_subkey("Acme.Doc").unwrap();
+        let (ext, _) = m.create_subkey(".acme").unwrap();
+        ext.set_value("", &"Other.Doc").unwrap();
+        let before = f.machine();
+        let p = file_ext(ClassScope::Machine, &["Acme.Doc"]);
+        // Journal lỗi ở bản ghi khóa → không tạo khóa.
+        let (o, recs) = f.run(
+            &p,
+            Opts {
+                fail_at: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.status, ItemStatus::Failed, "{}", o.message);
+        assert!(recs.is_empty());
+        assert_eq!(f.machine(), before);
+        // Mất điện sau bản ghi khóa → chưa có khóa; hoàn tác sạch.
+        let hooks = Hooks {
+            crash: Some(Step::AddedKeyRecorded),
+            ..Default::default()
+        };
+        let (_, recs) = f.run(
+            &p,
+            Opts {
+                hooks: Some(&hooks),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(&recs[..], [(ClassRecord::AddedKey(_), _)]));
+        assert_eq!(f.machine(), before);
+        f.undo_all(&recs);
+        assert_eq!(f.machine(), before);
+        // Đủ: bản ghi khóa (trước khi có khóa) rồi bản ghi tên; hoàn tác xóa tên rồi khóa rỗng.
+        let (o, recs) = f.apply(&p);
+        assert_eq!(o.status, ItemStatus::Done, "{}", o.message);
+        assert_eq!(recs.len(), 2);
+        let ClassRecord::AddedKey(a) = &recs[0].0 else {
+            panic!("cần bản ghi khóa, có {:?}", recs[0].0)
+        };
+        assert_eq!(
+            a.added_key,
+            (ClassScope::Machine, ClassView::Native, ".acme".to_string())
+        );
+        assert!(!recs[0].1.contains("OpenWithProgids"), "{}", recs[0].1);
+        assert!(matches!(recs[1].0, ClassRecord::Added(_)));
+        f.undo_all(&recs);
+        assert_eq!(f.machine(), before);
+        // Khóa còn tên của bên khác → giữ khóa.
+        let (_, recs) = f.apply(&p);
+        ext.open_subkey_with_flags("OpenWithProgids", KEY_WRITE)
+            .unwrap()
+            .set_value("Other.Doc", &"")
+            .unwrap();
+        f.undo_all(&recs);
+        let t = f.machine();
+        assert!(t.contains(r".acme\OpenWithProgids|Other.Doc="), "{t}");
+        assert!(!t.contains("OpenWithProgids|Acme.Doc"), "{t}");
     }
 
     // ---- vai trò, kiến trúc, quyền cao ----

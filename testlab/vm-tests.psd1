@@ -51,6 +51,8 @@
             Source = 'crates/tos-apps/tests/scan_windows.rs'; Fixtures = @('rules/excluded.json'); Reopen = 'P4-1 (làn A)' }
         @{ Id = 'V-A3-15'; Binary = 'lib/tos_win'; Name = 'settings::shortcut::tests::real_known_folders_apply_and_undo'
             Source = 'crates/tos-win/src/settings/shortcut.rs'; Reopen = 'P5-1 (làn W)' }
+        @{ Id = 'V-A3-16'; Binary = 'lib/tos_win'; Name = 'settings::classes::tests::real_hklm_registration_32_and_64'
+            Source = 'crates/tos-win/src/settings/classes.rs'; Reopen = 'P5-1 (làn W)' }
     )
     Manual = @(
         @{ Name = 'settings::printer::tests::connects_and_undoes_real_printer'; Source = 'crates/tos-win/src/settings/printer.rs'
