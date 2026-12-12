@@ -58,6 +58,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    # Chạy thử exe chính (P5-6, ADR 0014 mục 9): Job Object giết tiến trình khi đóng.
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     # VARIANT (kết quả WMI; chỉ số tập hợp, tham số rỗng của COM Task Scheduler P5-3) cần cả Ole.
     "Win32_System_Ole",
