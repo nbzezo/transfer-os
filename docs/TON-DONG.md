@@ -2,6 +2,9 @@
 
 Đang chỉ hỗ trợ Windows 11; mọi việc dưới đây chạy trên Win11. Việc không làm được trong phiên agent (cần 2 máy, VM, ISO, quyền admin hoặc mắt người). Chạy xong thì điền cột "Kết quả". Chi tiết lệnh nằm trong ADR ghi ở từng dòng.
 
+> Kịch bản chạy cả lượt (thứ tự theo lượt dựng máy, bước, mong đợi, nơi ghi kết quả, task mở lại khi hỏng):
+> [`docs/LUOT-VM.md`](LUOT-VM.md). Các mục T-x dưới đây có trong đó; kết quả vẫn điền vào cột "Kết quả" của bảng này.
+>
 > Quyết định 2026-12-09: máy dev hiện không đủ tài nguyên chạy VM, nên mọi việc dưới đây gom chạy **một lượt** sau. Danh sách lượt chạy và điều kiện trước: `docs/TIEN-DO.md`, mục "Lượt chạy VM/máy thật".
 
 ## Phase 0

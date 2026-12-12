@@ -11,11 +11,17 @@ cũ → mới), biến môi trường, thời gian tạo/sửa và ACL (SID user
 | `Restore-Lab.ps1` | Host | Đưa 2 VM về `clean` và bật lại (khoảng 1 phút) |
 | `seed-source.ps1` | Trong `TOS-SRC`, user `olduser`, **quyền admin** | Sinh dữ liệu mẫu + `Desktop\expected.json` |
 | `verify-target.ps1` | Trong `TOS-DST`, user đích | Đọc `expected.json`, in bảng PASS/FAIL, ghi `Desktop\verify-result.json`, thoát mã 1 nếu có FAIL. Một file lỗi IO chỉ làm FAIL dòng đó |
-| `Run-E2E.ps1` | Host, PowerShell **admin** | Một lệnh chạy T1-1..T1-5 (`docs/TON-DONG.md`) qua PowerShell Direct, in bảng ĐẠT/KHÔNG ĐẠT, thoát mã 1 nếu có bước hỏng |
-| `Test-Scripts.ps1` | VM bất kỳ hoặc CI (ghi HKCU: **không** chạy trên máy thật) | Tự kiểm tra các script (parse, seed → verify → giả lập đổi hồ sơ → làm hỏng 8 mục → phải FAIL đúng 8 mục đó) |
+| `Build-VmKit.ps1` | Host (máy dev có Rust) | Dựng bộ chạy `target\vm-kit\`: `tos-cli`/`tos-agent` CRT tĩnh (như bản phát hành), binary test của `vm-tests.psd1`, fixture, `vm-kit.json` (commit, toolchain, SHA-256) |
+| `Run-E2E.ps1` | Host, PowerShell **admin** | Một lệnh chạy T1-1..T1-5 (`docs/TON-DONG.md`) và gói tăng dần (nhóm `IncUsb`, `IncLan`) qua PowerShell Direct, in bảng ĐẠT/KHÔNG ĐẠT, thoát mã 1 nếu có bước hỏng |
+| `Invoke-VmTests.ps1` | Host, PowerShell **admin** | Chạy các test `#[ignore]` cần VM (`vm-tests.psd1`) bằng binary của bộ chạy, trong VM; dựng rồi xóa tài khoản thử, chứng chỉ tự ký |
+| `vm-tests.psd1` | (dữ liệu) | Danh sách test VM: binary, tên `--exact`, biến môi trường, fixture, task mở lại khi hỏng; test làm tay |
+| `Test-Scripts.ps1` | VM bất kỳ hoặc CI (ghi HKCU: **không** chạy trên máy thật) | Tự kiểm tra các script (parse, `vm-tests.psd1` khớp mã nguồn, seed → verify → giả lập đổi hồ sơ → làm hỏng 8 mục → phải FAIL đúng 8 mục đó) |
 
 Mọi script chạy được trên Windows PowerShell 5.1 (có sẵn trong Win10/11) và phải lưu **UTF-8 có BOM**:
 không BOM thì 5.1 đọc theo ANSI và làm hỏng tên file tiếng Việt. `Test-Scripts.ps1` kiểm tra điều này.
+
+**Lượt VM** (thứ tự chạy, việc làm tay, nơi ghi kết quả, task mở lại khi hỏng): [`docs/LUOT-VM.md`](../docs/LUOT-VM.md).
+README này chỉ giữ phần dựng lab và cách chạy từng script.
 
 ## Yêu cầu host
 
@@ -175,12 +181,18 @@ mọi PR). Trên máy dev chỉ kiểm cú pháp bằng `[System.Management.Auto
 > **Chưa chạy, gom vào lượt chạy VM sau.** Máy dev hiện không đủ tài nguyên chạy VM; `Run-E2E.ps1` và
 > `Test-Scripts.ps1` trong VM sẽ chạy cùng mọi việc cần VM/máy thật khác trong một lượt.
 
-**Một lệnh** (host, PowerShell admin, gốc repo, sau `cargo build --release -p tos-cli`):
+**Một lệnh** (host, PowerShell admin, gốc repo, sau `.\testlab\Build-VmKit.ps1`):
 
 ```powershell
-.\testlab\Run-E2E.ps1                      # cả hai nhóm Usb (T1-1, T1-3, T1-4) và Lan (T1-2, T1-5)
+.\testlab\Run-E2E.ps1                      # Usb (T1-1, T1-3, T1-4), Lan (T1-2, T1-5), IncUsb, IncLan
 .\testlab\Run-E2E.ps1 -Group Lan -BigFileSizeMB 4096
+.\testlab\Run-E2E.ps1 -Group IncUsb, IncLan  # gói tăng dần (ổ rời, mạng), CP-4
 ```
+
+`tos-cli` mặc định lấy ở `target\vm-kit\bin\tos-cli.exe` (CRT tĩnh: VM sạch không cần VC++ Redistributable);
+`e2e-result.json` ghi kèm `vm-kit.json` (commit, toolchain). `tos-cli` mã hóa gói mặc định: script sinh một
+mật khẩu thử ngẫu nhiên mỗi lần chạy, chỉ trong bộ nhớ, đặt `TOS_PACKAGE_PASSWORD` cho riêng tiến trình
+`tos-cli` rồi xóa khỏi phiên; không in, không ghi đĩa.
 
 Script tự khôi phục checkpoint, chép `tos-cli.exe` và script vào VM, seed, chạy các kịch bản dưới đây
 (ổ rời bằng VHDX gắn nóng, ngắt card mạng bằng `Disconnect-VMNetworkAdapter`), chạy `verify-target.ps1`
@@ -198,15 +210,15 @@ và `envVars` (Phase 2). Mọi dòng `files` và `streams` phải PASS.
 ### Chuẩn bị (host)
 
 ```powershell
-cargo build --release -p tos-cli
+.\testlab\Build-VmKit.ps1
 foreach ($vm in 'TOS-SRC', 'TOS-DST') {
-    Copy-VMFile $vm -SourcePath .\target\release\tos-cli.exe -DestinationPath C:\TOS\tos-cli.exe -CreateFullPath -FileSource Host -Force
+    Copy-VMFile $vm -SourcePath .\target\vm-kit\bin\tos-cli.exe -DestinationPath C:\TOS\tos-cli.exe -CreateFullPath -FileSource Host -Force
 }
 ```
 
 `tos-cli` phải chạy **quyền admin** (không thì thoát mã 3). Chạy trong cửa sổ VM (Hyper-V Connect)
-bằng "Terminal (Admin)". Mã thoát: 0 xong, 1 lỗi, 2 sai tham số, 3 thiếu quyền admin,
-4 kiểm tra trước không đạt hoặc còn lần chuyển dở, 5 bạn trả lời "n", 6 chép xong nhưng có mục lỗi.
+bằng "Terminal (Admin)". Gói mã hóa mặc định: chạy tay thì gõ mật khẩu khi được hỏi (máy cũ hỏi hai lần), cùng
+một mật khẩu ở hai máy. Bảng mã thoát đầy đủ: `docs/HUONG-DAN-IT.md` mục 7.
 Nhật ký: `C:\ProgramData\TransferOS\logs\tos.log`; báo cáo: `C:\ProgramData\TransferOS\reports\<mã gói>\report.html`.
 
 Trước mỗi kịch bản: `Restore-Lab.ps1`, chép lại `tos-cli.exe` và script, chạy `seed-source.ps1` (mục "Mỗi lần chạy E2E").
