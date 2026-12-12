@@ -2985,6 +2985,99 @@ fn tier_b_items_route_by_context() {
     }
 }
 
+/// Mục tầng B qua vòng áp thật (`apply_job`, ADR 0014; PR C): khi lõi chưa dựng ngữ cảnh app, mọi mục 4 loại thành
+/// `Manual`, service mang `context = User` (gói tự dựng) thành `Failed`; không mục nào tới applier (mục không có applier
+/// sẽ ra `Failed` "chưa áp được"), không phát `UserTask` dù GUI của đúng user đang nối, không ghi bước journal cài đặt.
+/// Bỏ `tier_b::precheck` hay đặt nó sau `is_user_setting` thì test đỏ.
+#[test]
+fn tier_b_items_are_blocked_in_apply_job() {
+    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED};
+    let mut l = lab();
+    let stage = FakeStage {
+        dir: l.root.join("staging"),
+        ..Default::default()
+    };
+    l.agent.set_session(Some(Sid(NEW.into())), stage.lazy(None));
+    let tier_b = [
+        (3, RunContext::Admin, SettingKind::Service),
+        (4, RunContext::Admin, SettingKind::ScheduledTask),
+        (5, RunContext::User, SettingKind::Shortcut),
+        (6, RunContext::User, SettingKind::ClassRegistration),
+        (7, RunContext::User, SettingKind::Service),
+        (8, RunContext::Admin, SettingKind::Shortcut),
+        (9, RunContext::Admin, SettingKind::ClassRegistration),
+    ];
+    let mut m = test_manifest(
+        PKG,
+        tier_b
+            .iter()
+            .map(|&(id, ctx, kind)| setting(id, ctx, kind, "Acme"))
+            .collect(),
+    );
+    // Kiểm gói: mục tầng B phải thuộc đúng một ứng dụng (ADR 0014 mục 10).
+    m.apps.push(tos_model::AppRecord {
+        runtimes: Default::default(),
+        main_exe: Default::default(),
+        install_tree: Default::default(),
+        id: tos_model::AppId(1),
+        name: "Acme".into(),
+        version: None,
+        publisher: None,
+        install_dir: None,
+        sources: vec![],
+        winget_id: None,
+        tier: tos_model::Tier::Yellow,
+        reasons: vec![],
+        strategy: tos_model::AppStrategy::Reinstall,
+        components: tier_b.iter().map(|&(id, ..)| ItemId(id)).collect(),
+        scope: None,
+        arch: None,
+        winget_match: None,
+        rule: None,
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: vec![],
+        notes: vec![],
+    });
+    let dir = write_manifest(&l.root.join("usb"), &m, None, None);
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected
+        .extend(tier_b.iter().map(|&(id, ..)| ItemId(id)));
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
+        "{evs:?}"
+    );
+    for &(id, ..) in &tier_b {
+        let expected = if id == 7 {
+            (ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER.to_string()))
+        } else {
+            (ItemStatus::Manual, Some(NOT_SUPPORTED.to_string()))
+        };
+        assert_eq!(report_status(&mut l, id), expected, "mục {id}");
+    }
+    assert!(l.machine.settings.lock().unwrap().is_empty());
+    assert_eq!(stage.opened(), 0);
+    let journal = l.agent.journal.lock().unwrap();
+    let entries = journal.as_ref().unwrap().entries();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.action, JournalAction::Setting { .. })),
+        "{entries:?}"
+    );
+}
+
 /// Nơi giữ chỗ sao lưu giả (thay `tos_win::user_backup::UserBackups`): ghi lại các lần gọi.
 #[derive(Clone, Default)]
 struct FakeBackups {

@@ -685,8 +685,30 @@ giây, `TerminateJobObject`. Job không phải sandbox: chạy thử có thể g
 không có journal; ADR chấp nhận vì đó là việc người dùng sẽ làm, và người dùng tắt được (dưới).
 
 `AppApplyContext { package_id: String, run_id: String, app_files: Vec<String>, install_dir: String }` (`tos-ipc`; mục
-user luôn pha `Create`). Agent là bên tin cậy của
-pipe (ADR 0003, 0007); GUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.
+user luôn pha `Create`).
+
+**Khớp gói là trách nhiệm của agent** (lead chính, PR C):
+1. Agent dựng `package_id`, `run_id` của `AppApplyContext` từ **job đang áp**, không bao giờ lấy từ dữ liệu client gửi lên.
+2. GUI chỉ nhận `UserOp` từ pipe đã xác minh đầu kia là agent (kiểm danh tính pipe hiện có, ADR 0003, 0007). Đó là cơ
+   sở để GUI tin `package_id`; GUI không tự đối chiếu với gói nào.
+3. GUI chỉ kiểm dạng:
+   - `run_id` đúng 32 ký tự hex thường;
+   - `package_id` theo quy tắc mã gói: 1–64 ký tự `[A-Za-z0-9_-]`, như `tos_package`.
+
+   Sai dạng → mục `Failed`, không gọi applier.
+
+**`roots` của mục user áp trong phiên GUI** (lead chính, PR C; không đổi IPC). GUI tự dựng `ApplyContext.roots` trong
+phiên user đích:
+- Gốc lấy từ known folder của máy đích bằng `SHGetKnownFolderPath`, dùng lại hàm của `tos-win`. Không đọc biến môi
+  trường, không lấy gì từ gói.
+- `PathRoot::Profile(owner)` chỉ ánh xạ vào hồ sơ của user phiên khi `owner` đúng là SID nguồn mà `sid_map` đã ghép với
+  user đó.
+  - `owner` khác, hay `Profile` của người khác → không ánh xạ → `resolve` lỗi → mục `Failed`/`Manual`.
+  - Không bao giờ ánh xạ sang hồ sơ khác.
+- Gốc không tra được → không có mặc định (fail-closed).
+- `roots` này chỉ dùng cho mục `RunContext::User`, không nâng quyền. Mục của máy (`common_*`, `scope = machine`, service,
+  task) chỉ agent áp.
+- Test: `owner` khớp; `owner` không khớp; gốc không tra được.
 
 `tos-model` (`plan.rs`):
 
