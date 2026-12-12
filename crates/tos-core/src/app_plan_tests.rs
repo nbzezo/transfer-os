@@ -12,6 +12,8 @@ use tos_model::{
     UserProfile,
 };
 
+use tos_model::name::strict_key;
+
 use super::{
     AppPlan, BLOCK_COMPONENT, BLOCK_DIR_EXISTS, BLOCK_INSTALLED, BLOCK_NO_TREE, BLOCK_PROBE,
     ELEVATED_ACL, PackageOrigin, arch_runs_on,
@@ -29,7 +31,7 @@ const PF: &str = r"C:\Program Files";
 struct Probe {
     uninstall: Option<Result<Vec<UninstallName>, String>>,
     uninstall_calls: Cell<usize>,
-    /// Đường dẫn đã có (chữ thường).
+    /// Đường dẫn đã có (khóa `strict_key`).
     existing: BTreeSet<String>,
     exists_err: bool,
     /// Tên thành phần (service/task/gốc Classes) đã có.
@@ -58,7 +60,7 @@ impl DestProbe for Probe {
             return Err("giả".into());
         }
         // `LogicalPath::resolve` nối bằng dấu của nền (`/` trên Linux).
-        let p = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let p = strict_key(&path.to_string_lossy().replace('/', "\\"));
         Ok(self.existing.contains(&p))
     }
     fn component_exists(&self, item: &SettingItem, user: Option<&Sid>) -> Result<bool, String> {
@@ -371,7 +373,7 @@ fn each_block_reason_sets_blocked_and_check() {
         (
             "thư mục cài đã có",
             Box::new(|_, p| {
-                p.existing.insert(format!(r"{PF}\Acme").to_lowercase());
+                p.existing.insert(strict_key(&format!(r"{PF}\Acme")));
             }),
             BLOCK_DIR_EXISTS,
         ),

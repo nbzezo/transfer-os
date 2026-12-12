@@ -464,7 +464,8 @@ fn elevated_block(input: &AppInputs<'_>, rec: &AppRecord, items: &[ItemId]) -> O
             ItemKind::Directory(d) => (&d.path, d.sddl.as_deref()),
             _ => return false,
         };
-        is_under(path, dir)
+        // So lỏng: kiểm loại chặn, lệch về phía "nằm trong cây".
+        tos_model::name::path_under_loose(path, dir)
             && sddl.is_some_and(|s| !probe.sddl_secure(&remap_sddl(s, &input.ctx.sid_map)))
     });
     weak.then(|| ELEVATED_ACL.to_string())
@@ -486,24 +487,6 @@ fn same_app(u: &UninstallName, rec: &AppRecord) -> bool {
     let norm = |s: Option<&str>| s.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     norm(Some(&u.name)) == norm(Some(&rec.name))
         && norm(u.publisher.as_deref()) == norm(rec.publisher.as_deref())
-}
-
-/// `p` nằm dưới hoặc bằng `dir` (cùng gốc, so theo thành phần, không phân biệt hoa thường), như
-/// `tos_model::apps` (hàm đó không công khai).
-// TODO(P6-3): đổi sang `tos_model::name::path_under_loose` cùng lúc với `Manifest::narrowed` (sigma,
-// bảng upcase NTFS; test `greek_medial_sigma_still_counts_as_inside_tree`).
-fn is_under(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    if p.root != dir.root {
-        return false;
-    }
-    if dir.rel.is_empty() {
-        return true;
-    }
-    let (prefix, rel) = (dir.rel.to_lowercase(), p.rel.to_lowercase());
-    rel == prefix
-        || rel
-            .strip_prefix(&prefix)
-            .is_some_and(|r| r.starts_with('\\'))
 }
 
 #[cfg(test)]

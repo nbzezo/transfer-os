@@ -369,9 +369,8 @@ fn greek_final_sigma_still_counts_as_inside_tree() {
 }
 
 /// Như trên với sigma giữa từ `ασ\a.dll`: NTFS coi `σ`, `ς`, `Σ` là một, còn `to_lowercase` thì không,
-/// nên mục bỏ chọn có thể lọt (so sai lệch về phía "không khớp").
+/// nên `narrowed` so bằng bậc lỏng (`tos_model::name::path_under_loose`) để mục bỏ chọn không lọt.
 #[test]
-#[ignore = "chờ PR so đường dẫn P6-3"]
 fn greek_medial_sigma_still_counts_as_inside_tree() {
     assert_eq!(greek_tree_error("ασ"), Some(()));
 }
