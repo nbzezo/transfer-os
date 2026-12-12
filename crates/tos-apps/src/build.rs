@@ -44,8 +44,10 @@
 //! chặt [`strict_key`] (bắc cầu); va chạm theo bậc lỏng (`K` và `\u{212A}`) phát hiện bằng ba tập như
 //! `tos_package::validate`, mục sau bị bỏ thay vì tạo hai mục mà gói sẽ từ chối, và không dùng lại mã của mục kia:
 //! va chạm trong cây thư mục cài (với chính cây, mục đã có hay cây đứng trước) → hạ app khỏi `CopyWhole`
-//! ([`REASON_NAME_CASE`]) trước khi thêm mục nào của cây; mục quy tắc bị bỏ → ghi chú [`NOTE_NAME_CASE_DROPPED`] (quy
-//! tắc nhạy cảm: [`NOTE_NAME_CASE_DROPPED_SENSITIVE`]).
+//! ([`REASON_NAME_CASE`]) trước khi thêm mục nào của cây; mục quy tắc bị bỏ → ghi chú [`NOTE_ITEM_CLASH_DROPPED`] (quy
+//! tắc nhạy cảm: [`NOTE_ITEM_CLASH_DROPPED_SENSITIVE`]). Cùng đường dẫn mà khác loại (tệp và thư mục, đổi giữa lúc quét)
+//! cũng là xung đột: không dùng lại mã khác loại; trong cây thư mục cài → hạ app ([`REASON_KIND_CHANGED`]), mục quy tắc
+//! → bỏ với cùng ghi chú.
 //!
 //! **Outlook:** app đầu tiên khớp quy tắc có `stop_processes` chứa `outlook.exe` nhận `outlook_items`; không có thì app
 //! đầu tiên của quy tắc [`OFFICE_RULE`] (Office Click-to-Run không có khóa Uninstall riêng cho Outlook).
@@ -83,8 +85,8 @@ use crate::rules::{FileTarget, KnownFolders, RegTarget, RuleSet, RuleTargets};
 use crate::runtime::RuntimeNeeds;
 use crate::scan::{ScanResult, ScannedApp, Scope};
 use crate::tier_b::{
-    NOTE_DRIVERS_UNREADABLE, NOTE_MAIN_EXE_NOT_PE, NOTE_NO_MAIN_EXE, TierBSource, assemble,
-    component_identity, install_dir_unmapped,
+    NOTE_DRIVERS_UNREADABLE, NOTE_MAIN_EXE_NOT_PE, NOTE_NO_MAIN_EXE, NOTE_SHARED_COMPONENT,
+    TierBSource, assemble, component_identity, install_dir_unmapped,
 };
 use crate::winget::{WingetCandidate, WingetMap, find_winget, is_winget_id};
 
@@ -110,12 +112,15 @@ pub const REASON_NOT_SNAPSHOTTED: &str =
 /// trùng lỏng một mục đã có. Gói từ chối hai mục như vậy (`tos_package::validate`), nên không chép đủ cây được.
 pub const REASON_NAME_CASE: &str = "Thư mục cài có tên tệp chỉ khác tên khác về chữ hoa/thường nên không chép nguyên khối được: cài lại bằng tay.";
 
-/// Mục tệp của quy tắc trùng lỏng một mục đã có (gói không mang được cả hai): mục sau bị bỏ.
-pub const NOTE_NAME_CASE_DROPPED: &str =
-    "Có tệp cài đặt chỉ khác tên một tệp khác về chữ hoa/thường nên không mang sang được.";
-/// Như [`NOTE_NAME_CASE_DROPPED`], quy tắc đánh dấu nhạy cảm.
-pub const NOTE_NAME_CASE_DROPPED_SENSITIVE: &str =
-    "Có tệp cài đặt nhạy cảm chỉ khác tên một tệp khác về chữ hoa/thường nên không mang sang được.";
+/// Hạ khỏi `CopyWhole`: cây thư mục cài có một đường dẫn vừa là tệp vừa là thư mục (với chính cây, mục đã có hay cây
+/// đứng trước; đổi loại giữa lúc quét). Không dùng lại mã của mục khác loại, nên cây không chép đủ được.
+pub const REASON_KIND_CHANGED: &str = "Thư mục cài có mục vừa là tệp vừa là thư mục (đổi giữa lúc quét) nên không chép nguyên khối được: cài lại bằng tay.";
+
+/// Mục tệp/thư mục của quy tắc bị bỏ vì xung đột với một mục đã có: chỉ khác tên về chữ hoa/thường (gói không mang được
+/// cả hai), hoặc cùng đường dẫn mà khác loại (tệp và thư mục).
+pub const NOTE_ITEM_CLASH_DROPPED: &str = "Có tệp cài đặt trùng tên với một mục khác (chỉ khác chữ hoa/thường, hoặc tệp trùng thư mục) nên không mang sang được.";
+/// Như [`NOTE_ITEM_CLASH_DROPPED`], quy tắc đánh dấu nhạy cảm.
+pub const NOTE_ITEM_CLASH_DROPPED_SENSITIVE: &str = "Có tệp cài đặt nhạy cảm trùng tên với một mục khác (chỉ khác chữ hoa/thường, hoặc tệp trùng thư mục) nên không mang sang được.";
 
 /// Quy tắc của app giải lỗi: không có mục cài đặt nào từ quy tắc.
 pub const NOTE_RULE_UNRESOLVED: &str =
@@ -274,8 +279,8 @@ pub fn build_apps(input: &AppsInput, src: &dyn BuildSource) -> AppsBuilt {
         if w.tree.is_empty() {
             continue;
         }
-        if items.collides(&w.tree) {
-            w.demote(REASON_NAME_CASE);
+        if let Some(reason) = items.collides(&w.tree) {
+            w.demote(reason);
             continue;
         }
         let group = w.app.name.as_str();
@@ -568,14 +573,25 @@ fn tier_b_stage(
     // Bỏ mục trùng đường dẫn bậc chặt (NTFS: cùng một tên, một mục): `assemble` đếm `install_tree` trên đúng danh sách
     // này, và mỗi phần tử thành đúng một mục (hoặc cả cây bị hạ vì va chạm lỏng), nên với app còn `CopyWhole`,
     // `install_tree` bằng số mục `File`/`Directory` dưới thư mục cài trong manifest (đếm lỏng như `check_apps`).
-    let mut seen = HashSet::new();
-    let tree: Vec<ItemKind> = walked
-        .items
-        .into_iter()
-        .filter(|k| matches!(k, ItemKind::File(_) | ItemKind::Directory(_)))
-        .filter(|k| path_under_loose(fs_path(k), &dir))
-        .filter(|k| seen.insert(path_key(fs_path(k))))
-        .collect();
+    // Cùng đường dẫn mà khác loại (tệp và thư mục): không có mục nào đúng cho cả hai, hạ app.
+    let mut seen: HashMap<(PathRoot, String), bool> = HashMap::new();
+    let mut tree: Vec<ItemKind> = Vec::new();
+    for k in walked.items {
+        if !matches!(k, ItemKind::File(_) | ItemKind::Directory(_))
+            || !path_under_loose(fs_path(&k), &dir)
+        {
+            continue;
+        }
+        let is_dir = matches!(k, ItemKind::Directory(_));
+        match seen.get(&path_key(fs_path(&k))) {
+            Some(d) if *d != is_dir => return w.demote(REASON_KIND_CHANGED),
+            Some(_) => {}
+            None => {
+                seen.insert(path_key(fs_path(&k)), is_dir);
+                tree.push(k);
+            }
+        }
+    }
     let has_root = tree
         .iter()
         .any(|k| matches!(k, ItemKind::Directory(d) if same_path_loose(&d.path, &dir)));
@@ -648,7 +664,7 @@ fn add_rule_items(
                     }
                     match items.fs_item(kind, &group, t.owner.clone()) {
                         Some(id) => ids.push(id),
-                        // Trùng lỏng một mục đã có: không dùng lại mã của mục kia (khác tệp), báo thiếu.
+                        // Trùng lỏng hay khác loại một mục đã có: không dùng lại mã của mục kia, báo thiếu.
                         None => dropped = true,
                     }
                 }
@@ -682,9 +698,9 @@ fn add_rule_items(
     }
     if dropped {
         let note = if targets.sensitive {
-            NOTE_NAME_CASE_DROPPED_SENSITIVE
+            NOTE_ITEM_CLASH_DROPPED_SENSITIVE
         } else {
-            NOTE_NAME_CASE_DROPPED
+            NOTE_ITEM_CLASH_DROPPED
         };
         push_notes(&mut w.notes, &[note.to_string()]);
     }
@@ -835,7 +851,8 @@ struct Items {
     next: u64,
     new: Vec<Item>,
     /// (gốc, [`strict_key`] của `rel`) → mã, mục `File`/`Directory` đã có và mới (tra cứu: khóa chặt, bắc cầu).
-    paths: BTreeMap<(PathRoot, String), ItemId>,
+    /// Khóa chặt → (mã, là thư mục).
+    paths: BTreeMap<(PathRoot, String), (ItemId, bool)>,
     /// Ba tập khóa lỏng (gốc, khóa thứ i của [`LooseKeys`]): phát hiện va chạm như `tos_package::validate`.
     loose: [BTreeSet<(PathRoot, String)>; 3],
     /// Khóa registry (hive, nhánh, khóa chữ thường) → mã.
@@ -885,7 +902,7 @@ impl Items {
         // Bảng kiểm kê (`fs`) giữ **mọi** mục đã có, kể cả mục trùng đường dẫn khác `ItemId` (đếm `install_tree`,
         // sở hữu); bảng dùng lại mã chỉ giữ mã đầu tiên làm đại diện.
         for e in input.existing {
-            s.paths.entry(path_key(&e.path)).or_insert(e.id);
+            s.paths.entry(path_key(&e.path)).or_insert((e.id, e.is_dir));
             let entry = FsEntry::new(e.id, e.path.clone(), e.is_dir);
             s.note_loose(&entry);
             s.fs.push(entry);
@@ -912,31 +929,39 @@ impl Items {
         id
     }
 
-    /// `tree` (chỉ `File`/`Directory`) có mục mà [`Self::fs_item`] sẽ bỏ: khác mọi mục đã có và mục khác của chính nó
-    /// theo bậc chặt nhưng trùng một trong số đó theo bậc lỏng. Không thêm gì.
-    fn collides(&self, tree: &[ItemKind]) -> bool {
+    /// `tree` (chỉ `File`/`Directory`, đã khử trùng bậc chặt) có mục mà [`Self::fs_item`] sẽ bỏ, kèm lý do hạ app:
+    /// trùng chặt một mục đã có mà khác loại ([`REASON_KIND_CHANGED`]); hay khác mọi mục đã có và mục khác của chính nó
+    /// theo bậc chặt nhưng trùng một trong số đó theo bậc lỏng ([`REASON_NAME_CASE`]). Không thêm gì.
+    fn collides(&self, tree: &[ItemKind]) -> Option<&'static str> {
         let mut strict: HashSet<(PathRoot, String)> = HashSet::new();
         let mut loose: [HashSet<(PathRoot, String)>; 3] = Default::default();
         for kind in tree {
             let path = fs_path(kind);
             let key = path_key(path);
-            // Trùng chặt mục đã có: dùng lại mã; khóa lỏng của mục đó đã nằm trong `self.loose`.
-            if self.paths.contains_key(&key) || !strict.insert(key) {
+            if let Some((_, is_dir)) = self.paths.get(&key) {
+                if *is_dir != matches!(kind, ItemKind::Directory(_)) {
+                    return Some(REASON_KIND_CHANGED);
+                }
+                // Trùng chặt mục đã có cùng loại: dùng lại mã; khóa lỏng của mục đó đã nằm trong `self.loose`.
+                continue;
+            }
+            if !strict.insert(key) {
                 continue;
             }
             let keys = LooseKeys::new(&path.rel);
             for ((mine, theirs), k) in loose.iter_mut().zip(&self.loose).zip(keys.keys()) {
                 let e = (path.root.clone(), k.clone());
                 if theirs.contains(&e) || !mine.insert(e) {
-                    return true;
+                    return Some(REASON_NAME_CASE);
                 }
             }
         }
-        false
+        None
     }
 
-    /// Mục `File`/`Directory`: `Admin`, chủ `owner` (ADR 0014 mục 2.8, như thư mục dữ liệu). Trùng đường dẫn → mã cũ.
-    /// `None`: trùng lỏng một mục đã có (gói sẽ từ chối hai mục), mục **không** được thêm và không dùng lại mã kia.
+    /// Mục `File`/`Directory`: `Admin`, chủ `owner` (ADR 0014 mục 2.8, như thư mục dữ liệu). Trùng đường dẫn cùng loại
+    /// → mã cũ. `None` (mục **không** được thêm, không dùng lại mã kia): trùng đường dẫn mà khác loại (tệp và thư mục),
+    /// hay trùng lỏng một mục đã có (gói sẽ từ chối hai mục).
     fn fs_item(&mut self, kind: ItemKind, group: &str, owner: Option<Sid>) -> Option<ItemId> {
         let (path, is_dir) = match &kind {
             ItemKind::File(f) => (f.path.clone(), false),
@@ -944,8 +969,8 @@ impl Items {
             _ => return None,
         };
         let key = path_key(&path);
-        if let Some(id) = self.paths.get(&key) {
-            return Some(*id);
+        if let Some((id, d)) = self.paths.get(&key) {
+            return (*d == is_dir).then_some(*id);
         }
         // Khác mọi mục theo bậc chặt nhưng trùng một mục theo bậc lỏng (`K` và `\u{212A}`): gói sẽ từ chối hai mục
         // này (`tos_package::validate`), nên bỏ mục sau.
@@ -959,7 +984,7 @@ impl Items {
             return None;
         }
         let id = self.push(group, RunContext::Admin, owner, kind);
-        self.paths.insert(key, id);
+        self.paths.insert(key, (id, is_dir));
         probe.id = id;
         self.note_loose(&probe);
         self.fs.push(probe);
@@ -1065,11 +1090,17 @@ fn push_notes(notes: &mut Vec<String>, add: &[String]) {
 
 /// Câu báo **mất dữ liệu** do code thêm: luôn giữ trong `AppRecord::notes`, ghi chú khác (của quy tắc trước tiên vì
 /// đứng đầu) nhường chỗ. Thêm câu cảnh báo mất dữ liệu mới thì thêm vào đây.
-pub const LOSS_WARNINGS: [&str; 4] = [
-    NOTE_NAME_CASE_DROPPED,
-    NOTE_NAME_CASE_DROPPED_SENSITIVE,
+///
+/// Đã rà mọi câu ghi chú của `build.rs`, `tier_b.rs`, `runtime.rs`: câu báo **bỏ hay mất** mục/thành phần là năm câu
+/// dưới đây. Các câu khác báo chiến lược (`NOTE_NO_INSTALL_DIR`, `NOTE_COMPONENTS_UNREADABLE`: app không chép nguyên
+/// khối, có lý do riêng trong `reasons`), chạy thử (`NOTE_NO_MAIN_EXE`, `NOTE_MAIN_EXE_NOT_PE`), xếp hạng
+/// (`NOTE_DRIVERS_UNREADABLE`) hay việc cần làm thêm (ghi chú runtime) — không có mục nào bị bỏ.
+pub const LOSS_WARNINGS: [&str; 5] = [
+    NOTE_ITEM_CLASH_DROPPED,
+    NOTE_ITEM_CLASH_DROPPED_SENSITIVE,
     NOTE_RULE_UNRESOLVED,
     NOTE_SETTINGS_UNREADABLE,
+    NOTE_SHARED_COMPONENT,
 ];
 
 /// Ghi chú cuối của app: giữ thứ tự, cắt từng câu ([`clip_note`]), bỏ rỗng và trùng, tối đa `MAX_APP_NOTES` câu.

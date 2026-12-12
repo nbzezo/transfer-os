@@ -1832,9 +1832,9 @@ fn rule_item_collision(sensitive: bool) {
         "không mang mã của K.txt"
     );
     let note = if sensitive {
-        tos_apps::build::NOTE_NAME_CASE_DROPPED_SENSITIVE
+        tos_apps::build::NOTE_ITEM_CLASH_DROPPED_SENSITIVE
     } else {
-        tos_apps::build::NOTE_NAME_CASE_DROPPED
+        tos_apps::build::NOTE_ITEM_CLASH_DROPPED
     };
     assert!(a.notes.iter().any(|n| n == note), "{:?}", a.notes);
     if sensitive {
@@ -2197,9 +2197,9 @@ fn loss_warning_survives_full_rule_notes() {
         let out = run(&case, &fake);
         let a = out.app("Cfg Tool");
         let warning = if sensitive {
-            tos_apps::build::NOTE_NAME_CASE_DROPPED_SENSITIVE
+            tos_apps::build::NOTE_ITEM_CLASH_DROPPED_SENSITIVE
         } else {
-            tos_apps::build::NOTE_NAME_CASE_DROPPED
+            tos_apps::build::NOTE_ITEM_CLASH_DROPPED
         };
         let mut expected: Vec<String> = (1..MAX_APP_NOTES)
             .map(|n| format!("Ghi chú {n}."))
@@ -2424,4 +2424,234 @@ fn demoted_app_keeps_non_colliding_sensitive_rule_items() {
     sens.sort();
     assert_eq!(sens, want);
     assert_eq!(t.install_tree, InstallTree::default());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lead-P5 Codex trên #248: mọi câu báo mất dữ liệu được giữ; mục trùng đường dẫn khác loại
+
+fn eight_notes() -> Vec<String> {
+    (1..=MAX_APP_NOTES)
+        .map(|n| format!("Ghi chú {n}."))
+        .collect()
+}
+
+fn rule_notes(n: usize) -> Vec<String> {
+    (1..=n).map(|n| format!("Ghi chú {n}.")).collect()
+}
+
+/// Thành phần dùng chung bị bỏ (`NOTE_SHARED_COMPONENT`) vẫn được báo khi quy tắc đã đủ 8 câu.
+#[test]
+fn shared_component_warning_survives_full_rule_notes() {
+    let mut acme = rule("Acme", "Acme", &[], &[]);
+    acme.notes = eight_notes();
+    acme.post = vec![];
+    let case = Case {
+        apps: vec![
+            app("Acme", Some(r"C:\Program Files\Acme"), None),
+            app("Beta", Some(r"C:\Program Files\Beta"), None),
+        ],
+        rules: vec![acme, rule("Beta", "Beta", &[], &[])],
+        ..Default::default()
+    };
+    let fake = Fake::default().component(
+        setting(SettingKind::Service, "Shared", None),
+        &[pf(r"Acme\a.exe"), pf(r"Beta\b.dll")],
+    );
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    assert!(
+        a.notes.contains(&NOTE_SHARED_COMPONENT.to_string()),
+        "{:?}",
+        a.notes
+    );
+    assert_eq!(a.notes.len(), MAX_APP_NOTES);
+    assert_eq!(a.notes[0], "Ghi chú 1.");
+    assert!(tos_apps::build::LOSS_WARNINGS.contains(&NOTE_SHARED_COMPONENT));
+}
+
+/// Nhiều cảnh báo thật cùng lúc (đọc lỗi hai lần, va chạm) qua `cap_notes`: mỗi câu một lần, đều giữ, ghi chú quy tắc
+/// nhường chỗ theo thứ tự.
+#[test]
+fn several_real_loss_warnings_are_all_kept_once() {
+    let mut r = rule(
+        "Cfg",
+        "Cfg*",
+        &[
+            r"%USERPROFILE%\.a\",
+            r"%USERPROFILE%\.b\",
+            r"%USERPROFILE%\.c\",
+        ],
+        &[],
+    );
+    r.notes = eight_notes();
+    r.post = vec![];
+    let case = Case {
+        apps: vec![app("Cfg Tool", None, None)],
+        rules: vec![r],
+        existing: vec![dir(prof(".c")), file(prof(r".c\K.txt"))],
+        ..Default::default()
+    };
+    let mut fake = Fake::default().target(
+        prof(".c"),
+        vec![dir(prof(".c")), file(prof(".c\\\u{212A}.txt"))],
+    );
+    fake.targets.push((prof(".a"), Err("lỗi đọc".into())));
+    fake.targets.push((prof(".b"), Err("lỗi đọc".into())));
+    let out = run(&case, &fake);
+    let mut want = rule_notes(MAX_APP_NOTES - 2);
+    want.push(NOTE_SETTINGS_UNREADABLE.into());
+    want.push(tos_apps::build::NOTE_ITEM_CLASH_DROPPED.into());
+    assert_eq!(out.app("Cfg Tool").notes, want);
+}
+
+/// Quy tắc không giải được cộng 8 câu ghi chú: câu báo vẫn còn.
+#[test]
+fn unresolved_rule_warning_survives_full_rule_notes() {
+    let mut bad = rule("Acme", "Acme", &[r"%WINDIR%\Acme\"], &[]);
+    bad.notes = eight_notes();
+    bad.post = vec![];
+    let case = Case {
+        apps: vec![app("Acme", None, None)],
+        rules: vec![bad],
+        ..Default::default()
+    };
+    let out = run(&case, &Fake::default());
+    let mut want = rule_notes(MAX_APP_NOTES - 1);
+    want.push(NOTE_RULE_UNRESOLVED.into());
+    assert_eq!(out.app("Acme").notes, want);
+}
+
+fn assert_kind_changed(a: &AppRecord) {
+    assert_eq!(a.strategy, AppStrategy::ManualOnly, "{}", a.name);
+    assert_eq!(
+        a.reasons.last().map(String::as_str),
+        Some(tos_apps::build::REASON_KIND_CHANGED),
+        "{}",
+        a.name
+    );
+    assert!(a.main_exe.is_none());
+}
+
+/// Cây có tệp `Tool\x` mà mục đã có là thư mục `Tool\x`: không dùng lại mã khác loại, hạ app, không thêm mục nào của
+/// cây.
+#[test]
+fn tree_file_over_existing_dir_demotes() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![dir(prof(r"Documents\Tool\x"))],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\x")),
+        ],
+    );
+    let out = run(&case, &fake);
+    assert_kind_changed(out.app("Tool"));
+    assert!(out.built.items.is_empty());
+}
+
+/// Cùng đường dẫn vừa là tệp vừa là thư mục trong chính cây (đổi giữa lúc quét): hạ app.
+#[test]
+fn same_path_with_two_kinds_in_one_tree_demotes() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\x")),
+            dir(prof(r"Documents\Tool\x")),
+        ],
+    );
+    let out = run(&case, &fake);
+    assert_kind_changed(out.app("Tool"));
+    assert!(out.built.items.is_empty());
+}
+
+/// Cây của app sau có thư mục `P\Sub\x` mà cây app trước có tệp `P\Sub\x`: app sau bị hạ, app trước giữ cây.
+#[test]
+fn tree_kind_clash_with_previous_app_tree_demotes_the_later_app() {
+    let mut first = app("Outer", Some(r"C:\Users\an\Documents\P"), None);
+    first.scope = Scope::User(sid());
+    let mut second = app("Inner", Some(r"C:\Users\an\Documents\P\Sub"), None);
+    second.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![first, second],
+        rules: vec![
+            rule("Outer", "Outer", &[], &[]),
+            rule("Inner", "Inner", &[], &[]),
+        ],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .tree(
+            prof(r"Documents\P"),
+            vec![
+                dir(prof(r"Documents\P")),
+                dir(prof(r"Documents\P\Sub")),
+                file(prof(r"Documents\P\Sub\x")),
+            ],
+        )
+        .tree(
+            prof(r"Documents\P\Sub"),
+            vec![
+                dir(prof(r"Documents\P\Sub")),
+                dir(prof(r"Documents\P\Sub\x")),
+            ],
+        );
+    let out = run(&case, &fake);
+    let (a, b) = (out.app("Outer"), out.app("Inner"));
+    assert_eq!(a.strategy, AppStrategy::CopyWhole);
+    assert_kind_changed(b);
+    assert_eq!(out.built.items.len(), 3, "chỉ cây của app trước");
+    assert_eq!(a.install_tree, InstallTree { files: 1, dirs: 2 });
+    assert!(b.components.is_empty());
+}
+
+/// Mục quy tắc khác loại với mục đã có cùng đường dẫn: bỏ, không dùng lại mã, ghi chú (nhạy cảm nếu quy tắc nhạy cảm).
+#[test]
+fn rule_item_of_other_kind_is_dropped_with_note() {
+    for sensitive in [false, true] {
+        let mut r = rule("Cfg", "Cfg*", &[r"%USERPROFILE%\.cfg\"], &[]);
+        r.sensitive = sensitive;
+        let case = Case {
+            apps: vec![app("Cfg Tool", None, None)],
+            rules: vec![r],
+            existing: vec![dir(prof(".cfg")), file(prof(r".cfg\x"))],
+            ..Default::default()
+        };
+        let fake = Fake::default().target(
+            prof(".cfg"),
+            vec![
+                dir(prof(".cfg")),
+                dir(prof(r".cfg\x")),
+                file(prof(r".cfg\a.txt")),
+            ],
+        );
+        let out = run(&case, &fake);
+        let a = out.app("Cfg Tool");
+        assert_eq!(out.built.items.len(), 1, "chỉ a.txt mới");
+        assert!(a.components.contains(&ItemId(0)));
+        assert!(
+            !a.components.contains(&ItemId(1)),
+            "không mang mã của tệp x"
+        );
+        let note = if sensitive {
+            tos_apps::build::NOTE_ITEM_CLASH_DROPPED_SENSITIVE
+        } else {
+            tos_apps::build::NOTE_ITEM_CLASH_DROPPED
+        };
+        assert!(a.notes.iter().any(|n| n == note), "{:?}", a.notes);
+    }
 }
