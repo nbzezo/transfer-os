@@ -37,6 +37,7 @@ pub mod data_root;
 pub mod disk;
 pub mod firewall;
 mod hive_copy;
+pub mod known_folder;
 pub mod launch;
 pub mod locks;
 pub mod logfile;

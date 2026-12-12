@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use tos_ipc::{StreamFile, UserOp, UserTaskOutcome};
+use tos_ipc::{AppApplyContext, StreamFile, UserOp, UserTaskOutcome};
 use tos_model::{
-    Applier, ApplyContext, Collector, Item, ItemData, ItemKind, Journal, JournalEntry,
-    LaunchOutcome, ModelError, RunContext, UserProfile,
+    Applier, ApplyContext, ApplyPhase, Collector, Item, ItemData, ItemKind, Journal, JournalEntry,
+    LaunchOutcome, ModelError, PathRoot, RunContext, SettingKind, Sid, UserProfile,
 };
 
 /// Runs an app's main exe in this session and closes it (`tos_win::launch::launch_check`, ADR 0014 mục 9).
@@ -27,7 +27,22 @@ pub struct Tables {
     pub collectors: Vec<Box<dyn Collector>>,
     /// `None` off Windows: a launch check is then refused.
     pub launch: Option<Launcher>,
+    /// Known folders of this session (`tos_win::known_folder`), the roots of an item applied with its app's context.
+    pub known: KnownFolders,
 }
+
+/// A known folder of this session, by `SHGetKnownFolderPath` in `tos-win` (never an environment variable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Known {
+    ProgramFiles,
+    ProgramFilesX86,
+    ProgramData,
+    /// The profile of the user this GUI runs as.
+    Profile,
+}
+
+/// Looks up a known folder; `None` when Windows does not give it (that root is then left out: no default).
+pub type KnownFolders = Box<dyn Fn(Known) -> Option<PathBuf> + Send + Sync>;
 
 /// `ERROR_INVALID_PARAMETER`: what `launch_check` answers for a path not in plain form, and what this file answers
 /// for an `exe` it refuses before calling it. Not always the same code for the same input: `launch_check` checks
@@ -43,13 +58,20 @@ pub fn run(
 ) -> UserTaskOutcome {
     match op {
         UserOp::Collect { collector } => collect(collector, me, tables),
-        UserOp::Apply { app: Some(_), .. } => failed(TIER_B_UNSUPPORTED),
         UserOp::Apply {
             item,
             data_file,
             stream_files,
-            app: None,
-        } => apply(item, data_file.is_some(), stream_files, me, tables, journal),
+            app,
+        } => apply(
+            item,
+            data_file.is_some(),
+            stream_files,
+            app.as_ref(),
+            me,
+            tables,
+            journal,
+        ),
         UserOp::Undo { entry } => undo(entry, me, tables),
         // ADR 0013 mục 4.7: chạy winget trong phiên user là việc của P4-10. Tới đó trả `WingetUnavailable`, agent để
         // app thành việc làm tay.
@@ -65,11 +87,69 @@ pub fn run(
     }
 }
 
-/// ADR 0014 mục 9: an item that comes with `AppApplyContext` (a `shortcut` or `class_registration` of this user)
-/// is refused, not applied without it. Applying one here needs the roots its paths resolve against, which
-/// `AppApplyContext` does not carry, and those appliers in the shared table; both are for lane C (the GUI does not
-/// work them out from `install_dir` or `app_files`).
-const TIER_B_UNSUPPORTED: &str = "Bản Transfer OS này chưa tạo được lối tắt hay liên kết tệp của ứng dụng trong phiên người dùng.";
+/// A service or scheduled task never runs in a user's session: only the agent applies them (ADR 0014 mục 9).
+const MACHINE_ONLY: &str = "Dịch vụ và tác vụ hẹn giờ của ứng dụng chỉ được áp bằng quyền quản trị, không trong phiên người dùng.";
+/// The undo of a service or scheduled task step: only the agent undoes them (ADR 0014 mục 9).
+const MACHINE_ONLY_UNDO: &str = "Dịch vụ và tác vụ hẹn giờ của ứng dụng chỉ được hoàn tác bằng quyền quản trị, không trong phiên người dùng.";
+
+/// A step of the service or scheduled task appliers, by owner (`tos_win::settings::{service, task}::NAME`) or by
+/// the kind it records: the shared table has those appliers (they run in the agent), never their undo here.
+fn machine_step(entry: &JournalEntry) -> bool {
+    matches!(entry.owner.as_str(), "service" | "scheduled_task")
+        || matches!(
+            &entry.action,
+            tos_model::JournalAction::Setting {
+                kind: SettingKind::Service | SettingKind::ScheduledTask,
+                ..
+            }
+        )
+}
+
+/// `AppApplyContext` comes only with a `shortcut` or `class_registration` of this user (tos-ipc).
+const CONTEXT_NOT_FOR_ITEM: &str =
+    "Thông tin ứng dụng đi kèm không khớp với loại mục này, nên Transfer OS không áp mục này.";
+/// `AppApplyContext` whose `run_id` or `package_id` is not in form (ADR 0014 mục 9).
+const BAD_CONTEXT: &str =
+    "Thông tin ứng dụng đi kèm mục này không hợp lệ, nên Transfer OS không áp mục này.";
+
+/// ADR 0014 mục 9: the agent builds `AppApplyContext` from the job it applies (the GUI does not match it with any
+/// package); the GUI only checks its form: `run_id` 32 lowercase hex, `package_id` as a package folder name
+/// (`tos_transport::file::check_package_id`: 1–64 `[A-Za-z0-9_-]`, not a device name).
+fn context_in_form(app: &AppApplyContext) -> bool {
+    app.run_id.len() == 32
+        && app
+            .run_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && tos_transport::file::check_package_id(&app.package_id).is_ok()
+}
+
+/// `ApplyContext.roots` for an item of `owner` applied in this session (ADR 0014 mục 9): `ProgramFiles`,
+/// `ProgramFilesX86`, `ProgramData` from this machine's known folders, and `Profile(owner)` → this user's profile
+/// only when `sid_map` pairs `owner` with this user. Any other root, a profile of someone else, or a folder Windows
+/// does not give stays out, so resolving a path under it fails; nothing comes from the package.
+fn session_roots(
+    owner: Option<&Sid>,
+    sid_map: &BTreeMap<Sid, Sid>,
+    me: &UserProfile,
+    known: &KnownFolders,
+) -> BTreeMap<PathRoot, String> {
+    let dir = |k| known(k).and_then(|p| p.to_str().map(str::to_owned));
+    let mut roots: BTreeMap<PathRoot, String> = [
+        (PathRoot::ProgramFiles, Known::ProgramFiles),
+        (PathRoot::ProgramFilesX86, Known::ProgramFilesX86),
+        (PathRoot::ProgramData, Known::ProgramData),
+    ]
+    .into_iter()
+    .filter_map(|(root, k)| Some((root, dir(k)?)))
+    .collect();
+    if let Some(owner) = owner.filter(|o| sid_map.get(*o) == Some(&me.sid))
+        && let Some(profile) = dir(Known::Profile)
+    {
+        roots.insert(PathRoot::Profile(owner.clone()), profile);
+    }
+    roots
+}
 
 /// ADR 0014 mục 9: run the exe the agent named only when it still looks like one (`launch_check` checks it again
 /// and opens it without following links); otherwise answer `StartFailed { 87 }` without running anything. The
@@ -134,16 +214,39 @@ fn collect(name: &str, me: &UserProfile, tables: &Tables) -> UserTaskOutcome {
 
 /// New machine: apply one item of this user with the shared applier table. Its streams come as files the agent
 /// staged (ADR 0010 mục 6): each is opened once, by handle, and closed before the task is answered.
+#[allow(clippy::too_many_arguments)] // one per field of `UserOp::Apply`, plus the session
 fn apply(
     item: &Item,
     has_data_file: bool,
     stream_files: &[StreamFile],
+    app: Option<&AppApplyContext>,
     me: &UserProfile,
     tables: &Tables,
     journal: &mut dyn Journal,
 ) -> UserTaskOutcome {
     if item.context != RunContext::User {
         return failed("Mục này cần quyền quản trị nên không áp dụng được trong phiên người dùng.");
+    }
+    let kind = match &item.kind {
+        ItemKind::Setting(s) => Some(s.kind),
+        _ => None,
+    };
+    if matches!(
+        kind,
+        Some(SettingKind::Service | SettingKind::ScheduledTask)
+    ) {
+        return failed(MACHINE_ONLY);
+    }
+    if let Some(app) = app {
+        if !matches!(
+            kind,
+            Some(SettingKind::Shortcut | SettingKind::ClassRegistration)
+        ) {
+            return failed(CONTEXT_NOT_FOR_ITEM);
+        }
+        if !context_in_form(app) {
+            return failed(BAD_CONTEXT);
+        }
     }
     if has_data_file {
         // The agent sends only setting items, whose data come as streams; a data file is not read anywhere.
@@ -160,7 +263,7 @@ fn apply(
     // shortcut: `UserOp::Apply` carries no `path_rewrites` nor `manifest_version` (tos-ipc); an old-format
     // package (version 1, base64 content) is refused by the applier, and user paths in values stay as on the old
     // machine. Listed for lane C in the PR.
-    let ctx = ApplyContext {
+    let mut ctx = ApplyContext {
         sid_map: item
             .owner
             .iter()
@@ -168,6 +271,16 @@ fn apply(
             .collect(),
         ..ApplyContext::default()
     };
+    // ADR 0014 mục 9: a shortcut or class registration of an app copied whole gets the app's context as the agent
+    // sent it, the roots of this session, and the `Create` phase (a user item has no `Activate` step).
+    if let Some(app) = app {
+        ctx.roots = session_roots(item.owner.as_ref(), &ctx.sid_map, me, &tables.known);
+        ctx.package_id = app.package_id.clone();
+        ctx.run_id = app.run_id.clone();
+        ctx.app_files = app.app_files.iter().cloned().collect();
+        ctx.install_dir = Some(app.install_dir.clone());
+        ctx.phase = ApplyPhase::Create;
+    }
     let result = applier.apply(
         item,
         data.as_mut().map(|d| d as &mut dyn ItemData),
@@ -183,6 +296,9 @@ fn apply(
 
 /// Undo one step a user-session applier recorded (ADR 0007 mục 7): only in the session of the step's user.
 fn undo(entry: &JournalEntry, me: &UserProfile, tables: &Tables) -> UserTaskOutcome {
+    if machine_step(entry) {
+        return failed(MACHINE_ONLY_UNDO);
+    }
     if entry.user.as_ref() != Some(&me.sid) {
         return failed(
             "Bước hoàn tác này thuộc tài khoản khác. Hãy đăng nhập tài khoản đó, mở Transfer OS rồi hoàn tác lại.",
@@ -277,6 +393,16 @@ pub fn tables() -> Tables {
     Tables {
         appliers: tos_core::win::setting_appliers(),
         launch: Some(Box::new(tos_win::launch::launch_check)),
+        known: Box::new(|k| {
+            use tos_win::known_folder::{KnownFolder, known_folder};
+            known_folder(match k {
+                Known::ProgramFiles => KnownFolder::ProgramFiles,
+                Known::ProgramFilesX86 => KnownFolder::ProgramFilesX86,
+                Known::ProgramData => KnownFolder::ProgramData,
+                Known::Profile => KnownFolder::Profile,
+            })
+            .ok()
+        }),
         collectors: vec![
             Box::new(env::EnvCollector::users()),
             Box::new(regional::RegionalCollector::users()),
@@ -316,6 +442,7 @@ pub fn tables() -> Tables {
         appliers: Vec::new(),
         collectors: Vec::new(),
         launch: None,
+        known: Box::new(|_| None),
     }
 }
 
@@ -330,8 +457,8 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use tos_model::{
-        Collected, ItemId, ItemResult, ItemStatus, JournalAction, LogicalPath, PathRoot,
-        SettingItem, SettingKind, SettingStream, Sid,
+        Collected, ItemId, ItemResult, ItemStatus, JournalAction, LogicalPath, SettingItem,
+        SettingStream,
     };
 
     pub const ME: &str = "S-1-5-21-9-9-9-1001";
@@ -496,7 +623,13 @@ pub(crate) mod tests {
             })],
             collectors: Vec::new(),
             launch: None,
+            known: no_known(),
         }
+    }
+
+    /// Known folders that must not be looked up (no item here comes with an app context).
+    pub fn no_known() -> KnownFolders {
+        Box::new(|k| panic!("không tra {k:?}"))
     }
 
     /// Records journal calls; the real one (`IpcJournal`) is tested in `agent`.
@@ -686,6 +819,7 @@ pub(crate) mod tests {
                 }),
             ],
             launch: None,
+            known: no_known(),
         };
         let op = UserOp::Collect {
             collector: "printer".into(),
@@ -710,6 +844,7 @@ pub(crate) mod tests {
             appliers: vec![],
             collectors: vec![],
             launch: None,
+            known: no_known(),
         };
         for action in [tos_ipc::WingetAction::Probe, tos_ipc::WingetAction::Install] {
             let op = UserOp::Winget {
@@ -740,6 +875,7 @@ pub(crate) mod tests {
                 users: Arc::default(),
             })],
             launch: None,
+            known: no_known(),
         };
         let entry = JournalEntry {
             owner: "printer".into(),
@@ -817,6 +953,7 @@ pub(crate) mod tests {
                     .push((exe.to_string_lossy().into_owned(), timeout));
                 answer
             })),
+            known: no_known(),
         }
     }
 
@@ -910,6 +1047,7 @@ pub(crate) mod tests {
             appliers: vec![],
             collectors: vec![],
             launch: None,
+            known: no_known(),
         };
         let m = message(run(
             &launch_op(r"C:\Apps\KeToan.exe", 15),
@@ -920,36 +1058,445 @@ pub(crate) mod tests {
         assert!(m.contains("Windows"), "{m}");
     }
 
-    /// ADR 0014 mục 9: an item with `AppApplyContext` is refused until the GUI can apply it (roots, appliers),
-    /// and never applied without its context; the same item without context goes to the applier as before.
-    #[test]
-    fn apply_refuses_an_item_with_an_app_context() {
-        let seen = Arc::default();
-        let t = tables(&seen);
-        let ctx = tos_ipc::AppApplyContext {
-            package_id: "p".into(),
-            run_id: "0123456789abcdef0123456789abcdef".into(),
-            app_files: vec![r"c:\apps\ketoan\ketoan.exe".into()],
-            install_dir: r"c:\apps\ketoan".into(),
-        };
-        let op = UserOp::Apply {
-            item: Box::new(item(SettingKind::Printer, &[])),
+    const RUN_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn app_ctx(package_id: &str, run_id: &str) -> tos_ipc::AppApplyContext {
+        tos_ipc::AppApplyContext {
+            package_id: package_id.into(),
+            run_id: run_id.into(),
+            app_files: vec![
+                r"c:\program files\ketoan\ketoan.exe".into(),
+                r"c:\program files\ketoan\ketoan.ico".into(),
+            ],
+            install_dir: r"c:\program files\ketoan".into(),
+        }
+    }
+
+    /// A user item of `kind` whose payload lists the paths the fake tier-B applier resolves.
+    fn tier_b_item(kind: SettingKind, paths: &[LogicalPath]) -> Item {
+        let mut i = item(kind, &[]);
+        if let ItemKind::Setting(s) = &mut i.kind {
+            s.payload = serde_json::to_value(paths).unwrap();
+        }
+        i
+    }
+
+    /// What the fake tier-B applier got: its context, and each payload path resolved against `ctx.roots`.
+    type TierB = (ApplyContext, Vec<Result<std::path::PathBuf, String>>);
+
+    /// Stands for `ShortcutApplier`/`ClassApplier` (and claims service/task too, so a refusal is the GUI's own).
+    struct FakeTierB(Arc<Mutex<Vec<TierB>>>);
+
+    impl Applier for FakeTierB {
+        fn name(&self) -> &'static str {
+            "shortcut"
+        }
+        fn can_apply(&self, kind: &ItemKind) -> bool {
+            matches!(kind, ItemKind::Setting(s) if matches!(
+                s.kind,
+                SettingKind::Shortcut
+                    | SettingKind::ClassRegistration
+                    | SettingKind::Service
+                    | SettingKind::ScheduledTask
+                    | SettingKind::Printer
+            ))
+        }
+        fn apply(
+            &self,
+            item: &Item,
+            _data: Option<&mut dyn ItemData>,
+            ctx: &ApplyContext,
+            _journal: &mut dyn Journal,
+        ) -> ItemResult {
+            let ItemKind::Setting(s) = &item.kind else {
+                unreachable!()
+            };
+            let paths: Vec<LogicalPath> = serde_json::from_value(s.payload.clone()).unwrap();
+            let resolved = paths
+                .iter()
+                .map(|p| ctx.resolve(p).map_err(|e| e.to_string()))
+                .collect();
+            self.0.lock().unwrap().push((ctx.clone(), resolved));
+            ItemResult {
+                id: item.id,
+                status: ItemStatus::Done,
+                message: None,
+            }
+        }
+        fn undo(&self, _entry: &JournalEntry) -> Result<(), ModelError> {
+            Ok(())
+        }
+    }
+
+    /// Fake known folders of this session; `missing` ones are not given by Windows.
+    fn known(missing: &'static [Known]) -> KnownFolders {
+        Box::new(move |k| {
+            (!missing.contains(&k)).then(|| {
+                std::path::PathBuf::from(match k {
+                    Known::ProgramFiles => r"C:\Program Files",
+                    Known::ProgramFilesX86 => r"C:\Program Files (x86)",
+                    Known::ProgramData => r"C:\ProgramData",
+                    Known::Profile => r"C:\Users\lan",
+                })
+            })
+        })
+    }
+
+    fn tier_b_tables(seen: &Arc<Mutex<Vec<TierB>>>, missing: &'static [Known]) -> Tables {
+        Tables {
+            appliers: vec![Box::new(FakeTierB(seen.clone()))],
+            collectors: vec![],
+            launch: None,
+            known: known(missing),
+        }
+    }
+
+    fn tier_b_op(item: Item, app: Option<tos_ipc::AppApplyContext>) -> UserOp {
+        UserOp::Apply {
+            item: Box::new(item),
             data_file: None,
             stream_files: vec![],
-            app: Some(ctx),
-        };
-        let mut journal = Steps::default();
-        assert_eq!(
-            message(run(&op, &me(), &t, &mut journal)),
-            TIER_B_UNSUPPORTED
+            app,
+        }
+    }
+
+    fn lp(root: PathRoot, rel: &str) -> LogicalPath {
+        LogicalPath {
+            root,
+            rel: rel.into(),
+        }
+    }
+
+    /// ADR 0014 mục 9, ca "owner khớp": a shortcut and a class registration of this user get the app's context as
+    /// sent, phase `Create`, and roots from this session's known folders; `Profile(owner)` is this user's profile.
+    #[test]
+    fn tier_b_item_gets_the_app_context_and_this_sessions_roots() {
+        for kind in [SettingKind::Shortcut, SettingKind::ClassRegistration] {
+            let seen = Arc::default();
+            let paths = [
+                lp(PathRoot::ProgramFiles, r"KeToan\KeToan.exe"),
+                lp(PathRoot::ProgramFilesX86, r"Chung\a.dll"),
+                lp(PathRoot::ProgramData, r"KeToan\cfg"),
+                lp(
+                    PathRoot::Profile(Sid(SOURCE.into())),
+                    r"AppData\Roaming\KeToan",
+                ),
+            ];
+            let op = tier_b_op(
+                tier_b_item(kind, &paths),
+                Some(app_ctx("pkg_2026-12-12", RUN_ID)),
+            );
+            let out = run(
+                &op,
+                &me(),
+                &tier_b_tables(&seen, &[]),
+                &mut Steps::default(),
+            );
+            assert!(
+                matches!(out, UserTaskOutcome::Applied(_)),
+                "{kind:?}: {out:?}"
+            );
+            let seen = seen.lock().unwrap();
+            let (ctx, resolved) = &seen[0];
+            assert_eq!(ctx.package_id, "pkg_2026-12-12");
+            assert_eq!(ctx.run_id, RUN_ID);
+            assert_eq!(
+                ctx.app_files.iter().collect::<Vec<_>>(),
+                [
+                    r"c:\program files\ketoan\ketoan.exe",
+                    r"c:\program files\ketoan\ketoan.ico"
+                ]
+            );
+            assert_eq!(ctx.install_dir.as_deref(), Some(r"c:\program files\ketoan"));
+            assert_eq!(ctx.phase, ApplyPhase::Create);
+            assert_eq!(ctx.sid_map[&Sid(SOURCE.into())], Sid(ME.into()));
+            assert_eq!(ctx.roots.len(), 4, "{:?}", ctx.roots);
+            let resolved: Vec<_> = resolved
+                .iter()
+                .map(|r| r.as_ref().unwrap().clone())
+                .collect();
+            assert_eq!(
+                resolved,
+                [
+                    r"C:\Program Files\KeToan\KeToan.exe",
+                    r"C:\Program Files (x86)\Chung\a.dll",
+                    r"C:\ProgramData\KeToan\cfg",
+                    r"C:\Users\lan\AppData\Roaming\KeToan",
+                ]
+                .map(std::path::PathBuf::from)
+            );
+        }
+    }
+
+    /// Ca "owner không khớp": a path under the profile of another SID than the item's owner is never mapped to
+    /// this user's profile (nor anywhere): resolving it fails. A `Drive` root is no known folder either.
+    #[test]
+    fn tier_b_paths_of_another_profile_or_a_drive_do_not_resolve() {
+        let seen = Arc::default();
+        let paths = [
+            lp(PathRoot::Profile(Sid(OTHER.into())), r"AppData\x"),
+            lp(PathRoot::Profile(Sid(ME.into())), r"AppData\x"),
+            lp(PathRoot::Drive('D'), r"KeToan"),
+        ];
+        let op = tier_b_op(
+            tier_b_item(SettingKind::Shortcut, &paths),
+            Some(app_ctx("p", RUN_ID)),
         );
-        assert!(seen.lock().unwrap().applied.is_empty(), "không áp");
-        assert!(journal.0.is_empty(), "không ghi journal");
-        let op = apply_op(item(SettingKind::Printer, &[]), vec![]);
-        assert!(matches!(
-            run(&op, &me(), &t, &mut Steps::default()),
-            UserTaskOutcome::Applied(_)
-        ));
+        run(
+            &op,
+            &me(),
+            &tier_b_tables(&seen, &[]),
+            &mut Steps::default(),
+        );
+        let seen = seen.lock().unwrap();
+        let (ctx, resolved) = &seen[0];
+        assert!(resolved.iter().all(Result::is_err), "{resolved:?}");
+        assert_eq!(
+            ctx.roots
+                .keys()
+                .filter(|r| matches!(r, PathRoot::Profile(_)))
+                .collect::<Vec<_>>(),
+            [&PathRoot::Profile(Sid(SOURCE.into()))],
+            "chỉ hồ sơ của owner đã ghép"
+        );
+    }
+
+    /// Ca "gốc không tra được": a folder Windows does not give is left out, with no default in its place.
+    #[test]
+    fn tier_b_roots_windows_does_not_give_are_left_out() {
+        let seen = Arc::default();
+        let paths = [
+            lp(PathRoot::ProgramFiles, r"KeToan\KeToan.exe"),
+            lp(PathRoot::Profile(Sid(SOURCE.into())), r"AppData\x"),
+            lp(PathRoot::ProgramData, r"KeToan"),
+        ];
+        let op = tier_b_op(
+            tier_b_item(SettingKind::ClassRegistration, &paths),
+            Some(app_ctx("p", RUN_ID)),
+        );
+        let tables = tier_b_tables(&seen, &[Known::ProgramFiles, Known::Profile]);
+        run(&op, &me(), &tables, &mut Steps::default());
+        let seen = seen.lock().unwrap();
+        let (ctx, resolved) = &seen[0];
+        assert!(resolved[0].is_err() && resolved[1].is_err(), "{resolved:?}");
+        assert_eq!(
+            resolved[2].as_ref().unwrap(),
+            std::path::Path::new(r"C:\ProgramData\KeToan")
+        );
+        assert_eq!(
+            ctx.roots.keys().collect::<Vec<_>>(),
+            [&PathRoot::ProgramFilesX86, &PathRoot::ProgramData]
+        );
+    }
+
+    /// ADR 0014 mục 9: a context out of form is refused before any applier runs or any journal step.
+    #[test]
+    fn tier_b_context_out_of_form_is_refused() {
+        let long = "a".repeat(65);
+        for (package_id, run_id) in [
+            ("p", "0123456789ABCDEF0123456789ABCDEF"),
+            ("p", "0123456789abcdef0123456789abcde"),
+            ("p", "0123456789abcdef0123456789abcdef0"),
+            ("p", "0123456789abcdef0123456789abcdeg"),
+            ("p", ""),
+            ("", RUN_ID),
+            (long.as_str(), RUN_ID),
+            ("goi.1", RUN_ID),
+            (r"..\x", RUN_ID),
+            ("CON", RUN_ID),
+            ("gói", RUN_ID),
+        ] {
+            let seen = Arc::default();
+            let mut journal = Steps::default();
+            let op = tier_b_op(
+                tier_b_item(SettingKind::Shortcut, &[]),
+                Some(app_ctx(package_id, run_id)),
+            );
+            let out = run(&op, &me(), &tier_b_tables(&seen, &[]), &mut journal);
+            assert_eq!(message(out), BAD_CONTEXT, "{package_id:?} {run_id:?}");
+            assert!(seen.lock().unwrap().is_empty(), "không gọi applier");
+            assert!(journal.0.is_empty(), "không ghi journal");
+        }
+        // The edges of the rule are accepted.
+        let seen = Arc::default();
+        for package_id in ["a".repeat(64).as_str(), "A-z_0"] {
+            let op = tier_b_op(
+                tier_b_item(SettingKind::Shortcut, &[]),
+                Some(app_ctx(package_id, RUN_ID)),
+            );
+            let out = run(
+                &op,
+                &me(),
+                &tier_b_tables(&seen, &[]),
+                &mut Steps::default(),
+            );
+            assert!(matches!(out, UserTaskOutcome::Applied(_)), "{package_id}");
+        }
+    }
+
+    /// A service or scheduled task is never applied in the session, with or without a context; a context sent
+    /// with another kind of item is refused. No applier runs.
+    #[test]
+    fn machine_parts_and_mismatched_contexts_are_refused() {
+        for (kind, app, want) in [
+            (
+                SettingKind::Service,
+                Some(app_ctx("p", RUN_ID)),
+                MACHINE_ONLY,
+            ),
+            (SettingKind::Service, None, MACHINE_ONLY),
+            (
+                SettingKind::ScheduledTask,
+                Some(app_ctx("p", RUN_ID)),
+                MACHINE_ONLY,
+            ),
+            (SettingKind::ScheduledTask, None, MACHINE_ONLY),
+            (
+                SettingKind::Printer,
+                Some(app_ctx("p", RUN_ID)),
+                CONTEXT_NOT_FOR_ITEM,
+            ),
+        ] {
+            let seen = Arc::default();
+            let out = run(
+                &tier_b_op(tier_b_item(kind, &[]), app),
+                &me(),
+                &tier_b_tables(&seen, &[]),
+                &mut Steps::default(),
+            );
+            assert_eq!(message(out), want, "{kind:?}");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{kind:?}: không gọi applier"
+            );
+        }
+    }
+
+    /// `session_roots` itself: `Profile(owner)` only when `sid_map` pairs the owner with this user; an owner left out
+    /// of the map, paired with someone else, or no owner gives no profile root at all.
+    #[test]
+    fn session_roots_map_the_profile_only_for_the_owner_paired_with_me() {
+        let src = Sid(SOURCE.into());
+        let all = known(&[]);
+        let pairs = |to: &str| BTreeMap::from([(src.clone(), Sid(to.into()))]);
+        let profiles = |roots: &BTreeMap<PathRoot, String>| {
+            roots
+                .iter()
+                .filter(|(r, _)| matches!(r, PathRoot::Profile(_)))
+                .map(|(r, d)| (r.clone(), d.clone()))
+                .collect::<Vec<_>>()
+        };
+        let roots = session_roots(Some(&src), &pairs(ME), &me(), &all);
+        assert_eq!(
+            profiles(&roots),
+            [(PathRoot::Profile(src.clone()), r"C:\Users\lan".to_string())]
+        );
+        assert_eq!(roots.len(), 4);
+        for (owner, map) in [
+            (Some(&src), BTreeMap::new()),
+            (Some(&src), pairs(OTHER)),
+            (None, pairs(ME)),
+        ] {
+            let roots = session_roots(owner, &map, &me(), &all);
+            assert!(profiles(&roots).is_empty(), "{owner:?} {map:?}");
+            assert_eq!(roots.len(), 3, "máy vẫn có 3 gốc");
+        }
+    }
+
+    /// The undo of a service or scheduled task step never runs in the session, whether found by its owner or by
+    /// the kind it records; no applier is called.
+    #[test]
+    fn undo_of_a_service_or_task_step_is_refused() {
+        let seen = Arc::default();
+        let t = tables(&seen);
+        let step = |owner: &str, kind: SettingKind| UserOp::Undo {
+            entry: JournalEntry {
+                owner: owner.into(),
+                user: Some(Sid(ME.into())),
+                action: JournalAction::Setting {
+                    kind,
+                    name: "KeToanSvc".into(),
+                    undo: serde_json::json!({}),
+                },
+            },
+        };
+        for op in [
+            step("service", SettingKind::Service),
+            step("scheduled_task", SettingKind::ScheduledTask),
+            step("printer", SettingKind::Service),
+            step("printer", SettingKind::ScheduledTask),
+            step("service", SettingKind::Printer),
+        ] {
+            assert_eq!(
+                message(run(&op, &me(), &t, &mut Steps::default())),
+                MACHINE_ONLY_UNDO
+            );
+        }
+        assert!(seen.lock().unwrap().undone.is_empty(), "không gọi undo");
+    }
+
+    /// With the real shortcut applier: a target under a root Windows did not give fails, and nothing is journaled;
+    /// the same item with the root found fails for another reason (the test exe is not on disk), so the first
+    /// failure is the missing root, not a default. Nothing is written either way (the role check reads the file
+    /// before any link is made).
+    #[cfg(windows)]
+    #[test]
+    fn real_shortcut_applier_fails_closed_without_the_root() {
+        let payload = serde_json::json!({
+            "location": "user_start_menu",
+            "rel": r"TosTestKhongCo\TosTestKhongCo.lnk",
+            "target": {"root": {"kind": "program_files"}, "rel": r"TosTestKhongCo\TosTestKhongCo.exe"},
+            "arguments": [],
+            "working_dir": null,
+            "icon": null,
+            "description": "",
+            "show_cmd": 1,
+            "hotkey": 0,
+            "app_user_model_id": null
+        });
+        let mut it = item(SettingKind::Shortcut, &[]);
+        if let ItemKind::Setting(s) = &mut it.kind {
+            s.name = r"TosTestKhongCo\TosTestKhongCo.lnk".into();
+            s.payload = payload;
+        }
+        let mut ctx = app_ctx("p", RUN_ID);
+        ctx.install_dir = r"c:\program files\tostestkhongco".into();
+        ctx.app_files = vec![r"c:\program files\tostestkhongco\tostestkhongco.exe".into()];
+        let op = tier_b_op(it, Some(ctx));
+        let mut messages = Vec::new();
+        for missing in [&[Known::ProgramFiles][..], &[]] {
+            let t = Tables {
+                appliers: tos_core::win::setting_appliers(),
+                collectors: vec![],
+                launch: None,
+                known: known(missing),
+            };
+            let mut journal = Steps::default();
+            let UserTaskOutcome::Applied(r) = run(&op, &me(), &t, &mut journal) else {
+                panic!("expected applied");
+            };
+            assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+            assert!(journal.0.is_empty(), "không ghi journal: {:?}", journal.0);
+            messages.push(r.message.unwrap_or_default());
+        }
+        assert_ne!(messages[0], messages[1], "lỗi đầu là do thiếu gốc");
+    }
+
+    /// A tier-B item without its context still goes to its applier with no app context and no roots (the applier
+    /// then answers `Failed`, ADR 0014 mục 2.2), as before this change.
+    #[test]
+    fn tier_b_item_without_context_has_no_roots_nor_install_dir() {
+        let seen = Arc::default();
+        let op = tier_b_op(tier_b_item(SettingKind::Shortcut, &[]), None);
+        run(
+            &op,
+            &me(),
+            &tier_b_tables(&seen, &[]),
+            &mut Steps::default(),
+        );
+        let seen = seen.lock().unwrap();
+        let (ctx, _) = &seen[0];
+        assert!(ctx.roots.is_empty() && ctx.install_dir.is_none() && ctx.run_id.is_empty());
     }
 
     /// Every collector of the real table is a user one with an applier of the same name (apply and undo find it).
