@@ -1484,9 +1484,64 @@ fn walk_failing_midway_is_not_copied_whole() {
 // ---------------------------------------------------------------------------------------------
 // Sau soát #234
 
-/// Mục đoán của app khác nằm trong thư mục cài của app chép nguyên khối: mục sang app chép nguyên khối, vẫn là "đoán".
+/// Cây thư mục cài của app chép nguyên khối không bao giờ mang cờ "đoán" (planner không cho bỏ chọn tệp trong cây):
+/// cả khi heuristic của chính app đoán đúng thư mục cài, lẫn khi mục đến từ quy tắc đoán của app khác. Mục đoán ngoài
+/// cây vẫn là "đoán".
 #[test]
-fn guessed_flag_follows_item_to_final_owner() {
+fn guessed_flag_dropped_inside_copy_whole_tree() {
+    let mut own = app("Foo", Some(r"C:\Users\an\AppData\Local\Foo"), None);
+    own.scope = Scope::User(sid());
+    own.publisher = Some("Bar Labs".into());
+    let mut other = app("Qux", None, None);
+    other.publisher = Some("Zed".into());
+    let case = Case {
+        apps: vec![own, other],
+        listing: Listing {
+            local: vec![Entry::new("Foo", &[]), Entry::new("Qux", &[])],
+            hkcu_software: vec![Entry::new("Bar Labs", &["Foo"])],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Quy tắc đoán của `Foo` có một mục trùng gốc cây cài (`Local\Foo`) và một mục ngoài cây (khóa HKCU). `Qux` không
+    // có thư mục cài, mục đoán `Local\Qux` của nó nằm ngoài mọi cây.
+    let fake = Fake::default().tree(
+        prof(r"AppData\Local\Foo"),
+        vec![
+            dir(prof(r"AppData\Local\Foo")),
+            file(prof(r"AppData\Local\Foo\foo.exe")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let f = out.app("Foo");
+    assert_eq!((f.tier, f.strategy), (Tier::Yellow, AppStrategy::CopyWhole));
+    assert_eq!(f.rule, None);
+    let root = out.id_of(&prof(r"AppData\Local\Foo")).unwrap();
+    let exe = out.id_of(&prof(r"AppData\Local\Foo\foo.exe")).unwrap();
+    assert!(f.components.contains(&root) && f.components.contains(&exe));
+    // Chỉ khóa HKCU đoán (ngoài cây) còn cờ.
+    assert_eq!(f.guessed.len(), 1);
+    assert!(matches!(
+        &out.item(f.guessed[0]).kind,
+        ItemKind::RegistryKey(r) if r.key == r"Software\Bar Labs\Foo"
+    ));
+    for a in &out.built.records {
+        assert!(
+            !a.guessed.contains(&root) && !a.guessed.contains(&exe),
+            "{}",
+            a.name
+        );
+    }
+    assert!(
+        !out.app("Qux").guessed.is_empty(),
+        "mục đoán ngoài cây giữ cờ"
+    );
+}
+
+/// Mục đoán của app khác nằm trong thư mục cài của app chép nguyên khối: mục sang app chép nguyên khối, không còn cờ
+/// "đoán" ở đâu.
+#[test]
+fn guessed_item_of_other_app_in_copy_whole_tree() {
     let mut launcher = app("Foo Launcher", Some(r"C:\Users\an\AppData\Local\Foo"), None);
     launcher.scope = Scope::User(sid());
     let mut foo = app("Foo", None, None);
@@ -1512,7 +1567,7 @@ fn guessed_flag_follows_item_to_final_owner() {
     assert_eq!(l.strategy, AppStrategy::CopyWhole);
     let root = out.id_of(&prof(r"AppData\Local\Foo")).unwrap();
     assert!(l.components.contains(&root));
-    assert_eq!(l.guessed, [root]);
+    assert!(l.guessed.is_empty());
     let f = out.app("Foo");
     assert!(f.components.is_empty() && f.guessed.is_empty());
 }

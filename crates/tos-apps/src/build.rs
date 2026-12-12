@@ -31,8 +31,11 @@
 //! mọi app khác. App cài trong `Documents` vì vậy nhận lại các mục thư mục dữ liệu đã có, không nhân đôi. App
 //! `CopyWhole` không giữ thành phần là gốc hay thư mục cha của thư mục cài. `install_tree` của **mọi** app có thư mục
 //! cài = max(giá trị của `assemble`, số mục thật trong manifest cuối dưới thư mục đó). Bảng kiểm kê giữ mọi `ItemId`,
-//! kể cả mục đã có trùng đường dẫn. Cờ `sensitive`/`guessed` đi theo `ItemId`: mục đã nhạy cảm hay đoán ở bất kỳ app
-//! nào thì vẫn thế ở mọi app giữ nó cuối cùng.
+//! kể cả mục đã có trùng đường dẫn. Cờ, theo thứ tự: (1) `sensitive`/`guessed` đi theo `ItemId`: mục đã nhạy cảm hay
+//! đoán ở bất kỳ app nào thì vẫn thế ở mọi app giữ nó cuối cùng; (2) bỏ `guessed` khỏi mọi `File`/`Directory` dưới
+//! (hoặc bằng) thư mục cài mà app `CopyWhole` sở hữu: cây cài là phần bắt buộc của chép nguyên khối, không phải cài đặt
+//! đoán, và planner không cho bỏ chọn tệp trong cây; `sensitive` thì **giữ** (không chép âm thầm thứ nhạy cảm, GUI báo
+//! người dùng); (3) lọc `guessed`/`sensitive` ⊆ `components`.
 //!
 //! **So đường dẫn:** mọi phép so ở module này (dùng lại mã, "nằm dưới", sở hữu, đếm) đổi **cả** `rel` bằng
 //! `str::to_lowercase` (Unicode, `K` và `\u{212A}` cùng thành `k`) rồi so theo thành phần, đúng như `is_under` (riêng tư)
@@ -754,9 +757,8 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
                 w.clear_main_exe();
             }
         }
-        let comps = &w.components;
-        w.guessed_ids.retain(|id| comps.contains(id));
-        w.sensitive_ids.retain(|id| comps.contains(id));
+        // Thứ tự: (1) cờ theo chủ cuối; (2) bỏ `guessed` khỏi cây thư mục cài mà app `CopyWhole` này sở hữu (phần bắt
+        // buộc của chép nguyên khối, planner không cho bỏ chọn); `sensitive` giữ nguyên; (3) lọc ⊆ `components`.
         for id in &w.components.order {
             if sensitive_all.contains(id) {
                 w.sensitive_ids.push(*id);
@@ -765,6 +767,12 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
                 w.guessed_ids.push(*id);
             }
         }
+        if w.class.strategy == AppStrategy::CopyWhole {
+            w.guessed_ids.retain(|id| owned.get(id) != Some(&i));
+        }
+        let comps = &w.components;
+        w.guessed_ids.retain(|id| comps.contains(id));
+        w.sensitive_ids.retain(|id| comps.contains(id));
         if let Some(dir) = &w.install_dir {
             let lower = dir.rel.to_lowercase();
             let (mut files, mut dirs) = (0u32, 0u32);
