@@ -120,8 +120,10 @@ jobs:
         run: ./scripts/New-Portable.ps1 -Step Build -OutDir "$env:RUNNER_TEMP\portable"
 
       # CP-7 (ADR 0018 mục 9): `--data-dir` chỉ có ở bản debug; bản phát hành gặp nó thì thoát 2 ("tham số lạ") trước
-      # khi làm gì. Hạn 15 giây: lỡ nhận tham số thì agent chờ pipe mãi, không treo job. `exit 0` cuối: mã 2 cố ý gọi ra
-      # còn trong $LASTEXITCODE thì bước pwsh hỏng dù kiểm đạt (như #202).
+      # khi làm gì. Lỡ nhận tham số thì agent cũng thoát 2 (vì thiếu `--pipe`): dòng kiểm stderr mới bắt được hồi quy;
+      # hạn 15 giây để phòng xa, không treo job. `$p.Handle` chạm trước khi tiến trình thoát, `WaitForExit()` không
+      # tham số sau lần chờ có hạn: không thì `ExitCode` có thể rỗng và stderr chưa xả đủ. `exit 0` cuối: mã 2 cố ý gọi
+      # ra còn trong $LASTEXITCODE thì bước pwsh hỏng dù kiểm đạt (như #202).
       - name: Bản phát hành không nhận --data-dir
         run: |
           $agent = Join-Path "$env:RUNNER_TEMP\portable\TransferOS-portable" 'tos-agent.exe'
@@ -129,7 +131,9 @@ jobs:
           $err = Join-Path $env:RUNNER_TEMP 'tos-agent-data-dir.err'
           $p = Start-Process -FilePath $agent -ArgumentList '--data-dir', "`"$dir`"" -PassThru -NoNewWindow `
             -RedirectStandardError $err
+          $null = $p.Handle
           if (-not $p.WaitForExit(15000)) { $p.Kill(); throw 'tos-agent nhận --data-dir (chạy, không thoát)' }
+          $p.WaitForExit()
           $text = Get-Content -LiteralPath $err -Raw
           if ($p.ExitCode -ne 2) { throw "tos-agent --data-dir: mã thoát $($p.ExitCode), cần 2 ($text)" }
           if ($text -notmatch '--data-dir') { throw "tos-agent --data-dir: thoát 2 nhưng không vì --data-dir ($text)" }
