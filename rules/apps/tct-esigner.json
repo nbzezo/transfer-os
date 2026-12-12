@@ -3,7 +3,8 @@
   "category": "Security",
   "display_match": [
     "eSigner",
-    "eSigner *",
+    "eSigner 1.*",
+    "eSigner 2.*",
     "TCT SigningHub",
     "TCT SigningHub *"
   ],

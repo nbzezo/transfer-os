@@ -60,6 +60,8 @@ fn matches_assumed_display_names_only() {
         "VNPT-CA eSign Client",
         "Viettel Token Manager",
         "SSL.com eSigner CodeSignTool",
+        // Sản phẩm khác cùng chữ đầu "eSigner": chỉ nhận "eSigner" kèm số phiên bản.
+        "eSigner IS Barclays Suite MSIs",
     ] {
         assert_ne!(
             set.match_app(name).map(|r| r.name.as_str()),
