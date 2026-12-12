@@ -384,6 +384,33 @@ impl UserHive {
         Self::load_copy_from(&Path::new(&user.profile_dir).join("NTUSER.DAT"), snapshot)
     }
 
+    /// Như [`UserHive::open`] nhưng **nghiêm** (planner máy đích, PR C2): chỉ chuyển sang bản chép
+    /// khi `HKEY_USERS\<SID>` **không có** (hive chưa nạp); lỗi mở khác (ví dụ từ chối truy cập) →
+    /// `Err`, không đoán là chưa nạp.
+    pub fn open_strict(user: &UserProfile) -> Result<Self> {
+        Self::loaded_or_copy(
+            &user.sid.0,
+            RegKey::predef(HKEY_USERS).open_subkey_with_flags(&user.sid.0, KEY_READ),
+            || Self::load_copy(&Path::new(&user.profile_dir).join("NTUSER.DAT")),
+        )
+    }
+
+    fn loaded_or_copy(
+        sid: &str,
+        loaded: io::Result<RegKey>,
+        copy: impl FnOnce() -> Result<Self>,
+    ) -> Result<Self> {
+        match loaded {
+            Ok(key) => Ok(Self {
+                key,
+                _temp: None,
+                source: HiveSource::Loaded,
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => copy(),
+            Err(e) => Err(e).ctx(format!(r"mở HKEY_USERS\{sid}")),
+        }
+    }
+
     /// [`UserHive::load_copy`] từ file thật; file bị giữ (lỗi chia sẻ/khóa) và có `snapshot`
     /// chứa ổ đó thì chép từ bản chụp. Cùng bảo đảm như `load_copy`.
     pub fn load_copy_from(ntuser: &Path, snapshot: Option<&Snapshot>) -> Result<Self> {
@@ -1002,6 +1029,28 @@ mod tests {
         assert_eq!(get("Music").logical, None);
         assert_eq!(get("Pictures").path, r"C:\Users\olduser\Pictures");
         assert_eq!(get("LocalAppData").path, r"C:\Users\olduser\AppData\Local");
+    }
+
+    /// `open_strict`: hive đã nạp → dùng luôn; chưa nạp (`NotFound`) → bản chép; lỗi mở khác → `Err`,
+    /// không thử bản chép.
+    #[test]
+    fn open_strict_copies_only_when_hive_is_not_loaded() {
+        let hkcu = || {
+            RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey_with_flags("", KEY_READ)
+        };
+        let h = UserHive::loaded_or_copy("S-1-5-21-1", hkcu(), || panic!("không chép")).unwrap();
+        assert_eq!(h.source(), HiveSource::Loaded);
+        let copied =
+            UserHive::loaded_or_copy("S-1-5-21-1", Err(io::ErrorKind::NotFound.into()), || {
+                Err(WinError::Invalid("đã thử chép".into()))
+            });
+        assert!(matches!(copied, Err(WinError::Invalid(m)) if m == "đã thử chép"));
+        let denied = UserHive::loaded_or_copy(
+            "S-1-5-21-1",
+            Err(io::ErrorKind::PermissionDenied.into()),
+            || panic!("không chép"),
+        );
+        assert!(denied.is_err());
     }
 
     #[test]

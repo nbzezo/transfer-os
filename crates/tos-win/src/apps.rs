@@ -97,11 +97,11 @@ pub fn machine_subkeys_strict(path: &str) -> Result<Vec<SubkeyValues>> {
     }
 }
 
-/// Như [`user_uninstall`] nhưng nghiêm như [`machine_subkeys_strict`]. Hive: như [`UserHive::open`]
-/// (đã nạp: `HKEY_USERS\<SID>` chỉ đọc; chưa nạp: bản chép của `NTUSER.DAT`); mở hive lỗi → `Err`.
+/// Như [`user_uninstall`] nhưng nghiêm như [`machine_subkeys_strict`]. Hive: [`UserHive::open_strict`]
+/// (đã nạp: `HKEY_USERS\<SID>` chỉ đọc; chưa nạp: bản chép của `NTUSER.DAT`; lỗi mở khác → `Err`).
 pub fn user_uninstall_strict(user: &UserProfile) -> Result<Vec<SubkeyValues>> {
     check_user(user)?;
-    let hive = UserHive::open(user)?;
+    let hive = UserHive::open_strict(user)?;
     read_children_strict(&HiveTree(&hive), UNINSTALL).ctx(format!(r"đọc HKCU\{UNINSTALL}"))
 }
 

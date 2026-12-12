@@ -1093,20 +1093,19 @@ fn exists(base: &RegKey, root: &str, view: ClassView) -> io::Result<Option<RegKe
 }
 
 /// Gốc `root` (ví dụ `.txt`, `CLSID\{…}`) đã có trong Classes của máy này: planner dò "máy đích đã
-/// có gốc cùng tên" (ADR 0014 mục 2.3, 7; PR C2). **Chỉ đọc** (`KEY_READ`), dò đúng chỗ
-/// [`ClassApplier::target_hives`] sẽ ghi:
+/// có gốc cùng tên" (ADR 0014 mục 2.3, 7; PR C2). **Chỉ đọc** (`KEY_READ`), dò chỗ
+/// [`ClassApplier::target_hives`] sẽ ghi. Mọi cấp mở **không theo liên kết** (`REG_OPTION_OPEN_LINK`);
+/// gặp khóa liên kết ở bất kỳ cấp nào → `Ok(true)` (không biết đích, lệch về phía chặn).
 /// - `Machine`: `HKLM\SOFTWARE\Classes` (theo `view`).
-/// - `User`: `Software\Classes` trong hive của `user` (SID đích): user đang đăng nhập thì
-///   `HKEY_USERS\<SID>` mở chỉ đọc, không thì **bản chép** của `NTUSER.DAT` ([`UserHive::open`]),
-///   không nạp file gốc. User chưa có hồ sơ (hive chưa nạp, không có trong `ProfileList`) → `Ok(false)`
-///   ("chưa có": hồ sơ được tạo lúc áp).
+/// - `User`, hive đang nạp (`HKEY_USERS\<SID>` có): `Software\Classes` của hive đó. Nếu nó là liên kết
+///   hệ thống (đúng value `SymbolicLinkValue` = `\REGISTRY\USER\<SID>_Classes`) thì dò trên
+///   `HKEY_USERS\<SID>_Classes` **mở thẳng** (chỗ applier thật sự ghi qua liên kết), không đi theo liên
+///   kết; liên kết khác → `Ok(true)`.
+/// - `User`, hive chưa nạp: ProfileList không có khóa của SID → `Ok(false)` (chưa có hồ sơ, tạo lúc
+///   áp); có thì `Software\Classes` trong **bản chép** của `NTUSER.DAT` (không nạp file gốc).
 ///
-/// Mọi cấp từ gốc hive tới `root` mở **không theo liên kết**; cấp nào là khóa liên kết (có giá trị
-/// `REG_LINK`) → `Ok(true)` (không biết đích, lệch về phía chặn). Ngoại lệ duy nhất: liên kết hệ thống
-/// `Software\Classes` → `\REGISTRY\USER\<SID>_Classes` của chính user đó, đi theo như applier. Không
-/// có → `Ok(false)`; lỗi khác (kể cả không mở được hive) → `Err`.
-///
-/// [`UserHive::open`]: crate::profile::UserHive::open
+/// Không có → `Ok(false)`; lỗi khác (mở `HKEY_USERS`, đọc ProfileList, không có `ProfileImagePath`,
+/// chép/nạp hive) → `Err`.
 pub fn root_exists(
     scope: ClassScope,
     view: ClassView,
@@ -1117,111 +1116,140 @@ pub fn root_exists(
     if root.split('\\').any(str::is_empty) {
         return Err(invalid("gốc rỗng"));
     }
-    match scope {
-        ClassScope::Machine => root_exists_under(
-            &RegKey::predef(HKEY_LOCAL_MACHINE),
-            MACHINE_CLASSES,
-            None,
-            root,
-            view,
-        ),
-        ClassScope::User => {
-            let sid = user.ok_or_else(|| invalid("thiếu SID user đích"))?;
-            if !crate::profile::is_user_sid(&sid.0) {
-                return Err(invalid("SID không phải của user"));
-            }
-            let loaded = RegKey::predef(HKEY_USERS)
-                .open_subkey_with_flags(&sid.0, KEY_READ)
-                .is_ok();
-            let dir = crate::profile::profile_dir(sid);
-            if !loaded && dir.is_none() {
-                return Ok(false);
-            }
-            let hive = crate::profile::UserHive::open(&tos_model::UserProfile {
-                sid: sid.clone(),
-                account: String::new(),
-                profile_dir: dir.unwrap_or_default(),
-                is_domain: false,
-            })
-            .map_err(io::Error::other)?;
-            let link = format!(r"\REGISTRY\USER\{}_Classes", sid.0);
-            root_exists_under(hive.root(), USER_CLASSES, Some(&link), root, view)
+    let found = |w: Walk| -> io::Result<bool> {
+        Ok(match w {
+            Walk::Missing => false,
+            Walk::Link | Walk::Found(_) => true,
+        })
+    };
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let sid = match scope {
+        ClassScope::Machine => {
+            return found(walk_nolink(
+                &hklm,
+                &format!(r"{MACHINE_CLASSES}\{root}"),
+                view,
+            )?);
         }
+        ClassScope::User => user.ok_or_else(|| invalid("thiếu SID user đích"))?,
+    };
+    if !crate::profile::is_user_sid(&sid.0) {
+        return Err(invalid("SID không phải của user"));
     }
+    let hku = RegKey::predef(HKEY_USERS);
+    match walk_nolink(&hku, &sid.0, view)? {
+        Walk::Link => return Ok(true),
+        Walk::Found(hive) => {
+            let classes = match walk_nolink(&hive, USER_CLASSES, view)? {
+                Walk::Missing => return Ok(false),
+                Walk::Link => {
+                    let system = format!(r"\REGISTRY\USER\{}_Classes", sid.0);
+                    let key = open_link_key(&hive, USER_CLASSES, view)?;
+                    if !is_link_to(&key, &system)? {
+                        return Ok(true);
+                    }
+                    match walk_nolink(&hku, &format!("{}_Classes", sid.0), view)? {
+                        Walk::Found(k) => k,
+                        Walk::Link => return Ok(true),
+                        Walk::Missing => {
+                            return Err(io::Error::new(
+                                ErrorKind::NotFound,
+                                "hive Classes của user đang đăng nhập chưa nạp",
+                            ));
+                        }
+                    }
+                }
+                Walk::Found(k) => k,
+            };
+            return found(walk_nolink(&classes, root, view)?);
+        }
+        Walk::Missing => {}
+    }
+    let dir = match crate::profile::profile_state(sid).map_err(io::Error::other)? {
+        None => return Ok(false),
+        Some(crate::profile::ProfileEntry { path: None }) => {
+            return Err(invalid("ProfileList không ghi thư mục hồ sơ"));
+        }
+        Some(crate::profile::ProfileEntry { path: Some(p) }) => p,
+    };
+    let hive = crate::profile::UserHive::load_copy(&std::path::Path::new(&dir).join("NTUSER.DAT"))
+        .map_err(io::Error::other)?;
+    found(walk_nolink(
+        hive.root(),
+        &format!(r"{USER_CLASSES}\{root}"),
+        view,
+    )?)
 }
 
-/// Thân của [`root_exists`]: `prefix` (gốc Classes) rồi `root` dưới `base`, mỗi cấp
-/// `REG_OPTION_OPEN_LINK`. `class_link`: đích liên kết được phép đi theo ở cấp cuối của `prefix`.
-fn root_exists_under(
-    base: &RegKey,
-    prefix: &str,
-    class_link: Option<&str>,
-    root: &str,
-    view: ClassView,
-) -> io::Result<bool> {
-    let flags = KEY_READ | view.flag();
-    let open = |parent: &RegKey, c: &str| match parent.open_subkey_with_options_flags(
-        c,
-        REG_OPTION_OPEN_LINK,
-        flags,
-    ) {
-        Ok(k) => Ok(Some(k)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let comps: Vec<&str> = prefix.split('\\').collect();
+/// Kết quả đi `path` từng cấp không theo liên kết.
+enum Walk {
+    /// Một cấp không có.
+    Missing,
+    /// Một cấp là khóa liên kết (có giá trị `REG_LINK`).
+    Link,
+    /// Đủ mọi cấp, không liên kết: khóa cuối (chỉ đọc).
+    Found(RegKey),
+}
+
+/// Mở `path` dưới `base` từng cấp bằng `REG_OPTION_OPEN_LINK`, `KEY_READ`; dừng ở cấp đầu tiên không
+/// có hay là liên kết. Lỗi khác → `Err`.
+fn walk_nolink(base: &RegKey, path: &str, view: ClassView) -> io::Result<Walk> {
     let mut cur: Option<RegKey> = None;
-    for (i, c) in comps.iter().enumerate() {
+    for c in path.split('\\') {
         let parent = cur.as_ref().unwrap_or(base);
-        let Some(k) = open(parent, c)? else {
-            return Ok(false);
+        let k = match parent.open_subkey_with_options_flags(
+            c,
+            REG_OPTION_OPEN_LINK,
+            KEY_READ | view.flag(),
+        ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Walk::Missing),
+            Err(e) => return Err(e),
         };
-        let next = match link_target(&k)? {
-            None => k,
-            Some(t)
-                if i + 1 == comps.len()
-                    && class_link.is_some_and(|l| t.eq_ignore_ascii_case(l)) =>
-            {
-                match parent.open_subkey_with_flags(c, flags) {
-                    Ok(k) => k,
-                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
-            Some(_) => return Ok(true),
-        };
-        cur = Some(next);
+        if has_link_value(&k)? {
+            return Ok(Walk::Link);
+        }
+        cur = Some(k);
     }
-    let mut cur = cur.ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
-    for c in root.split('\\') {
-        let Some(k) = open(&cur, c)? else {
-            return Ok(false);
-        };
-        if link_target(&k)?.is_some() {
+    cur.map(Walk::Found)
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))
+}
+
+/// Mở chính khóa cuối của `path` (kể cả khi là liên kết), chỉ đọc, không theo liên kết ở mọi cấp.
+fn open_link_key(base: &RegKey, path: &str, view: ClassView) -> io::Result<RegKey> {
+    open_nolink(base, path, KEY_READ, view)
+}
+
+/// Khóa có giá trị kiểu `REG_LINK` (khóa liên kết).
+fn has_link_value(key: &RegKey) -> io::Result<bool> {
+    for v in key.enum_values() {
+        if v?.1.vtype == RegType::REG_LINK {
             return Ok(true);
         }
-        cur = k;
     }
-    Ok(true)
+    Ok(false)
 }
 
-/// Đích của khóa liên kết (giá trị `REG_LINK` đầu tiên, UTF-16); khóa thường → `None`.
-fn link_target(key: &RegKey) -> io::Result<Option<String>> {
-    for v in key.enum_values() {
-        let (_, v) = v?;
-        if v.vtype == RegType::REG_LINK {
-            let units: Vec<u16> = v
-                .bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            let t = String::from_utf16_lossy(&units);
-            return Ok(Some(t.trim_end_matches('\0').to_string()));
-        }
+/// Value `SymbolicLinkValue` của `key` có kiểu `REG_LINK` và đích đúng `target` (không phân biệt hoa
+/// thường). Không có value đó → `false`.
+fn is_link_to(key: &RegKey, target: &str) -> io::Result<bool> {
+    let v = match key.get_raw_value("SymbolicLinkValue") {
+        Ok(v) => v,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if v.vtype != RegType::REG_LINK {
+        return Ok(false);
     }
-    Ok(None)
+    let units: Vec<u16> = v
+        .bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let t = String::from_utf16_lossy(&units);
+    Ok(t.trim_end_matches('\0').eq_ignore_ascii_case(target))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4125,63 +4153,112 @@ mod tests {
         assert!(matches!(&recs[..], [(ClassRecord::Guard(_), _)]));
     }
 
-    /// Đặt `k` thành khóa "liên kết" (giá trị `REG_LINK` trỏ tới `target`) cho test.
-    fn set_link(k: &RegKey, target: &str) {
-        let bytes: Vec<u8> = target.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        k.set_raw_value(
-            "SymbolicLinkValue",
-            &RegValue {
-                bytes: bytes.into(),
-                vtype: RegType::REG_LINK,
-            },
-        )
-        .unwrap();
+    /// Khóa liên kết **thật** `<tạm>\<name>` (`REG_OPTION_CREATE_LINK`, volatile) trỏ tới `dest` (đường
+    /// dẫn NT đầy đủ). `None` nếu Windows không cho tạo.
+    fn make_link(tk: &TestKey, name: &str, dest: &str) -> Option<RegKey> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY, KEY_ALL_ACCESS, KEY_CREATE_LINK, REG_LINK, REG_OPTION_CREATE_LINK,
+            REG_OPTION_VOLATILE, RegCreateKeyExW, RegSetValueExW,
+        };
+        use windows::core::{HSTRING, PCWSTR, w};
+        let parent = tk.key("");
+        let mut h = HKEY::default();
+        // SAFETY: parent handle is open for the call; name HSTRING outlives it; out-pointer is local.
+        let e = unsafe {
+            RegCreateKeyExW(
+                HKEY(parent.raw_handle() as _),
+                &HSTRING::from(name),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS | KEY_CREATE_LINK,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if e != ERROR_SUCCESS {
+            eprintln!("không tạo được liên kết registry: {e:?}");
+            return None;
+        }
+        // `h` là handle mới (không phải khóa định sẵn): `RegKey` đóng đúng một lần khi drop.
+        let link = RegKey::predef(h.0 as _);
+        let bytes: Vec<u8> = dest.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // SAFETY: link handle open with KEY_SET_VALUE; data slice alive for the call.
+        let e = unsafe {
+            RegSetValueExW(
+                HKEY(link.raw_handle() as _),
+                w!("SymbolicLinkValue"),
+                None,
+                REG_LINK,
+                Some(&bytes),
+            )
+        };
+        if e != ERROR_SUCCESS {
+            let _ = delete_opened_key(&link);
+            eprintln!("không đặt được đích liên kết: {e:?}");
+            return None;
+        }
+        Some(link)
     }
 
-    /// Dò gốc cho planner (PR C2) trên khóa tạm: có/không; cấp liên kết ở gốc Classes hay trong `root`
-    /// → coi như có; liên kết Classes được phép (đích khớp) thì đi tiếp; `root` hỏng → lỗi.
+    /// Dò gốc cho planner (PR C2) trên liên kết registry thật dưới khóa tạm: liên kết ở cấp trước gốc,
+    /// liên kết đứt, liên kết hệ thống `Classes` đúng/sai đích; `root` hỏng → lỗi.
     #[test]
-    fn root_exists_walks_without_following_links() {
+    fn root_exists_walks_without_following_real_links() {
         let tk = TestKey::new("classes-probe");
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let m = format!(r"{}\M", tk.0);
-        let u = format!(r"{}\U\Classes", tk.0);
-        const LINK: &str = r"\REGISTRY\USER\S-1-5-21-9-9-9-1002_Classes";
-        let exists = |prefix: &str, root: &str| {
-            root_exists_under(&hkcu, prefix, Some(LINK), root, ClassView::Native).unwrap()
-        };
+        let me = crate::profile::current_user_sid().unwrap();
+        let walk =
+            |path: &str| match walk_nolink(&hkcu, &format!(r"{}\{path}", tk.0), ClassView::Native)
+                .unwrap()
+            {
+                Walk::Missing => "không",
+                Walk::Link => "liên kết",
+                Walk::Found(_) => "có",
+            };
+        tk.key(r"Target\Classes\.acme");
         tk.key(r"M\CLSID\{A}");
-        assert!(exists(&m, r"CLSID\{A}"));
-        assert!(!exists(&m, r"CLSID\{B}"));
-        assert!(!exists(&m, ".acme"));
-        assert!(!exists(&format!(r"{}\Khong", tk.0), ".acme"));
-        // Cấp trong `root` là liên kết: không đi theo, coi như đã có.
-        set_link(&tk.key(r"M\Linked"), r"\REGISTRY\MACHINE\X");
-        assert!(exists(&m, r"Linked\x"));
-        // Gốc Classes của user là liên kết hệ thống tới đúng hive Classes: đi tiếp.
-        tk.key(r"U\Classes\.acme");
-        set_link(&tk.key(r"U\Classes"), LINK);
-        assert!(exists(&u, ".acme"));
-        assert!(!exists(&u, ".khac"));
-        // Đích khác, hay liên kết ở cấp trước gốc Classes → coi như đã có.
-        set_link(
-            &tk.key(r"U\Classes"),
-            r"\REGISTRY\USER\S-1-5-21-1-1-1-1_Classes",
-        );
-        assert!(exists(&u, ".khac"));
-        set_link(&tk.key("U"), LINK);
-        set_link(&tk.key(r"U\Classes"), LINK);
-        assert!(exists(&u, ".khac"));
+        assert_eq!(walk(r"M\CLSID\{A}"), "có");
+        assert_eq!(walk(r"M\CLSID\{B}"), "không");
+        let target = format!(r"\REGISTRY\USER\{me}\{}\Target", tk.0);
+        let mut links = Vec::new();
+        // Liên kết ở cấp trước gốc (đích có `.acme`): không đi theo.
+        links.extend(make_link(&tk, "Lnk", &target));
+        if links.is_empty() {
+            return;
+        }
+        assert_eq!(walk(r"Lnk\Classes\.acme"), "liên kết");
+        assert_eq!(walk(r"Lnk\Classes\.khac"), "liên kết");
+        // Liên kết đứt.
+        links.extend(make_link(&tk, "Dut", &format!("{target}-khong-co")));
+        assert_eq!(walk(r"Dut\.acme"), "liên kết");
+        // Nhận ra liên kết hệ thống: đúng value `SymbolicLinkValue`, đúng đích.
+        let sys = r"\REGISTRY\USER\S-1-5-21-9-9-9-1002_Classes";
+        links.extend(make_link(&tk, "Sys", sys));
+        let k = open_link_key(&hkcu, &format!(r"{}\Sys", tk.0), ClassView::Native).unwrap();
+        assert!(is_link_to(&k, sys).unwrap());
+        assert!(is_link_to(&k, &sys.to_lowercase()).unwrap());
+        assert!(!is_link_to(&k, r"\REGISTRY\USER\S-1-5-21-9-9-9-1003_Classes").unwrap());
+        let plain = tk.key("Plain");
+        assert!(!is_link_to(&plain, sys).unwrap());
+        for l in &links {
+            delete_opened_key(l).unwrap();
+        }
+        drop((k, links, plain));
+        hkcu.delete_subkey_all(&tk.0).unwrap();
         for bad in ["", r"CLSID\", r"\x"] {
             assert!(root_exists(ClassScope::Machine, ClassView::Native, bad, None).is_err());
         }
         assert!(root_exists(ClassScope::User, ClassView::Native, ".acme", None).is_err());
-        hkcu.delete_subkey_all(&tk.0).unwrap();
+        let not_user = Sid("S-1-5-18".into());
+        assert!(root_exists(ClassScope::User, ClassView::Native, ".a", Some(&not_user)).is_err());
     }
 
     /// Máy thật (chỉ đọc): Classes máy có `.txt`, không có tên ngẫu nhiên; Classes của user hiện tại
-    /// (hive đã nạp, `Software\Classes` là liên kết hệ thống) không có tên ngẫu nhiên; SID không có hồ
-    /// sơ → "chưa có".
+    /// (hive đã nạp, `Software\Classes` là liên kết hệ thống → `<SID>_Classes` mở thẳng) không có tên
+    /// ngẫu nhiên; SID không có khóa ProfileList → "chưa có".
     #[test]
     fn root_exists_on_real_machine() {
         const NONE: &str = ".tos-khong-co-7f3a9c2e";
