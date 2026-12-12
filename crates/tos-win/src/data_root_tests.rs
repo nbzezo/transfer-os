@@ -173,7 +173,8 @@ fn canonical_policy_still_refuses_other_sids() {
     let domain = &me[..me.rfind('-').unwrap()];
     let rid500 = format!("{domain}-500");
     let p = Policy::custom(&format!("O:{rid500}D:P(A;OICI;FA;;;{rid500})"), &[&rid500]);
-    for other in [format!("{domain}-501"), me.clone()] {
+    // RID cố định, chắc chắn khác 500 trên mọi máy (không dùng SID user: runner CI chạy bằng chính RID 500).
+    for other in ["501", "503", "1099"].map(|rid| format!("{domain}-{rid}")) {
         // Chủ sở hữu và ACE đều là SID khác.
         let read = canonical_sddl(&format!("O:{other}D:PAI(A;OICI;FA;;;{other})")).unwrap();
         assert!(!sd_matches(&read, &p), "{read}");
