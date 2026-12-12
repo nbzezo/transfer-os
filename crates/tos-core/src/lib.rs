@@ -25,6 +25,9 @@ mod run;
 #[cfg(windows)]
 pub mod source;
 mod streams;
+pub mod tier_b;
+#[cfg(test)]
+mod tier_b_tests;
 #[cfg(windows)]
 pub mod win;
 

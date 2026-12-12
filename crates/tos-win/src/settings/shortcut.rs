@@ -3,8 +3,8 @@
 //! [`ShortcutApplier`] (`impl Applier`, `name() == "shortcut"`) đọc `SettingItem.payload` bằng
 //! `common::decode` (hỏng → `Failed`, không lộ nội dung), lấy `run_id`, `app_files`,
 //! `install_dir` từ `ApplyContext`, ghi mỗi [`ShortcutRecord`] thành một
-//! `JournalAction::Setting { kind: Shortcut, name, undo }` **trước** bước tạo tương ứng. Chưa đăng
-//! ký vào `setting_appliers()` của lõi (việc của PR C, ADR 0014 "Chia việc cài đặt").
+//! `JournalAction::Setting { kind: Shortcut, name, undo }` **trước** bước tạo tương ứng. Lõi
+//! đăng ký vào `setting_appliers()` (PR C, ADR 0014 "Chia việc cài đặt").
 //!
 //! - Thu (máy nguồn, chỉ đọc): [`collect_shortcuts`] duyệt thư mục vị trí trên bản chụp (không đi
 //!   vào junction/symlink), đọc mỗi `.lnk` bằng `IPersistFile::Load(STGM_READ)` và **không** gọi
@@ -1562,8 +1562,8 @@ fn undo_dir(d: &ShortcutDirUndo) -> Result<(), ModelError> {
 // Applier
 // ---------------------------------------------------------------------------------------------
 
-/// `Applier` của `SettingKind::Shortcut` (ADR 0014 mục 5). Chưa đăng ký vào `setting_appliers()`
-/// (PR C).
+/// `Applier` của `SettingKind::Shortcut` (ADR 0014 mục 5). Lõi đăng ký bằng
+/// [`ShortcutApplier::new`] (PR C).
 ///
 /// - `apply`: [`apply_shortcut`] với `run_id`, `app_files`, `install_dir` của `ApplyContext`; mỗi
 ///   [`ShortcutRecord`] thành `JournalEntry { owner: "shortcut", user, action:

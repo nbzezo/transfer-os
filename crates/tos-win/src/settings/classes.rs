@@ -9,7 +9,7 @@
 //! - Thu: [`collect_classes`] đọc `KEY_READ` từ gốc Classes do bên gọi mở ([`machine_class_sources`]
 //!   cho máy đang chạy, [`user_class_sources`] cho `UsrClass.dat` của user), chỉ lấy gốc có giá trị
 //!   `path` trỏ vào thư mục cài hoặc được một gốc như thế tham chiếu.
-//! - Áp: [`ClassApplier`] (đăng ký bởi PR C). Gốc chưa có: bản ghi sở hữu → `RegCreateKeyExW` →
+//! - Áp: [`ClassApplier`] (lõi đăng ký bằng [`ClassApplier::with_tree_check`], PR C). Gốc chưa có: bản ghi sở hữu → `RegCreateKeyExW` →
 //!   giá trị `TransferOSMarker` đầu tiên → mỗi khóa một bản ghi rồi mới tạo. Gốc đã có (mở không
 //!   theo liên kết): bản ghi bảo vệ quyết định **trước mọi kiểm khác** theo nội dung thật của gốc
 //!   (còn trỏ vào thư mục cài) hoặc payload có `path`; rồi giống hai chiều → `Skipped`, khác hay có
@@ -1973,8 +1973,8 @@ pub(crate) fn undo_class(
 // Applier
 // ---------------------------------------------------------------------------------------------
 
-/// Applier `class_registration` (đăng ký bởi PR C; lõi sắp `type_lib → clsid → prog_id →
-/// file_ext`).
+/// Applier `class_registration` (lõi đăng ký bằng [`ClassApplier::with_tree_check`], PR C; lõi sắp
+/// `type_lib → clsid → prog_id → file_ext`).
 ///
 /// - `scope = machine`: `owner = None`, ghi `HKLM\SOFTWARE\Classes`; `user`: `owner` có SID, ghi
 ///   `HKCU\Software\Classes` của phiên (hoặc hive của SID đích với [`ClassApplier::target_hives`]),
@@ -1996,6 +1996,12 @@ impl ClassApplier {
             Box::new(program_tree_secure),
             host_machine(),
         )
+    }
+
+    /// Như [`ClassApplier::new`] (mục user ghi HKCU của phiên), kiểm ACL cây chương trình do lõi tiêm
+    /// (bản cache theo app trong một lần áp, PR C).
+    pub fn with_tree_check(tree: Box<TreeCheck>) -> Self {
+        Self::with_parts(ClassRegistry::machine(), tree, host_machine())
     }
 
     /// Như [`ClassApplier::new`] nhưng mục user ghi hive của SID đích (tiến trình admin).
