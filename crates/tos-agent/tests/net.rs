@@ -168,9 +168,19 @@ fn send(
     total: u64,
     agree: bool,
 ) -> std::thread::JoinHandle<Result<Vec<u8>, io::Error>> {
+    send_with(addr, total, move |_| agree)
+}
+
+/// Như [`send`] nhưng câu trả lời của máy cũ khi so mã do `decide` quyết định (test chọn được lúc
+/// máy cũ trả lời so với `ConfirmCode` của máy này).
+fn send_with(
+    addr: SocketAddr,
+    total: u64,
+    mut decide: impl FnMut(&str) -> bool + Send + 'static,
+) -> std::thread::JoinHandle<Result<Vec<u8>, io::Error>> {
     std::thread::spawn(move || {
         let mut s = NetSender::new()?;
-        let link = s.pair(addr, &mut |_| agree)?;
+        let link = s.pair(addr, &mut decide)?;
         let info = link.target_info().to_vec();
         let mut sink = link.open(PKG, total)?;
         // Như agent/CLI nguồn từ P6-1b: máy này (agent) kiểm `state.json` rồi cho dọn khối thừa.
@@ -524,13 +534,23 @@ fn code_mismatch_sends_cancel_without_unpaired() {
     call(&l, Call::CancelPair).unwrap();
 }
 
-/// Máy cũ không đồng ý mã → máy này nhận `Unpaired { peer_cancelled }`.
+/// Máy cũ không đồng ý mã **sau khi** máy này đã xác nhận → máy này nhận `Unpaired { peer_cancelled }`.
+///
+/// Câu trả lời của máy cũ chờ tới khi `ConfirmCode` đã trả lời: nếu máy cũ từ chối trước thì agent đã
+/// về `Idle` và `ConfirmCode` đúng là `InvalidState` (ca đó ở
+/// [`peer_declining_before_confirm_ends_pairing`]). Trước đây test để hai bên chạy đua nên chập chờn
+/// khi máy bận.
 #[test]
 fn peer_declining_is_peer_cancelled() {
     let l = lab();
-    let sender = send(pair(&l), 1, false);
+    let (go, wait) = mpsc::channel::<()>();
+    let sender = send_with(pair(&l), 1, move |_| {
+        let _ = wait.recv();
+        false
+    });
     assert!(matches!(next(&l), Event::PairingCode { .. }));
     call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    go.send(()).unwrap();
     let mut got = vec![next(&l)];
     while !matches!(got.last(), Some(Event::Unpaired { .. })) {
         got.push(next(&l));
@@ -540,6 +560,33 @@ fn peer_declining_is_peer_cancelled() {
         Some(&Event::Unpaired {
             reason: UnpairReason::PeerCancelled
         }),
+        "{got:?}"
+    );
+    assert!(sender.join().unwrap().is_err());
+}
+
+/// Máy cũ từ chối mã ngay, trước khi người dùng máy này xác nhận → `Unpaired { peer_cancelled }` mà
+/// không cần `ConfirmCode`; xác nhận muộn sau đó → `InvalidState` (không còn mã nào chờ), không ghép.
+#[test]
+fn peer_declining_before_confirm_ends_pairing() {
+    let l = lab();
+    let sender = send(pair(&l), 1, false);
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    let mut got = vec![next(&l)];
+    while !matches!(got.last(), Some(Event::Unpaired { .. })) {
+        got.push(next(&l));
+    }
+    assert_eq!(
+        got.last(),
+        Some(&Event::Unpaired {
+            reason: UnpairReason::PeerCancelled
+        }),
+        "{got:?}"
+    );
+    let e = call(&l, Call::ConfirmCode { matches: true }).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+    assert!(
+        !got.iter().any(|e| matches!(e, Event::Paired { .. })),
         "{got:?}"
     );
     assert!(sender.join().unwrap().is_err());
