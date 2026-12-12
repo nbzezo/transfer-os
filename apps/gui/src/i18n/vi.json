@@ -304,7 +304,27 @@
     "undoCount": "{done}/{total} mục",
     "undone": "Đã hoàn tác xong",
     "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
-    "undoProfile": "Nếu Transfer OS đã tạo tài khoản mới trên máy này, hồ sơ của tài khoản đó sẽ bị xóa cùng mọi thứ trong đó."
+    "undoProfile": "Nếu Transfer OS đã tạo tài khoản mới trên máy này, hồ sơ của tài khoản đó sẽ bị xóa cùng mọi thứ trong đó.",
+    "launch": {
+      "title": "Chạy thử ứng dụng chép nguyên khối",
+      "hintText": "Transfer OS đã mở thử từng ứng dụng rồi đóng lại.",
+      "passed": "Mở được",
+      "failed": "Không mở được",
+      "hint": {
+        "running": "Ứng dụng đã mở và chạy được.",
+        "exited": "Ứng dụng đã mở rồi tự đóng bình thường.",
+        "missingDll": "Máy mới thiếu thư viện (DLL) hoặc bộ chạy (runtime) mà ứng dụng cần. Cài bộ chạy theo hướng dẫn của hãng rồi mở lại ứng dụng.",
+        "badImage": "Một thư viện (DLL) hoặc bộ chạy (runtime) không đúng loại 32/64-bit hoặc bị hỏng. Cài lại bộ chạy theo hướng dẫn của hãng rồi mở lại ứng dụng.",
+        "elevation": "Ứng dụng đòi quyền quản trị khi mở, nên Transfer OS không chạy thử. Đây không phải lỗi chép: nếu tin ứng dụng này, hãy tự mở để kiểm tra.",
+        "exitedCode": "Ứng dụng tự đóng với mã {code}. Hãy mở ứng dụng để kiểm tra.",
+        "notFound": "Không tìm thấy tệp chương trình của ứng dụng trên máy này.",
+        "denied": "Transfer OS không được phép chạy thử ứng dụng này. Hãy tự mở để kiểm tra.",
+        "badPath": "Đường dẫn tệp chương trình không hợp lệ nên Transfer OS không chạy thử. Hãy tự mở để kiểm tra.",
+        "badFormat": "Tệp chương trình không chạy được trên máy này.",
+        "notClosed": "Chưa xác nhận được lần chạy thử đã đóng hẳn. Kiểm tra ứng dụng trước khi mở lại hay hoàn tác.",
+        "startFailed": "Không mở được ứng dụng (mã lỗi {code}). Hãy mở ứng dụng để kiểm tra."
+      }
+    }
   },
   "settings": {
     "title": "Cài đặt",
