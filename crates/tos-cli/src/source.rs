@@ -105,8 +105,14 @@ pub fn prepare(env: &Env, src: Sources, use_vss: bool, package_id: String) -> Re
     let vss = use_vss && env.test.as_ref().is_none_or(|t| t.vss);
     // Thu cài đặt trước khi chụp: file của luồng (font, hình nền ở ổ khác) phải nằm trong bản chụp.
     let gathered = collect_settings(env, src.profiles());
+    // P5-1b: máy thật quét app theo quy tắc trong `rules\` cạnh tos-cli.exe (không có → cảnh báo, không có app);
+    // máy thử của test không quét (không cần winget hay app thật).
+    let apps = match &env.test {
+        Some(_) => None,
+        None => source::AppScanConfig::beside_exe(),
+    };
     Ok(source::prepare(
-        src,
+        src.with_apps(apps),
         gathered,
         vss,
         package_id,

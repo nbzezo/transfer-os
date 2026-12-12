@@ -7,6 +7,8 @@ pub mod agent_log;
 mod applier;
 #[cfg(test)]
 mod applier_tests;
+#[cfg(windows)]
+mod apps_src;
 #[cfg(feature = "net")]
 pub mod export_base;
 #[cfg(feature = "net")]

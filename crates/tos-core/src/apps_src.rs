@@ -1,0 +1,1675 @@
+//! P5-1b: nối `tos_apps::build::build_apps` vào `source::prepare` trên máy nguồn thật (ADR 0013 mục 6, 9; ADR 0014
+//! mục 2.5–2.8, 3–6, 8, 11). Module này là impl [`BuildSource`] thật ([`WinAppSource`]) và các bước quanh nó:
+//!
+//! 1. [`pre_scan`] (trước khi chụp VSS, C6): đọc quy tắc (`rules/apps`, `excluded.json`, `winget-map.json`), quét app
+//!    (`tos_apps::scan::scan`, gồm `winget export` có sẵn, tới 300 giây), đổi `InstallLocation` sang `LogicalPath` theo
+//!    bảng gốc [`AppRoots`]. Thư mục cài thật đưa vào danh sách ổ cần chụp. Thiếu quy tắc hay quét lỗi: không có app,
+//!    một cảnh báo cố định, lần chạy vẫn tiếp tục.
+//! 2. [`build_into`] (sau thư mục dữ liệu, Outlook và cài đặt): gọi `build_apps` với mọi mục `File`/`Directory` đã có
+//!    làm `existing`, đưa mục mới vào `Scanned` kèm đường đọc thật (trong bản chụp), như thư mục dữ liệu.
+//!
+//! **Đọc trên bản chụp** (`read` ánh xạ đường thật vào bản chụp; không VSS thì chính đường thật): cây thư mục cài
+//! ([`BuildSource::walk_install`]), tệp của quy tắc, `.lnk` (gốc vị trí trên bản chụp), danh sách AppData/ProgramData
+//! cho heuristic, header PE, runtime, tìm tệp `.sys`.
+//!
+//! **Đọc sống, chỉ đọc** (ngoại lệ có chủ ý, lệch thời điểm với bản chụp vài giây tới vài phút; collector `tos-win` chưa
+//! có đường đọc từ bản chụp):
+//! - SCM (`collect_services`, `kernel_drivers_in`) và Task Scheduler (`collect_tasks`): là dịch vụ hệ thống, không có
+//!   trong bản chụp ổ đĩa;
+//! - `HKLM\SOFTWARE\Classes` (`machine_class_sources`) và khóa Uninstall (`read_inventory` trong `scan`);
+//! - HKCU của user cho `RegistryKey` (`SourceHive::user`: `HKEY_USERS\<SID>` hay bản chép `NTUSER.DAT` thật, C5) và cho
+//!   danh sách `HKCU\Software` (`UserHive::open_with`: hive đã nạp, hay bản chép, bản chụp khi `NTUSER.DAT` bị giữ).
+//!   Không bao giờ đọc HKCU của tiến trình này thay cho user khác.
+//!
+//! **Chưa làm:** đăng ký lớp của user (`UsrClass.dat`): `tos-win` chưa có hàm trả `RegKey` gốc hive lớp của user từ
+//! bản chụp để dựng `user_class_sources`; tới khi có, chỉ thu đăng ký lớp của máy (HKLM). `TaskCollection` chưa trả task
+//! bị bỏ vì lý do khác ngoài quá lớn (C8): các task đó chỉ có trong log của collector.
+//!
+//! **Log (ADR 0008, C4):** chỉ số đếm, `SettingKind`, loại collector. Không ghi tên hiển thị app, hãng, mã winget,
+//! đường dẫn cài hay payload. Lỗi chi tiết của collector không vào log hay lời nhắn (có thể mang đường dẫn).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use tos_apps::build::{
+    AppsInput, BuildSource, ExistingItem, MAX_INSTALL_ITEMS, WalkError, WalkedTree, build_apps,
+};
+use tos_apps::heuristic::{Entry, Listing};
+use tos_apps::rules::{AppDataDirs, FileTarget, KnownFolders, RegTarget, RuleSet};
+use tos_apps::runtime::RuntimeNeeds;
+use tos_apps::scan::{ScanResult, Scope};
+use tos_apps::tier_b::{DriverScan, FoundComponent, TierBSource};
+use tos_apps::winget::WingetMap;
+use tos_model::{
+    AppRecord, AppStrategy, Arch, Collected, DirItem, ItemId, ItemKind, LogicalPath,
+    MAX_APP_NOTE_CHARS, MAX_APP_NOTES, PathRoot, RegHive, SettingItem, SettingKind, Sid,
+    UserProfile,
+};
+use tos_win::profile::{KnownFolder, UserHive};
+use tos_win::regkey::{Limits, SourceHive, collect_key_tree};
+use tos_win::settings::classes::{ClassCollection, collect_classes, machine_class_sources};
+use tos_win::settings::cloud::CloudFolder;
+use tos_win::settings::guard::{normalize_path, points_into_path};
+use tos_win::settings::service::{ServicePayload, collect_services, kernel_drivers_in};
+use tos_win::settings::shortcut::{
+    LinkShell, ShortcutCollection, ShortcutLocation, ShortcutSkip, Win32Shell, collect_shortcuts,
+};
+use tos_win::settings::task::{TaskPayload, TaskPrincipal, collect_tasks};
+use tos_win::vss::Snapshot;
+use tos_win::walk::{Exclusions, read_sddl, walk};
+
+use crate::source::{Notes, Scanned, item_bytes};
+
+/// Không có hoặc không đọc được bộ quy tắc ứng dụng: không dựng danh sách app.
+pub const WARN_NO_RULES: &str = "Không tìm thấy hoặc không đọc được bộ quy tắc ứng dụng (thư mục rules cạnh \
+     chương trình): chưa liệt kê được ứng dụng để cài lại trên máy mới; dữ liệu và cài đặt vẫn được chuyển.";
+/// Quét app lỗi (không đọc được khóa Uninstall của máy, `excluded.json` hỏng).
+pub const WARN_SCAN_FAILED: &str = "Không đọc được danh sách ứng dụng đã cài của máy này: chưa liệt kê được ứng \
+     dụng để cài lại trên máy mới; dữ liệu và cài đặt vẫn được chuyển.";
+/// Danh sách app dựng ra không qua kiểm của gói (lỗi nội bộ): bỏ cả danh sách để gói vẫn ghi được.
+pub const WARN_APPS_INVALID: &str = "Danh sách ứng dụng dựng ra không hợp lệ nên đã bỏ: dữ liệu và cài đặt vẫn \
+     được chuyển; hãy báo lỗi này cho người hỗ trợ.";
+/// Bước quét app (lời nhắn thông tin).
+pub const SAY_SCANNING: &str = "Đang quét ứng dụng đã cài (có thể mất vài phút)...";
+
+/// Ghi chú app: dịch vụ quá lớn để mang sang (ADR 0014 mục 2.6).
+pub const NOTE_RECREATE_SERVICE: &str =
+    "Tạo lại bằng tay trên máy mới dịch vụ quá lớn để mang sang:";
+/// Ghi chú app: tác vụ định kỳ quá lớn để mang sang.
+pub const NOTE_RECREATE_TASK: &str =
+    "Tạo lại bằng tay trên máy mới tác vụ định kỳ quá lớn để mang sang:";
+/// Ghi chú app: lối tắt quá lớn để mang sang.
+pub const NOTE_RECREATE_SHORTCUT: &str =
+    "Tạo lại bằng tay trên máy mới lối tắt quá lớn để mang sang:";
+/// Ghi chú app: lối tắt trỏ vào thư mục cài mà không mang sang được (đường dẫn không đổi được, thư mục làm việc hay
+/// biểu tượng ngoài thư mục cài, giá trị lạ).
+pub const NOTE_RECREATE_SHORTCUT_SKIPPED: &str =
+    "Có lối tắt của ứng dụng không mang sang được: tạo lại bằng tay trên máy mới.";
+/// Ghi chú app: đăng ký lớp hay liên kết đuôi tệp quá lớn để mang sang.
+pub const NOTE_RECREATE_CLASS: &str =
+    "Đặt lại bằng tay trên máy mới đăng ký lớp hay liên kết đuôi tệp quá lớn để mang sang:";
+
+/// Trần số mục khi tìm tệp `.sys` trong một thư mục cài (C1). Vượt → không kiểm hết → coi như có driver.
+pub const MAX_SYS_SCAN: usize = 5 * MAX_INSTALL_ITEMS;
+/// Trần số tên mỗi cấp của danh sách AppData/ProgramData/`HKCU\Software` cho heuristic.
+const MAX_LISTING: usize = 4096;
+
+/// Đường dẫn quy tắc ứng dụng và `winget.exe` cho quét app (P5-1b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppScanConfig {
+    /// Thư mục quy tắc từng app (`rules/apps`).
+    pub rules: PathBuf,
+    /// `rules/excluded.json`.
+    pub excluded: PathBuf,
+    /// `rules/winget-map.json`.
+    pub winget_map: PathBuf,
+    /// `winget.exe` (đường dẫn tuyệt đối đã phân giải); `None` → bỏ nguồn winget, kèm cảnh báo của `scan`.
+    pub winget: Option<PathBuf>,
+}
+
+impl AppScanConfig {
+    /// Quy tắc trong thư mục `rules` (cùng bố cục với `rules/` của repo).
+    pub fn in_rules_dir(dir: &Path, winget: Option<PathBuf>) -> Self {
+        Self {
+            rules: dir.join("apps"),
+            excluded: dir.join("excluded.json"),
+            winget_map: dir.join("winget-map.json"),
+            winget,
+        }
+    }
+
+    /// Quy tắc trong thư mục `rules` cạnh chương trình đang chạy (bản cài: thư mục chỉ admin ghi được). Không có
+    /// `winget.exe`: phân giải `winget.exe` theo danh tính gói App Installer là việc của làn W (`tos_apps::install`).
+    pub fn beside_exe() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        Some(Self::in_rules_dir(&exe.parent()?.join("rules"), None))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bảng gốc
+
+/// Bảng gốc máy nguồn để đổi đường dẫn thật ↔ `LogicalPath`: `ProgramFiles`, `ProgramFilesX86`
+/// (`service::machine_roots`), `ProgramData` (known folder, CP-7) và `Profile(SID)` của user trong gói.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AppRoots(Vec<(PathRoot, PathBuf)>);
+
+impl AppRoots {
+    pub(crate) fn of_machine(users: &[UserProfile]) -> Self {
+        let mut t: Vec<(PathRoot, PathBuf)> = tos_win::settings::service::machine_roots()
+            .into_iter()
+            .filter(|(r, _)| *r != PathRoot::ProgramData)
+            .collect();
+        if let Ok(pd) = tos_win::data_root::program_data_dir() {
+            t.push((PathRoot::ProgramData, pd));
+        }
+        Self(t).with_users(users)
+    }
+
+    /// Thêm gốc `Profile(SID)` của `users`.
+    pub(crate) fn with_users(mut self, users: &[UserProfile]) -> Self {
+        for u in users {
+            self.0.push((
+                PathRoot::Profile(u.sid.clone()),
+                PathBuf::from(&u.profile_dir),
+            ));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_table(t: Vec<(PathRoot, PathBuf)>) -> Self {
+        Self(t)
+    }
+
+    /// Đường thật của `p` trên máy nguồn; gốc không có trong bảng → `None`.
+    pub(crate) fn real(&self, p: &LogicalPath) -> Option<PathBuf> {
+        let (_, base) = self.0.iter().find(|(r, _)| *r == p.root)?;
+        p.resolve(base.to_str()?).ok()
+    }
+
+    fn real_str(&self, p: &LogicalPath) -> Option<String> {
+        self.real(p)?.to_str().map(str::to_string)
+    }
+
+    /// Đường thật (ở dạng thường của guard W0: không `~`, không tiền tố thiết bị, không UNC...) → `LogicalPath` theo
+    /// gốc sâu nhất chứa nó (`service::to_logical`). Chính thư mục gốc, ổ khác, mạng → `None`.
+    pub(crate) fn logical(&self, raw: &str) -> Option<LogicalPath> {
+        let comps = normalize_path(raw.trim())?;
+        let s = format!(r"{}\{}", comps[0], comps[1..].join("\\"));
+        tos_win::settings::service::to_logical(&s, &self.0)
+    }
+
+    fn task_roots(&self) -> BTreeMap<PathRoot, String> {
+        self.0
+            .iter()
+            .filter_map(|(r, p)| Some((r.clone(), p.to_str()?.to_string())))
+            .collect()
+    }
+}
+
+/// Đường đọc (trong bản chụp, hay chính đường thật khi không chụp) của đường thật; không ánh xạ được → `None`.
+pub(crate) type ReadPath<'a> = &'a dyn Fn(&Path) -> Option<PathBuf>;
+
+// ---------------------------------------------------------------------------------------------
+// Trước khi chụp
+
+/// Kết quả quét app trước khi chụp.
+pub(crate) struct AppsPrepared {
+    pub(crate) scan: ScanResult,
+    pub(crate) rules: RuleSet,
+    pub(crate) winget_map: WingetMap,
+    pub(crate) roots: AppRoots,
+    /// Thư mục cài (đã đổi được, bỏ trùng) và đường thật của nó.
+    pub(crate) dirs: Vec<(LogicalPath, PathBuf)>,
+}
+
+impl AppsPrepared {
+    /// Đường thật của thư mục cài đang có trên máy: đưa vào danh sách cần chụp (C6).
+    pub(crate) fn snapshot_paths(&self) -> Vec<PathBuf> {
+        self.dirs
+            .iter()
+            .map(|(_, p)| p.clone())
+            .filter(|p| p.is_dir())
+            .collect()
+    }
+}
+
+/// Đọc quy tắc rồi quét app (C6: trước khi chụp). Thiếu quy tắc hay quét lỗi → `None` kèm một cảnh báo cố định.
+pub(crate) fn pre_scan(
+    cfg: &AppScanConfig,
+    users: &[UserProfile],
+    notes: &mut dyn Notes,
+) -> Option<AppsPrepared> {
+    let (Ok(rules), Ok(winget_map)) = (RuleSet::load(&cfg.rules), WingetMap::load(&cfg.winget_map))
+    else {
+        tracing::warn!("app rules not found or invalid, apps skipped");
+        notes.warn(WARN_NO_RULES);
+        return None;
+    };
+    if !cfg.excluded.is_file() {
+        tracing::warn!("app exclusion list not found, apps skipped");
+        notes.warn(WARN_NO_RULES);
+        return None;
+    }
+    notes.say(SAY_SCANNING);
+    let scan = match tos_apps::scan::scan(users, &cfg.excluded, cfg.winget.as_deref()) {
+        Ok(s) => s,
+        Err(_) => {
+            tracing::warn!("installed app scan failed, apps skipped");
+            notes.warn(WARN_SCAN_FAILED);
+            return None;
+        }
+    };
+    // Cảnh báo của `scan`: câu cố định, chỉ có tên tài khoản hay mã lỗi (không tên app hay đường dẫn).
+    scan.warnings.iter().for_each(|w| notes.warn(w));
+    let roots = AppRoots::of_machine(users);
+    let mut dirs: Vec<(LogicalPath, PathBuf)> = Vec::new();
+    for app in &scan.apps {
+        let Some(dir) = app
+            .install_location
+            .as_deref()
+            .and_then(|l| roots.logical(l))
+        else {
+            continue;
+        };
+        if dirs.iter().any(|(d, _)| same_path(d, &dir)) {
+            continue;
+        }
+        if let Some(real) = roots.real(&dir) {
+            dirs.push((dir, real));
+        }
+    }
+    tracing::info!(
+        apps = scan.apps.len(),
+        rules = rules.len(),
+        install_dirs = dirs.len(),
+        "installed apps scanned"
+    );
+    Some(AppsPrepared {
+        scan,
+        rules,
+        winget_map,
+        roots,
+        dirs,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dựng
+
+/// Phần dữ liệu của [`build_into`] (ngoài `BuildSource`).
+pub(crate) struct BuildParts<'a> {
+    pub(crate) scan: &'a ScanResult,
+    pub(crate) rules: &'a RuleSet,
+    pub(crate) winget_map: &'a WingetMap,
+    pub(crate) users: &'a [UserProfile],
+    pub(crate) known: &'a KnownFolders,
+    pub(crate) listing: &'a Listing,
+    pub(crate) outlook_items: &'a [ItemId],
+}
+
+/// Gọi `build_apps` trên `scan` hiện có (mọi `File`/`Directory` đã có làm `existing`) rồi đưa mục mới vào `scan`:
+/// `File` kèm đường đọc `read_file` (trong bản chụp), cộng byte. Trả `AppRecord` và mã mục mới đầu tiên (mọi mục từ
+/// mã đó trở đi là của app, để bên gọi bỏ nếu manifest không qua kiểm).
+pub(crate) fn build_into(
+    parts: &BuildParts,
+    src: &dyn BuildSource,
+    read_file: &dyn Fn(&LogicalPath) -> Option<PathBuf>,
+    scan: &mut Scanned,
+    notes: &mut dyn Notes,
+) -> (Vec<AppRecord>, u64) {
+    let existing: Vec<ExistingItem> = scan
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::File(f) => Some(ExistingItem {
+                id: i.id,
+                path: f.path.clone(),
+                is_dir: false,
+            }),
+            ItemKind::Directory(d) => Some(ExistingItem {
+                id: i.id,
+                path: d.path.clone(),
+                is_dir: true,
+            }),
+            _ => None,
+        })
+        .collect();
+    let first = scan.items.len() as u64;
+    let built = build_apps(
+        &AppsInput {
+            scan: parts.scan,
+            rules: parts.rules,
+            winget_map: parts.winget_map,
+            users: parts.users,
+            known: Some(parts.known),
+            listing: parts.listing,
+            target_arch: None,
+            first_item_id: first,
+            existing: &existing,
+            outlook_items: parts.outlook_items,
+        },
+        src,
+    );
+    // Câu cố định (không tên app, hãng, mã winget hay đường dẫn).
+    built.warnings.iter().for_each(|w| notes.warn(w));
+    let (mut files, mut unreadable) = (0usize, 0usize);
+    for item in built.items {
+        // `build_apps` cấp mã tuần tự từ `first`, đúng vị trí trong `scan.items` (như mọi bước khác của `prepare`).
+        debug_assert_eq!(item.id.0, scan.items.len() as u64);
+        if let ItemKind::File(f) = &item.kind {
+            files += 1;
+            match read_file(&f.path) {
+                Some(p) => {
+                    scan.paths.insert(item.id, p);
+                }
+                // Không có đường đọc: đóng gói báo đọc lỗi đúng mục này, `drop_unreadable` bỏ nó.
+                None => unreadable += 1,
+            }
+            scan.total_bytes = scan.total_bytes.saturating_add(item_bytes(&item));
+        }
+        scan.items.push(item);
+    }
+    let new_items = scan.items.len() as u64 - first;
+    tracing::info!(
+        apps = built.records.len(),
+        items = new_items,
+        files,
+        unreadable,
+        "apps built"
+    );
+    (built.records, first)
+}
+
+/// Thêm ghi chú "tạo lại bằng tay" vào `notes` của app (≤ `MAX_APP_NOTES` câu, mỗi câu ≤ `MAX_APP_NOTE_CHARS` ký tự).
+/// Đã đủ câu thì câu cuối (thường là `post` của quy tắc) nhường chỗ.
+pub(crate) fn add_notes(record: &mut AppRecord, add: &[String]) {
+    for n in add {
+        let n = clip(n);
+        if record.notes.contains(&n) {
+            continue;
+        }
+        if record.notes.len() >= MAX_APP_NOTES {
+            record.notes.pop();
+        }
+        record.notes.push(n);
+    }
+}
+
+fn clip(s: &str) -> String {
+    if s.chars().count() <= MAX_APP_NOTE_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(MAX_APP_NOTE_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Câu ghi chú kèm tên (đã cắt sau).
+fn note_with_names(head: &str, names: &[String]) -> String {
+    format!("{head} {}.", names.join(", "))
+}
+
+/// `AppDataDirs` theo SID từ Known Folder đã đọc (vị trí thật khi khác mặc định).
+pub(crate) fn known_folders(users: &[UserProfile], folders: &[Vec<KnownFolder>]) -> KnownFolders {
+    users
+        .iter()
+        .zip(folders)
+        .map(|(u, f)| {
+            let at = |name: &str| f.iter().find(|k| k.name == name)?.logical.clone();
+            (
+                u.sid.clone(),
+                AppDataDirs {
+                    roaming: at("AppData"),
+                    local: at("LocalAppData"),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Tên thư mục con hai cấp của AppData (roaming, local), ProgramData (trên bản chụp) và khóa con hai cấp của
+/// `HKCU\Software` (qua `UserHive::open_with`) của mọi user, gộp không phân biệt hoa thường.
+pub(crate) fn listing(
+    users: &[UserProfile],
+    folders: &[Vec<KnownFolder>],
+    read: ReadPath,
+    snapshot: Option<&Snapshot>,
+) -> Listing {
+    let mut l = Listing::default();
+    for (u, f) in users.iter().zip(folders) {
+        let at = |name: &str| {
+            f.iter()
+                .find(|k| k.name == name)
+                .map(|k| PathBuf::from(&k.path))
+        };
+        if let Some(p) = at("AppData") {
+            merge(&mut l.roaming, list_two(read, &p));
+        }
+        if let Some(p) = at("LocalAppData") {
+            merge(&mut l.local, list_two(read, &p));
+        }
+        match UserHive::open_with(u, snapshot) {
+            Ok(h) => {
+                let entries = h
+                    .subkeys("Software")
+                    .into_iter()
+                    .take(MAX_LISTING)
+                    .map(|name| {
+                        let mut children = h.subkeys(&format!(r"Software\{name}"));
+                        children.truncate(MAX_LISTING);
+                        Entry { name, children }
+                    })
+                    .collect();
+                merge(&mut l.hkcu_software, entries);
+            }
+            Err(_) => tracing::info!("user hive not readable for app heuristics"),
+        }
+    }
+    if let Ok(pd) = tos_win::data_root::program_data_dir() {
+        merge(&mut l.program_data, list_two(read, &pd));
+    }
+    l
+}
+
+/// Thư mục con (không liên kết) hai cấp của `real`, đọc trên đường đọc của nó.
+fn list_two(read: ReadPath, real: &Path) -> Vec<Entry> {
+    let Some(at) = read(real) else {
+        return Vec::new();
+    };
+    subdirs(&at)
+        .into_iter()
+        .map(|name| {
+            let children = subdirs(&at.join(&name));
+            Entry { name, children }
+        })
+        .collect()
+}
+
+fn subdirs(dir: &Path) -> Vec<String> {
+    let Ok(list) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    list.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .take(MAX_LISTING)
+        .collect()
+}
+
+fn merge(into: &mut Vec<Entry>, add: Vec<Entry>) {
+    for e in add {
+        match into
+            .iter_mut()
+            .find(|x| x.name.to_lowercase() == e.name.to_lowercase())
+        {
+            Some(x) => {
+                for c in e.children {
+                    if !x
+                        .children
+                        .iter()
+                        .any(|y| y.to_lowercase() == c.to_lowercase())
+                    {
+                        x.children.push(c);
+                    }
+                }
+            }
+            None => into.push(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Thành phần tầng B: payload thô → `FoundComponent`
+
+/// `exe` (đường thật) trỏ vào `dir` (đường thật) theo guard W0 (`points_into_path`: dạng thường, theo thành phần, không
+/// phân biệt hoa thường). Không đổi được về đường thật → coi như trỏ vào (mặc định chặn: thành phần thành "dùng chung").
+fn points_into(exe: Option<&str>, dir: &str) -> bool {
+    exe.is_none_or(|e| points_into_path(e, dir))
+}
+
+/// Một `FoundComponent` cho **mỗi** thư mục cài trong `dirs` mà một trong `exes` trỏ vào.
+fn found_for(
+    item: &Collected,
+    exes: &[Option<String>],
+    dirs: &[(LogicalPath, String)],
+) -> Vec<FoundComponent> {
+    dirs.iter()
+        .filter(|(_, real)| exes.iter().any(|e| points_into(e.as_deref(), real)))
+        .map(|(d, _)| FoundComponent {
+            item: item.clone(),
+            install_dir: d.clone(),
+        })
+        .collect()
+}
+
+/// Service (payload thô của `collect_services`) → `SettingItem` (`name` = tên service) và `FoundComponent` cho mỗi thư
+/// mục cài exe của nó trỏ vào. Service luôn của máy: không chủ (ADR 0014 mục 3).
+pub(crate) fn service_found(
+    p: &ServicePayload,
+    dirs: &[(LogicalPath, String)],
+    roots: &AppRoots,
+) -> Vec<FoundComponent> {
+    let Ok(payload) = serde_json::to_value(p) else {
+        return Vec::new();
+    };
+    let item = Collected {
+        owner: None,
+        kind: ItemKind::Setting(SettingItem {
+            kind: SettingKind::Service,
+            name: p.name.clone(),
+            payload,
+            streams: vec![],
+        }),
+    };
+    found_for(&item, &[roots.real_str(&p.exe)], dirs)
+}
+
+/// Task (payload thô của `collect_tasks`) → `SettingItem` (`name` = đường dẫn task) và `FoundComponent` cho mỗi thư mục
+/// cài mà chương trình của một hành động trỏ vào. Chủ (C3): SID nguồn khi principal là user có trong `users`
+/// (`Manifest.users`), không thì `None`; ngữ cảnh luôn `Admin` (do `build_apps` đặt).
+pub(crate) fn task_found(
+    p: &TaskPayload,
+    dirs: &[(LogicalPath, String)],
+    roots: &AppRoots,
+    users: &[UserProfile],
+) -> Vec<FoundComponent> {
+    let Ok(payload) = serde_json::to_value(p) else {
+        return Vec::new();
+    };
+    let item = Collected {
+        owner: task_owner(&p.principal, users),
+        kind: ItemKind::Setting(SettingItem {
+            kind: SettingKind::ScheduledTask,
+            name: p.path.clone(),
+            payload,
+            streams: vec![],
+        }),
+    };
+    let exes: Vec<Option<String>> = p.actions.iter().map(|a| roots.real_str(&a.exe)).collect();
+    found_for(&item, &exes, dirs)
+}
+
+/// Chủ của task (C3).
+pub(crate) fn task_owner(principal: &TaskPrincipal, users: &[UserProfile]) -> Option<Sid> {
+    match principal {
+        TaskPrincipal::User { sid } if users.iter().any(|u| &u.sid == sid) => Some(sid.clone()),
+        _ => None,
+    }
+}
+
+/// Thành phần tầng B không mang sang được của một lần thu (ADR 0014 mục 2.6, C8: chỉ những gì collector trả).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Issues {
+    pub(crate) services: Vec<String>,
+    pub(crate) tasks: Vec<String>,
+    pub(crate) shortcuts: Vec<String>,
+    /// Lối tắt trỏ vào thư mục cài mà bị bỏ (không đổi được đường dẫn, ngoài thư mục cài, giá trị lạ).
+    pub(crate) shortcuts_skipped: u32,
+    pub(crate) classes: Vec<String>,
+}
+
+impl Issues {
+    fn any(&self) -> bool {
+        self != &Self::default()
+    }
+
+    fn of_shortcuts(&mut self, sc: &ShortcutCollection) {
+        self.shortcuts.extend(sc.too_large.iter().cloned());
+        self.shortcuts_skipped += sc
+            .skipped
+            .iter()
+            .filter(|(why, _)| {
+                matches!(
+                    why,
+                    ShortcutSkip::Unconvertible
+                        | ShortcutSkip::OutsideInstall
+                        | ShortcutSkip::Invalid
+                )
+            })
+            .map(|(_, n)| *n)
+            .sum::<u32>();
+    }
+
+    fn of_classes(&mut self, cc: &ClassCollection) {
+        self.classes.extend(cc.too_large.iter().cloned());
+    }
+
+    /// Ghi chú "tạo lại bằng tay" của app.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut named = |head: &str, names: &[String]| {
+            if !names.is_empty() {
+                out.push(clip(&note_with_names(head, names)));
+            }
+        };
+        named(NOTE_RECREATE_SERVICE, &self.services);
+        named(NOTE_RECREATE_TASK, &self.tasks);
+        named(NOTE_RECREATE_SHORTCUT, &self.shortcuts);
+        named(NOTE_RECREATE_CLASS, &self.classes);
+        if self.shortcuts_skipped > 0 {
+            out.push(NOTE_RECREATE_SHORTCUT_SKIPPED.to_string());
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// BuildSource thật
+
+/// [`BuildSource`] trên máy nguồn thật (xem doc module: đọc trên bản chụp, ngoại lệ đọc sống).
+pub(crate) struct WinAppSource<'a> {
+    users: &'a [UserProfile],
+    folders: &'a [Vec<KnownFolder>],
+    clouds: &'a [CloudFolder],
+    roots: &'a AppRoots,
+    /// Mọi thư mục cài (đường thật) của lần quét.
+    all_dirs: Vec<PathBuf>,
+    read: ReadPath<'a>,
+    cache: RefCell<Cache>,
+}
+
+/// Kết quả `components_in` đã lưu.
+type Found = Result<Vec<FoundComponent>, String>;
+
+#[derive(Default)]
+struct Cache {
+    /// (khóa = thư mục đã hỏi, chữ thường, sắp) → kết quả `components_in`.
+    components: Option<(Vec<String>, Found)>,
+    /// Vấn đề của lần thu với mọi thư mục: có thì mới thu lại riêng từng thư mục để gắn ghi chú.
+    issues: Issues,
+    /// Có driver nào trong mọi thư mục cài không (một lần duyệt SCM thay vì một lần mỗi app).
+    any_driver: Option<Result<bool, ()>>,
+    /// Hive user cho `reg_tree` (mở một lần mỗi user); `None` = không mở được.
+    hives: HashMap<String, Option<SourceHive>>,
+}
+
+impl<'a> WinAppSource<'a> {
+    pub(crate) fn new(
+        users: &'a [UserProfile],
+        folders: &'a [Vec<KnownFolder>],
+        clouds: &'a [CloudFolder],
+        roots: &'a AppRoots,
+        dirs: &[(LogicalPath, PathBuf)],
+        read: ReadPath<'a>,
+    ) -> Self {
+        Self {
+            users,
+            folders,
+            clouds,
+            roots,
+            all_dirs: dirs.iter().map(|(_, p)| p.clone()).collect(),
+            read,
+            cache: RefCell::new(Cache::default()),
+        }
+    }
+
+    /// Đường đọc của `p`: `Ok(None)` khi đường thật không có trên máy, `Err(NotSnapshotted)` khi có mà không ánh xạ
+    /// được vào bản chụp.
+    fn read_of(&self, p: &LogicalPath) -> Result<Option<PathBuf>, WalkError> {
+        let real = self
+            .roots
+            .real(p)
+            .ok_or_else(|| WalkError::Failed("gốc đường dẫn không có trên máy".into()))?;
+        match (self.read)(&real) {
+            Some(at) => Ok(Some(at)),
+            None if fs::symlink_metadata(&real).is_err() => Ok(None),
+            None => Err(WalkError::NotSnapshotted),
+        }
+    }
+
+    /// Vị trí shortcut: menu Start, màn hình nền của từng user (Known Folder đã đọc) và chung (`SHGetKnownFolderPath`),
+    /// gốc trên bản chụp. Màn hình nền trong thư mục đồng bộ đám mây bị bỏ (đọc `.lnk` chưa tải có thể kích tải).
+    fn shortcut_locations(&self) -> Vec<(ShortcutLocation, Option<Sid>, PathBuf)> {
+        let mut out = Vec::new();
+        for (u, f) in self.users.iter().zip(self.folders) {
+            let folder = |name: &str| f.iter().find(|k| k.name == name);
+            if let Some(k) = folder("AppData") {
+                let p = Path::new(&k.path).join(r"Microsoft\Windows\Start Menu\Programs");
+                if let Some(at) = (self.read)(&p) {
+                    out.push((ShortcutLocation::UserStartMenu, Some(u.sid.clone()), at));
+                }
+            }
+            if let Some(k) = folder("Desktop") {
+                let synced = k
+                    .logical
+                    .as_ref()
+                    .is_none_or(|l| self.clouds.iter().any(|c| c.covers(l)));
+                if !synced && let Some(at) = (self.read)(Path::new(&k.path)) {
+                    out.push((ShortcutLocation::UserDesktop, Some(u.sid.clone()), at));
+                }
+            }
+        }
+        for loc in [
+            ShortcutLocation::CommonStartMenu,
+            ShortcutLocation::CommonDesktop,
+        ] {
+            if let Ok(p) = Win32Shell.location_dir(loc)
+                && let Some(at) = (self.read)(&p)
+            {
+                out.push((loc, None, at));
+            }
+        }
+        out
+    }
+
+    /// Thu 4 loại với `reals` (đường thật), đổi sang `FoundComponent` cho `dirs`, kèm vấn đề của lần thu.
+    fn collect(
+        &self,
+        dirs: &[(LogicalPath, String)],
+        reals: &[PathBuf],
+    ) -> Result<(Vec<FoundComponent>, Issues), String> {
+        let roots_table = &self.roots.0;
+        let mut out = Vec::new();
+        let mut issues = Issues::default();
+        let fail = |kind: &str| {
+            tracing::warn!(collector = kind, "tier B collector failed");
+            format!("không thu được {kind}")
+        };
+        let services = collect_services(reals, roots_table).map_err(|_| fail("service"))?;
+        for p in &services.services {
+            out.extend(service_found(p, dirs, self.roots));
+        }
+        issues.services = services.too_large;
+        let tasks =
+            collect_tasks(reals, &self.roots.task_roots()).map_err(|_| fail("scheduled_task"))?;
+        for p in &tasks.tasks {
+            out.extend(task_found(p, dirs, self.roots, self.users));
+        }
+        issues.tasks = tasks.skipped_too_large;
+        let shortcuts = collect_shortcuts(&self.shortcut_locations(), reals, roots_table)
+            .map_err(|_| fail("shortcut"))?;
+        issues.of_shortcuts(&shortcuts);
+        let by_real = |p: &PathBuf| dirs.iter().find(|(_, r)| Path::new(r) == p.as_path());
+        for f in shortcuts.items {
+            if let Some((d, _)) = by_real(&f.install_dir) {
+                out.push(FoundComponent {
+                    item: Collected {
+                        owner: f.owner,
+                        kind: ItemKind::Setting(f.item),
+                    },
+                    install_dir: d.clone(),
+                });
+            }
+        }
+        // Chỉ HKLM: đăng ký lớp của user (`UsrClass.dat`) chưa đọc được (doc module).
+        let sources = machine_class_sources().map_err(|_| fail("class_registration"))?;
+        let classes = collect_classes(&sources, reals, roots_table)
+            .map_err(|_| fail("class_registration"))?;
+        issues.of_classes(&classes);
+        for f in classes.items {
+            if let Some((d, _)) = by_real(&f.install_dir) {
+                out.push(FoundComponent {
+                    item: Collected {
+                        owner: f.owner,
+                        kind: ItemKind::Setting(f.item),
+                    },
+                    install_dir: d.clone(),
+                });
+            }
+        }
+        let count = |k: SettingKind| {
+            out.iter()
+                .filter(|f| matches!(&f.item.kind, ItemKind::Setting(s) if s.kind == k))
+                .count()
+        };
+        tracing::info!(
+            services = count(SettingKind::Service),
+            tasks = count(SettingKind::ScheduledTask),
+            shortcuts = count(SettingKind::Shortcut),
+            classes = count(SettingKind::ClassRegistration),
+            problems = issues.any(),
+            "tier B components collected"
+        );
+        Ok((out, issues))
+    }
+
+    /// Ghi chú "tạo lại bằng tay" của app có thư mục cài `dir` (chỉ gọi cho app `CopyWhole`). Lần thu với mọi thư mục
+    /// không có vấn đề → rỗng, không thu lại; có → thu lại riêng thư mục này để biết vấn đề có thuộc app không.
+    pub(crate) fn recreate_notes(&self, dir: &LogicalPath) -> Vec<String> {
+        if !self.cache.borrow().issues.any() {
+            return Vec::new();
+        }
+        let Some(real) = self.roots.real(dir) else {
+            return Vec::new();
+        };
+        let Some(real_s) = real.to_str().map(str::to_string) else {
+            return Vec::new();
+        };
+        match self.collect(&[(dir.clone(), real_s)], &[real]) {
+            Ok((_, issues)) => issues.notes(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn any_driver(&self) -> Result<bool, ()> {
+        if let Some(r) = self.cache.borrow().any_driver {
+            return r;
+        }
+        let r = kernel_drivers_in(&self.all_dirs)
+            .map(|d| !d.is_empty())
+            .map_err(|_| ());
+        self.cache.borrow_mut().any_driver = Some(r);
+        r
+    }
+
+    /// Tệp `.sys` trong cây `at` (đường đọc), không đi theo liên kết. Vượt [`MAX_SYS_SCAN`] mục → lỗi.
+    fn has_sys(at: &Path) -> Result<bool, String> {
+        let mut stack = vec![at.to_path_buf()];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            let list = match fs::read_dir(&dir) {
+                Ok(l) => l,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == at => {
+                    return Ok(false);
+                }
+                Err(_) => return Err("không đọc được thư mục".into()),
+            };
+            for e in list {
+                let e = e.map_err(|_| "không đọc được thư mục".to_string())?;
+                seen += 1;
+                if seen > MAX_SYS_SCAN {
+                    return Err("quá nhiều tệp".into());
+                }
+                let t = e
+                    .file_type()
+                    .map_err(|_| "không đọc được tệp".to_string())?;
+                if t.is_symlink() {
+                    continue;
+                }
+                if t.is_dir() {
+                    stack.push(e.path());
+                } else if e
+                    .file_name()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .ends_with(".sys")
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn hive_items(&self, sid: &Sid, t: &RegTarget) -> Result<Vec<ItemKind>, String> {
+        let mut cache = self.cache.borrow_mut();
+        let hive = cache.hives.entry(sid.0.clone()).or_insert_with(|| {
+            let user = self.users.iter().find(|u| &u.sid == sid)?;
+            SourceHive::user(user)
+                .inspect_err(|_| tracing::warn!("user hive not readable for app registry keys"))
+                .ok()
+        });
+        let Some(hive) = hive else {
+            return Err("không mở được hive của user".into());
+        };
+        tree_items(hive, t)
+    }
+}
+
+/// `collect_key_tree` → mục `RegistryKey`. Thu được một phần (có cảnh báo) vẫn giữ phần đã thu; không thu được gì mà
+/// có cảnh báo → lỗi (ghi chú "không đọc được một phần cài đặt").
+fn tree_items(hive: &SourceHive, t: &RegTarget) -> Result<Vec<ItemKind>, String> {
+    let tree = collect_key_tree(hive, &t.key, t.view, &Limits::default())
+        .map_err(|_| "không đọc được khóa".to_string())?;
+    if !tree.warnings.is_empty() {
+        tracing::warn!(
+            warnings = tree.warnings.len(),
+            keys = tree.items.len(),
+            "app registry key partly read"
+        );
+        if tree.items.is_empty() {
+            return Err("không đọc được khóa".into());
+        }
+    }
+    Ok(tree.items.into_iter().map(ItemKind::RegistryKey).collect())
+}
+
+/// Cây thư mục cài trên đường đọc `at` (`dir` là đường dẫn logic của chính nó), gồm cả `Directory` của `dir`. Mọi mục
+/// `walk` bỏ (loại trừ trong `excludes`, liên kết, tệp đám mây, tên lạ, lỗi đọc) tính vào `skipped`. Đếm trước bằng
+/// `read_dir` (không đọc metadata): quá `max_items` thì dừng ngay, không giữ cả cây lớn trong bộ nhớ.
+pub(crate) fn walk_tree(
+    at: &Path,
+    dir: &LogicalPath,
+    excludes: &Exclusions,
+    max_items: usize,
+) -> Result<WalkedTree, WalkError> {
+    let md = fs::symlink_metadata(at).map_err(|e| WalkError::Failed(e.kind().to_string()))?;
+    if !md.is_dir() || md.file_attributes() & 0x400 != 0 {
+        return Err(WalkError::Failed("không phải thư mục thường".into()));
+    }
+    if count_over(at, max_items) {
+        return Ok(WalkedTree {
+            items: Vec::new(),
+            over_limit: true,
+            skipped: 0,
+        });
+    }
+    let sddl = read_sddl(at).map_err(|_| WalkError::Failed("không đọc được quyền".into()))?;
+    let w = walk(at, dir, excludes).map_err(|_| WalkError::Failed("không duyệt được".into()))?;
+    let mut items = Vec::with_capacity(w.items.len() + 1);
+    items.push(ItemKind::Directory(DirItem {
+        path: dir.clone(),
+        attributes: md.file_attributes(),
+        sddl: Some(sddl),
+    }));
+    items.extend(w.items);
+    Ok(WalkedTree {
+        over_limit: items.len() > max_items,
+        items,
+        skipped: w.skipped.len(),
+    })
+}
+
+/// Cây dưới `at` (tính cả `at`) có hơn `max` mục không. Không đi theo liên kết; thư mục không đọc được bỏ qua (`walk`
+/// sẽ báo).
+fn count_over(at: &Path, max: usize) -> bool {
+    let mut n = 1usize;
+    let mut stack = vec![at.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(list) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in list.flatten() {
+            n += 1;
+            if n > max {
+                return true;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                stack.push(e.path());
+            }
+        }
+    }
+    false
+}
+
+/// `p` nằm dưới hoặc bằng `dir`: cùng gốc, theo thành phần, không phân biệt hoa thường (như `Manifest::check_apps`).
+fn under(p: &LogicalPath, dir: &LogicalPath) -> bool {
+    if p.root != dir.root {
+        return false;
+    }
+    if dir.rel.is_empty() {
+        return true;
+    }
+    let (d, r) = (dir.rel.to_lowercase(), p.rel.to_lowercase());
+    r == d || r.strip_prefix(&d).is_some_and(|x| x.starts_with('\\'))
+}
+
+fn same_path(a: &LogicalPath, b: &LogicalPath) -> bool {
+    a.root == b.root && a.rel.to_lowercase() == b.rel.to_lowercase()
+}
+
+impl TierBSource for WinAppSource<'_> {
+    fn components_in(&self, install_dirs: &[LogicalPath]) -> Result<Vec<FoundComponent>, String> {
+        let mut key: Vec<String> = install_dirs
+            .iter()
+            .map(|d| format!("{:?}\u{1f}{}", d.root, d.rel.to_lowercase()))
+            .collect();
+        key.sort();
+        key.dedup();
+        if let Some((k, r)) = &self.cache.borrow().components
+            && *k == key
+        {
+            return r.clone();
+        }
+        let dirs: Vec<(LogicalPath, String)> = install_dirs
+            .iter()
+            .filter_map(|d| Some((d.clone(), self.roots.real_str(d)?)))
+            .collect();
+        let reals: Vec<PathBuf> = dirs.iter().map(|(_, r)| PathBuf::from(r)).collect();
+        let r = self.collect(&dirs, &reals);
+        let mut cache = self.cache.borrow_mut();
+        let found = match r {
+            Ok((found, issues)) => {
+                cache.issues = issues;
+                Ok(found)
+            }
+            Err(e) => Err(e),
+        };
+        cache.components = Some((key, found.clone()));
+        found
+    }
+
+    fn drivers_in(&self, install_dir: &LogicalPath) -> Result<DriverScan, String> {
+        let real = self
+            .roots
+            .real(install_dir)
+            .ok_or_else(|| "gốc đường dẫn không có trên máy".to_string())?;
+        let drivers = match self.any_driver() {
+            Ok(false) => Vec::new(),
+            Ok(true) => kernel_drivers_in(std::slice::from_ref(&real))
+                .map_err(|_| "không đọc được danh sách driver".to_string())?,
+            Err(()) => return Err("không đọc được danh sách driver".into()),
+        };
+        let has_sys_file = match self.read_of(install_dir) {
+            Ok(Some(at)) => Self::has_sys(&at)?,
+            Ok(None) => false,
+            Err(_) => return Err("ổ chứa thư mục cài không có trong bản chụp".into()),
+        };
+        Ok(DriverScan {
+            drivers,
+            has_sys_file,
+        })
+    }
+
+    fn pe_arch(&self, file: &LogicalPath) -> Option<Arch> {
+        let at = self.read_of(file).ok()??;
+        let mut f = fs::File::open(&at).ok()?;
+        let len = f.metadata().ok()?.len();
+        tos_apps::runtime::pe_arch(&mut f, len)
+    }
+
+    fn resolve_under(&self, raw: &str, install_dir: &LogicalPath) -> Option<LogicalPath> {
+        self.roots.logical(raw).filter(|p| under(p, install_dir))
+    }
+
+    fn is_under(&self, path: &LogicalPath, dir: &LogicalPath) -> bool {
+        under(path, dir)
+    }
+}
+
+impl BuildSource for WinAppSource<'_> {
+    /// `InstallLocation` → `LogicalPath` theo bảng gốc ([`AppRoots::logical`]); phạm vi cài không đổi kết quả (gốc
+    /// `Profile` chỉ có cho user trong gói).
+    fn to_logical(&self, install_location: &str, _scope: &Scope) -> Option<LogicalPath> {
+        self.roots.logical(install_location)
+    }
+
+    /// Duyệt trên bản chụp, **không** loại trừ gì: mọi mục `walk` bỏ đều tính vào `skipped` (cổng ADR 0014 mục 8 ở
+    /// máy đích không mở khi thiếu tệp).
+    fn walk_install(&self, dir: &LogicalPath, max_items: usize) -> Result<WalkedTree, WalkError> {
+        let at = self
+            .read_of(dir)?
+            .ok_or_else(|| WalkError::Failed("thư mục cài không có".into()))?;
+        walk_tree(&at, dir, &Exclusions::new(Vec::<String>::new()), max_items)
+    }
+
+    fn walk_target(
+        &self,
+        t: &FileTarget,
+        excludes: &[LogicalPath],
+    ) -> Result<Vec<ItemKind>, String> {
+        let at = match self.read_of(&t.path) {
+            Ok(Some(at)) => at,
+            Ok(None) => return Ok(Vec::new()),
+            Err(_) => return Err("ổ không có trong bản chụp".into()),
+        };
+        let md = match fs::symlink_metadata(&at) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err("không đọc được".into()),
+        };
+        // Liên kết: không đi theo (như `walk`).
+        if md.file_attributes() & 0x400 != 0 {
+            return Ok(Vec::new());
+        }
+        let patterns: Vec<String> = excludes
+            .iter()
+            .filter(|x| x.root == t.path.root)
+            .map(|x| x.rel.clone())
+            .collect();
+        if t.is_dir {
+            if !md.is_dir() {
+                return Ok(Vec::new());
+            }
+            let ex = Exclusions::default().with(patterns);
+            let w = walk(&at, &t.path, &ex).map_err(|_| "không duyệt được".to_string())?;
+            return Ok(w.items);
+        }
+        if !md.is_file() {
+            return Ok(Vec::new());
+        }
+        target_file(&at, &t.path)
+    }
+
+    fn reg_tree(&self, t: &RegTarget) -> Result<Vec<ItemKind>, String> {
+        match &t.hive {
+            RegHive::LocalMachine => tree_items(&SourceHive::local_machine(), t),
+            RegHive::User(sid) => self.hive_items(sid, t),
+        }
+    }
+
+    fn runtimes(&self, dir: &LogicalPath) -> RuntimeNeeds {
+        match self.read_of(dir) {
+            Ok(Some(at)) => tos_apps::runtime::detect_runtimes(&at),
+            _ => RuntimeNeeds::default(),
+        }
+    }
+}
+
+/// Mục `File` của một tệp (đường đọc `at`, đường dẫn logic `path`): duyệt thư mục cha **trên đường đọc**, loại mọi anh
+/// em (như `outlook::add_files`), chỉ giữ `File` khớp đúng tên.
+fn target_file(at: &Path, path: &LogicalPath) -> Result<Vec<ItemKind>, String> {
+    let Some(parent) = at.parent() else {
+        return Ok(Vec::new());
+    };
+    let (dir_rel, name) = path.rel.rsplit_once('\\').unwrap_or(("", &path.rel));
+    let join = |n: &str| {
+        if dir_rel.is_empty() {
+            n.to_string()
+        } else {
+            format!(r"{dir_rel}\{n}")
+        }
+    };
+    let want = join(name).to_lowercase();
+    let siblings: Vec<String> = fs::read_dir(parent)
+        .map_err(|_| "không đọc được thư mục".to_string())?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|n| join(&n))
+        .filter(|r| r.to_lowercase() != want)
+        .collect();
+    let logical = LogicalPath::new(path.root.clone(), dir_rel).map_err(|e| e.to_string())?;
+    let w = walk(parent, &logical, &Exclusions::new(siblings))
+        .map_err(|_| "không duyệt được".to_string())?;
+    Ok(w.items
+        .into_iter()
+        .filter(|k| matches!(k, ItemKind::File(f) if f.path.rel.to_lowercase() == want))
+        .collect())
+}
+
+/// Ghi chú "tạo lại bằng tay" cho mọi app `CopyWhole` (doc [`WinAppSource::recreate_notes`]).
+pub(crate) fn add_recreate_notes(records: &mut [AppRecord], src: &WinAppSource) {
+    for r in records.iter_mut() {
+        if r.strategy != AppStrategy::CopyWhole {
+            continue;
+        }
+        let Some(dir) = r.install_dir.clone() else {
+            continue;
+        };
+        let add = src.recreate_notes(&dir);
+        if !add.is_empty() {
+            add_notes(r, &add);
+        }
+    }
+}
+
+/// Bỏ mọi tham chiếu tới `ids` khỏi bản ghi app (mục bị bỏ khỏi gói): `components`, `guessed`, `sensitive`; `main_exe`
+/// trỏ vào tệp bị bỏ → `None`. Số mục `install_tree` giữ nguyên (con số máy nguồn ghi; cổng máy đích sẽ đóng).
+pub(crate) fn forget_items(
+    records: &mut [AppRecord],
+    ids: &BTreeSet<ItemId>,
+    paths: &[LogicalPath],
+) {
+    for r in records {
+        r.components.retain(|i| !ids.contains(i));
+        r.guessed.retain(|i| !ids.contains(i));
+        r.sensitive.retain(|i| !ids.contains(i));
+        if r.main_exe.as_ref().is_some_and(|e| paths.contains(e)) {
+            r.main_exe = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tos_apps::scan::ScannedApp;
+    use tos_model::{AppSource, FileItem, Item, MachineInfo, Manifest, RunContext, SCHEMA_VERSION};
+    use tos_win::settings::task::{TaskAction, TaskLogonType, TaskRunLevel};
+
+    use super::*;
+
+    fn sid(n: u32) -> Sid {
+        Sid(format!("S-1-5-21-1-2-3-{n}"))
+    }
+
+    fn user(n: u32, dir: &str) -> UserProfile {
+        UserProfile {
+            sid: sid(n),
+            account: format!(r"MAY\u{n}"),
+            profile_dir: dir.into(),
+            is_domain: false,
+        }
+    }
+
+    fn pf(rel: &str) -> LogicalPath {
+        LogicalPath::new(PathRoot::ProgramFiles, rel).unwrap()
+    }
+
+    fn roots() -> AppRoots {
+        AppRoots::from_table(vec![(PathRoot::ProgramFiles, PathBuf::from(r"C:\PF"))])
+    }
+
+    fn dirs(rels: &[&str]) -> Vec<(LogicalPath, String)> {
+        rels.iter()
+            .map(|r| (pf(r), format!(r"C:\PF\{r}")))
+            .collect()
+    }
+
+    fn service(exe: &str) -> ServicePayload {
+        serde_json::from_value(serde_json::json!({
+            "name": "AcmeSync", "display_name": "Acme Sync", "description": null,
+            "service_type": "own_process", "start": "auto", "error_control": "normal",
+            "exe": {"root": {"kind": "program_files"}, "rel": exe},
+            "args": [], "load_order_group": null, "dependencies": [],
+            "account": {"kind": "local_system"}, "sid_type": "unrestricted",
+            "required_privileges": [], "parameters": [], "parameters_truncated": false
+        }))
+        .unwrap()
+    }
+
+    fn task(principal: TaskPrincipal, exes: &[&str]) -> TaskPayload {
+        TaskPayload {
+            path: r"\Acme\Updater".into(),
+            xml: "<Task/>".into(),
+            principal,
+            logon_type: TaskLogonType::InteractiveToken,
+            run_level: TaskRunLevel::Limited,
+            enabled: true,
+            actions: exes
+                .iter()
+                .map(|e| TaskAction {
+                    exe: pf(e),
+                    args: vec![],
+                    working_dir: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn found_dirs(f: &[FoundComponent]) -> Vec<String> {
+        f.iter().map(|c| c.install_dir.rel.clone()).collect()
+    }
+
+    /// Service: một `FoundComponent` cho **mỗi** thư mục cài exe trỏ vào (thư mục lồng nhau → cả hai), không cho thư
+    /// mục cùng tiền tố chuỗi (`Acme` với `Acme2`); `SettingItem` đúng loại, tên, payload; không chủ.
+    #[test]
+    fn service_payload_to_found_per_dir() {
+        let d = dirs(&["Acme", r"Acme\Sub", "Acme2", "Other"]);
+        let f = service_found(&service(r"Acme\Sub\svc.exe"), &d, &roots());
+        assert_eq!(found_dirs(&f), ["Acme", r"Acme\Sub"]);
+        let ItemKind::Setting(s) = &f[0].item.kind else {
+            panic!("phải là Setting")
+        };
+        assert_eq!(s.kind, SettingKind::Service);
+        assert_eq!(s.name, "AcmeSync");
+        assert_eq!(
+            serde_json::from_value::<ServicePayload>(s.payload.clone()).unwrap(),
+            service(r"Acme\Sub\svc.exe")
+        );
+        assert!(f.iter().all(|c| c.item.owner.is_none()));
+        let only = service_found(&service(r"Acme\svc.exe"), &d, &roots());
+        assert_eq!(found_dirs(&only), ["Acme"]);
+        // Thư mục chữ khác hoa/thường vẫn là một (guard so theo thành phần, không phân biệt hoa thường).
+        let upper = service_found(&service(r"ACME\svc.exe"), &d, &roots());
+        assert_eq!(found_dirs(&upper), ["Acme"]);
+    }
+
+    /// Task: mỗi thư mục cài mà **một** hành động trỏ vào (hai thư mục không lồng nhau → hai mục); tên = đường dẫn task.
+    #[test]
+    fn task_payload_to_found_per_dir() {
+        let d = dirs(&["Acme", "Beta", r"Acme\Tools", "Gamma"]);
+        let t = task(
+            TaskPrincipal::System,
+            &[r"Acme\Tools\up.exe", r"Beta\b.exe"],
+        );
+        let f = task_found(&t, &d, &roots(), &[]);
+        assert_eq!(found_dirs(&f), ["Acme", "Beta", r"Acme\Tools"]);
+        let ItemKind::Setting(s) = &f[0].item.kind else {
+            panic!("phải là Setting")
+        };
+        assert_eq!(s.kind, SettingKind::ScheduledTask);
+        assert_eq!(s.name, r"\Acme\Updater");
+    }
+
+    /// C3: chủ của task = SID nguồn khi principal là user trong gói; user ngoài gói hay tài khoản máy → không chủ.
+    #[test]
+    fn task_owner_only_for_users_in_package() {
+        let users = [user(1001, r"C:\Users\an")];
+        let d = dirs(&["Acme"]);
+        let owner = |p: TaskPrincipal| {
+            let f = task_found(&task(p, &[r"Acme\a.exe"]), &d, &roots(), &users);
+            assert_eq!(f.len(), 1);
+            f[0].item.owner.clone()
+        };
+        assert_eq!(
+            owner(TaskPrincipal::User { sid: sid(1001) }),
+            Some(sid(1001))
+        );
+        assert_eq!(owner(TaskPrincipal::User { sid: sid(1002) }), None);
+        assert_eq!(owner(TaskPrincipal::System), None);
+        assert_eq!(owner(TaskPrincipal::LocalService), None);
+    }
+
+    /// Cây thư mục cài: gồm `Directory` của chính thư mục; mục bị `Exclusions` bỏ tính vào `skipped`; quá trần →
+    /// `over_limit`, không giữ cây.
+    #[test]
+    fn walk_tree_counts_skipped_and_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().join("Acme");
+        fs::create_dir_all(at.join("bin")).unwrap();
+        fs::write(at.join("acme.exe"), b"MZ").unwrap();
+        fs::write(at.join(r"bin\lib.dll"), b"x").unwrap();
+        fs::write(at.join("Thumbs.db"), b"x").unwrap();
+        let dir = pf("Acme");
+        let none = Exclusions::new(Vec::<String>::new());
+        let all = walk_tree(&at, &dir, &none, 100).unwrap();
+        assert_eq!(all.skipped, 0);
+        assert!(!all.over_limit);
+        assert_eq!(all.items.len(), 5, "gốc + bin + 3 tệp");
+        assert!(matches!(&all.items[0], ItemKind::Directory(d) if d.path == dir));
+        let ex = walk_tree(&at, &dir, &Exclusions::default(), 100).unwrap();
+        assert_eq!(ex.skipped, 1, "Thumbs.db bị loại trừ phải tính là bỏ sót");
+        assert_eq!(ex.items.len(), 4);
+        let big = walk_tree(&at, &dir, &none, 3).unwrap();
+        assert!(big.over_limit);
+        assert!(big.items.is_empty());
+        assert!(matches!(
+            walk_tree(&tmp.path().join("khong-co"), &dir, &none, 100),
+            Err(WalkError::Failed(_))
+        ));
+    }
+
+    fn source<'a>(
+        users: &'a [UserProfile],
+        roots: &'a AppRoots,
+        read: ReadPath<'a>,
+    ) -> WinAppSource<'a> {
+        WinAppSource::new(users, &[], &[], roots, &[], read)
+    }
+
+    /// Thư mục cài có trên máy mà ổ không có trong bản chụp → `NotSnapshotted`; thư mục không có → lỗi khác; ổ có trong
+    /// bản chụp → duyệt trên đường đọc.
+    #[test]
+    fn walk_install_not_snapshotted() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join(r"AppData\Local\Programs\Acme")).unwrap();
+        fs::write(tmp.path().join(r"AppData\Local\Programs\Acme\a.exe"), b"MZ").unwrap();
+        let u = [user(1001, &tmp.path().to_string_lossy())];
+        let roots = AppRoots::default().with_users(&u);
+        let dir =
+            LogicalPath::new(PathRoot::Profile(sid(1001)), r"AppData\Local\Programs\Acme").unwrap();
+        let no_snapshot = |_: &Path| None;
+        let src = source(&u, &roots, &no_snapshot);
+        assert_eq!(
+            src.walk_install(&dir, 100).unwrap_err(),
+            WalkError::NotSnapshotted
+        );
+        let gone =
+            LogicalPath::new(PathRoot::Profile(sid(1001)), r"AppData\Local\Programs\Gone").unwrap();
+        let live = |p: &Path| Some(p.to_path_buf());
+        let src = source(&u, &roots, &live);
+        assert!(matches!(
+            src.walk_install(&gone, 100),
+            Err(WalkError::Failed(_))
+        ));
+        let w = src.walk_install(&dir, 100).unwrap();
+        assert_eq!(w.items.len(), 2);
+        assert_eq!(w.skipped, 0);
+        // Gốc không có trong bảng (ổ khác) → không phải lỗi chụp.
+        assert!(matches!(
+            src.walk_install(&pf("Acme"), 100),
+            Err(WalkError::Failed(_))
+        ));
+    }
+
+    /// Đổi `InstallLocation`: dạng thường dưới gốc trong bảng (ngoặc kép, `\` cuối được); tên 8.3, gốc, ổ khác, mạng → `None`.
+    #[test]
+    fn install_location_to_logical() {
+        let r = AppRoots::from_table(vec![
+            (PathRoot::ProgramFiles, PathBuf::from(r"C:\Program Files")),
+            (PathRoot::Profile(sid(1001)), PathBuf::from(r"C:\Users\an")),
+        ]);
+        assert_eq!(r.logical(r"C:\Program Files\Acme\"), Some(pf("Acme")));
+        assert_eq!(
+            r.logical(r#""c:\program files\Acme App""#),
+            Some(pf("Acme App"))
+        );
+        assert_eq!(
+            r.logical(r"C:\Users\an\AppData\Local\Programs\X"),
+            Some(
+                LogicalPath::new(PathRoot::Profile(sid(1001)), r"AppData\Local\Programs\X")
+                    .unwrap()
+            )
+        );
+        for bad in [
+            r"C:\PROGRA~1\Acme",
+            r"C:\Program Files",
+            r"D:\Apps\Acme",
+            r"\\srv\share\Acme",
+            r"C:\Program Files\..\Windows",
+            "",
+        ] {
+            assert_eq!(r.logical(bad), None, "{bad}");
+        }
+    }
+
+    /// Ghi chú "tạo lại bằng tay": có tên, cắt ≤ 500 ký tự, tối đa 8 câu (câu cuối nhường chỗ), không trùng.
+    #[test]
+    fn recreate_notes_bounded() {
+        let issues = Issues {
+            services: vec!["AcmeSvc".into()],
+            tasks: vec!["x".repeat(600)],
+            shortcuts: vec![],
+            shortcuts_skipped: 2,
+            classes: vec![],
+        };
+        let n = issues.notes();
+        assert_eq!(n.len(), 3);
+        assert!(n[0].starts_with(NOTE_RECREATE_SERVICE) && n[0].contains("AcmeSvc"));
+        assert!(n.iter().all(|s| s.chars().count() <= MAX_APP_NOTE_CHARS));
+        assert_eq!(n[2], NOTE_RECREATE_SHORTCUT_SKIPPED);
+        let mut r = record(vec![]);
+        r.notes = (0..MAX_APP_NOTES).map(|i| format!("câu {i}")).collect();
+        add_notes(&mut r, &n);
+        assert_eq!(r.notes.len(), MAX_APP_NOTES);
+        assert_eq!(r.notes.last(), Some(&n[2]));
+        add_notes(&mut r, &n[2..]);
+        assert_eq!(r.notes.len(), MAX_APP_NOTES, "không thêm trùng");
+        assert!(!Issues::default().any());
+        assert!(Issues::default().notes().is_empty());
+    }
+
+    fn record(components: Vec<ItemId>) -> AppRecord {
+        AppRecord {
+            id: tos_model::AppId(0),
+            name: "Acme".into(),
+            version: None,
+            publisher: None,
+            install_dir: None,
+            sources: vec![],
+            winget_id: None,
+            tier: tos_model::Tier::Yellow,
+            reasons: vec![],
+            strategy: AppStrategy::ManualOnly,
+            components,
+            scope: None,
+            arch: None,
+            winget_match: None,
+            rule: None,
+            guessed: vec![],
+            sensitive: vec![],
+            blocks: vec![],
+            notes: vec![],
+            runtimes: vec![],
+            main_exe: None,
+            install_tree: Default::default(),
+        }
+    }
+
+    /// Bỏ mục khỏi gói: bỏ khỏi thành phần, đoán, nhạy cảm; `main_exe` trỏ vào tệp bị bỏ → `None`.
+    #[test]
+    fn forget_dropped_items() {
+        let mut r = record(vec![ItemId(1), ItemId(2)]);
+        r.guessed = vec![ItemId(2)];
+        r.sensitive = vec![ItemId(2)];
+        r.main_exe = Some(pf(r"Acme\a.exe"));
+        let mut rs = [r];
+        forget_items(&mut rs, &BTreeSet::from([ItemId(2)]), &[pf(r"Acme\a.exe")]);
+        assert_eq!(rs[0].components, [ItemId(1)]);
+        assert!(rs[0].guessed.is_empty() && rs[0].sensitive.is_empty());
+        assert_eq!(rs[0].main_exe, None);
+    }
+
+    // ---- build_into với BuildSource giả ----
+
+    /// App giả cài ở `ProgramFiles\Acme`: cây hai tệp, một service.
+    struct Fake;
+
+    impl TierBSource for Fake {
+        fn components_in(&self, dirs: &[LogicalPath]) -> Result<Vec<FoundComponent>, String> {
+            let svc = service(r"Acme\acme.exe");
+            Ok(service_found(
+                &svc,
+                &dirs
+                    .iter()
+                    .map(|d| (d.clone(), format!(r"C:\PF\{}", d.rel)))
+                    .collect::<Vec<_>>(),
+                &roots(),
+            ))
+        }
+        fn drivers_in(&self, _: &LogicalPath) -> Result<DriverScan, String> {
+            Ok(DriverScan::default())
+        }
+        fn pe_arch(&self, _: &LogicalPath) -> Option<Arch> {
+            Some(Arch::X64)
+        }
+        fn resolve_under(&self, _: &str, _: &LogicalPath) -> Option<LogicalPath> {
+            None
+        }
+        fn is_under(&self, p: &LogicalPath, d: &LogicalPath) -> bool {
+            under(p, d)
+        }
+    }
+
+    fn file(rel: &str) -> ItemKind {
+        ItemKind::File(FileItem {
+            path: pf(rel),
+            size: 3,
+            attributes: 0x20,
+            created_ft: 0,
+            modified_ft: 0,
+            sddl: None,
+            alt_streams: vec![],
+            blake3: None,
+        })
+    }
+
+    impl BuildSource for Fake {
+        fn to_logical(&self, loc: &str, _: &Scope) -> Option<LogicalPath> {
+            roots().logical(loc)
+        }
+        fn walk_install(&self, dir: &LogicalPath, _: usize) -> Result<WalkedTree, WalkError> {
+            Ok(WalkedTree {
+                items: vec![
+                    ItemKind::Directory(DirItem {
+                        path: dir.clone(),
+                        attributes: 0x10,
+                        sddl: None,
+                    }),
+                    file(r"Acme\acme.exe"),
+                    file(r"Acme\data.bin"),
+                ],
+                over_limit: false,
+                skipped: 0,
+            })
+        }
+        fn walk_target(&self, _: &FileTarget, _: &[LogicalPath]) -> Result<Vec<ItemKind>, String> {
+            Ok(vec![])
+        }
+        fn reg_tree(&self, _: &RegTarget) -> Result<Vec<ItemKind>, String> {
+            Ok(vec![])
+        }
+        fn runtimes(&self, _: &LogicalPath) -> RuntimeNeeds {
+            RuntimeNeeds::default()
+        }
+    }
+
+    #[derive(Default)]
+    struct Quiet(Vec<String>);
+
+    impl Notes for Quiet {
+        fn say(&mut self, _: &str) {}
+        fn warn(&mut self, m: &str) {
+            self.0.push(m.into());
+        }
+    }
+
+    /// `build_into` trên `Scanned` có sẵn một tệp dữ liệu: mục app nối tiếp mã, tệp có đường đọc, cộng byte; manifest
+    /// dựng từ kết quả qua `Manifest::check_apps` (gồm `check_tier_b`).
+    #[test]
+    fn build_into_manifest_passes_check_apps() {
+        let u = user(1001, r"C:\Users\an");
+        let mut scan = Scanned::default();
+        let doc = LogicalPath::new(PathRoot::Profile(u.sid.clone()), r"Documents\a.txt").unwrap();
+        scan.items.push(Item {
+            id: ItemId(0),
+            group: "Tài liệu".into(),
+            context: RunContext::Admin,
+            owner: Some(u.sid.clone()),
+            kind: ItemKind::File(FileItem {
+                path: doc,
+                size: 5,
+                attributes: 0x20,
+                created_ft: 0,
+                modified_ft: 0,
+                sddl: None,
+                alt_streams: vec![],
+                blake3: None,
+            }),
+        });
+        scan.paths.insert(ItemId(0), PathBuf::from(r"X:\a.txt"));
+        scan.total_bytes = 5;
+        let apps = ScanResult {
+            apps: vec![ScannedApp {
+                name: "Acme".into(),
+                version: Some("1.0".into()),
+                publisher: Some("Acme Inc".into()),
+                install_location: Some(r"C:\PF\Acme".into()),
+                sources: vec![AppSource::UninstallKey],
+                scope: Scope::Machine,
+                arch: Some(Arch::X64),
+                uninstall_keys: vec![],
+                uninstall_string: None,
+                msi_product_code: None,
+                package_full_name: None,
+                package_family: None,
+                estimated_size_kb: None,
+                display_icon: None,
+            }],
+            winget_installed: Default::default(),
+            warnings: vec![],
+        };
+        let users = [u];
+        let parts = BuildParts {
+            scan: &apps,
+            rules: &RuleSet::default(),
+            winget_map: &WingetMap::default(),
+            users: &users,
+            known: &BTreeMap::new(),
+            listing: &Listing::default(),
+            outlook_items: &[],
+        };
+        let mut notes = Quiet::default();
+        let read = |p: &LogicalPath| Some(PathBuf::from(format!(r"\\?\GLOBALROOT\snap\{}", p.rel)));
+        let (records, first) = build_into(&parts, &Fake, &read, &mut scan, &mut notes);
+        assert_eq!(first, 1);
+        assert_eq!(records.len(), 1);
+        let a = &records[0];
+        assert_eq!(a.strategy, AppStrategy::CopyWhole, "{:?}", a.reasons);
+        assert_eq!(a.main_exe, Some(pf(r"Acme\acme.exe")));
+        for (i, item) in scan.items.iter().enumerate() {
+            assert_eq!(item.id.0, i as u64);
+        }
+        // Gốc, hai tệp, service.
+        assert_eq!(scan.items.len(), 5);
+        let files: Vec<ItemId> = scan
+            .items
+            .iter()
+            .skip(1)
+            .filter(|i| matches!(i.kind, ItemKind::File(_)))
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|id| scan.paths.contains_key(id)));
+        assert_eq!(scan.total_bytes, 11);
+        assert!(scan.items.iter().any(
+            |i| matches!(&i.kind, ItemKind::Setting(s) if s.kind == SettingKind::Service)
+                && a.components.contains(&i.id)
+        ));
+        let m = Manifest {
+            schema_version: SCHEMA_VERSION,
+            base: None,
+            presync: false,
+            package_id: "goi-app".into(),
+            created_unix: 0,
+            source: MachineInfo {
+                hostname: "may".into(),
+                os_product: "Windows 11 Pro".into(),
+                os_build: 26100,
+                os_display_version: "24H2".into(),
+                arch: tos_model::Arch::X64,
+                locale: "vi-VN".into(),
+            },
+            users: users.to_vec(),
+            items: scan.items.clone(),
+            apps: records,
+        };
+        m.check_apps().unwrap();
+        assert!(notes.0.is_empty(), "{:?}", notes.0);
+    }
+}
