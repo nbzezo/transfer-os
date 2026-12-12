@@ -173,7 +173,14 @@ export async function walk(page: Page, path: Path, visit: (stop: Stop) => Promis
 
     await expect(page).toHaveURL(/#\/hoan-tat$/, { timeout: 30_000 });
     await expect(page.getByRole("heading", { name: vi.done.title })).toBeVisible();
-    await expect(page.getByRole("checkbox")).toHaveCount(3); // manual_tasks of the mock report
+    await expect(page.getByRole("checkbox")).toHaveCount(4); // manual_tasks of the mock report
+    // Launch checks of the two apps copied whole (ADR 0014 mục 9): one did not open, with the hint for its code.
+    const launch = page.getByRole("region", { name: vi.done.launch.title });
+    await expect(launch.locator("li")).toHaveCount(2);
+    await expect(launch.locator('li[data-passed="false"]')).toContainText(`MISA SME 2023: ${vi.done.launch.failed}`);
+    await expect(launch.locator('li[data-passed="false"]')).toContainText(vi.done.launch.hint.missingDll);
+    await expect(launch.locator('li[data-passed="true"]')).toContainText(`Git: ${vi.done.launch.passed}`);
+    await expect(launch.locator('li[data-passed="true"]')).toContainText(vi.done.launch.hint.running);
     await visit("hoan-tat");
     await button(page, vi.done.undo).click();
     await expect(page.getByRole("dialog")).toBeVisible();

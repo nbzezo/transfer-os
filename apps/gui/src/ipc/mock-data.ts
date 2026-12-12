@@ -181,9 +181,31 @@ export function report(packageId: string): Report {
         : { id: i.id, status: "done" },
     ),
     manual_tasks: [
-      { app: 3, title: "Cài lại Kaspersky Standard", detail: "Phần mềm diệt virus không chuyển được; tải từ trang hãng." },
+      {
+        app: 3,
+        title: "Cài lại Kaspersky Standard",
+        detail: "Phần mềm diệt virus không chuyển được; tải từ trang hãng.",
+      },
       { title: "Cài driver máy in HP LaserJet M404", detail: "Tải driver từ trang HP rồi thêm máy in trong Cài đặt." },
       { title: "Đăng nhập lại OneDrive", detail: "Tệp trên OneDrive không chép; đăng nhập để đồng bộ lại." },
+      // What the agent adds for a launch check that did not pass (ADR 0014 mục 9, PR C).
+      {
+        app: 2,
+        title: "Kiểm tra MISA SME 2023",
+        detail:
+          "Máy mới thiếu thư viện (DLL) hoặc bộ chạy (runtime) mà ứng dụng cần. Cài bộ chạy theo hướng dẫn của hãng rồi mở lại ứng dụng.",
+      },
+    ],
+    // The two apps copied whole (`copy_whole`), each run once in the user's session (ADR 0014 mục 9).
+    apps: [
+      {
+        app: 2,
+        name: "MISA SME 2023",
+        outcome: "copied",
+        attempts: 0,
+        launch: { status: "exited", code: 0xc0000135 },
+      },
+      { app: 4, name: "Git", outcome: "copied", attempts: 0, launch: { status: "running" } },
     ],
   };
 }

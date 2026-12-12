@@ -13,16 +13,26 @@ use std::path::Path;
 
 use tos_ipc::{StreamFile, UserOp, UserTaskOutcome};
 use tos_model::{
-    Applier, ApplyContext, Collector, Item, ItemData, ItemKind, Journal, JournalEntry, ModelError,
-    RunContext, UserProfile,
+    Applier, ApplyContext, Collector, Item, ItemData, ItemKind, Journal, JournalEntry,
+    LaunchOutcome, ModelError, RunContext, UserProfile,
 };
 
-/// The appliers and collectors a user task may run.
+/// Runs an app's main exe in this session and closes it (`tos_win::launch::launch_check`, ADR 0014 mục 9).
+pub type Launcher = Box<dyn Fn(&Path, u32) -> LaunchOutcome + Send + Sync>;
+
+/// The appliers and collectors a user task may run, and the launcher of `UserOp::LaunchCheck`.
 pub struct Tables {
     pub appliers: Vec<Box<dyn Applier>>,
     /// `RunContext::User` collectors, found by `Collector::name()`.
     pub collectors: Vec<Box<dyn Collector>>,
+    /// `None` off Windows: a launch check is then refused.
+    pub launch: Option<Launcher>,
 }
+
+/// `ERROR_INVALID_PARAMETER`: what `launch_check` answers for a path not in plain form, and what this file answers
+/// for an `exe` it refuses before calling it. Not always the same code for the same input: `launch_check` checks
+/// the caller's token first (an elevated GUI gets 5 there), this check comes before it.
+pub const BAD_EXE: u32 = 87;
 
 /// Run one task for `me`, the user this GUI runs as; the caller has checked that the task is for `me`.
 pub fn run(
@@ -33,12 +43,12 @@ pub fn run(
 ) -> UserTaskOutcome {
     match op {
         UserOp::Collect { collector } => collect(collector, me, tables),
+        UserOp::Apply { app: Some(_), .. } => failed(TIER_B_UNSUPPORTED),
         UserOp::Apply {
             item,
             data_file,
             stream_files,
-            // ADR 0014 mục 9: ngữ cảnh tầng B chỉ dùng khi có applier shortcut/class_registration phiên user (PR U).
-            app: _,
+            app: None,
         } => apply(item, data_file.is_some(), stream_files, me, tables, journal),
         UserOp::Undo { entry } => undo(entry, me, tables),
         // ADR 0013 mục 4.7: chạy winget trong phiên user là việc của P4-10. Tới đó trả `WingetUnavailable`, agent để
@@ -46,9 +56,53 @@ pub fn run(
         UserOp::Winget { .. } => UserTaskOutcome::WingetUnavailable {
             message: "Bản Transfer OS này chưa cài được ứng dụng trong phiên người dùng.".into(),
         },
-        // ADR 0014 mục 9: chạy thử là việc của PR U (gọi `tos_win::launch::launch_check`).
-        UserOp::LaunchCheck { .. } => failed("Bản Transfer OS này chưa hỗ trợ chạy thử ứng dụng."),
+        UserOp::LaunchCheck {
+            exe, timeout_secs, ..
+        } => match &tables.launch {
+            Some(launcher) => UserTaskOutcome::Launched(launch(exe, *timeout_secs, launcher)),
+            None => failed("Chỉ chạy thử được ứng dụng trên Windows."),
+        },
     }
+}
+
+/// ADR 0014 mục 9: an item that comes with `AppApplyContext` (a `shortcut` or `class_registration` of this user)
+/// is refused, not applied without it. Applying one here needs the roots its paths resolve against, which
+/// `AppApplyContext` does not carry, and those appliers in the shared table; both are for lane C (the GUI does not
+/// work them out from `install_dir` or `app_files`).
+const TIER_B_UNSUPPORTED: &str = "Bản Transfer OS này chưa tạo được lối tắt hay liên kết tệp của ứng dụng trong phiên người dùng.";
+
+/// ADR 0014 mục 9: run the exe the agent named only when it still looks like one (`launch_check` checks it again
+/// and opens it without following links); otherwise answer `StartFailed { 87 }` without running anything. The
+/// timeout goes as is: `launch_check` makes 0 the default and caps it. Never log the path (ADR 0008).
+fn launch(exe: &str, timeout_secs: u32, launcher: &Launcher) -> LaunchOutcome {
+    if !plain_exe_path(exe) {
+        return LaunchOutcome::StartFailed { win32: BAD_EXE };
+    }
+    launcher(Path::new(exe), timeout_secs)
+}
+
+/// `X:\dir\app.exe`: a local-looking absolute path in plain form, as the agent builds it from `app_files`. No
+/// UNC or device prefix (`\\`, `\\?\`, `\??\`), no `/`, `%`, `"`, control characters, `~` (short names), no empty,
+/// `.` or `..` part, no part ending in a dot or space, and the last part ends in `.exe` (any case).
+fn plain_exe_path(exe: &str) -> bool {
+    let b = exe.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    if exe
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '%' | '"' | '~' | '<' | '>' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = exe[3..].split('\\').collect();
+    let file = parts.last().copied().unwrap_or_default();
+    parts.iter().all(|p| {
+        !p.is_empty() && *p != "." && *p != ".." && !p.contains(':') && !p.ends_with(['.', ' '])
+    }) && file.len() > 4
+        && file
+            .get(file.len() - 4..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
 }
 
 fn failed(message: &str) -> UserTaskOutcome {
@@ -222,6 +276,7 @@ pub fn tables() -> Tables {
     // `dev_config` is left out: its items are files of the profile, which the agent reads from the snapshot.
     Tables {
         appliers: tos_core::win::setting_appliers(),
+        launch: Some(Box::new(tos_win::launch::launch_check)),
         collectors: vec![
             Box::new(env::EnvCollector::users()),
             Box::new(regional::RegionalCollector::users()),
@@ -260,6 +315,7 @@ pub fn tables() -> Tables {
     Tables {
         appliers: Vec::new(),
         collectors: Vec::new(),
+        launch: None,
     }
 }
 
@@ -439,6 +495,7 @@ pub(crate) mod tests {
                 undo_fails: false,
             })],
             collectors: Vec::new(),
+            launch: None,
         }
     }
 
@@ -628,6 +685,7 @@ pub(crate) mod tests {
                     users: Arc::clone(&users),
                 }),
             ],
+            launch: None,
         };
         let op = UserOp::Collect {
             collector: "printer".into(),
@@ -651,6 +709,7 @@ pub(crate) mod tests {
         let t = Tables {
             appliers: vec![],
             collectors: vec![],
+            launch: None,
         };
         for action in [tos_ipc::WingetAction::Probe, tos_ipc::WingetAction::Install] {
             let op = UserOp::Winget {
@@ -680,6 +739,7 @@ pub(crate) mod tests {
                 fails: true,
                 users: Arc::default(),
             })],
+            launch: None,
         };
         let entry = JournalEntry {
             owner: "printer".into(),
@@ -734,6 +794,162 @@ pub(crate) mod tests {
                 .contains("hỗ trợ hoàn tác")
         );
         assert_eq!(seen.lock().unwrap().undone, ["printer"]);
+    }
+
+    fn launch_op(exe: &str, timeout_secs: u32) -> UserOp {
+        UserOp::LaunchCheck {
+            app: tos_model::AppId(4),
+            exe: exe.into(),
+            timeout_secs,
+        }
+    }
+
+    /// Tables whose launcher records each call and answers `answer`.
+    fn launching(answer: LaunchOutcome, calls: &Arc<Mutex<Vec<(String, u32)>>>) -> Tables {
+        let calls = calls.clone();
+        Tables {
+            appliers: vec![],
+            collectors: vec![],
+            launch: Some(Box::new(move |exe, timeout| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((exe.to_string_lossy().into_owned(), timeout));
+                answer
+            })),
+        }
+    }
+
+    /// ADR 0014 mục 9: a plain local exe path runs once, with the agent's timeout as is (0 included: `launch_check`
+    /// picks the default), and whatever it answers goes back untouched; no journal step.
+    #[test]
+    fn launch_check_runs_the_named_exe_and_returns_its_outcome() {
+        let answers = [
+            LaunchOutcome::Running,
+            LaunchOutcome::Exited { code: 0 },
+            LaunchOutcome::Exited { code: 0xC000_0135 },
+            LaunchOutcome::StartFailed { win32: 740 },
+        ];
+        for (answer, (exe, timeout)) in answers.into_iter().zip([
+            (r"C:\Program Files\KeToan\KeToan.exe", 15),
+            (r"D:\Apps\Zalo\zalo.EXE", 0),
+            (r"C:\Users\lan\AppData\Local\Phần mềm\Sổ sách.exe", 120),
+            (r"c:\x.exe", 500),
+        ]) {
+            let calls = Arc::default();
+            let mut journal = Steps::default();
+            let out = run(
+                &launch_op(exe, timeout),
+                &me(),
+                &launching(answer, &calls),
+                &mut journal,
+            );
+            assert_eq!(out, UserTaskOutcome::Launched(answer), "{exe}");
+            assert_eq!(*calls.lock().unwrap(), [(exe.to_string(), timeout)]);
+            assert!(journal.0.is_empty(), "không ghi journal");
+        }
+    }
+
+    /// An `exe` that is not a plain local path to an `.exe` is refused with `StartFailed { 87 }` (the code
+    /// `launch_check` gives such paths) and nothing runs.
+    #[test]
+    fn launch_check_refuses_a_malformed_exe_without_running_it() {
+        for exe in [
+            "",
+            "KeToan.exe",
+            r"\KeToan.exe",
+            r"C:KeToan.exe",
+            "C:/Apps/KeToan.exe",
+            r"C:\Apps/KeToan.exe",
+            r"\\server\share\KeToan.exe",
+            r"\\?\C:\Apps\KeToan.exe",
+            r"\??\C:\Apps\KeToan.exe",
+            r"\\.\C:\Apps\KeToan.exe",
+            r"1:\Apps\KeToan.exe",
+            r"C:\Apps\..\Windows\notepad.exe",
+            r"C:\Apps\.\KeToan.exe",
+            r"C:\Apps\\KeToan.exe",
+            r"C:\Apps\KeToan.exe\",
+            r"C:\Apps\KeToan.exe ",
+            r"C:\Apps\KeToan.exe.",
+            r"C:\Apps\KeToan.exe:stream",
+            r"C:\PROGRA~1\KeToan.exe",
+            r"%ProgramFiles%\KeToan.exe",
+            r#""C:\Apps\KeToan.exe""#,
+            "C:\\Apps\\Ke\nToan.exe",
+            "C:\\Apps\\Ke\0Toan.exe",
+            r"C:\Apps\KeToan.exe|x",
+            r"C:\Apps\Ke*.exe",
+            r"C:\Apps\KeToan.bat",
+            r"C:\Apps\KeToan.lnk",
+            r"C:\Apps\KeToan.exe.txt",
+            r"C:\Apps\.exe",
+            r"C:\Apps\Sổexe",
+            r"C:\",
+        ] {
+            let calls = Arc::default();
+            let out = run(
+                &launch_op(exe, 15),
+                &me(),
+                &launching(LaunchOutcome::Running, &calls),
+                &mut Steps::default(),
+            );
+            assert_eq!(
+                out,
+                UserTaskOutcome::Launched(LaunchOutcome::StartFailed { win32: BAD_EXE }),
+                "{exe:?}"
+            );
+            assert!(calls.lock().unwrap().is_empty(), "{exe:?}: không chạy");
+        }
+    }
+
+    /// Without a launcher (off Windows) a launch check is refused, not answered with a made-up Win32 code.
+    #[test]
+    fn launch_check_without_a_launcher_is_refused() {
+        let t = Tables {
+            appliers: vec![],
+            collectors: vec![],
+            launch: None,
+        };
+        let m = message(run(
+            &launch_op(r"C:\Apps\KeToan.exe", 15),
+            &me(),
+            &t,
+            &mut Steps::default(),
+        ));
+        assert!(m.contains("Windows"), "{m}");
+    }
+
+    /// ADR 0014 mục 9: an item with `AppApplyContext` is refused until the GUI can apply it (roots, appliers),
+    /// and never applied without its context; the same item without context goes to the applier as before.
+    #[test]
+    fn apply_refuses_an_item_with_an_app_context() {
+        let seen = Arc::default();
+        let t = tables(&seen);
+        let ctx = tos_ipc::AppApplyContext {
+            package_id: "p".into(),
+            run_id: "0123456789abcdef0123456789abcdef".into(),
+            app_files: vec![r"c:\apps\ketoan\ketoan.exe".into()],
+            install_dir: r"c:\apps\ketoan".into(),
+        };
+        let op = UserOp::Apply {
+            item: Box::new(item(SettingKind::Printer, &[])),
+            data_file: None,
+            stream_files: vec![],
+            app: Some(ctx),
+        };
+        let mut journal = Steps::default();
+        assert_eq!(
+            message(run(&op, &me(), &t, &mut journal)),
+            TIER_B_UNSUPPORTED
+        );
+        assert!(seen.lock().unwrap().applied.is_empty(), "không áp");
+        assert!(journal.0.is_empty(), "không ghi journal");
+        let op = apply_op(item(SettingKind::Printer, &[]), vec![]);
+        assert!(matches!(
+            run(&op, &me(), &t, &mut Steps::default()),
+            UserTaskOutcome::Applied(_)
+        ));
     }
 
     /// Every collector of the real table is a user one with an applier of the same name (apply and undo find it).
