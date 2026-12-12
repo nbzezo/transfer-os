@@ -104,6 +104,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn linked_base_dir_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("that");

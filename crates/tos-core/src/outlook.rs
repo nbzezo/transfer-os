@@ -10,6 +10,11 @@
 //! - Không đổi `apps` của manifest (P5-1b). Không mang email/máy chủ sang máy đích (ADR riêng nếu cần): máy đích dựng
 //!   việc làm tay chung bằng [`manual_tasks`] từ mục nhóm [`GROUP`] đã chép.
 //! - Không log email, máy chủ, đường dẫn; cảnh báo không kèm đường dẫn hay tên tài khoản (lead chính).
+//!
+//! Phần quét ([`add_items`]) dùng `tos_win` và `crate::source`, chỉ có trên Windows; [`pst_name`], [`manual_tasks`] và
+//! các câu cảnh báo có trên mọi nền (tos-agent dùng ngoài cfg). Ngoài Windows các import của phần quét không dùng tới.
+
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -20,8 +25,10 @@ use tos_model::{
     Item, ItemId, ItemKind, ItemResult, ItemStatus, LogicalPath, ManualTask, PathRoot, RunContext,
     UserProfile,
 };
+#[cfg(windows)]
 use tos_win::walk::{DEFAULT_EXCLUDES, Exclusions, walk};
 
+#[cfg(windows)]
 use crate::source::{Notes, Scanned, item_bytes};
 
 /// Nhóm hiển thị (và nhận diện cho P5-1b) của mục Outlook trong manifest. Không đổi.
@@ -44,6 +51,7 @@ const PART_UNREADABLE: &str = "Outlook: không đọc được một phần dữ
                                tệp dữ liệu Outlook trên máy mới.";
 
 /// Nơi đọc của [`add_items`] (tiêm được trong test).
+#[cfg(windows)]
 pub(crate) struct Env<'a> {
     /// Đường thật trên máy nguồn → đường đọc được (trong bản chụp, hoặc chính nó khi không chụp); `None` = không ánh xạ
     /// được.
@@ -58,8 +66,10 @@ pub(crate) struct Env<'a> {
 }
 
 /// HKCU không mở được: không hồ sơ Outlook nào (chỉ quét thư mục mặc định).
+#[cfg(windows)]
 pub(crate) struct NoProfiles;
 
+#[cfg(windows)]
 impl ProfileReader for NoProfiles {
     fn subkeys(&self, _: &str) -> std::io::Result<Vec<String>> {
         Ok(Vec::new())
@@ -75,6 +85,7 @@ impl ProfileReader for NoProfiles {
 /// Trả mã các mục Outlook (sắp xếp, không trùng): mục vừa thêm và mục có sẵn (thư mục dữ liệu) vừa đổi nhóm. P5-1b đưa
 /// danh sách này vào `AppRecord::components` của app Outlook (Lead-P5), không dò theo chuỗi nhóm. Không có bản chụp
 /// vẫn trả đủ: `.pst` vẫn được chép (lead chính, 2026-12-11).
+#[cfg(windows)]
 pub(crate) fn add_items(
     profiles: &[UserProfile],
     env: &Env,
@@ -141,6 +152,7 @@ pub(crate) fn add_items(
 /// Mục File của `targets` (đường dẫn tương đối với hồ sơ của `user`): duyệt thư mục cha **trên đường đọc** (`root`),
 /// bỏ mọi anh em, chỉ giữ `ItemKind::File` khớp đúng tên (file bị thay bằng thư mục thì bỏ). Mục đã có trong `scan`
 /// (thư mục dữ liệu) → đổi nhóm, không thêm. Trả (mã mục, đường dẫn tương đối, là `.pst`) của từng file đã có trong gói.
+#[cfg(windows)]
 fn add_files(
     user: &UserProfile,
     root: &Path,
@@ -247,6 +259,7 @@ fn add_files(
 }
 
 /// Một file của `targets` không thành mục (bị thay bằng thư mục, không đọc được giữa lúc liệt kê và lúc duyệt...).
+#[cfg(windows)]
 fn scan_lost(targets: &[&FileTarget], user: &UserProfile, scan: &Scanned) -> bool {
     let have: BTreeSet<String> = scan
         .items
@@ -330,7 +343,7 @@ pub fn manual_tasks(items: &[Item], results: &[ItemResult]) -> Vec<ManualTask> {
     tasks
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
