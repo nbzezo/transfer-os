@@ -607,6 +607,10 @@ App `CopyWhole` theo bảng sau (ADR 0013 ghi chú tham chiếu tới đây):
   `path` cùng tên** với một thành phần của app đã có (mục 2.3).
   Cùng phiên bản cũng chặn; muốn thì chọn `Reinstall`. (Thư mục cài đích không tồn tại ⇒ không có trùng tên file trong đó,
   `KeepBoth` không đổi tên exe.)
+  **Không dò `winget list`** (Lead-P5, PR C2): planner chạy trong agent, còn winget chỉ chạy trong phiên user (ADR 0013
+  mục 4.7); app MSIX đã bị chặn ở máy nguồn (`Packaged`). Khóa Uninstall đọc HKLM, WOW6432Node và HKCU của user đích đã
+  ánh xạ (hive chưa nạp: bản chép chỉ đọc); user đích chưa có hồ sơ thì không có HKCU (coi là "chưa có"); lỗi đọc, hay lỗi
+  dò bất kỳ ở đây, chặn app với lý do "không kiểm tra được máy mới".
 - **Runtime không cài được**: một mã trong `runtimes` (mục 9), có trong bảng tin cậy của chương trình, cài lỗi hoặc máy
   đích không chạy được winget (lúc chạy). Mã không có trong bảng không chặn (mục 9).
 

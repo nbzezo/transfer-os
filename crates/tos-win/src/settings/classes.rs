@@ -34,8 +34,8 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE;
 use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 use winreg::enums::{
-    DELETE, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-    KEY_WRITE, REG_OPTION_OPEN_LINK, RegDisposition, RegType,
+    DELETE, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY, KEY_WRITE, REG_OPTION_OPEN_LINK, RegDisposition, RegType,
 };
 use winreg::{RegKey, RegValue};
 
@@ -1090,6 +1090,185 @@ fn exists(base: &RegKey, root: &str, view: ClassView) -> io::Result<Option<RegKe
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Gốc `root` (ví dụ `.txt`, `CLSID\{…}`) đã có trong Classes của máy này: planner dò "máy đích đã
+/// có gốc cùng tên" (ADR 0014 mục 2.3, 7; PR C2). **Chỉ đọc** (`KEY_READ`), dò chỗ
+/// [`ClassApplier::target_hives`] sẽ ghi. Mọi cấp mở **không theo liên kết** (`REG_OPTION_OPEN_LINK`);
+/// gặp khóa liên kết ở bất kỳ cấp nào → `Ok(true)` (không biết đích, lệch về phía chặn).
+/// - `Machine`: `HKLM\SOFTWARE\Classes` (theo `view`).
+/// - `User`, hive đang nạp (`HKEY_USERS\<SID>` có): `Software\Classes` của hive đó. Nếu nó là liên kết
+///   hệ thống (đúng value `SymbolicLinkValue` = `\REGISTRY\USER\<SID>_Classes`) thì dò trên
+///   `HKEY_USERS\<SID>_Classes` **mở thẳng** (chỗ applier thật sự ghi qua liên kết), không đi theo liên
+///   kết; liên kết khác → `Ok(true)`.
+/// - `User`, hive chưa nạp: ProfileList không có khóa của SID → `Ok(false)` (chưa có hồ sơ, tạo lúc
+///   áp); có thì `Software\Classes` trong **bản chép** của `NTUSER.DAT` (không nạp file gốc).
+///
+/// Không có → `Ok(false)`; lỗi khác (mở `HKEY_USERS`, đọc ProfileList, không có `ProfileImagePath`,
+/// chép/nạp hive) → `Err`.
+pub fn root_exists(
+    scope: ClassScope,
+    view: ClassView,
+    root: &str,
+    user: Option<&Sid>,
+) -> io::Result<bool> {
+    let invalid = |why: &str| io::Error::new(ErrorKind::InvalidInput, why.to_string());
+    if root.split('\\').any(str::is_empty) {
+        return Err(invalid("gốc rỗng"));
+    }
+    let found = |w: Walk| -> io::Result<bool> {
+        Ok(match w {
+            Walk::Missing => false,
+            Walk::Link | Walk::Found(_) => true,
+        })
+    };
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let sid = match scope {
+        ClassScope::Machine => {
+            return found(walk_nolink(
+                &hklm,
+                &format!(r"{MACHINE_CLASSES}\{root}"),
+                view,
+            )?);
+        }
+        ClassScope::User => user.ok_or_else(|| invalid("thiếu SID user đích"))?,
+    };
+    if !crate::profile::is_user_sid(&sid.0) {
+        return Err(invalid("SID không phải của user"));
+    }
+    if let Some(found) = loaded_user_root_exists(&RegKey::predef(HKEY_USERS), sid, root, view)? {
+        return Ok(found);
+    }
+    let dir = match crate::profile::profile_state(sid).map_err(io::Error::other)? {
+        None => return Ok(false),
+        Some(crate::profile::ProfileEntry { path: None }) => {
+            return Err(invalid("ProfileList không ghi thư mục hồ sơ"));
+        }
+        Some(crate::profile::ProfileEntry { path: Some(p) }) => p,
+    };
+    let hive = crate::profile::UserHive::load_copy(&std::path::Path::new(&dir).join("NTUSER.DAT"))
+        .map_err(io::Error::other)?;
+    found(walk_nolink(
+        hive.root(),
+        &format!(r"{USER_CLASSES}\{root}"),
+        view,
+    )?)
+}
+
+/// Nhánh user **đang đăng nhập** của [`root_exists`] dưới `hku` (thật: `HKEY_USERS`; test: khóa tạm).
+/// `HKU\<SID>` không có (hive chưa nạp) → `Ok(None)`.
+fn loaded_user_root_exists(
+    hku: &RegKey,
+    sid: &Sid,
+    root: &str,
+    view: ClassView,
+) -> io::Result<Option<bool>> {
+    let found = |w: Walk| match w {
+        Walk::Missing => false,
+        Walk::Link | Walk::Found(_) => true,
+    };
+    let hive = match walk_nolink(hku, &sid.0, view)? {
+        Walk::Missing => return Ok(None),
+        Walk::Link => return Ok(Some(true)),
+        Walk::Found(hive) => hive,
+    };
+    let classes = match walk_nolink(&hive, USER_CLASSES, view)? {
+        Walk::Missing => return Ok(Some(false)),
+        Walk::Link => {
+            let system = format!(r"\REGISTRY\USER\{}_Classes", sid.0);
+            let key = open_link_key(&hive, USER_CLASSES, view)?;
+            if !is_link_to(&key, &system)? {
+                return Ok(Some(true));
+            }
+            match walk_nolink(hku, &format!("{}_Classes", sid.0), view)? {
+                Walk::Found(k) => k,
+                Walk::Link => return Ok(Some(true)),
+                Walk::Missing => {
+                    return Err(io::Error::new(
+                        ErrorKind::NotFound,
+                        "hive Classes của user đang đăng nhập chưa nạp",
+                    ));
+                }
+            }
+        }
+        Walk::Found(k) => k,
+    };
+    Ok(Some(found(walk_nolink(&classes, root, view)?)))
+}
+
+/// Kết quả đi `path` từng cấp không theo liên kết.
+enum Walk {
+    /// Một cấp không có.
+    Missing,
+    /// Một cấp là khóa liên kết (có giá trị `REG_LINK`).
+    Link,
+    /// Đủ mọi cấp, không liên kết: khóa cuối (chỉ đọc).
+    Found(RegKey),
+}
+
+/// Mở `path` dưới `base` từng cấp bằng `REG_OPTION_OPEN_LINK`, `KEY_READ`; dừng ở cấp đầu tiên không
+/// có hay là liên kết. Lỗi khác → `Err`.
+fn walk_nolink(base: &RegKey, path: &str, view: ClassView) -> io::Result<Walk> {
+    let mut cur: Option<RegKey> = None;
+    for c in path.split('\\') {
+        let parent = cur.as_ref().unwrap_or(base);
+        let k = match parent.open_subkey_with_options_flags(
+            c,
+            REG_OPTION_OPEN_LINK,
+            KEY_READ | view.flag(),
+        ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Walk::Missing),
+            Err(e) => return Err(e),
+        };
+        if has_link_value(&k)? {
+            return Ok(Walk::Link);
+        }
+        cur = Some(k);
+    }
+    cur.map(Walk::Found)
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))
+}
+
+/// Mở chính khóa cuối của `path` (kể cả khi là liên kết), chỉ đọc, không theo liên kết ở mọi cấp.
+fn open_link_key(base: &RegKey, path: &str, view: ClassView) -> io::Result<RegKey> {
+    open_nolink(base, path, KEY_READ, view)
+}
+
+/// Khóa có giá trị kiểu `REG_LINK` (khóa liên kết).
+fn has_link_value(key: &RegKey) -> io::Result<bool> {
+    for v in key.enum_values() {
+        if v?.1.vtype == RegType::REG_LINK {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Value `SymbolicLinkValue` của `key` có kiểu `REG_LINK` và đích đúng `target` ([`link_bytes_are`]).
+/// Không có value đó → `false`.
+fn is_link_to(key: &RegKey, target: &str) -> io::Result<bool> {
+    let v = match key.get_raw_value("SymbolicLinkValue") {
+        Ok(v) => v,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(v.vtype == RegType::REG_LINK && link_bytes_are(&v.bytes, target))
+}
+
+/// Dữ liệu `REG_LINK` đúng bằng `target`: số byte chẵn, UTF-16 hợp lệ, tối đa **một** NUL kết thúc,
+/// rồi so cả chuỗi, ASCII không phân biệt hoa thường (Object Manager so tên như vậy). Sai bất kỳ điều
+/// nào → `false` (bên gọi coi là liên kết lạ → chặn).
+fn link_bytes_are(bytes: &[u8], target: &str) -> bool {
+    let (units, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return false;
+    }
+    let mut units: Vec<u16> = units.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    String::from_utf16(&units).is_ok_and(|t| !t.contains('\0') && t.eq_ignore_ascii_case(target))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3991,6 +4170,187 @@ mod tests {
         let (o, recs) = f.apply(&p);
         assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
         assert!(matches!(&recs[..], [(ClassRecord::Guard(_), _)]));
+    }
+
+    /// Khóa liên kết registry thật tạo cho test. Drop: xóa **chính khóa liên kết** qua handle của nó
+    /// (`delete_opened_key`, không đi theo liên kết), trước khi `TestKey` (khai báo trước nên drop sau)
+    /// xóa đệ quy khóa cha; nhờ vậy test panic giữa chừng cũng không xóa đệ quy qua liên kết.
+    struct LinkGuard(RegKey);
+
+    impl Drop for LinkGuard {
+        fn drop(&mut self) {
+            if let Err(e) = delete_opened_key(&self.0) {
+                eprintln!("không xóa được liên kết registry tạm: {e}");
+            }
+        }
+    }
+
+    /// Tạo khóa liên kết thật `<parent>\<name>` (`REG_OPTION_CREATE_LINK`, volatile) trỏ tới `dest`
+    /// (đường dẫn NT đầy đủ). Chỉ bỏ qua (`None`, có `eprintln!`) khi môi trường cấm tạo liên kết
+    /// (`ERROR_ACCESS_DENIED`); lỗi khác → panic, để test bảo mật không im lặng đạt.
+    fn make_link(parent: &RegKey, name: &str, dest: &str) -> Option<LinkGuard> {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            HKEY, KEY_ALL_ACCESS, KEY_CREATE_LINK, REG_LINK, REG_OPTION_CREATE_LINK,
+            REG_OPTION_VOLATILE, RegCreateKeyExW, RegSetValueExW,
+        };
+        use windows::core::{HSTRING, PCWSTR, w};
+        let mut h = HKEY::default();
+        // SAFETY: parent handle is open for the call; name HSTRING outlives it; out-pointer is local.
+        let e = unsafe {
+            RegCreateKeyExW(
+                HKEY(parent.raw_handle() as _),
+                &HSTRING::from(name),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS | KEY_CREATE_LINK,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if e == ERROR_ACCESS_DENIED {
+            eprintln!("BỎ QUA: môi trường không cho tạo liên kết registry (ERROR_ACCESS_DENIED)");
+            return None;
+        }
+        assert_eq!(e, ERROR_SUCCESS, "tạo liên kết registry");
+        // `h` là handle mới (không phải khóa định sẵn): `RegKey` đóng đúng một lần khi drop.
+        let link = LinkGuard(RegKey::predef(h.0 as _));
+        let bytes: Vec<u8> = dest.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // SAFETY: link handle open with KEY_SET_VALUE; data slice alive for the call.
+        let e = unsafe {
+            RegSetValueExW(
+                HKEY(link.0.raw_handle() as _),
+                w!("SymbolicLinkValue"),
+                None,
+                REG_LINK,
+                Some(&bytes),
+            )
+        };
+        assert_eq!(e, ERROR_SUCCESS, "đặt đích liên kết registry");
+        Some(link)
+    }
+
+    /// So đích liên kết hệ thống chặt: byte lẻ, NUL kép, NUL giữa, hậu tố thừa, SID khác, UTF-16 hỏng
+    /// → không khớp; một NUL kết thúc và khác hoa thường ASCII → khớp.
+    #[test]
+    fn link_target_must_match_exactly() {
+        const T: &str = r"\REGISTRY\USER\S-1-5-21-9-9-9-1002_Classes";
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert!(link_bytes_are(&utf16(T), T));
+        assert!(link_bytes_are(&utf16(&format!("{T}\0")), T));
+        assert!(link_bytes_are(&utf16(&T.to_lowercase()), T));
+        let mut odd = utf16(T);
+        odd.push(b'x');
+        assert!(!link_bytes_are(&odd, T));
+        assert!(!link_bytes_are(&utf16(&format!("{T}\0\0")), T));
+        assert!(!link_bytes_are(&utf16(&T.replacen("USER", "US\0ER", 1)), T));
+        assert!(!link_bytes_are(&utf16(&format!("{T}x")), T));
+        assert!(!link_bytes_are(&utf16(&format!(r"{T}\x")), T));
+        assert!(!link_bytes_are(&utf16(&T.replace("1002", "1003")), T));
+        let mut bad = utf16(T);
+        bad.extend_from_slice(&0xD800u16.to_le_bytes());
+        assert!(!link_bytes_are(&bad, T));
+        assert!(!link_bytes_are(&[], T));
+    }
+
+    /// Dò gốc cho planner (PR C2) trên liên kết registry thật dưới khóa tạm: liên kết ở cấp trước gốc,
+    /// liên kết đứt, nhận đúng/sai đích liên kết hệ thống; nhánh user đang đăng nhập dưới một
+    /// `HKEY_USERS` giả (liên kết `Software\Classes` đúng đích → `<SID>_Classes` mở thẳng; thiếu →
+    /// `Err`; đích khác → có); `root` hỏng → lỗi.
+    #[test]
+    fn root_exists_walks_without_following_real_links() {
+        let tk = TestKey::new("classes-probe");
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let me = crate::profile::current_user_sid().unwrap();
+        let walk =
+            |path: &str| match walk_nolink(&hkcu, &format!(r"{}\{path}", tk.0), ClassView::Native)
+                .unwrap()
+            {
+                Walk::Missing => "không",
+                Walk::Link => "liên kết",
+                Walk::Found(_) => "có",
+            };
+        tk.key(r"Target\Classes\.acme");
+        tk.key(r"M\CLSID\{A}");
+        assert_eq!(walk(r"M\CLSID\{A}"), "có");
+        assert_eq!(walk(r"M\CLSID\{B}"), "không");
+        let target = format!(r"\REGISTRY\USER\{me}\{}\Target", tk.0);
+        let base = tk.key("");
+        // Guard khai báo sau `tk`: drop trước, xóa liên kết trước khi xóa đệ quy khóa tạm.
+        let Some(_lnk) = make_link(&base, "Lnk", &target) else {
+            return;
+        };
+        // Liên kết ở cấp trước gốc (đích có `.acme`): không đi theo.
+        assert_eq!(walk(r"Lnk\Classes\.acme"), "liên kết");
+        assert_eq!(walk(r"Lnk\Classes\.khac"), "liên kết");
+        // Liên kết đứt.
+        let _dut = make_link(&base, "Dut", &format!("{target}-khong-co")).unwrap();
+        assert_eq!(walk(r"Dut\.acme"), "liên kết");
+        // Nhận ra liên kết hệ thống: đúng value `SymbolicLinkValue`, đúng đích.
+        let sys = r"\REGISTRY\USER\S-1-5-21-9-9-9-1002_Classes";
+        let _sys = make_link(&base, "Sys", sys).unwrap();
+        let k = open_link_key(&hkcu, &format!(r"{}\Sys", tk.0), ClassView::Native).unwrap();
+        assert!(is_link_to(&k, sys).unwrap());
+        assert!(!is_link_to(&k, r"\REGISTRY\USER\S-1-5-21-9-9-9-1003_Classes").unwrap());
+        assert!(!is_link_to(&tk.key("Plain"), sys).unwrap());
+        drop(k);
+
+        // `HKEY_USERS` giả: `HKU\<SID>\Software\Classes` là liên kết thật tới
+        // `\REGISTRY\USER\<SID>_Classes` (chỉ so chữ, không đi theo).
+        let sid = Sid("S-1-5-21-9-9-9-1002".into());
+        let hku = tk.key("HKU");
+        let software = tk.key(r"HKU\S-1-5-21-9-9-9-1002\Software");
+        let _classes = make_link(&software, "Classes", sys).unwrap();
+        let probe = |root: &str| loaded_user_root_exists(&hku, &sid, root, ClassView::Native);
+        // `<SID>_Classes` chưa có (liên kết đúng đích mà hive Classes chưa nạp) → lỗi, không "chưa có".
+        assert!(probe(".acme").is_err());
+        tk.key(r"HKU\S-1-5-21-9-9-9-1002_Classes\.acme");
+        assert_eq!(probe(".acme").unwrap(), Some(true));
+        assert_eq!(probe(".khac").unwrap(), Some(false));
+        // Liên kết thật bên trong `<SID>_Classes`: không đi theo.
+        let classes_hive = tk.key(r"HKU\S-1-5-21-9-9-9-1002_Classes");
+        let _inner = make_link(&classes_hive, "Inner", &target).unwrap();
+        assert_eq!(probe(r"Inner\Classes").unwrap(), Some(true));
+        // SID khác: liên kết của nó trỏ sang `_Classes` của SID kia → coi như có (chặn).
+        let other = Sid("S-1-5-21-9-9-9-1003".into());
+        let other_sw = tk.key(r"HKU\S-1-5-21-9-9-9-1003\Software");
+        let _other = make_link(&other_sw, "Classes", sys).unwrap();
+        assert_eq!(
+            loaded_user_root_exists(&hku, &other, ".khac", ClassView::Native).unwrap(),
+            Some(true)
+        );
+        // Hive chưa nạp → để nhánh hồ sơ/bản chép xử lý.
+        let none = Sid("S-1-5-21-9-9-9-1004".into());
+        assert_eq!(
+            loaded_user_root_exists(&hku, &none, ".acme", ClassView::Native).unwrap(),
+            None
+        );
+
+        for bad in ["", r"CLSID\", r"\x"] {
+            assert!(root_exists(ClassScope::Machine, ClassView::Native, bad, None).is_err());
+        }
+        assert!(root_exists(ClassScope::User, ClassView::Native, ".acme", None).is_err());
+        let not_user = Sid("S-1-5-18".into());
+        assert!(root_exists(ClassScope::User, ClassView::Native, ".a", Some(&not_user)).is_err());
+    }
+
+    /// Máy thật (chỉ đọc): Classes máy có `.txt`, không có tên ngẫu nhiên; Classes của user hiện tại
+    /// (hive đã nạp, `Software\Classes` là liên kết hệ thống → `<SID>_Classes` mở thẳng) không có tên
+    /// ngẫu nhiên; SID không có khóa ProfileList → "chưa có".
+    #[test]
+    fn root_exists_on_real_machine() {
+        const NONE: &str = ".tos-khong-co-7f3a9c2e";
+        let m = |root: &str| root_exists(ClassScope::Machine, ClassView::Native, root, None);
+        assert!(m(".txt").unwrap());
+        assert!(!m(NONE).unwrap());
+        let me = Sid(crate::profile::current_user_sid().unwrap());
+        let u = |sid: &Sid| root_exists(ClassScope::User, ClassView::Native, NONE, Some(sid));
+        if crate::profile::is_user_sid(&me.0) {
+            assert!(!u(&me).unwrap());
+        }
+        assert!(!u(&Sid("S-1-5-21-1-2-3-987654".into())).unwrap());
     }
 
     #[test]

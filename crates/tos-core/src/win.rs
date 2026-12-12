@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tos_model::{ItemData, ItemKind, ModelError, Sid};
+use tos_model::{ItemData, ItemKind, ModelError, SettingItem, SettingKind, Sid};
 use tos_win::nofollow::Open;
-use tos_win::settings::guard::{AclVerdict, TreeCheck, program_tree_secure};
+use tos_win::settings::guard::{self, AclVerdict, TreeCheck, program_tree_secure};
 use tos_win::{access, backup, disk, locks, nofollow, privilege, profile, staging, system};
 
 use crate::applier::{FsOps, Meta};
-use crate::planner::{DestProbe, TargetMachine, TargetUser, protected_drives, same_account};
+use crate::planner::{
+    DestProbe, TargetMachine, TargetUser, UninstallName, protected_drives, same_account,
+};
 use crate::profile::{ProfileCreated, ProfileOps};
 use crate::run::SleepBlocker;
 use crate::streams::{DroppedStream, copy_exact, normalize_user_streams};
@@ -209,6 +211,103 @@ impl DestProbe for WinProbe {
     fn locked_by(&self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
         locks::locked_by(paths).map_err(|e| e.to_string())
     }
+
+    /// HKLM (nhánh gốc và WOW6432Node) và HKCU của từng user đích (hive chưa nạp: bản chép của
+    /// `NTUSER.DAT`). Khóa không có `DisplayName` bỏ qua.
+    fn uninstall_names(&self, users: &[TargetUser]) -> Result<Vec<UninstallName>, String> {
+        use tos_win::apps::{
+            UNINSTALL, UNINSTALL_WOW, machine_subkeys_strict, user_uninstall_strict,
+        };
+        uninstall_names_from(
+            machine_subkeys_strict(UNINSTALL),
+            machine_subkeys_strict(UNINSTALL_WOW),
+            users,
+            |u, dir| {
+                user_uninstall_strict(&tos_model::UserProfile {
+                    sid: u.sid.clone(),
+                    account: u.account.clone(),
+                    profile_dir: dir.to_string(),
+                    is_domain: false,
+                })
+            },
+        )
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, String> {
+        let (root, rel) = nofollow::split_volume(path).map_err(|e| e.to_string())?;
+        Ok(nofollow::stat_beneath(&root, &rel)
+            .map_err(|e| e.to_string())?
+            .is_some())
+    }
+
+    /// Service: theo tên trong payload (applier tạo theo tên đó), `OpenServiceW` chỉ đọc. Task: `GetTask`
+    /// chỉ đọc. Gốc Classes có `path`: mở không theo liên kết, máy hoặc hive của user đích (`user`);
+    /// gốc không có `path` và loại khác: không chặn (ADR 0014 mục 2.3).
+    fn component_exists(&self, item: &SettingItem, user: Option<&Sid>) -> Result<bool, String> {
+        use serde::Deserialize as _;
+        use tos_win::settings::{classes, service, task};
+        let bad = |_| "mục cài đặt hỏng".to_string();
+        match item.kind {
+            SettingKind::Service => {
+                let p = service::ServicePayload::deserialize(&item.payload).map_err(bad)?;
+                service::Scm::exists(&service::Win32Scm, &p.name).map_err(|e| e.to_string())
+            }
+            SettingKind::ScheduledTask => {
+                let p = task::TaskPayload::deserialize(&item.payload).map_err(bad)?;
+                task::exists(&p.path).map_err(|e| e.to_string())
+            }
+            SettingKind::ClassRegistration => {
+                let p = classes::ClassPayload::deserialize(&item.payload).map_err(bad)?;
+                if !p.has_path() {
+                    return Ok(false);
+                }
+                classes::root_exists(p.scope, p.view, &p.root, user).map_err(|e| e.to_string())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn runs_elevated(&self, item: &SettingItem) -> bool {
+        guard::runs_elevated(item)
+    }
+
+    fn sddl_secure(&self, sddl: &str) -> bool {
+        guard::sddl_secure(sddl)
+    }
+}
+
+/// Gộp khóa Uninstall cho [`WinProbe::uninstall_names`] (ADR 0014 mục 7): HKLM nhánh gốc, WOW6432Node,
+/// rồi HKCU của từng user đích **có hồ sơ** (`user(u, thư mục hồ sơ)`; user chưa có hồ sơ không có HKCU,
+/// không phải lỗi). Lỗi đọc bất kỳ → `Err`. Khóa không có `DisplayName` (chuỗi) bỏ qua.
+fn uninstall_names_from(
+    machine: tos_win::Result<Vec<tos_win::apps::SubkeyValues>>,
+    wow: tos_win::Result<Vec<tos_win::apps::SubkeyValues>>,
+    users: &[TargetUser],
+    user: impl Fn(&TargetUser, &str) -> tos_win::Result<Vec<tos_win::apps::SubkeyValues>>,
+) -> Result<Vec<UninstallName>, String> {
+    let err = |e: tos_win::WinError| e.to_string();
+    let mut keys = machine.map_err(err)?;
+    keys.extend(wow.map_err(err)?);
+    for u in users {
+        if let Some(dir) = &u.profile_dir {
+            keys.extend(user(u, dir).map_err(err)?);
+        }
+    }
+    let text = |k: &tos_win::apps::SubkeyValues, name: &str| {
+        k.values.iter().find_map(|(n, v)| match v {
+            tos_win::apps::RegData::Str(s) if n.eq_ignore_ascii_case(name) => Some(s.clone()),
+            _ => None,
+        })
+    };
+    Ok(keys
+        .iter()
+        .filter_map(|k| {
+            Some(UninstallName {
+                name: text(k, "DisplayName")?,
+                publisher: text(k, "Publisher"),
+            })
+        })
+        .collect())
 }
 
 /// Hồ sơ trên máy thật (ADR 0009 mục 4): ProfileList, `CreateProfile`, `DeleteProfileW`. Tạo và
@@ -1317,6 +1416,61 @@ mod tests {
         assert!(check(dir).unwrap().secure);
         assert!(check(dir).unwrap().secure);
         assert_eq!(*lock(&calls), 2);
+    }
+
+    /// Khóa Uninstall (ADR 0014 mục 7, PR C2): trùng ở HKLM, WOW6432Node, HKCU của user đích đều
+    /// thấy; user chưa có hồ sơ không đọc HKCU (không lỗi); lỗi đọc ở bất kỳ nguồn nào → `Err`.
+    #[test]
+    fn uninstall_names_cover_machine_wow_and_mapped_users() {
+        use tos_win::apps::{RegData, SubkeyValues};
+        let key = |name: &str| SubkeyValues {
+            name: format!("{{{name}}}"),
+            values: vec![
+                ("DisplayName".into(), RegData::Str(name.into())),
+                ("Publisher".into(), RegData::Str("Acme".into())),
+            ],
+        };
+        let no_name = SubkeyValues {
+            name: "KB1".into(),
+            values: vec![("Publisher".into(), RegData::Str("Acme".into()))],
+        };
+        let user = |sid: &str, dir: Option<&str>| TargetUser {
+            account: format!(r"MAY\{sid}"),
+            sid: Sid(sid.into()),
+            profile_dir: dir.map(Into::into),
+        };
+        let users = [
+            user("S-1-5-21-1", Some(r"C:\Users\a")),
+            user("S-1-5-21-2", None),
+        ];
+        let asked = Mutex::new(Vec::new());
+        let names = uninstall_names_from(
+            Ok(vec![key("Hklm"), no_name]),
+            Ok(vec![key("Wow")]),
+            &users,
+            |u, dir| {
+                lock(&asked).push((u.sid.0.clone(), dir.to_string()));
+                Ok(vec![key("Hkcu")])
+            },
+        )
+        .unwrap();
+        let got: Vec<&str> = names.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(got, ["Hklm", "Wow", "Hkcu"]);
+        assert!(names.iter().all(|n| n.publisher.as_deref() == Some("Acme")));
+        assert_eq!(
+            *lock(&asked),
+            [("S-1-5-21-1".to_string(), r"C:\Users\a".to_string())],
+            "user chưa có hồ sơ: không đọc HKCU"
+        );
+        let fail = || -> tos_win::Result<Vec<SubkeyValues>> {
+            Err(tos_win::WinError::Io {
+                what: "đọc".into(),
+                source: std::io::Error::other("giả"),
+            })
+        };
+        assert!(uninstall_names_from(fail(), Ok(vec![]), &[], |_, _| Ok(vec![])).is_err());
+        assert!(uninstall_names_from(Ok(vec![]), fail(), &[], |_, _| Ok(vec![])).is_err());
+        assert!(uninstall_names_from(Ok(vec![]), Ok(vec![]), &users, |_, _| fail()).is_err());
     }
 
     /// Ảnh PE x64 tối thiểu (header DOS, `PE\0\0`, file header `0x8664`, optional header PE32+), như

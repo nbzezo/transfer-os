@@ -2,7 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::name::path_under_loose;
 use crate::{AppStrategy, ItemId, ItemKind, LogicalPath, Manifest, ModelError, PathRoot, Plan};
+
+/// Đuôi câu lỗi khi app chọn chép nguyên khối mà chưa chọn đủ mục trong thư mục cài (ADR 0014 mục 8
+/// bước 3, "máy nguồn cũng từ chối xuất"). Câu đầy đủ: "<tên app>: chưa chọn đủ tệp trong thư mục cài;
+/// <hằng này>". GUI hiện nguyên văn.
+pub const INSTALL_TREE_INCOMPLETE: &str =
+    "tích các mục nhạy cảm trong thư mục cài, hoặc đổi ứng dụng sang cài lại";
 
 impl Manifest {
     /// Manifest của gói gửi đi:
@@ -12,8 +19,10 @@ impl Manifest {
     ///   theo `items`. Ứng dụng không có trong `plan.apps` bị bỏ.
     /// - `users`, `schema_version`, `package_id`, `created_unix`, `source`: giữ nguyên.
     ///
-    /// Lỗi khi `plan.package_id` khác, `selected`/`apps` có id lạ hoặc trùng, hoặc chọn `Reinstall`
-    /// cho ứng dụng không có `winget_id`. `user_map`, `on_conflict` không dùng (máy đích quyết).
+    /// Lỗi khi `plan.package_id` khác, `selected`/`apps` có id lạ hoặc trùng, chọn `Reinstall`
+    /// cho ứng dụng không có `winget_id`, hoặc chọn `CopyWhole` cho ứng dụng có `install_dir` mà một
+    /// `File`/`Directory` dưới (hay bằng) `install_dir` không được giữ ([`INSTALL_TREE_INCOMPLETE`];
+    /// ADR 0014 mục 8 bước 3). `user_map`, `on_conflict` không dùng (máy đích quyết).
     pub fn narrowed(&self, plan: &Plan) -> Result<Manifest, ModelError> {
         let bad = |why: String| Err(ModelError::Other(why));
         if plan.package_id != self.package_id {
@@ -70,6 +79,24 @@ impl Manifest {
             }
             if chosen.insert(c.app, c.strategy).is_some() {
                 return bad(format!("ứng dụng số {} được chọn hai lần", c.app.0));
+            }
+        }
+        // App chép nguyên khối phải mang đủ cây thư mục cài (ADR 0014 mục 8 bước 3): kiểm trên `keep`
+        // đã gồm thư mục cha tự thêm, nên thư mục cha không chọn tay không gây báo nhầm. Mục `sensitive`
+        // trong cây cũng phải tích. So **lỏng** (`path_under_loose`): kiểm loại chặn, lệch về phía "khớp".
+        for a in &self.apps {
+            let (Some(AppStrategy::CopyWhole), Some(dir)) = (chosen.get(&a.id), &a.install_dir)
+            else {
+                continue;
+            };
+            let missing = self.items.iter().any(|i| {
+                !keep.contains(&i.id) && path_of(&i.kind).is_some_and(|p| path_under_loose(p, dir))
+            });
+            if missing {
+                return bad(format!(
+                    "{}: chưa chọn đủ tệp trong thư mục cài; {INSTALL_TREE_INCOMPLETE}",
+                    a.name
+                ));
             }
         }
         let apps = self

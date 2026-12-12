@@ -266,3 +266,142 @@ fn data_bytes_counts_files_ads_and_setting_streams() {
     huge.items = vec![file(0, "a", u64::MAX, &[1]), file(1, "b", 1, &[])];
     assert_eq!(huge.data_bytes(), u64::MAX, "không tràn số");
 }
+
+// ---- ADR 0014 mục 8 bước 3: máy nguồn từ chối xuất app chép nguyên khối thiếu mục trong cây cài ----
+
+/// App 5 "App 5" (`ProgramFiles\Acme`): thư mục 10 (chính thư mục cài), exe 11, tệp nhạy cảm 12, thư
+/// mục con 13. Mục 14 nằm ngoài cây (`ProgramFiles\AcmeData`, tiền tố chữ).
+fn tree_manifest() -> Manifest {
+    let pf = |id, rel: &str, is_dir: bool| {
+        let path = LogicalPath::new(PathRoot::ProgramFiles, rel).unwrap();
+        item(
+            id,
+            if is_dir {
+                ItemKind::Directory(DirItem {
+                    path,
+                    attributes: 0x10,
+                    sddl: None,
+                })
+            } else {
+                ItemKind::File(FileItem {
+                    path,
+                    size: 1,
+                    attributes: 0x20,
+                    created_ft: 0,
+                    modified_ft: 0,
+                    sddl: None,
+                    alt_streams: vec![],
+                    blake3: None,
+                })
+            },
+        )
+    };
+    let mut m = manifest();
+    m.items = vec![
+        pf(10, "Acme", true),
+        pf(11, r"Acme\app.exe", false),
+        pf(12, r"Acme\license.key", false),
+        pf(13, r"Acme\sub", true),
+        pf(14, r"AcmeData\x.dat", false),
+    ];
+    let mut a = app(
+        5,
+        &[10, 11, 12, 13],
+        Some("Acme.App"),
+        AppStrategy::CopyWhole,
+    );
+    a.install_dir = Some(LogicalPath::new(PathRoot::ProgramFiles, "Acme").unwrap());
+    a.sensitive = vec![ItemId(12)];
+    a.install_tree = InstallTree { files: 2, dirs: 2 };
+    m.apps = vec![a];
+    m
+}
+
+fn tree_error(m: &Manifest, selected: &[u64], strategy: AppStrategy) -> Option<String> {
+    match m.narrowed(&plan(selected, &[(5, strategy)])) {
+        Ok(_) => None,
+        Err(ModelError::Other(why)) => Some(why),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// Đủ cây (thư mục cài không tích tay vẫn được thêm làm thư mục cha) → `Ok`; mục ngoài cây không
+/// tính; bỏ chọn một tệp → `Err`; app cài lại bỏ chọn tệp → `Ok`.
+#[test]
+fn copy_whole_needs_whole_install_tree() {
+    let m = tree_manifest();
+    assert_eq!(
+        tree_error(&m, &[10, 11, 12, 13], AppStrategy::CopyWhole),
+        None
+    );
+    assert_eq!(tree_error(&m, &[11, 12, 13], AppStrategy::CopyWhole), None);
+    let why = tree_error(&m, &[10, 12, 13, 14], AppStrategy::CopyWhole).unwrap();
+    assert!(why.starts_with("App 5: "), "{why}");
+    assert_eq!(
+        tree_error(&m, &[10, 11, 12], AppStrategy::CopyWhole),
+        Some(why)
+    );
+    assert_eq!(tree_error(&m, &[10, 12], AppStrategy::Reinstall), None);
+    assert_eq!(tree_error(&m, &[10, 12], AppStrategy::Skip), None);
+}
+
+/// Tệp nhạy cảm trong cây không tích → `Err` với câu đúng (GUI hiện nguyên văn).
+#[test]
+fn unticked_sensitive_file_in_tree_is_refused_with_hint() {
+    let m = tree_manifest();
+    assert_eq!(
+        tree_error(&m, &[10, 11, 13], AppStrategy::CopyWhole).as_deref(),
+        Some(
+            format!("App 5: chưa chọn đủ tệp trong thư mục cài; {INSTALL_TREE_INCOMPLETE}")
+                .as_str()
+        )
+    );
+    assert_eq!(
+        INSTALL_TREE_INCOMPLETE,
+        "tích các mục nhạy cảm trong thư mục cài, hoặc đổi ứng dụng sang cài lại"
+    );
+}
+
+/// Thư mục cài `ΑΣ`, mục bỏ chọn viết `ας\a.dll` (sigma cuối từ): cùng thư mục với NTFS → phải `Err`.
+#[test]
+fn greek_final_sigma_still_counts_as_inside_tree() {
+    assert_eq!(greek_tree_error("ας"), Some(()));
+}
+
+/// Như trên với sigma giữa từ `ασ\a.dll`: NTFS coi `σ`, `ς`, `Σ` là một, còn `to_lowercase` thì không,
+/// nên `narrowed` so bằng bậc lỏng (`tos_model::name::path_under_loose`) để mục bỏ chọn không lọt.
+#[test]
+fn greek_medial_sigma_still_counts_as_inside_tree() {
+    assert_eq!(greek_tree_error("ασ"), Some(()));
+}
+
+/// `Some(())` khi `narrowed` từ chối app có thư mục cài `ΑΣ` mà bỏ chọn `<dir>\a.dll`.
+fn greek_tree_error(dir: &str) -> Option<()> {
+    let mut m = tree_manifest();
+    let path = |rel: &str| LogicalPath::new(PathRoot::ProgramFiles, rel).unwrap();
+    m.items.push(item(
+        20,
+        ItemKind::Directory(DirItem {
+            path: path("ΑΣ"),
+            attributes: 0x10,
+            sddl: None,
+        }),
+    ));
+    m.items.push(item(
+        21,
+        ItemKind::File(FileItem {
+            path: path(&format!(r"{dir}\a.dll")),
+            size: 1,
+            attributes: 0x20,
+            created_ft: 0,
+            modified_ft: 0,
+            sddl: None,
+            alt_streams: vec![],
+            blake3: None,
+        }),
+    ));
+    m.apps[0].install_dir = Some(path("ΑΣ"));
+    m.apps[0].components = vec![ItemId(20), ItemId(21)];
+    m.apps[0].sensitive = vec![];
+    tree_error(&m, &[20], AppStrategy::CopyWhole).map(|_| ())
+}

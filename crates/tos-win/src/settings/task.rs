@@ -2107,6 +2107,13 @@ impl TaskStore for ComTaskStore {
     }
 }
 
+/// Task `path` (đường dẫn đầy đủ, ví dụ `\Microsoft\Windows\Defrag\ScheduledDefrag`) đã đăng ký trên
+/// máy này: planner dò "máy đích đã có task cùng tên" (ADR 0014 mục 2.3, 7; PR C2). Chỉ đọc (`Connect`
+/// + `GetTask`). Không có (kể cả thư mục cha) → `Ok(false)`; lỗi khác → `Err`. Nối COM trên luồng gọi.
+pub fn exists(path: &str) -> Result<bool, ModelError> {
+    Ok(ComTaskStore::connect()?.get_task(path)?.is_some())
+}
+
 /// Task Scheduler thật của [`TaskApplier`]: nối COM (`ComTaskStore::connect`, chỗ duy nhất nối
 /// COM của bộ áp) ở lần dùng đầu, giữ kết nối cho cả đời applier. Lỗi nối → thao tác đó lỗi (pha
 /// tạo `Failed`; hoàn tác task/bảo vệ → `UndoBlocked` "lỗi khi kiểm/gỡ"), lần sau thử nối lại.
@@ -4441,6 +4448,15 @@ mod tests {
         for p in &got.tasks {
             p.validate().unwrap();
         }
+    }
+
+    /// Dò task cho planner (PR C2), chỉ đọc: task có sẵn của Windows có; tên ngẫu nhiên (trong thư
+    /// mục có thật và trong thư mục không có) không.
+    #[test]
+    fn real_exists_is_read_only_lookup() {
+        assert!(exists(r"\Microsoft\Windows\Defrag\ScheduledDefrag").unwrap());
+        assert!(!exists(r"\Microsoft\Windows\Defrag\tos-khong-co-7f3a9c2e").unwrap());
+        assert!(!exists(r"\tos-khong-co-7f3a9c2e\x").unwrap());
     }
 
     /// Kiểm vai trò của Task Scheduler thật ([`ComScheduler`], không cần nối COM) đi qua
