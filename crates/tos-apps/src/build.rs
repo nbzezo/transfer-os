@@ -62,8 +62,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tos_model::{
     AppBlock, AppId, AppRecord, AppStrategy, Arch, Collected, InstallScope, InstallTree, Item,
     ItemId, ItemKind, LogicalPath, MAX_APP_NOTE_CHARS, MAX_APP_NOTES, MAX_APP_RULE_CHARS,
-    MAX_APP_RUNTIMES, PathRoot, RegHive, RegView, RunContext, SettingItem, SettingKind, Sid,
-    UserProfile,
+    MAX_APP_RUNTIMES, PathRoot, RegHive, RegView, RunContext, SettingKind, Sid, UserProfile,
 };
 
 use crate::classify::{Classification, ClassifyInput, classify, scan_blocks};
@@ -74,7 +73,7 @@ use crate::runtime::RuntimeNeeds;
 use crate::scan::{ScanResult, ScannedApp, Scope};
 use crate::tier_b::{
     NOTE_DRIVERS_UNREADABLE, NOTE_MAIN_EXE_NOT_PE, NOTE_NO_MAIN_EXE, TierBSource, assemble,
-    install_dir_unmapped,
+    component_identity, install_dir_unmapped,
 };
 use crate::winget::{WingetCandidate, WingetMap, find_winget, is_winget_id};
 
@@ -743,7 +742,7 @@ fn settle_ownership(work: &mut [Work], items: &Items) {
             w.components.retain(|id| {
                 fs_index
                     .get(id)
-                    .is_none_or(|(p, _)| !p.rel.is_empty() && !is_strict_ancestor(p, &dir))
+                    .is_none_or(|(p, _)| !p.rel.is_empty() && !model_strict_ancestor(p, &dir))
             });
             let exe_ok = w.main_exe.as_ref().is_some_and(|exe| {
                 is_under(exe, &dir)
@@ -802,7 +801,7 @@ struct Items {
     paths: BTreeMap<(PathRoot, String), ItemId>,
     /// Khóa registry (hive, nhánh, khóa chữ thường) → mã.
     regs: BTreeMap<String, ItemId>,
-    /// Định danh đầy đủ của thành phần tầng B ([`setting_identity`]) → mã.
+    /// Định danh đầy đủ của thành phần tầng B ([`component_identity`], dùng chung với `tier_b::assemble`) → mã.
     settings: HashMap<String, ItemId>,
     /// Mọi mục `File`/`Directory` (đã có trước, rồi mới) cho bước sở hữu.
     fs: Vec<FsEntry>,
@@ -916,7 +915,7 @@ impl Items {
         id
     }
 
-    /// Thành phần tầng B: mỗi định danh đầy đủ ([`setting_identity`]) một mục, thuộc đúng một app; gặp lại → `None`
+    /// Thành phần tầng B: mỗi định danh đầy đủ ([`component_identity`]) một mục, thuộc đúng một app; gặp lại → `None`
     /// (không gắn lần hai).
     fn setting_item(
         &mut self,
@@ -928,7 +927,7 @@ impl Items {
         let ItemKind::Setting(s) = &kind else {
             return None;
         };
-        let key = setting_identity(s, context, owner.as_ref());
+        let key = component_identity(s, owner.as_ref());
         if self.settings.contains_key(&key) {
             return None;
         }
@@ -975,31 +974,6 @@ impl IdList {
             k
         });
     }
-}
-
-/// Định danh đầy đủ của một thành phần tầng B để bỏ trùng giữa các app: loại, ngữ cảnh, chủ, `name` **nguyên văn**
-/// và phần định danh trong payload mà applier dùng (`location` của shortcut, `scope`/`view` của class; ADR 0014 mục 5,
-/// 6). Hai shortcut `Tool.lnk`/`tool.lnk` của hai user là hai mục. (`tier_b::assemble` bỏ trùng trong **một** app theo
-/// (loại, `name` nguyên văn).)
-fn setting_identity(s: &SettingItem, context: RunContext, owner: Option<&Sid>) -> String {
-    let field = |k: &str| {
-        s.payload
-            .get(k)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-    let sep = '\u{1f}';
-    format!(
-        "{:?}{sep}{:?}{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}",
-        s.kind,
-        context,
-        owner.map_or("", |o| o.0.as_str()),
-        s.name,
-        field("location"),
-        field("scope"),
-        field("view"),
-    )
 }
 
 fn push_notes(notes: &mut Vec<String>, add: &[String]) {
@@ -1054,9 +1028,13 @@ fn same_path(a: &LogicalPath, b: &LogicalPath) -> bool {
     a.root == b.root && a.rel.to_lowercase() == b.rel.to_lowercase()
 }
 
-/// `p` là thư mục cha (không bằng) của `dir`.
-fn is_strict_ancestor(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    p.root == dir.root && !same_path(p, dir) && rel_prefix(&p.rel, &dir.rel)
+/// `p` là thư mục cha (không bằng) của `dir`, **đúng y** `is_strict_ancestor` (riêng tư) của `tos-model/src/apps.rs`
+/// mà `check_apps` dùng để cấm thành phần là cha của thư mục cài: "bằng" so `eq_ignore_ascii_case` (chỉ ASCII), còn
+/// tiền tố so `to_lowercase` (Unicode). Vì vậy thư mục `\u{212A}app` (dấu Kelvin) với thư mục cài `Kapp` là **cha** theo
+/// tos-model, dù chỗ khác ở module này coi là cùng đường dẫn. Phải khớp `tos-model/src/apps.rs` `is_strict_ancestor`;
+/// đổi bên đó thì đổi bên này.
+fn model_strict_ancestor(p: &LogicalPath, dir: &LogicalPath) -> bool {
+    p.root == dir.root && !p.rel.eq_ignore_ascii_case(&dir.rel) && rel_prefix(&p.rel, &dir.rel)
 }
 
 fn rel_prefix(prefix: &str, rel: &str) -> bool {

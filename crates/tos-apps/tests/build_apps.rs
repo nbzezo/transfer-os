@@ -1771,3 +1771,183 @@ fn large_tree_is_handled() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Vòng 3: định danh tầng B dùng chung với `tier_b::assemble`; tổ tiên Unicode như tos-model
+
+fn binh() -> UserProfile {
+    UserProfile {
+        sid: Sid("S-1-5-21-1-2-3-1002".into()),
+        account: r"MAY\binh".into(),
+        profile_dir: r"C:\Users\binh".into(),
+        is_domain: false,
+    }
+}
+
+/// (chủ, payload) của các thành phần tầng B của app.
+fn tier_b_of(out: &Out, a: &AppRecord) -> Vec<(Option<Sid>, serde_json::Value)> {
+    a.components
+        .iter()
+        .filter_map(|id| {
+            let i = out.item(*id);
+            match &i.kind {
+                ItemKind::Setting(s) => Some((i.owner.clone(), s.payload.clone())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Hai thành phần tầng B cùng loại, cùng `name` nguyên văn, khác đúng một trường. (1) Cả hai trỏ vào cùng một app → app
+/// giữ cả hai. (2) Mỗi mục trỏ vào một trong hai app không lồng nhau → mỗi app giữ đúng mục của mình, không có ghi chú
+/// thành phần dùng chung.
+fn assert_identity_pair(first: Collected, second: Collected) {
+    let want = |c: &Collected| match &c.kind {
+        ItemKind::Setting(s) => (c.owner.clone(), s.payload.clone()),
+        _ => unreachable!(),
+    };
+
+    let case = Case {
+        apps: vec![app("Acme", Some(r"C:\Program Files\Acme"), None)],
+        rules: vec![rule("Acme", "Acme", &[], &[])],
+        extra_users: vec![binh()],
+        ..Default::default()
+    };
+    let at = [pf(r"Acme\acme.exe")];
+    let fake = Fake::default()
+        .component(first.clone(), &at)
+        .component(second.clone(), &at);
+    let out = run(&case, &fake);
+    let a = out.app("Acme");
+    assert_eq!(a.strategy, AppStrategy::CopyWhole);
+    assert_eq!(tier_b_of(&out, a), [want(&first), want(&second)]);
+
+    let case = Case {
+        apps: vec![
+            app("Acme", Some(r"C:\Program Files\Acme"), None),
+            app("Beta", Some(r"C:\Program Files\Beta"), None),
+        ],
+        rules: vec![
+            rule("Acme", "Acme", &[], &[]),
+            rule("Beta", "Beta", &[], &[]),
+        ],
+        extra_users: vec![binh()],
+        ..Default::default()
+    };
+    let fake = Fake::default()
+        .component(first.clone(), &[pf(r"Acme\acme.exe")])
+        .component(second.clone(), &[pf(r"Beta\beta.exe")]);
+    let out = run(&case, &fake);
+    for (name, c) in [("Acme", &first), ("Beta", &second)] {
+        let a = out.app(name);
+        assert_eq!(a.strategy, AppStrategy::CopyWhole, "{name}");
+        assert!(
+            !a.notes.contains(&NOTE_SHARED_COMPONENT.to_string()),
+            "{name}"
+        );
+        assert_eq!(tier_b_of(&out, a), [want(c)], "{name}");
+    }
+}
+
+#[test]
+fn tier_b_identity_same_name_other_owner() {
+    let p = json!({ "location": "user_desktop", "rel": "Tool.lnk" });
+    assert_identity_pair(
+        setting_with(SettingKind::Shortcut, "Tool.lnk", Some(sid()), p.clone()),
+        setting_with(SettingKind::Shortcut, "Tool.lnk", Some(binh().sid), p),
+    );
+}
+
+#[test]
+fn tier_b_identity_same_name_other_shortcut_location() {
+    assert_identity_pair(
+        setting_with(
+            SettingKind::Shortcut,
+            "Tool.lnk",
+            None,
+            json!({ "location": "common_desktop", "rel": "Tool.lnk" }),
+        ),
+        setting_with(
+            SettingKind::Shortcut,
+            "Tool.lnk",
+            None,
+            json!({ "location": "common_start_menu", "rel": "Tool.lnk" }),
+        ),
+    );
+}
+
+#[test]
+fn tier_b_identity_same_name_other_class_scope() {
+    assert_identity_pair(
+        setting_with(
+            SettingKind::ClassRegistration,
+            ".acme",
+            Some(sid()),
+            json!({ "scope": "machine", "view": "native" }),
+        ),
+        setting_with(
+            SettingKind::ClassRegistration,
+            ".acme",
+            Some(sid()),
+            json!({ "scope": "user", "view": "native" }),
+        ),
+    );
+}
+
+#[test]
+fn tier_b_identity_same_name_other_class_view() {
+    assert_identity_pair(
+        setting_with(
+            SettingKind::ClassRegistration,
+            ".acme",
+            None,
+            json!({ "scope": "machine", "view": "native" }),
+        ),
+        setting_with(
+            SettingKind::ClassRegistration,
+            ".acme",
+            None,
+            json!({ "scope": "machine", "view": "wow64_32" }),
+        ),
+    );
+}
+
+/// `check_apps` coi `\u{212A}app` là thư mục **cha** của `Kapp` ("bằng" chỉ so ASCII, tiền tố so Unicode). App chép
+/// nguyên khối không được mang mục đó trong `components`, mà vẫn đếm nó trong `install_tree`.
+fn kelvin_root(install: &str, existing: &str) {
+    let mut a = app(
+        "Tool",
+        Some(&format!(r"C:\Users\an\Documents\{install}")),
+        None,
+    );
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![dir(prof(&format!(r"Documents\{existing}")))],
+        ..Default::default()
+    };
+    let root = prof(&format!(r"Documents\{install}"));
+    let fake = Fake::default().tree(
+        root.clone(),
+        vec![
+            dir(root.clone()),
+            file(prof(&format!(r"Documents\{install}\a.txt"))),
+        ],
+    );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::CopyWhole);
+    assert!(!t.components.contains(&ItemId(0)));
+    assert!(t.install_tree.dirs >= 1 && t.install_tree.files >= 1);
+}
+
+#[test]
+fn kelvin_existing_dir_at_install_root_is_not_a_component() {
+    kelvin_root("Kapp", "\u{212A}app");
+}
+
+#[test]
+fn kelvin_install_dir_with_ascii_existing_dir_is_not_a_component() {
+    kelvin_root("\u{212A}app", "Kapp");
+}
