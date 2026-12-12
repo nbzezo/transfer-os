@@ -597,6 +597,23 @@ fn weak_source_acl_blocks_only_elevated_parts() {
     );
 }
 
+/// Mục dưới thư mục cài so **lỏng** theo NTFS: thư mục cài `ΑΣ`, tệp ACL yếu ghi `ασ\x.dll` (sigma giữa
+/// từ, `to_lowercase` tách khỏi `ας`) vẫn thuộc cây → `elevated_blocked`.
+#[test]
+fn weak_acl_under_install_dir_matches_ntfs_case() {
+    let (mut m, p, t) = fixture();
+    m.apps[0].install_dir = Some(lp("ΑΣ"));
+    m.items
+        .push(file(20, r"ασ\x.dll", Some("O:BAG:SYD:(A;;FA;;;BU)")));
+    let probe = Probe {
+        weak_marker: Some(";BU)".into()),
+        ..Default::default()
+    };
+    let job = run(&m, &p, &t, &probe);
+    assert_eq!(app(&job, 1).blocked, None);
+    assert_eq!(app(&job, 1).elevated_blocked.as_deref(), Some(ELEVATED_ACL));
+}
+
 /// Không có phần chạy quyền cao (chỉ lối tắt) thì ACL yếu không chặn; mục không mang SDDL không xét;
 /// app đã bị chặn hẳn thì không tính `elevated_blocked`.
 #[test]
