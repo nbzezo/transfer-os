@@ -15,6 +15,7 @@ mod sddl;
 
 pub use apply::*;
 pub use manifest::*;
+pub use narrow::INSTALL_TREE_INCOMPLETE;
 pub use path::*;
 pub use plan::*;
 pub use sddl::remap_sddl;

@@ -14,13 +14,20 @@
 //!   journal. Quyết định bật được chốt **một lần cho cả app** trước lần bật đầu tiên
 //!   ([`may_activate_app`], kiểm ACL cây chương trình mới đúng một lần); [`run_activate`] chỉ nhận
 //!   quyết định đã chốt. Chưa nối vào vòng áp: cần gom mục theo app (phần sau của PR C).
+//! - Kế hoạch theo app trên máy đích (PR C2): [`PackageOrigin`], [`AppPlan`], [`plan_apps`] (chặn
+//!   chép mục 7, chặn phần chạy quyền cao theo ACL từ máy nguồn mục 2.2a). Vòng áp dùng chúng ở C3.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use tos_model::{
-    Applier, ApplyContext, ApplyPhase, Item, ItemKind, ItemResult, ItemStatus, Journal,
-    JournalEntry, ModelError, RunContext, SettingKind,
+    AppId, AppRecord, AppStrategy, Applier, ApplyContext, ApplyPhase, Arch, InstallScope,
+    InstallTree, Item, ItemId, ItemKind, ItemResult, ItemStatus, Journal, JournalEntry,
+    LogicalPath, Manifest, ModelError, Plan, RunContext, SettingKind, remap_sddl,
+};
+
+use crate::planner::{
+    DestProbe, TargetMachine, TargetUser, UninstallName, arch_name, target_sid_of,
 };
 
 /// Câu của mục tầng B khi lõi chưa dựng được ngữ cảnh app ([`not_ready`]).
@@ -235,3 +242,257 @@ pub fn run_activate(
         results[i] = merge_activate(item, &results[i], outcome.as_ref());
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Kế hoạch theo app trên máy đích (PR C2): chặn chép (mục 7), chặn phần chạy quyền cao theo ACL từ
+// máy nguồn (mục 2.2a), nguồn gốc gói (mục 2.9). Thuần: mọi thông tin máy đích qua `DestProbe`.
+// ---------------------------------------------------------------------------------------------
+
+/// Nguồn gốc gói đang áp (ADR 0014 mục 2.9). **Bên mở gói đặt**, không suy từ gói hay thư mục; chưa
+/// biết thì `PlainFile` (fail-closed). `Paired`: chính tiến trình này vừa nhận gói qua kết nối đã ghép
+/// đôi, bằng chứng trong bộ nhớ đi cùng reader của lần nhận đó; `EncryptedFile`: reader mở gói mã hóa.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackageOrigin {
+    Paired,
+    EncryptedFile,
+    #[default]
+    PlainFile,
+}
+
+/// Kế hoạch một app của `Plan.apps` có trong gói (ADR 0014 mục 7, 8). Mọi trường chép từ
+/// `AppRecord`/`AppChoice`; `blocked`, `elevated_blocked` chỉ tính cho `strategy = CopyWhole`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppPlan {
+    pub app: AppId,
+    pub name: String,
+    /// Cách chuyển người dùng chọn (`AppChoice.strategy`).
+    pub strategy: AppStrategy,
+    pub install_dir: Option<LogicalPath>,
+    /// Thành phần của app có trong `Job.items`, theo thứ tự `Job.items`. Mục dữ liệu có thể thuộc
+    /// nhiều app nhưng chỉ có một lần trong `Job.items` (áp một lần).
+    pub items: Vec<ItemId>,
+    /// App `CopyWhole` bị chặn trên máy đích (mục 7): mọi thành phần thực thi `Skipped`, dữ liệu vẫn
+    /// áp theo `selected`. Nhiều lý do nối bằng "; ".
+    pub blocked: Option<String>,
+    /// App `CopyWhole` không bị chặn nhưng ACL từ máy nguồn của một mục dưới `install_dir` không đạt
+    /// (mục 2.2a): mọi phần chạy quyền cao `Manual` ngay từ đầu; file và phần còn lại vẫn áp.
+    pub elevated_blocked: Option<String>,
+    /// Chạy thử (mục 9): `AppChoice.launch_check`, app `CopyWhole` và có `main_exe`.
+    pub launch_check: bool,
+    pub main_exe: Option<LogicalPath>,
+    pub install_tree: InstallTree,
+    pub runtimes: Vec<String>,
+    pub scope: Option<InstallScope>,
+}
+
+/// Dò máy đích không được (lỗi, hay bản dò không hỗ trợ): chặn, không coi là "chưa có".
+pub const BLOCK_PROBE: &str = "không kiểm tra được máy mới";
+/// Máy đích có khóa Uninstall cùng tên và nhà phát hành.
+pub const BLOCK_INSTALLED: &str = "máy mới đã cài ứng dụng này; muốn thì chọn cài lại";
+/// Thư mục cài đích đã tồn tại.
+pub const BLOCK_DIR_EXISTS: &str = "thư mục cài đã có trên máy mới";
+/// Service, task, gốc Classes có `path` cùng tên đã có trên máy đích (mục 2.3).
+pub const BLOCK_COMPONENT: &str = "máy mới đã có dịch vụ, tác vụ hoặc đăng ký lớp cùng tên";
+/// `install_dir` thiếu hoặc `install_tree.files == 0` (gói cũ, mục 9): không chép nguyên khối được.
+pub const BLOCK_NO_TREE: &str = "gói không ghi đủ thư mục cài của ứng dụng";
+/// Lý do của `elevated_blocked` (mục 2.2a).
+pub const ELEVATED_ACL: &str = "quyền tệp từ máy cũ cho người dùng thường sửa";
+
+/// Đầu vào của [`plan_apps`], do planner dựng.
+pub struct AppInputs<'a> {
+    pub manifest: &'a Manifest,
+    pub plan: &'a Plan,
+    /// `Job.items` đã xếp.
+    pub items: &'a [Item],
+    pub ctx: &'a ApplyContext,
+    pub target: &'a TargetMachine,
+    /// User đích đã ánh xạ và có hồ sơ (HKCU dò Uninstall).
+    pub homes: &'a [TargetUser],
+    pub probe: Option<&'a dyn DestProbe>,
+}
+
+/// Kế hoạch theo app (ADR 0014 mục 7, 8). App trong `Plan.apps` mà không có trong gói thì bỏ (planner
+/// đã báo). Lý do chặn của máy nguồn (`AppRecord.blocks`) không xét ở đây: kiểm gói từ chối `CopyWhole`
+/// có `blocks`, và máy đích chỉ đổi được cách chuyển theo bảng ADR 0011.
+pub fn plan_apps(input: &AppInputs<'_>) -> Vec<AppPlan> {
+    let records: BTreeMap<AppId, &AppRecord> =
+        input.manifest.apps.iter().map(|a| (a.id, a)).collect();
+    let mut uninstall: Option<Result<Vec<UninstallName>, String>> = None;
+    input
+        .plan
+        .apps
+        .iter()
+        .filter_map(|choice| {
+            let rec = records.get(&choice.app)?;
+            let comps: BTreeSet<ItemId> = rec.components.iter().copied().collect();
+            let items: Vec<ItemId> = input
+                .items
+                .iter()
+                .map(|i| i.id)
+                .filter(|id| comps.contains(id))
+                .collect();
+            let whole = choice.strategy == AppStrategy::CopyWhole;
+            let mut plan = AppPlan {
+                app: rec.id,
+                name: rec.name.clone(),
+                strategy: choice.strategy,
+                install_dir: rec.install_dir.clone(),
+                items,
+                blocked: None,
+                elevated_blocked: None,
+                launch_check: whole && choice.launch_check && rec.main_exe.is_some(),
+                main_exe: rec.main_exe.clone(),
+                install_tree: rec.install_tree,
+                runtimes: rec.runtimes.clone(),
+                scope: rec.scope.clone(),
+            };
+            if whole {
+                let why = block_reasons(input, rec, &plan.items, &mut uninstall);
+                if why.is_empty() {
+                    plan.elevated_blocked = elevated_block(input, rec, &plan.items);
+                } else {
+                    plan.blocked = Some(why.join("; "));
+                }
+            }
+            Some(plan)
+        })
+        .collect()
+}
+
+/// Lý do chặn chép của máy đích (mục 7), không trùng, theo thứ tự kiểm.
+fn block_reasons(
+    input: &AppInputs<'_>,
+    rec: &AppRecord,
+    items: &[ItemId],
+    uninstall: &mut Option<Result<Vec<UninstallName>, String>>,
+) -> Vec<String> {
+    let mut why: Vec<String> = Vec::new();
+    let mut add = |s: String| {
+        if !why.contains(&s) {
+            why.push(s);
+        }
+    };
+    let Some(probe) = input.probe else {
+        add(BLOCK_PROBE.into());
+        return why;
+    };
+    let Some(dir) = rec
+        .install_dir
+        .as_ref()
+        .filter(|_| rec.install_tree.files > 0)
+    else {
+        add(BLOCK_NO_TREE.into());
+        return why;
+    };
+    let target = input.target.info.arch;
+    if let Some(arch) = rec.arch
+        && !arch_runs_on(arch, target)
+    {
+        add(format!(
+            "ứng dụng {} không chạy được trên máy mới {}",
+            arch_name(arch),
+            arch_name(target)
+        ));
+    }
+    let names = uninstall.get_or_insert_with(|| probe.uninstall_names(input.homes));
+    match names {
+        Ok(list) if list.iter().any(|u| same_app(u, rec)) => add(BLOCK_INSTALLED.into()),
+        Ok(_) => {}
+        Err(_) => add(BLOCK_PROBE.into()),
+    }
+    match input.ctx.resolve(dir).map(|p| probe.exists(&p)) {
+        Ok(Ok(true)) => add(BLOCK_DIR_EXISTS.into()),
+        Ok(Ok(false)) => {}
+        Ok(Err(_)) | Err(_) => add(BLOCK_PROBE.into()),
+    }
+    let by_id: BTreeMap<ItemId, &Item> = input.items.iter().map(|i| (i.id, i)).collect();
+    for id in items {
+        let Some(item) = by_id.get(id) else { continue };
+        let ItemKind::Setting(s) = &item.kind else {
+            continue;
+        };
+        if !matches!(
+            s.kind,
+            SettingKind::Service | SettingKind::ScheduledTask | SettingKind::ClassRegistration
+        ) {
+            continue;
+        }
+        // Mục user dò trong hive của user đích đã ánh xạ; chưa ánh xạ được → không dò được.
+        let user = match target_sid_of(item, input.plan, input.target) {
+            Some(sid) => sid,
+            None => {
+                add(BLOCK_PROBE.into());
+                continue;
+            }
+        };
+        match probe.component_exists(s, user.as_ref()) {
+            Ok(true) => add(BLOCK_COMPONENT.into()),
+            Ok(false) => {}
+            Err(_) => add(BLOCK_PROBE.into()),
+        }
+    }
+    why
+}
+
+/// ACL từ máy nguồn (mục 2.2a, "kiểm trước khi ghi"): app có phần chạy quyền cao mà SDDL (đã đổi SID
+/// theo `sid_map`) của một `File`/`Directory` dưới `install_dir` **trong manifest** không đạt luật cây
+/// chương trình → [`ELEVATED_ACL`]. Mục không mang SDDL kế thừa ACL của máy đích: kiểm sau khi ghi.
+fn elevated_block(input: &AppInputs<'_>, rec: &AppRecord, items: &[ItemId]) -> Option<String> {
+    let probe = input.probe?;
+    let dir = rec.install_dir.as_ref()?;
+    let ids: BTreeSet<ItemId> = items.iter().copied().collect();
+    let elevated = input.items.iter().any(|i| {
+        ids.contains(&i.id) && matches!(&i.kind, ItemKind::Setting(s) if probe.runs_elevated(s))
+    });
+    if !elevated {
+        return None;
+    }
+    let weak = input.manifest.items.iter().any(|i| {
+        let (path, sddl) = match &i.kind {
+            ItemKind::File(f) => (&f.path, f.sddl.as_deref()),
+            ItemKind::Directory(d) => (&d.path, d.sddl.as_deref()),
+            _ => return false,
+        };
+        is_under(path, dir)
+            && sddl.is_some_and(|s| !probe.sddl_secure(&remap_sddl(s, &input.ctx.sid_map)))
+    });
+    weak.then(|| ELEVATED_ACL.to_string())
+}
+
+/// Kiến trúc của exe chính chạy được trên máy đích: x86/x64 chạy trên ARM64 qua giả lập; ARM64 chỉ
+/// chạy trên ARM64; máy x86 chỉ chạy x86.
+pub fn arch_runs_on(app: Arch, target: Arch) -> bool {
+    match target {
+        Arch::Arm64 => true,
+        Arch::X64 => matches!(app, Arch::X64 | Arch::X86),
+        Arch::X86 => app == Arch::X86,
+    }
+}
+
+/// Khóa Uninstall khớp app: `DisplayName` và nhà phát hành giống nhau, không phân biệt hoa thường, bỏ
+/// khoảng trắng hai đầu; thiếu nhà phát hành ở cả hai phía cũng là giống (ADR 0014 mục 7).
+fn same_app(u: &UninstallName, rec: &AppRecord) -> bool {
+    let norm = |s: Option<&str>| s.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    norm(Some(&u.name)) == norm(Some(&rec.name))
+        && norm(u.publisher.as_deref()) == norm(rec.publisher.as_deref())
+}
+
+/// `p` nằm dưới hoặc bằng `dir` (cùng gốc, so theo thành phần, không phân biệt hoa thường), như
+/// `tos_model::apps` (hàm đó không công khai).
+fn is_under(p: &LogicalPath, dir: &LogicalPath) -> bool {
+    if p.root != dir.root {
+        return false;
+    }
+    if dir.rel.is_empty() {
+        return true;
+    }
+    let (prefix, rel) = (dir.rel.to_lowercase(), p.rel.to_lowercase());
+    rel == prefix
+        || rel
+            .strip_prefix(&prefix)
+            .is_some_and(|r| r.starts_with('\\'))
+}
+
+#[cfg(test)]
+#[path = "app_plan_tests.rs"]
+mod app_plan_tests;

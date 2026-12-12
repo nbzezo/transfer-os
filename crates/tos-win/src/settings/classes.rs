@@ -1092,6 +1092,64 @@ fn exists(base: &RegKey, root: &str, view: ClassView) -> io::Result<Option<RegKe
     }
 }
 
+/// Gốc `root` (ví dụ `.txt`, `CLSID\{…}`) đã có trong Classes của máy này: planner dò "máy đích đã
+/// có gốc cùng tên" (ADR 0014 mục 2.3, 7; PR C2). Chỉ đọc. `scope = User`: Classes trong hive của
+/// `user` (SID đích), mở như [`ClassApplier::target_hives`] (hive chưa nạp: nạp từ `NTUSER.DAT`).
+/// Gốc mở từng cấp **không theo liên kết**; một cấp là khóa liên kết (có giá trị `REG_LINK`) →
+/// `Ok(true)` (không biết đích, lệch về phía chặn). Không có → `Ok(false)`; lỗi khác (kể cả không mở
+/// được hive, không có hồ sơ) → `Err`.
+pub fn root_exists(
+    scope: ClassScope,
+    view: ClassView,
+    root: &str,
+    user: Option<&Sid>,
+) -> io::Result<bool> {
+    root_exists_in(&ClassRegistry::target_hives(), scope, view, root, user)
+}
+
+fn root_exists_in(
+    reg: &ClassRegistry,
+    scope: ClassScope,
+    view: ClassView,
+    root: &str,
+    user: Option<&Sid>,
+) -> io::Result<bool> {
+    if root.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "gốc rỗng"));
+    }
+    let base = match scope {
+        ClassScope::Machine => reg.open_machine(view, KEY_READ),
+        ClassScope::User => {
+            let sid =
+                user.ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "thiếu SID user đích"))?;
+            let hive = reg.users.hives.open(sid).map_err(io::Error::other)?;
+            hive.open_subkey_with_flags(&reg.user_path, KEY_READ | view.flag())
+        }
+    };
+    let mut cur = match base {
+        Ok(k) => k,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for c in root.split('\\') {
+        cur = match cur.open_subkey_with_options_flags(
+            c,
+            REG_OPTION_OPEN_LINK,
+            KEY_READ | view.flag(),
+        ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for v in cur.enum_values() {
+            if v?.1.vtype == RegType::REG_LINK {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Áp
 // ---------------------------------------------------------------------------------------------
@@ -3991,6 +4049,47 @@ mod tests {
         let (o, recs) = f.apply(&p);
         assert_eq!(o.status, ItemStatus::Manual, "{}", o.message);
         assert!(matches!(&recs[..], [(ClassRecord::Guard(_), _)]));
+    }
+
+    /// Dò gốc cho planner (PR C2): có/không ở Classes máy và Classes của user đích (hive giả); cấp
+    /// là khóa liên kết → coi như có; thiếu SID user → lỗi.
+    #[test]
+    fn root_exists_reads_machine_and_target_user_classes() {
+        let f = fix();
+        let sid = Sid(SID.into());
+        let exists = |scope, root: &str| {
+            root_exists_in(&f.reg, scope, ClassView::Native, root, Some(&sid)).unwrap()
+        };
+        f.base("M").create_subkey(r"CLSID\{A}").unwrap();
+        f.base(r"U\Classes").create_subkey(".acme").unwrap();
+        assert!(exists(ClassScope::Machine, r"CLSID\{A}"));
+        assert!(!exists(ClassScope::Machine, r"CLSID\{B}"));
+        assert!(!exists(ClassScope::Machine, ".acme"));
+        assert!(exists(ClassScope::User, ".acme"));
+        assert!(!exists(ClassScope::User, r"CLSID\{A}"));
+        // Cấp giữa là khóa liên kết: không đi theo, coi như đã có.
+        let (link, _) = f.base("M").create_subkey("Linked").unwrap();
+        link.set_raw_value(
+            "SymbolicLinkValue",
+            &RegValue {
+                bytes: b"\\\0R\0".to_vec().into(),
+                vtype: RegType::REG_LINK,
+            },
+        )
+        .unwrap();
+        assert!(exists(ClassScope::Machine, r"Linked\x"));
+        assert!(
+            root_exists_in(&f.reg, ClassScope::User, ClassView::Native, ".acme", None).is_err()
+        );
+        assert!(root_exists_in(&f.reg, ClassScope::Machine, ClassView::Native, "", None).is_err());
+    }
+
+    /// Classes máy thật (chỉ đọc): `.txt` có, tên ngẫu nhiên không.
+    #[test]
+    fn root_exists_on_real_machine_classes() {
+        let m = |root: &str| root_exists(ClassScope::Machine, ClassView::Native, root, None);
+        assert!(m(".txt").unwrap());
+        assert!(!m(".tos-khong-co-7f3a9c2e").unwrap());
     }
 
     #[test]
