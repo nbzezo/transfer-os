@@ -49,6 +49,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tos_model::name::eq_name;
 use tos_model::{
     Applier, ApplyContext, ApplyPhase, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal,
     JournalAction, JournalEntry, LogicalPath, MAX_SETTING_PAYLOAD, ModelError, PathRoot,
@@ -663,8 +664,10 @@ fn has_dotdot(p: &str) -> bool {
     p.split('\\').any(|s| s == "..")
 }
 
-/// Phần còn lại của `s` sau tiền tố `dir` (không phân biệt hoa thường, khớp tới ranh giới thư
-/// mục), không có `\` đầu; `s == dir` → `""`.
+/// Phần còn lại của `s` sau tiền tố `dir` (không phân biệt hoa thường theo bậc **chặt** của
+/// `tos_model::name`, khớp tới ranh giới thư mục), không có `\` đầu; `s == dir` → `""`. Mọi chỗ gọi
+/// là "khớp = cấp lòng tin" (thu task của app ở nguồn, thư mục cài trong Program Files) hoặc ánh
+/// xạ gốc; P6-3.
 fn strip_dir<'a>(s: &'a str, dir: &str) -> Option<&'a str> {
     let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir).replace('/', r"\");
     let dir = dir.trim_end_matches('\\');
@@ -673,7 +676,7 @@ fn strip_dir<'a>(s: &'a str, dir: &str) -> Option<&'a str> {
     }
     let n = dir.chars().count();
     let end = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
-    if s.chars().count() < n || s[..end].to_lowercase() != dir.to_lowercase() {
+    if s.chars().count() < n || !eq_name(&s[..end], dir) {
         return None;
     }
     let rest = &s[end..];
@@ -713,7 +716,8 @@ fn to_logical(real: &str, roots: &BTreeMap<PathRoot, String>) -> Option<LogicalP
     LogicalPath::new(root, rel).ok()
 }
 
-/// Đường dẫn thật chuẩn hóa như `ApplyContext::app_files`: tuyệt đối, chữ thường, `\`.
+/// Đường dẫn thật chuẩn hóa như `ApplyContext::app_files`: tuyệt đối, `\`, giữ nguyên chữ (P6-3:
+/// chuẩn hóa cú pháp tách khỏi gấp chữ; so bằng `tos_model::name`).
 fn norm_file(p: &Path) -> String {
     norm_str(&p.to_string_lossy())
 }
@@ -721,7 +725,7 @@ fn norm_file(p: &Path) -> String {
 fn norm_str(s: &str) -> String {
     let s = clean_path(s);
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    s.trim_end_matches('\\').to_lowercase()
+    s.trim_end_matches('\\').to_string()
 }
 
 /// Token đối số từ chuỗi đối số của máy nguồn; token trông như đường dẫn mà không đổi được → `None`.
@@ -2386,6 +2390,27 @@ mod tests {
 
     fn pf(rel: &str) -> LogicalPath {
         LogicalPath::new(PathRoot::ProgramFiles, rel).unwrap()
+    }
+
+    /// So thư mục theo bậc chặt NTFS (P6-3): hoa/thường thường khớp, Kelvin `\u{212A}` không khớp
+    /// `K`; chuẩn hóa giữ nguyên chữ.
+    #[test]
+    fn dir_compare_is_strict_and_keeps_case() {
+        assert_eq!(strip_dir(r"C:\ACME\x.exe", r"c:\acme\"), Some("x.exe"));
+        assert_eq!(strip_dir(r"C:\Ứng\x.exe", r"c:\ứng"), Some("x.exe"));
+        assert_eq!(strip_dir("C:\\\u{212A}app\\x.exe", r"C:\Kapp"), None);
+        assert_eq!(strip_dir(r"C:\Kapp\x.exe", "C:\\\u{212A}app"), None);
+        assert_eq!(strip_dir(r"C:\Acmex\x.exe", r"C:\Acme"), None);
+        assert!(!path_in_dirs(
+            "C:\\\u{212A}app\\x.exe",
+            &[PathBuf::from(r"C:\kapp")]
+        ));
+        assert!(under(r"C:\PF\Acme", Path::new(r"c:\pf"), false));
+        assert!(!under("C:\\PF\\\u{212A}", Path::new(r"C:\PF\k"), true));
+        assert_eq!(
+            norm_str(r"\\?\C:\Program Files/Acme\"),
+            r"C:\Program Files\Acme"
+        );
     }
 
     fn text(v: &str) -> ArgToken {

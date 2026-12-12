@@ -1661,8 +1661,8 @@ fn duplicate_existing_paths_are_all_inventoried() {
     assert!(out.built.items.is_empty());
 }
 
-/// So đường dẫn như `tos-model` (`str::to_lowercase`, Unicode): `K` và `\u{212A}` (dấu Kelvin) là cùng một đường
-/// dẫn; `check_apps` vẫn qua.
+/// So đường dẫn bằng hàm của `tos_model::name` (P6-3): `k.txt` dùng lại mã của `K.txt` (bậc chặt, tra cứu); `\u{212A}.txt`
+/// (dấu Kelvin, NTFS coi khác `K`) dùng lại mã của chính nó; cả hai thuộc app theo bậc lỏng (sở hữu); `check_apps` qua.
 #[test]
 fn path_folding_matches_tos_model() {
     let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
@@ -1693,6 +1693,143 @@ fn path_folding_matches_tos_model() {
     assert!(out.built.items.is_empty());
     assert!(t.components.contains(&ItemId(1)) && t.components.contains(&ItemId(2)));
     assert!(t.install_tree.files >= 2);
+}
+
+/// Mục mới khác mọi mục theo bậc chặt nhưng trùng một mục theo bậc lỏng (`\u{212A}.txt` và `K.txt` đã có): không tạo
+/// mục thứ hai (gói sẽ từ chối hai đường dẫn này), không dùng lại mã của tệp khác.
+/// Cây thư mục cài có tên chỉ trùng theo bậc lỏng (NTFS coi là hai tệp) với chính cây hay mục đã có: gói không mang
+/// được cả hai (`tos_package::validate`), nên không chép nguyên khối. Hạ app trước khi thêm mục nào của cây, không dùng
+/// lại mã của mục kia; `check_apps` vẫn qua (`run`).
+fn tree_collision_demotes(tree: &[&str], existing: &[&str]) {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let mut have = Vec::new();
+    if !existing.is_empty() {
+        have.push(dir(prof(r"Documents\Tool")));
+    }
+    have.extend(
+        existing
+            .iter()
+            .map(|e| file(prof(&format!(r"Documents\Tool\{e}")))),
+    );
+    let n_existing = have.len();
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: have,
+        ..Default::default()
+    };
+    let mut walked = vec![dir(prof(r"Documents\Tool"))];
+    walked.extend(
+        tree.iter()
+            .map(|f| file(prof(&format!(r"Documents\Tool\{f}")))),
+    );
+    let fake = Fake::default().tree(prof(r"Documents\Tool"), walked);
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::ManualOnly);
+    assert_eq!(
+        t.reasons.last().map(String::as_str),
+        Some(tos_apps::build::REASON_NAME_CASE)
+    );
+    assert!(t.main_exe.is_none());
+    assert!(out.built.items.is_empty(), "không thêm mục nào của cây");
+    assert!(t.components.iter().all(|id| id.0 < n_existing as u64));
+}
+
+#[test]
+fn kelvin_pair_in_install_tree_demotes() {
+    tree_collision_demotes(&["K.txt", "\u{212A}.txt"], &[]);
+}
+
+#[test]
+fn dotted_capital_i_pair_in_install_tree_demotes() {
+    tree_collision_demotes(&["İx.txt", "i\u{307}x.txt"], &[]);
+}
+
+#[test]
+fn final_sigma_pair_in_install_tree_demotes() {
+    tree_collision_demotes(&["ΑΣ.txt", "ας.txt"], &[]);
+}
+
+#[test]
+fn install_tree_name_colliding_with_existing_item_demotes() {
+    tree_collision_demotes(&["\u{212A}.txt"], &["K.txt"]);
+}
+
+/// Đối chứng: sigma giữa từ (`ΑΣΑ`/`ασα`) là **một** tên trên NTFS (bậc chặt bằng): dùng lại một mục, không hạ. (Cây
+/// thật trên NTFS không có cả hai tên; bản giả đưa cả hai để kiểm đường dùng lại mã.)
+#[test]
+fn medial_sigma_pair_in_install_tree_is_one_item() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\Tool"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        ..Default::default()
+    };
+    let fake = Fake::default().tree(
+        prof(r"Documents\Tool"),
+        vec![
+            dir(prof(r"Documents\Tool")),
+            file(prof(r"Documents\Tool\ΑΣΑ.txt")),
+            file(prof(r"Documents\Tool\ασα.txt")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    assert_eq!(t.strategy, AppStrategy::CopyWhole);
+    assert_eq!(out.built.items.len(), 2, "thư mục và một tệp");
+}
+
+/// Mục tệp của quy tắc (ngoài cây cài) trùng lỏng một mục đã có: bỏ mục, không dùng lại mã của mục kia, ghi chú thiếu
+/// dữ liệu; quy tắc nhạy cảm thì ghi chú nói rõ. `check_apps` vẫn qua.
+fn rule_item_collision(sensitive: bool) {
+    let mut r = rule("Cfg", "Cfg*", &[r"%USERPROFILE%\.cfg\"], &[]);
+    r.sensitive = sensitive;
+    let case = Case {
+        apps: vec![app("Cfg Tool", None, None)],
+        rules: vec![r],
+        existing: vec![dir(prof(".cfg")), file(prof(r".cfg\K.txt"))],
+        ..Default::default()
+    };
+    let fake = Fake::default().target(
+        prof(".cfg"),
+        vec![
+            dir(prof(".cfg")),
+            file(prof(".cfg\\\u{212A}.txt")),
+            file(prof(r".cfg\a.txt")),
+        ],
+    );
+    let out = run(&case, &fake);
+    let a = out.app("Cfg Tool");
+    assert_eq!(out.built.items.len(), 1, "chỉ a.txt mới");
+    assert!(a.components.contains(&ItemId(0)));
+    assert!(
+        !a.components.contains(&ItemId(1)),
+        "không mang mã của K.txt"
+    );
+    let note = if sensitive {
+        tos_apps::build::NOTE_NAME_CASE_DROPPED_SENSITIVE
+    } else {
+        tos_apps::build::NOTE_NAME_CASE_DROPPED
+    };
+    assert!(a.notes.iter().any(|n| n == note), "{:?}", a.notes);
+    if sensitive {
+        assert_eq!(a.sensitive, a.components);
+    } else {
+        assert!(a.sensitive.is_empty());
+    }
+}
+
+#[test]
+fn rule_item_loose_collision_is_dropped_with_note() {
+    rule_item_collision(false);
+}
+
+#[test]
+fn sensitive_rule_item_loose_collision_is_dropped_with_note() {
+    rule_item_collision(true);
 }
 
 fn office_rule() -> AppRule {
@@ -1912,9 +2049,16 @@ fn tier_b_identity_same_name_other_class_view() {
     );
 }
 
-/// `check_apps` coi `\u{212A}app` là thư mục **cha** của `Kapp` ("bằng" chỉ so ASCII, tiền tố so Unicode). App chép
-/// nguyên khối không được mang mục đó trong `components`, mà vẫn đếm nó trong `install_tree`.
-fn kelvin_root(install: &str, existing: &str) {
+/// Mục thư mục đã có, chỉ khác thư mục cài về hoa thường theo bậc lỏng, ở **cùng độ sâu** (`existing`). `build.rs` và
+/// `check_apps` dùng cùng hàm `tos_model::name` nên phải cùng kết quả (`run` gọi `check_apps`).
+///
+/// Đổi kỳ vọng (P6-3): trước đây `check_apps` coi `\u{212A}app` là thư mục **cha** của `Kapp` vì "bằng" chỉ so ASCII còn
+/// tiền tố so Unicode. Nay "hẳn dưới" xét theo số thành phần: cùng độ sâu thì không phải cha. Còn lại hai trường hợp:
+/// - NTFS coi là **một** tên (`Ứng`/`ứng`, bậc chặt bằng): cùng một thư mục, mục đã có thuộc app, vẫn chép nguyên khối;
+/// - NTFS coi là **hai** tên mà cách so lỏng coi là một (Kelvin, Σ cuối): hai thư mục khác nhau, gói không mang được cả
+///   hai (`tos_package::validate`), nên cây cài không chép đủ được ⇒ hạ app (`REASON_NAME_CASE`, Codex của Lead-P5
+///   trên #244), không thêm mục nào của cây.
+fn same_dir_loosely(install: &str, existing: &str, same_on_ntfs: bool) {
     let mut a = app(
         "Tool",
         Some(&format!(r"C:\Users\an\Documents\{install}")),
@@ -1935,19 +2079,71 @@ fn kelvin_root(install: &str, existing: &str) {
             file(prof(&format!(r"Documents\{install}\a.txt"))),
         ],
     );
+    // Hai đường cùng hàm: quan hệ `tos_model::name` trực tiếp…
+    let ex = prof(&format!(r"Documents\{existing}"));
+    assert!(tos_model::name::path_under_loose(&ex, &root));
+    assert!(!tos_model::name::path_strictly_under_loose(&root, &ex));
+    assert_eq!(tos_model::name::same_path(&ex, &root), same_on_ntfs);
+    // …và `build_apps` + `check_apps` (trong `run`).
+    let out = run(&case, &fake);
+    let t = out.app("Tool");
+    if same_on_ntfs {
+        assert_eq!(t.strategy, AppStrategy::CopyWhole);
+        assert!(t.components.contains(&ItemId(0)));
+        assert!(t.install_tree.dirs >= 1 && t.install_tree.files >= 1);
+    } else {
+        assert_eq!(t.strategy, AppStrategy::ManualOnly);
+        assert_eq!(
+            t.reasons.last().map(String::as_str),
+            Some(tos_apps::build::REASON_NAME_CASE)
+        );
+        assert!(out.built.items.is_empty());
+    }
+}
+
+#[test]
+fn kelvin_existing_dir_at_install_root_demotes() {
+    same_dir_loosely("Kapp", "\u{212A}app", false);
+}
+
+#[test]
+fn kelvin_install_dir_with_ascii_existing_dir_demotes() {
+    same_dir_loosely("\u{212A}app", "Kapp", false);
+}
+
+#[test]
+fn final_sigma_existing_dir_demotes() {
+    same_dir_loosely("ΑΣ", "ας", false);
+}
+
+#[test]
+fn vietnamese_case_existing_dir_is_owned() {
+    same_dir_loosely("Ứng", "ứng", true);
+}
+
+/// Thư mục cha thật sự theo bậc lỏng (`ας` của thư mục cài `ΑΣ\bin`): `build.rs` bỏ khỏi thành phần, đúng như
+/// `check_apps` cấm (cùng `path_strictly_under_loose`).
+#[test]
+fn loose_parent_of_install_dir_is_not_a_component() {
+    let mut a = app("Tool", Some(r"C:\Users\an\Documents\ΑΣ\bin"), None);
+    a.scope = Scope::User(sid());
+    let case = Case {
+        apps: vec![a],
+        rules: vec![rule("Tool", "Tool", &[], &[])],
+        existing: vec![dir(prof(r"Documents\ας"))],
+        ..Default::default()
+    };
+    let root = prof(r"Documents\ΑΣ\bin");
+    let fake = Fake::default().tree(
+        root.clone(),
+        vec![dir(root.clone()), file(prof(r"Documents\ΑΣ\bin\a.txt"))],
+    );
+    assert!(tos_model::name::path_strictly_under_loose(
+        &root,
+        &prof(r"Documents\ας")
+    ));
     let out = run(&case, &fake);
     let t = out.app("Tool");
     assert_eq!(t.strategy, AppStrategy::CopyWhole);
     assert!(!t.components.contains(&ItemId(0)));
-    assert!(t.install_tree.dirs >= 1 && t.install_tree.files >= 1);
-}
-
-#[test]
-fn kelvin_existing_dir_at_install_root_is_not_a_component() {
-    kelvin_root("Kapp", "\u{212A}app");
-}
-
-#[test]
-fn kelvin_install_dir_with_ascii_existing_dir_is_not_a_component() {
-    kelvin_root("\u{212A}app", "Kapp");
 }

@@ -94,7 +94,7 @@ pub struct ApplyContext {
     pub package_id: String,
     /// Ngẫu nhiên (32 hex) cho mỗi lần chạy `start`; dấu sở hữu của thứ applier tạo (mục 2.4).
     pub run_id: String,
-    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, chữ thường, `\`) của các file thuộc `components` của **app đang áp**
+    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, `\`, giữ nguyên chữ; so theo mục 2.2b) của các file thuộc `components` của **app đang áp**
     /// mà lần chạy này đã ghi xong (`ItemResult` `Done`). Lõi điền trước khi áp các mục `Setting` tầng B của app; rỗng
     /// với mọi mục khác.
     pub app_files: BTreeSet<String>,
@@ -172,6 +172,35 @@ mọi gói). **Kiểm trước khi ghi**: planner máy đích, với app có ph�
 quyết định ngay từ đầu mọi phần chạy quyền cao của app là `Manual` (không chờ chép xong) và thêm vào `CheckCode::CopyBlocked`
 (`Warning`, lý do "quyền tệp từ máy cũ cho người dùng thường sửa"). File vẫn chép; kiểm sau khi ghi vẫn chạy (bắt ACE kế
 thừa từ máy đích).
+
+**2.2b So tên tệp và đường dẫn (P6-3).** Mọi phép so đường dẫn không phân biệt hoa thường đi qua `tos_model::name`
+(Rust thuần), chọn bậc theo hướng sai an toàn của chỗ gọi:
+- Quy tắc NTFS (đo trên ổ thật): bảng `$UpCase` ánh xạ **mỗi đơn vị UTF-16 → đúng một đơn vị**, không mở rộng (`ß` ≠
+  `SS`, `İ` giữ nguyên), surrogate (kể cả lẻ) giữ nguyên; `u` gấp về `U` khi `U` là chữ hoa một ký tự của `u` **và** chữ
+  thường của `U` quay về đúng `u`. Vì vậy Kelvin `\u{212A}`/`K`, `ı`/`I`, `ς`/`Σ`, `ſ`/`S`, `µ`/`Μ`, `ǅ`/`Ǆ` là **khác**;
+  `σ`/`Σ`, `ǆ`/`Ǆ`, `ᾀ`/`ᾈ` là **bằng**.
+- **Bậc chặt** (`eq_name`, `rel_under`, `path_under`, `strict_key`): chỗ "khớp = cấp lòng tin" (thuộc `app_files`, dưới
+  `install_dir`, `install_dir` trong Program Files, exe chính dưới thư mục cài, thu service/task/COM/lối tắt của app ở
+  nguồn, khóa tra cứu). Chỉ gấp trong các khối Latin, Hy Lạp, Kirin, Armenia, Latin mở rộng thêm, Hy Lạp mở rộng, Latin
+  toàn độ rộng; trừ `NOT_NTFS` (`ϳ` U+03F3/`Ϳ` U+037F). Số cặp và tổng kiểm được ghim bằng test; mọi cặp bằng ⊆
+  `CompareStringOrdinal(…, TRUE)` (test toàn BMP ở tos-win) và ⊆ `$UpCase` của ổ hệ thống (test tạo tệp thật). So sai chỉ
+  ra "khác" → `Manual`/`NotCopied`/`OutsideInstall`. Quan hệ tương đương, dùng làm khóa được.
+- **Bậc lỏng** (`LooseKeys`, `eq_name_loose`, `path_under_loose`, `path_strictly_under_loose`): chỗ "khớp = chặn/giữ
+  lại/loại" (`points_into*`, driver trong thư mục cài, `check_apps` đếm/sở hữu/"thành phần là cha", `journal::is_within`,
+  trùng đường dẫn và luồng ADS trong gói). Bằng khi một trong ba khóa bằng: `str::to_lowercase`, từng ký tự
+  `to_uppercase` một ký tự, từng ký tự `to_lowercase` một ký tự. ⊇ NTFS và ⊇ phép `to_lowercase` cũ, nên không chặn ít
+  hơn trước. **Không bắc cầu**: không dùng làm khóa map; phát hiện trùng bằng ba tập. "Hẳn dưới" xét theo số thành phần,
+  không bằng "khác nhau ∧ là tiền tố".
+- `app_files`, `install_dir` **giữ nguyên chữ** (`service::normalize_file_path` chỉ bỏ `\\?\` và đổi `/` thành `\`).
+  Không bao giờ mở chuỗi đã gấp/hạ chữ. `app_files` không nằm trong gói; `app_files` cũ đã hạ chữ Unicode so với tên thật
+  theo bậc chặt thì không khớp ở mọi tên mà hạ chữ làm mất thông tin (`kapp.exe` hạ từ `\u{212A}app.exe`, `i̇app` hạ từ
+  `İApp`) → `NotCopied`. Bên nhận `app_files` từ tiến trình khác bản (IPC) phải bỏ cả ngữ cảnh.
+- `tos-apps::build` (dựng `Manifest.apps` ở nguồn) gọi đúng các hàm mà `check_apps` dùng, không chép riêng.
+- **Giới hạn đã biết.** (1) Chỉ cam kết cho ổ format bằng Windows 10/11 (phạm vi dự án là Windows 11): bảng `$UpCase`
+  ghi lúc format, ổ cũ hơn có thể thiếu cặp mà bậc chặt gấp; `check_role` vẫn mở đúng đối tượng bằng handle, nên phép so
+  chuỗi không phải hàng rào duy nhất. (2) Thư mục bật phân biệt hoa thường (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`, WSL): mọi
+  phép so không phân biệt hoa thường ở đó là gộp nhầm; user thường đặt được cờ này trên thư mục mình sở hữu. Việc làn W
+  (guard từ chối khi thư mục cài hay tổ tiên có cờ) là **điều kiện chặn trước khi gỡ `tier_b::not_ready`** trong sản phẩm.
 
 **2.3 Chỉ tạo mới; phân biệt "đã giống" với "xung đột".** Thứ cùng tên đã có trên máy đích thì không sửa, không ghi
 bản ghi nhận sở hữu (riêng xung đột phát hiện lúc áp ghi bản ghi bảo vệ, dưới), không đi qua pha `Activate`, và applier xếp loại:

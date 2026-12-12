@@ -60,6 +60,9 @@ pub mod webview2;
 pub mod webview_data;
 mod wlan;
 
+#[cfg(test)]
+mod name_tests;
+
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub use console::read_console_password;

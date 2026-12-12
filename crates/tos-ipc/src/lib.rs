@@ -215,7 +215,8 @@ pub enum UserOp {
 pub struct AppApplyContext {
     pub package_id: String,
     pub run_id: String,
-    /// Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.
+    /// Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa (giữ nguyên chữ, ADR 0014 mục 2.2b) của file của app
+    /// đã chép xong. Bên nhận từ tiến trình khác bản không dùng để quyết định lòng tin.
     pub app_files: Vec<String>,
     /// Như `ApplyContext::install_dir`.
     pub install_dir: String,

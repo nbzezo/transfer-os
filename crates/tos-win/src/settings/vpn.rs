@@ -26,6 +26,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tos_model::name::eq_name;
 use tos_model::{
     Applier, ApplyContext, Collected, Collector, Item, ItemData, ItemKind, ItemResult, ItemStatus,
     Journal, JournalAction, JournalEntry, ModelError, RunContext, SettingKind, SettingStream, Sid,
@@ -760,7 +761,8 @@ impl Applier for VpnApplier {
         check_undo(&undo)?;
         require_session_user(entry.user.as_ref(), self.session_sid)?;
         let path = self.pbk_path()?;
-        if path.to_string_lossy().to_lowercase() != undo.path.to_lowercase() {
+        // Khớp thì hoàn tác (xóa/ghi tệp): bậc chặt (P6-3).
+        if !eq_name(&path.to_string_lossy(), &undo.path) {
             return Err(ModelError::Other(
                 "danh bạ VPN cần hoàn tác không thuộc phiên này".into(),
             ));

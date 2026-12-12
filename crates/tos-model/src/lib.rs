@@ -6,6 +6,7 @@ use std::path::PathBuf;
 mod apply;
 mod apps;
 mod manifest;
+pub mod name;
 mod narrow;
 mod path;
 mod plan;
