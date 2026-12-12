@@ -2,11 +2,11 @@
 import { useEffect, useRef } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { t } from "../i18n";
-import type { Event, Reply } from "./types";
-import { type Backend, type Call, IpcFailure, type UiStateStore } from "./core.ts";
-import { mockBackend, mockUiState } from "./mock.ts";
+import type { Event, Manifest, Reply } from "./types";
+import { type AppTree, type Backend, type Call, IpcFailure, type UiStateStore } from "./core.ts";
+import { mockBackend, mockInstallTrees, mockUiState } from "./mock.ts";
 import { mockAllowed } from "./select.ts";
-import { tauriBackend, tauriUiState } from "./tauri.ts";
+import { tauriBackend, tauriInstallTrees, tauriUiState } from "./tauri.ts";
 
 export type * from "./types";
 
@@ -38,6 +38,10 @@ function refusedBackend(): Backend {
 if (mock && import.meta.env.DEV) Object.assign(globalThis, { __tosMock: mock });
 
 export const call = (c: Call) => backend.call(c);
+
+/** Items under each app's install folder (`AppTree`): src-tauri decides, the mock stands in for it. */
+export const installTrees = (m: Manifest): Promise<AppTree[]> =>
+  mock ? Promise.resolve(mockInstallTrees(m)) : mockRefused ? Promise.resolve([]) : tauriInstallTrees(m);
 export const onEvent = (listener: (e: Event) => void) => backend.onEvent(listener);
 
 /** Value of a reply of the expected type; anything else is a contract bug, so it throws. */
