@@ -1,0 +1,23 @@
+{
+  "name": "TCT eSigner",
+  "category": "Security",
+  "display_match": [
+    "eSigner",
+    "eSigner 1.*",
+    "eSigner 2.*",
+    "TCT SigningHub",
+    "TCT SigningHub *"
+  ],
+  "always": false,
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "notes": [
+    "Phần mềm ký số của cổng thuế (eSigner, TCT SigningHub) chỉ là cầu nối giữa trình duyệt và USB token. Chứng thư và khóa bí mật nằm trong token, không chép và không cần chép."
+  ],
+  "post": [
+    "Trên máy mới: cài lại phần mềm ký số của Tổng cục Thuế (eSigner hoặc TCT SigningHub) từ mục hỗ trợ của Cổng dịch vụ công thuế (dichvucong.gdt.gov.vn), không tải từ trang khác.",
+    "Cài lại Token Manager và driver của nhà cung cấp chữ ký số, cắm token rồi thử ký một tờ khai trên cổng thuế. Phần mềm báo thiếu Java thì cài Java theo hướng dẫn trên cổng thuế."
+  ],
+  "source": "tos"
+}
