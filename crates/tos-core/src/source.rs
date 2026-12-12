@@ -722,6 +722,15 @@ fn add_apps(
     };
     let listing = apps_src::listing(env.profiles, env.folders, &read, snapshot);
     let known = apps_src::known_folders(env.profiles, env.folders);
+    let scopes = pre
+        .scan
+        .apps
+        .iter()
+        .filter_map(|a| {
+            let dir = pre.roots.logical(a.install_location.as_deref()?)?;
+            Some((dir, a.scope.clone()))
+        })
+        .collect();
     let src = WinAppSource::new(
         env.profiles,
         env.folders,
@@ -729,7 +738,8 @@ fn add_apps(
         &pre.roots,
         &pre.dirs,
         &read,
-    );
+    )
+    .with_user_classes(scopes, snapshot);
     let read_file = |p: &LogicalPath| pre.roots.real(p).and_then(|r| read(&r));
     let parts = BuildParts {
         scan: &pre.scan,
@@ -741,6 +751,7 @@ fn add_apps(
         outlook_items,
     };
     let (mut records, first) = apps_src::build_into(&parts, &src, &read_file, scan, notes);
+    apps_src::class_gaps(&mut records, &src);
     apps_src::add_recreate_notes(&mut records, &src);
     (records, first)
 }

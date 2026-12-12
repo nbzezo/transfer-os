@@ -2366,6 +2366,61 @@ pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> Vec<ClassSource> 
     std::iter::once(native).chain(wow).collect()
 }
 
+/// Vị trí hive lớp của user (`UsrClass.dat`), tính từ thư mục hồ sơ.
+pub const USR_CLASS_DAT: &str = r"AppData\Local\Microsoft\Windows\UsrClass.dat";
+
+/// Đăng ký lớp của một user nguồn (`UsrClass.dat`) mở **chỉ đọc** cho [`collect_classes`] (P5-1b), giữ hive nạp tới khi
+/// drop. Drop: đóng mọi khóa (gỡ hive riêng của tiến trình) rồi xóa bản chép.
+pub struct UserClasses {
+    // Thứ tự trường = thứ tự drop: đóng khóa (gỡ hive) trước, rồi mới xóa thư mục tạm.
+    sources: Vec<ClassSource>,
+    _temp: Option<crate::hive_copy::HiveCopy>,
+}
+
+impl UserClasses {
+    /// Gốc Classes của user (nhánh gốc và `Wow6432Node` nếu có), `scope = user`, chủ là SID của user.
+    pub fn sources(&self) -> &[ClassSource] {
+        &self.sources
+    }
+}
+
+/// Mở đăng ký lớp của `user`, chỉ đọc:
+/// - có `snapshot`: chép `UsrClass.dat` (kèm `.LOG1`/`.LOG2`) **từ bản chụp** ra thư mục tạm riêng (`HiveCopy`, ADR 0018
+///   mục 4, như `NTUSER.DAT` của `profile::UserHive`) rồi nạp bản chép bằng `RegLoadAppKeyW`; không đọc hive thật;
+/// - không có (chạy không VSS, test): `HKEY_USERS\<SID>_Classes` nếu user đang đăng nhập, không thì bản chép của file thật.
+///
+/// Không ghi gì vào máy nguồn. Đọc file của user khác cần admin (`SeBackupPrivilege`). Lỗi không kèm đường dẫn bản chép.
+pub fn user_class_sources_from_snapshot(
+    user: &tos_model::UserProfile,
+    snapshot: Option<&crate::vss::Snapshot>,
+) -> crate::Result<UserClasses> {
+    if !crate::profile::is_user_sid(&user.sid.0) {
+        return Err(crate::WinError::Invalid("SID không phải của user".into()));
+    }
+    let file = Path::new(&user.profile_dir).join(USR_CLASS_DAT);
+    let at = match snapshot {
+        Some(s) => s.map(&file)?,
+        None => {
+            if let Ok(root) = RegKey::predef(winreg::enums::HKEY_USERS)
+                .open_subkey_with_flags(format!("{}_Classes", user.sid.0), KEY_READ)
+            {
+                return Ok(UserClasses {
+                    sources: user_class_sources(user.sid.clone(), root),
+                    _temp: None,
+                });
+            }
+            file
+        }
+    };
+    let temp = crate::hive_copy::HiveCopy::of(&at)?;
+    let root = RegKey::load_app_key_with_flags(temp.hive_path(), KEY_READ, 0)
+        .map_err(|e| crate::WinError::Invalid(format!("nạp hive lớp của user: {e}")))?;
+    Ok(UserClasses {
+        sources: user_class_sources(user.sid.clone(), root),
+        _temp: Some(temp),
+    })
+}
+
 /// Lý do không thu một gốc (đếm, không kèm nội dung).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClassSkip {
@@ -5225,5 +5280,81 @@ mod tests {
             let base = reg.open_machine(view, KEY_READ).unwrap();
             assert!(exists(&base, &p.root, view).unwrap().is_none());
         }
+    }
+
+    /// `UsrClass.dat` của user không đăng nhập (SID giả, không có `HKEY_USERS\<SID>_Classes`), không bản chụp: nạp bản
+    /// chép chỉ đọc, gốc `scope = user` có chủ; drop xóa bản chép; file gốc không đổi một byte. Không có file → lỗi.
+    #[test]
+    fn user_classes_from_hive_copy_read_only() {
+        let dir = TempDir::new("tos-test-usrclass").unwrap();
+        let file = dir.0.join(USR_CLASS_DAT);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        {
+            let hive = RegKey::load_app_key(&file, false).unwrap();
+            hive.create_subkey(r".acme").unwrap();
+            hive.create_subkey(r"Wow6432Node\CLSID").unwrap();
+        }
+        let before = fs::read(&file).unwrap();
+        let user = tos_model::UserProfile {
+            sid: Sid("S-1-5-21-1-2-3-1001".into()),
+            account: r"MAY\an".into(),
+            profile_dir: dir.0.to_string_lossy().into_owned(),
+            is_domain: false,
+        };
+        let uc = user_class_sources_from_snapshot(&user, None).unwrap();
+        let temp = uc._temp.as_ref().unwrap().dir_path().to_path_buf();
+        let s = uc.sources();
+        assert_eq!(s.len(), 2);
+        assert!(
+            s.iter()
+                .all(|c| c.scope == ClassScope::User && c.owner == Some(user.sid.clone()))
+        );
+        assert_eq!(s[0].view, ClassView::Native);
+        assert_eq!(s[1].view, ClassView::Wow32);
+        assert!(s[0].key.open_subkey_with_flags(".acme", KEY_READ).is_ok());
+        drop(uc);
+        assert!(!temp.exists(), "chưa xóa bản chép");
+        assert_eq!(fs::read(&file).unwrap(), before, "hive gốc bị ghi");
+        let gone = tos_model::UserProfile {
+            profile_dir: dir.0.join("khong-co").to_string_lossy().into_owned(),
+            ..user.clone()
+        };
+        assert!(user_class_sources_from_snapshot(&gone, None).is_err());
+        let bad = tos_model::UserProfile {
+            sid: Sid("S-1-5-18".into()),
+            ..user
+        };
+        assert!(user_class_sources_from_snapshot(&bad, None).is_err());
+    }
+
+    /// `UsrClass.dat` của user đang chạy test **từ bản chụp VSS** (file thật đang bị giữ): mở được, có gốc Classes.
+    #[test]
+    #[ignore = "chỉ chạy trên VM: cần admin (VSS) để chụp ổ hệ thống"]
+    fn vm_user_classes_from_snapshot() {
+        let me = crate::profile::current_user_sid().unwrap();
+        let user = crate::profile::list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.user)
+            .find(|u| u.sid.0 == me)
+            .unwrap();
+        let snap = crate::vss::Snapshot::create_with(
+            &[Path::new(&user.profile_dir)],
+            &crate::vss::SnapshotOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let uc = user_class_sources_from_snapshot(&user, Some(&snap)).unwrap();
+        assert!(uc._temp.is_some(), "phải là bản chép từ bản chụp");
+        assert!(!uc.sources().is_empty());
+        assert!(
+            uc.sources()
+                .iter()
+                .all(|c| c.owner.as_ref() == Some(&user.sid))
+        );
+        // Đọc được: liệt kê gốc (đuôi tệp, CLSID...) không lỗi.
+        collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
+        drop(uc);
+        drop(snap);
     }
 }

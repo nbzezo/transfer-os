@@ -55,6 +55,8 @@
             Source = 'crates/tos-win/src/settings/classes.rs'; Reopen = 'P5-1 (làn W)' }
         @{ Id = 'V-A3-17'; Binary = 'lib/tos_core'; Name = 'source::tests::vm_prepare_builds_copy_whole_app'
             Source = 'crates/tos-core/src/source.rs'; Reopen = 'P5-1b (làn C)' }
+        @{ Id = 'V-A3-18'; Binary = 'lib/tos_win'; Name = 'settings::classes::tests::vm_user_classes_from_snapshot'
+            Source = 'crates/tos-win/src/settings/classes.rs'; Reopen = 'P5-1b (làn C)' }
     )
     Manual = @(
         @{ Name = 'settings::printer::tests::connects_and_undoes_real_printer'; Source = 'crates/tos-win/src/settings/printer.rs'

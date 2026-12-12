@@ -10,20 +10,31 @@
 //!
 //! **Đọc trên bản chụp** (`read` ánh xạ đường thật vào bản chụp; không VSS thì chính đường thật): cây thư mục cài
 //! ([`BuildSource::walk_install`]), tệp của quy tắc, `.lnk` (gốc vị trí trên bản chụp), danh sách AppData/ProgramData
-//! cho heuristic, header PE, runtime, tìm tệp `.sys`.
+//! cho heuristic, header PE, runtime, tìm tệp `.sys`, đăng ký lớp của user (`UsrClass.dat` chép từ bản chụp rồi nạp
+//! bản chép chỉ đọc, `classes::user_class_sources_from_snapshot`).
+//!
+//! **Không đi ra ngoài bản chụp qua liên kết:** trước **mọi** lần tự liệt kê (đếm cây, tìm `.sys`, danh sách heuristic,
+//! thư mục cha của tệp quy tắc, PE, runtime), gốc và mọi thư mục cha dưới gốc ổ qua đúng kiểm của `walk`
+//! (`walk::check_walk_root`); không đạt → lỗi theo hướng chặn (cây: `WalkError::Failed`; `.sys`: lỗi = coi như có driver).
+//! Khi đệ quy không đi vào reparse point hay mục đám mây (`walk::is_link_or_cloud`, thuộc tính từ dữ liệu liệt kê).
 //!
 //! **Đọc sống, chỉ đọc** (ngoại lệ có chủ ý, lệch thời điểm với bản chụp vài giây tới vài phút; collector `tos-win` chưa
 //! có đường đọc từ bản chụp):
 //! - SCM (`collect_services`, `kernel_drivers_in`) và Task Scheduler (`collect_tasks`): là dịch vụ hệ thống, không có
 //!   trong bản chụp ổ đĩa;
 //! - `HKLM\SOFTWARE\Classes` (`machine_class_sources`) và khóa Uninstall (`read_inventory` trong `scan`);
-//! - HKCU của user cho `RegistryKey` (`SourceHive::user`: `HKEY_USERS\<SID>` hay bản chép `NTUSER.DAT` thật, C5) và cho
-//!   danh sách `HKCU\Software` (`UserHive::open_with`: hive đã nạp, hay bản chép, bản chụp khi `NTUSER.DAT` bị giữ).
-//!   Không bao giờ đọc HKCU của tiến trình này thay cho user khác.
+//! - HKCU của user cho `RegistryKey` (`SourceHive::user`: `HKEY_USERS\<SID>` hay bản chép `NTUSER.DAT` thật, C5);
+//! - danh sách `HKCU\Software` cho heuristic (`UserHive::open_with`: hive đã nạp, hay bản chép, bản chụp khi
+//!   `NTUSER.DAT` bị giữ). Chấp nhận vì danh sách chỉ dùng để **đoán** quy tắc, mục đoán mặc định không được chọn.
 //!
-//! **Chưa làm:** đăng ký lớp của user (`UsrClass.dat`): `tos-win` chưa có hàm trả `RegKey` gốc hive lớp của user từ
-//! bản chụp để dựng `user_class_sources`; tới khi có, chỉ thu đăng ký lớp của máy (HKLM). `TaskCollection` chưa trả task
-//! bị bỏ vì lý do khác ngoài quá lớn (C8): các task đó chỉ có trong log của collector.
+//! Không bao giờ đọc HKCU của tiến trình này thay cho user khác.
+//!
+//! **Thiếu đăng ký lớp của user** (không mở được `UsrClass.dat`): `components_in` vẫn trả kết quả HKLM và của user mở
+//! được; app cài theo user đó bị hạ khỏi `CopyWhole` ([`WinAppSource::walk_install`] từ chối cây, [`apply_class_gaps`]
+//! đặt lý do [`REASON_USER_CLASSES_UNREADABLE`]); app cài cho cả máy giữ nguyên, thêm [`NOTE_USER_CLASSES_MISSING`].
+//!
+//! **Chưa làm:** `TaskCollection` chưa trả task bị bỏ vì lý do khác ngoài quá lớn (C8): các task đó chỉ có trong log của
+//! collector.
 //!
 //! **Log (ADR 0008, C4):** chỉ số đếm, `SettingKind`, loại collector. Không ghi tên hiển thị app, hãng, mã winget,
 //! đường dẫn cài hay payload. Lỗi chi tiết của collector không vào log hay lời nhắn (có thể mang đường dẫn).
@@ -35,7 +46,8 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use tos_apps::build::{
-    AppsInput, BuildSource, ExistingItem, MAX_INSTALL_ITEMS, WalkError, WalkedTree, build_apps,
+    AppsInput, BuildSource, ExistingItem, MAX_INSTALL_ITEMS, REASON_TREE_UNREADABLE, WalkError,
+    WalkedTree, build_apps,
 };
 use tos_apps::heuristic::{Entry, Listing};
 use tos_apps::rules::{AppDataDirs, FileTarget, KnownFolders, RegTarget, RuleSet};
@@ -44,13 +56,16 @@ use tos_apps::scan::{ScanResult, Scope};
 use tos_apps::tier_b::{DriverScan, FoundComponent, TierBSource};
 use tos_apps::winget::WingetMap;
 use tos_model::{
-    AppRecord, AppStrategy, Arch, Collected, DirItem, ItemId, ItemKind, LogicalPath,
+    AppRecord, AppStrategy, Arch, Collected, DirItem, InstallScope, ItemId, ItemKind, LogicalPath,
     MAX_APP_NOTE_CHARS, MAX_APP_NOTES, PathRoot, RegHive, SettingItem, SettingKind, Sid,
     UserProfile,
 };
 use tos_win::profile::{KnownFolder, UserHive};
 use tos_win::regkey::{Limits, SourceHive, collect_key_tree};
-use tos_win::settings::classes::{ClassCollection, collect_classes, machine_class_sources};
+use tos_win::settings::classes::{
+    ClassCollection, UserClasses, collect_classes, machine_class_sources,
+    user_class_sources_from_snapshot,
+};
 use tos_win::settings::cloud::CloudFolder;
 use tos_win::settings::guard::{normalize_path, points_into_path};
 use tos_win::settings::service::{ServicePayload, collect_services, kernel_drivers_in};
@@ -59,7 +74,7 @@ use tos_win::settings::shortcut::{
 };
 use tos_win::settings::task::{TaskPayload, TaskPrincipal, collect_tasks};
 use tos_win::vss::Snapshot;
-use tos_win::walk::{Exclusions, read_sddl, walk};
+use tos_win::walk::{Exclusions, check_walk_root, is_link_or_cloud, read_sddl, walk};
 
 use crate::source::{Notes, Scanned, item_bytes};
 
@@ -91,6 +106,14 @@ pub const NOTE_RECREATE_SHORTCUT_SKIPPED: &str =
 /// Ghi chú app: đăng ký lớp hay liên kết đuôi tệp quá lớn để mang sang.
 pub const NOTE_RECREATE_CLASS: &str =
     "Đặt lại bằng tay trên máy mới đăng ký lớp hay liên kết đuôi tệp quá lớn để mang sang:";
+
+/// Lý do hạ app cài theo user khỏi chép nguyên khối khi không đọc được đăng ký lớp (`UsrClass.dat`) của user đó: liên
+/// kết tệp, COM của app có thể nằm ở đó mà không mang sang được.
+pub const REASON_USER_CLASSES_UNREADABLE: &str = "Không đọc được đăng ký lớp của người dùng (liên kết tệp, COM) nên \
+     không chép nguyên khối được: cài lại bằng tay.";
+/// Ghi chú app cài cho cả máy chép nguyên khối khi không đọc được đăng ký lớp của một số user.
+pub const NOTE_USER_CLASSES_MISSING: &str = "Không đọc được đăng ký lớp (liên kết tệp, COM) của một số người dùng: \
+     kiểm tra và đặt lại bằng tay trên máy mới nếu thiếu.";
 
 /// Trần số mục khi tìm tệp `.sys` trong một thư mục cài (C1). Vượt → không kiểm hết → coi như có driver.
 pub const MAX_SYS_SCAN: usize = 5 * MAX_INSTALL_ITEMS;
@@ -471,11 +494,14 @@ fn list_two(read: ReadPath, real: &Path) -> Vec<Entry> {
 }
 
 fn subdirs(dir: &Path) -> Vec<String> {
+    if check_walk_root(dir).is_err() {
+        return Vec::new();
+    }
     let Ok(list) = fs::read_dir(dir) else {
         return Vec::new();
     };
     list.flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .filter(|e| plain(e) == Some(true))
         .filter_map(|e| e.file_name().into_string().ok())
         .take(MAX_LISTING)
         .collect()
@@ -649,7 +675,11 @@ pub(crate) struct WinAppSource<'a> {
     roots: &'a AppRoots,
     /// Mọi thư mục cài (đường thật) của lần quét.
     all_dirs: Vec<PathBuf>,
+    /// Thư mục cài (đổi được) và phạm vi cài của app quét được, để biết thư mục nào của app cài theo user.
+    scopes: Vec<(LogicalPath, Scope)>,
     read: ReadPath<'a>,
+    /// Bản chụp: hive lớp của user (`UsrClass.dat`) chép từ đây.
+    snapshot: Option<&'a Snapshot>,
     cache: RefCell<Cache>,
 }
 
@@ -666,6 +696,10 @@ struct Cache {
     any_driver: Option<Result<bool, ()>>,
     /// Hive user cho `reg_tree` (mở một lần mỗi user); `None` = không mở được.
     hives: HashMap<String, Option<SourceHive>>,
+    /// Đăng ký lớp của user (`UsrClass.dat`, mở một lần mỗi user, giữ tới hết lần dựng); `None` = không mở được.
+    classes: HashMap<String, Option<UserClasses>>,
+    /// Thư mục cài đã từ chối duyệt vì không đọc được đăng ký lớp của user cài app.
+    refused: Vec<LogicalPath>,
 }
 
 impl<'a> WinAppSource<'a> {
@@ -683,9 +717,54 @@ impl<'a> WinAppSource<'a> {
             clouds,
             roots,
             all_dirs: dirs.iter().map(|(_, p)| p.clone()).collect(),
+            scopes: Vec::new(),
             read,
+            snapshot: None,
             cache: RefCell::new(Cache::default()),
         }
+    }
+
+    /// Đăng ký lớp của user: chép từ `snapshot`; `scopes` (thư mục cài, phạm vi cài) để biết app nào cài theo user.
+    pub(crate) fn with_user_classes(
+        mut self,
+        scopes: Vec<(LogicalPath, Scope)>,
+        snapshot: Option<&'a Snapshot>,
+    ) -> Self {
+        self.scopes = scopes;
+        self.snapshot = snapshot;
+        self
+    }
+
+    /// Mở (một lần) đăng ký lớp của user `sid` trong gói; `false` = không mở được (thiếu file, lỗi nạp).
+    fn classes_ok(&self, sid: &Sid) -> bool {
+        let mut cache = self.cache.borrow_mut();
+        cache
+            .classes
+            .entry(sid.0.clone())
+            .or_insert_with(|| {
+                let user = self.users.iter().find(|u| &u.sid == sid)?;
+                user_class_sources_from_snapshot(user, self.snapshot)
+                    .inspect_err(|_| tracing::warn!("user class hive not readable"))
+                    .ok()
+            })
+            .is_some()
+    }
+
+    /// Thư mục cài `dir` thuộc app cài theo một user mà đăng ký lớp của user đó không đọc được.
+    fn user_classes_missing_for(&self, dir: &LogicalPath) -> bool {
+        self.scopes.iter().any(|(d, scope)| {
+            same_path(d, dir) && matches!(scope, Scope::User(sid) if !self.classes_ok(sid))
+        })
+    }
+
+    /// Có user trong gói mà đăng ký lớp không đọc được (sau khi đã thử mở cho mọi user).
+    fn any_user_classes_missing(&self) -> bool {
+        self.users.iter().any(|u| !self.classes_ok(&u.sid))
+    }
+
+    /// Thư mục cài đã từ chối vì thiếu đăng ký lớp của user.
+    fn refused(&self) -> Vec<LogicalPath> {
+        self.cache.borrow().refused.clone()
     }
 
     /// Đường đọc của `p`: `Ok(None)` khi đường thật không có trên máy, `Err(NotSnapshotted)` khi có mà không ánh xạ
@@ -776,10 +855,26 @@ impl<'a> WinAppSource<'a> {
                 });
             }
         }
-        // Chỉ HKLM: đăng ký lớp của user (`UsrClass.dat`) chưa đọc được (doc module).
+        // HKLM rồi `UsrClass.dat` của từng user mở được (thiếu thì `classes_ok` ghi nhận, `apply_class_gaps` hạ app).
         let sources = machine_class_sources().map_err(|_| fail("class_registration"))?;
-        let classes = collect_classes(&sources, reals, roots_table)
+        let mut classes = collect_classes(&sources, reals, roots_table)
             .map_err(|_| fail("class_registration"))?;
+        for u in self.users {
+            if !self.classes_ok(&u.sid) {
+                continue;
+            }
+            let cache = self.cache.borrow();
+            let Some(Some(uc)) = cache.classes.get(&u.sid.0) else {
+                continue;
+            };
+            let more = collect_classes(uc.sources(), reals, roots_table)
+                .map_err(|_| fail("class_registration"))?;
+            classes.items.extend(more.items);
+            classes.too_large.extend(more.too_large);
+            for (why, n) in more.skipped {
+                *classes.skipped.entry(why).or_default() += n;
+            }
+        }
         issues.of_classes(&classes);
         for f in classes.items {
             if let Some((d, _)) = by_real(&f.install_dir) {
@@ -837,31 +932,29 @@ impl<'a> WinAppSource<'a> {
         r
     }
 
-    /// Tệp `.sys` trong cây `at` (đường đọc), không đi theo liên kết. Vượt [`MAX_SYS_SCAN`] mục → lỗi.
+    /// Tệp `.sys` trong cây `at` (đường đọc). Trước khi liệt kê: gốc và mọi thư mục cha qua đúng kiểm của `walk`
+    /// (`check_walk_root`); không đạt (junction, thư mục đám mây) → lỗi, tức coi như có driver (mặc định chặn). Không đi
+    /// vào reparse point hay mục đám mây. Vượt [`MAX_SYS_SCAN`] mục → lỗi.
     fn has_sys(at: &Path) -> Result<bool, String> {
+        match fs::symlink_metadata(at) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            _ => {}
+        }
+        check_walk_root(at).map_err(|_| "thư mục cài là liên kết hay đám mây".to_string())?;
         let mut stack = vec![at.to_path_buf()];
         let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
-            let list = match fs::read_dir(&dir) {
-                Ok(l) => l,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == at => {
-                    return Ok(false);
-                }
-                Err(_) => return Err("không đọc được thư mục".into()),
-            };
+            let list = fs::read_dir(&dir).map_err(|_| "không đọc được thư mục".to_string())?;
             for e in list {
                 let e = e.map_err(|_| "không đọc được thư mục".to_string())?;
                 seen += 1;
                 if seen > MAX_SYS_SCAN {
                     return Err("quá nhiều tệp".into());
                 }
-                let t = e
-                    .file_type()
-                    .map_err(|_| "không đọc được tệp".to_string())?;
-                if t.is_symlink() {
+                let Some(is_dir) = plain(&e) else {
                     continue;
-                }
-                if t.is_dir() {
+                };
+                if is_dir {
                     stack.push(e.path());
                 } else if e
                     .file_name()
@@ -910,8 +1003,10 @@ fn tree_items(hive: &SourceHive, t: &RegTarget) -> Result<Vec<ItemKind>, String>
 }
 
 /// Cây thư mục cài trên đường đọc `at` (`dir` là đường dẫn logic của chính nó), gồm cả `Directory` của `dir`. Mọi mục
-/// `walk` bỏ (loại trừ trong `excludes`, liên kết, tệp đám mây, tên lạ, lỗi đọc) tính vào `skipped`. Đếm trước bằng
-/// `read_dir` (không đọc metadata): quá `max_items` thì dừng ngay, không giữ cả cây lớn trong bộ nhớ.
+/// `walk` bỏ (loại trừ trong `excludes`, liên kết, tệp đám mây, tên lạ, lỗi đọc) tính vào `skipped`. Trước mọi lần liệt
+/// kê: gốc và mọi thư mục cha qua đúng kiểm của `walk` (`check_walk_root`: junction ở bất kỳ cấp nào có thể dẫn ra
+/// ngoài bản chụp) → không đạt thì `Failed`. Đếm trước bằng `read_dir` (thuộc tính từ dữ liệu liệt kê, không đi vào
+/// reparse point hay mục đám mây): quá `max_items` thì dừng ngay, không giữ cả cây lớn trong bộ nhớ.
 pub(crate) fn walk_tree(
     at: &Path,
     dir: &LogicalPath,
@@ -919,9 +1014,12 @@ pub(crate) fn walk_tree(
     max_items: usize,
 ) -> Result<WalkedTree, WalkError> {
     let md = fs::symlink_metadata(at).map_err(|e| WalkError::Failed(e.kind().to_string()))?;
-    if !md.is_dir() || md.file_attributes() & 0x400 != 0 {
+    if !md.is_dir() || is_link_or_cloud(md.file_attributes()) {
         return Err(WalkError::Failed("không phải thư mục thường".into()));
     }
+    check_walk_root(at).map_err(|_| {
+        WalkError::Failed("thư mục cài nằm dưới liên kết hay thư mục đám mây".into())
+    })?;
     if count_over(at, max_items) {
         return Ok(WalkedTree {
             items: Vec::new(),
@@ -945,8 +1043,8 @@ pub(crate) fn walk_tree(
     })
 }
 
-/// Cây dưới `at` (tính cả `at`) có hơn `max` mục không. Không đi theo liên kết; thư mục không đọc được bỏ qua (`walk`
-/// sẽ báo).
+/// Cây dưới `at` (tính cả `at`, gốc đã qua `check_walk_root`) có hơn `max` mục không. Không đi vào reparse point hay
+/// mục đám mây; thư mục không đọc được bỏ qua (`walk` sẽ báo, tính vào `skipped`).
 fn count_over(at: &Path, max: usize) -> bool {
     let mut n = 1usize;
     let mut stack = vec![at.to_path_buf()];
@@ -959,12 +1057,19 @@ fn count_over(at: &Path, max: usize) -> bool {
             if n > max {
                 return true;
             }
-            if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+            if plain(&e) == Some(true) {
                 stack.push(e.path());
             }
         }
     }
     false
+}
+
+/// Mục thường để đi tiếp: `Some(là thư mục)`; reparse point, mục đám mây hay không đọc được thuộc tính → `None`. Thuộc
+/// tính lấy từ dữ liệu liệt kê thư mục (không mở mục), cùng phép thử `walk` dùng (`is_link_or_cloud`).
+fn plain(e: &fs::DirEntry) -> Option<bool> {
+    let md = e.metadata().ok()?;
+    (!is_link_or_cloud(md.file_attributes())).then(|| md.is_dir())
 }
 
 /// `p` nằm dưới hoặc bằng `dir`: cùng gốc, theo thành phần, không phân biệt hoa thường (như `Manifest::check_apps`).
@@ -1038,6 +1143,10 @@ impl TierBSource for WinAppSource<'_> {
 
     fn pe_arch(&self, file: &LogicalPath) -> Option<Arch> {
         let at = self.read_of(file).ok()??;
+        check_walk_root(at.parent()?).ok()?;
+        if is_link_or_cloud(fs::symlink_metadata(&at).ok()?.file_attributes()) {
+            return None;
+        }
         let mut f = fs::File::open(&at).ok()?;
         let len = f.metadata().ok()?.len();
         tos_apps::runtime::pe_arch(&mut f, len)
@@ -1062,6 +1171,14 @@ impl BuildSource for WinAppSource<'_> {
     /// Duyệt trên bản chụp, **không** loại trừ gì: mọi mục `walk` bỏ đều tính vào `skipped` (cổng ADR 0014 mục 8 ở
     /// máy đích không mở khi thiếu tệp).
     fn walk_install(&self, dir: &LogicalPath, max_items: usize) -> Result<WalkedTree, WalkError> {
+        // App cài theo user mà đăng ký lớp của user đó không đọc được: không chép nguyên khối (liên kết tệp, COM của app
+        // có thể thiếu). `build_apps` hạ app với lý do cây không đọc được, `apply_class_gaps` thay bằng lý do đúng.
+        if self.user_classes_missing_for(dir) {
+            self.cache.borrow_mut().refused.push(dir.clone());
+            return Err(WalkError::Failed(
+                "không đọc được đăng ký lớp của người dùng".into(),
+            ));
+        }
         let at = self
             .read_of(dir)?
             .ok_or_else(|| WalkError::Failed("thư mục cài không có".into()))?;
@@ -1115,7 +1232,7 @@ impl BuildSource for WinAppSource<'_> {
 
     fn runtimes(&self, dir: &LogicalPath) -> RuntimeNeeds {
         match self.read_of(dir) {
-            Ok(Some(at)) => tos_apps::runtime::detect_runtimes(&at),
+            Ok(Some(at)) if check_walk_root(&at).is_ok() => tos_apps::runtime::detect_runtimes(&at),
             _ => RuntimeNeeds::default(),
         }
     }
@@ -1127,6 +1244,8 @@ fn target_file(at: &Path, path: &LogicalPath) -> Result<Vec<ItemKind>, String> {
     let Some(parent) = at.parent() else {
         return Ok(Vec::new());
     };
+    check_walk_root(parent)
+        .map_err(|_| "thư mục nằm dưới liên kết hay thư mục đám mây".to_string())?;
     let (dir_rel, name) = path.rel.rsplit_once('\\').unwrap_or(("", &path.rel));
     let join = |n: &str| {
         if dir_rel.is_empty() {
@@ -1150,6 +1269,49 @@ fn target_file(at: &Path, path: &LogicalPath) -> Result<Vec<ItemKind>, String> {
         .into_iter()
         .filter(|k| matches!(k, ItemKind::File(f) if f.path.rel.to_lowercase() == want))
         .collect())
+}
+
+/// Thiếu đăng ký lớp của user (CHẶN 2 soát #241): app có thư mục cài bị [`WinAppSource::walk_install`] từ chối (đã bị
+/// `build_apps` hạ khỏi `CopyWhole` với [`REASON_TREE_UNREADABLE`]) nhận lý do đúng
+/// [`REASON_USER_CLASSES_UNREADABLE`]; còn user thiếu thì app cài cho cả máy vẫn chép nguyên khối nhận
+/// [`NOTE_USER_CLASSES_MISSING`].
+pub(crate) fn apply_class_gaps(
+    records: &mut [AppRecord],
+    refused: &[LogicalPath],
+    any_missing: bool,
+) {
+    for r in records.iter_mut() {
+        let was_refused = r
+            .install_dir
+            .as_ref()
+            .is_some_and(|d| refused.iter().any(|x| same_path(x, d)));
+        if was_refused
+            && r.strategy == AppStrategy::ManualOnly
+            && r.reasons.last().map(String::as_str) == Some(REASON_TREE_UNREADABLE)
+        {
+            r.reasons.pop();
+            r.reasons.push(REASON_USER_CLASSES_UNREADABLE.into());
+        }
+        if any_missing
+            && r.strategy == AppStrategy::CopyWhole
+            && matches!(r.scope, Some(InstallScope::Machine))
+        {
+            add_notes(r, &[NOTE_USER_CLASSES_MISSING.to_string()]);
+        }
+    }
+}
+
+/// [`apply_class_gaps`] với kết quả của `src` (thử mở đăng ký lớp của mọi user trong gói).
+pub(crate) fn class_gaps(records: &mut [AppRecord], src: &WinAppSource) {
+    // Chỉ mở hive lớp của mọi user khi có app cho cả máy còn chép nguyên khối (cần ghi chú).
+    let machine_copy = records.iter().any(|r| {
+        r.strategy == AppStrategy::CopyWhole && matches!(r.scope, Some(InstallScope::Machine))
+    });
+    let missing = machine_copy && src.any_user_classes_missing();
+    apply_class_gaps(records, &src.refused(), missing);
+    if missing {
+        tracing::warn!("app records adjusted for unreadable user class hives");
+    }
 }
 
 /// Ghi chú "tạo lại bằng tay" cho mọi app `CopyWhole` (doc [`WinAppSource::recreate_notes`]).
@@ -1487,8 +1649,9 @@ mod tests {
 
     // ---- build_into với BuildSource giả ----
 
-    /// App giả cài ở `ProgramFiles\Acme`: cây hai tệp, một service.
-    struct Fake;
+    /// App giả cài ở `ProgramFiles\Acme`: cây hai tệp, một service. Thư mục trong danh sách: từ chối duyệt (như
+    /// [`WinAppSource::walk_install`] khi thiếu đăng ký lớp của user).
+    struct Fake(Vec<LogicalPath>);
 
     impl TierBSource for Fake {
         fn components_in(&self, dirs: &[LogicalPath]) -> Result<Vec<FoundComponent>, String> {
@@ -1531,9 +1694,16 @@ mod tests {
 
     impl BuildSource for Fake {
         fn to_logical(&self, loc: &str, _: &Scope) -> Option<LogicalPath> {
-            roots().logical(loc)
+            AppRoots::from_table(vec![
+                (PathRoot::ProgramFiles, PathBuf::from(r"C:\PF")),
+                (PathRoot::Profile(sid(1001)), PathBuf::from(r"C:\Users\an")),
+            ])
+            .logical(loc)
         }
         fn walk_install(&self, dir: &LogicalPath, _: usize) -> Result<WalkedTree, WalkError> {
+            if self.0.iter().any(|d| same_path(d, dir)) {
+                return Err(WalkError::Failed("từ chối".into()));
+            }
             Ok(WalkedTree {
                 items: vec![
                     ItemKind::Directory(DirItem {
@@ -1595,22 +1765,7 @@ mod tests {
         scan.paths.insert(ItemId(0), PathBuf::from(r"X:\a.txt"));
         scan.total_bytes = 5;
         let apps = ScanResult {
-            apps: vec![ScannedApp {
-                name: "Acme".into(),
-                version: Some("1.0".into()),
-                publisher: Some("Acme Inc".into()),
-                install_location: Some(r"C:\PF\Acme".into()),
-                sources: vec![AppSource::UninstallKey],
-                scope: Scope::Machine,
-                arch: Some(Arch::X64),
-                uninstall_keys: vec![],
-                uninstall_string: None,
-                msi_product_code: None,
-                package_full_name: None,
-                package_family: None,
-                estimated_size_kb: None,
-                display_icon: None,
-            }],
+            apps: vec![scanned("Acme", r"C:\PF\Acme", Scope::Machine)],
             winget_installed: Default::default(),
             warnings: vec![],
         };
@@ -1626,7 +1781,7 @@ mod tests {
         };
         let mut notes = Quiet::default();
         let read = |p: &LogicalPath| Some(PathBuf::from(format!(r"\\?\GLOBALROOT\snap\{}", p.rel)));
-        let (records, first) = build_into(&parts, &Fake, &read, &mut scan, &mut notes);
+        let (records, first) = build_into(&parts, &Fake(vec![]), &read, &mut scan, &mut notes);
         assert_eq!(first, 1);
         assert_eq!(records.len(), 1);
         let a = &records[0];
@@ -1651,7 +1806,31 @@ mod tests {
             |i| matches!(&i.kind, ItemKind::Setting(s) if s.kind == SettingKind::Service)
                 && a.components.contains(&i.id)
         ));
-        let m = Manifest {
+        manifest(&users, &scan, records).check_apps().unwrap();
+        assert!(notes.0.is_empty(), "{:?}", notes.0);
+    }
+
+    fn scanned(name: &str, loc: &str, scope: Scope) -> ScannedApp {
+        ScannedApp {
+            name: name.into(),
+            version: Some("1.0".into()),
+            publisher: Some("Hãng".into()),
+            install_location: Some(loc.into()),
+            sources: vec![AppSource::UninstallKey],
+            scope,
+            arch: Some(Arch::X64),
+            uninstall_keys: vec![],
+            uninstall_string: None,
+            msi_product_code: None,
+            package_full_name: None,
+            package_family: None,
+            estimated_size_kb: None,
+            display_icon: None,
+        }
+    }
+
+    fn manifest(users: &[UserProfile], scan: &Scanned, apps: Vec<AppRecord>) -> Manifest {
+        Manifest {
             schema_version: SCHEMA_VERSION,
             base: None,
             presync: false,
@@ -1667,9 +1846,197 @@ mod tests {
             },
             users: users.to_vec(),
             items: scan.items.clone(),
-            apps: records,
+            apps,
+        }
+    }
+
+    /// CHẶN 2 (soát #241): không mở được đăng ký lớp của user → app cài theo user đó bị `build_apps` hạ khỏi
+    /// `CopyWhole` (cây bị từ chối) và nhận lý do cố định; app cài cho cả máy vẫn chép nguyên khối, thêm ghi chú; gói
+    /// vẫn qua `check_apps`.
+    #[test]
+    fn missing_user_classes_demotes_user_app_only() {
+        let users = [user(1001, r"C:\Users\an")];
+        let user_dir =
+            LogicalPath::new(PathRoot::Profile(sid(1001)), r"AppData\Local\Programs\Beta").unwrap();
+        let apps = ScanResult {
+            apps: vec![
+                scanned("Acme", r"C:\PF\Acme", Scope::Machine),
+                scanned(
+                    "Beta",
+                    r"C:\Users\an\AppData\Local\Programs\Beta",
+                    Scope::User(sid(1001)),
+                ),
+            ],
+            winget_installed: Default::default(),
+            warnings: vec![],
         };
-        m.check_apps().unwrap();
-        assert!(notes.0.is_empty(), "{:?}", notes.0);
+        let parts = BuildParts {
+            scan: &apps,
+            rules: &RuleSet::default(),
+            winget_map: &WingetMap::default(),
+            users: &users,
+            known: &BTreeMap::new(),
+            listing: &Listing::default(),
+            outlook_items: &[],
+        };
+        let mut scan = Scanned::default();
+        let read = |p: &LogicalPath| Some(PathBuf::from(format!(r"X:\{}", p.rel)));
+        let fake = Fake(vec![user_dir.clone()]);
+        let (mut records, _) = build_into(&parts, &fake, &read, &mut scan, &mut Quiet::default());
+        apply_class_gaps(&mut records, std::slice::from_ref(&user_dir), true);
+        let by = |n: &str| records.iter().find(|r| r.name == n).unwrap();
+        let beta = by("Beta");
+        assert_eq!(beta.strategy, AppStrategy::ManualOnly);
+        assert_eq!(
+            beta.reasons.last().map(String::as_str),
+            Some(REASON_USER_CLASSES_UNREADABLE)
+        );
+        assert!(beta.components.is_empty() && beta.main_exe.is_none());
+        let acme = by("Acme");
+        assert_eq!(acme.strategy, AppStrategy::CopyWhole, "{:?}", acme.reasons);
+        assert!(acme.notes.iter().any(|n| n == NOTE_USER_CLASSES_MISSING));
+        assert!(!beta.notes.iter().any(|n| n == NOTE_USER_CLASSES_MISSING));
+        manifest(&users, &scan, records.clone())
+            .check_apps()
+            .unwrap();
+        // Đủ đăng ký lớp: không đổi gì.
+        let mut again = records.clone();
+        let before = again.clone();
+        apply_class_gaps(&mut again, &[], false);
+        assert_eq!(again, before);
+    }
+
+    /// `WinAppSource::walk_install`: app cài theo user mà `UsrClass.dat` của user không mở được (không có file, SID giả
+    /// không nạp) → từ chối duyệt, ghi nhận thư mục; app cài cho cả máy duyệt bình thường.
+    #[test]
+    fn walk_install_refuses_user_app_without_classes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("an");
+        let pf_dir = tmp.path().join("PF");
+        fs::create_dir_all(home.join(r"AppData\Local\Programs\Beta")).unwrap();
+        fs::create_dir_all(pf_dir.join("Acme")).unwrap();
+        fs::write(pf_dir.join(r"Acme\a.exe"), b"MZ").unwrap();
+        let u = [user(1001, &home.to_string_lossy())];
+        let roots =
+            AppRoots::from_table(vec![(PathRoot::ProgramFiles, pf_dir.clone())]).with_users(&u);
+        let beta =
+            LogicalPath::new(PathRoot::Profile(sid(1001)), r"AppData\Local\Programs\Beta").unwrap();
+        let scopes = vec![
+            (beta.clone(), Scope::User(sid(1001))),
+            (pf("Acme"), Scope::Machine),
+        ];
+        let live = |p: &Path| Some(p.to_path_buf());
+        let src =
+            WinAppSource::new(&u, &[], &[], &roots, &[], &live).with_user_classes(scopes, None);
+        assert!(matches!(
+            src.walk_install(&beta, 100),
+            Err(WalkError::Failed(_))
+        ));
+        assert_eq!(src.refused(), [beta]);
+        assert_eq!(src.walk_install(&pf("Acme"), 100).unwrap().items.len(), 2);
+        assert!(src.any_user_classes_missing());
+    }
+
+    /// CHẶN 1 (soát #241): thư mục cài nằm dưới junction (dẫn ra ngoài bản chụp) → không liệt kê gì qua junction:
+    /// `walk_tree` lỗi, `has_sys` lỗi (coi như có driver), danh sách heuristic rỗng. Junction **bên trong** thư mục cài
+    /// không được đi vào: không đếm, không tìm `.sys` qua nó, `walk` tính nó vào `skipped`.
+    #[test]
+    fn junction_never_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(real.join(r"Acme\bin")).unwrap();
+        fs::write(real.join(r"Acme\a.exe"), b"MZ").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("drv.sys"), b"x").unwrap();
+        for i in 0..10 {
+            fs::write(outside.join(format!("f{i}")), b"x").unwrap();
+        }
+        let junction = |link: &Path, target: &Path| {
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "mklink /J lỗi");
+        };
+        junction(&tmp.path().join("j"), &real);
+        junction(&real.join(r"Acme\link"), &outside);
+        let dir = pf("Acme");
+        let none = Exclusions::new(Vec::<String>::new());
+        // Gốc dưới junction.
+        let via = tmp.path().join(r"j\Acme");
+        assert!(matches!(
+            walk_tree(&via, &dir, &none, 100),
+            Err(WalkError::Failed(_))
+        ));
+        assert!(WinAppSource::has_sys(&via).is_err());
+        assert!(subdirs(&tmp.path().join("j")).is_empty());
+        assert!(matches!(
+            walk_tree(&tmp.path().join("j"), &dir, &none, 100),
+            Err(WalkError::Failed(_))
+        ));
+        // Junction bên trong: không đi vào.
+        let at = real.join("Acme");
+        assert_eq!(WinAppSource::has_sys(&at), Ok(false));
+        assert!(!count_over(&at, 4), "gốc + bin + a.exe + link = 4");
+        let w = walk_tree(&at, &dir, &none, 4).unwrap();
+        assert!(!w.over_limit);
+        assert_eq!(w.skipped, 1, "junction tính là bỏ sót");
+        assert_eq!(w.items.len(), 3, "gốc + bin + a.exe");
+        assert_eq!(subdirs(&real), ["Acme"]);
+        assert_eq!(subdirs(&at), ["bin"]);
+    }
+
+    /// NÊN 4 (soát #241): thư mục con bị từ chối đọc (ACE cấm liệt kê cho chính user chạy test) → không làm hỏng cả lượt,
+    /// mục bỏ sót tính vào `skipped` (cổng chép nguyên khối đóng, `build_apps` hạ app).
+    #[test]
+    fn denied_subdir_counts_as_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().join("Acme");
+        let locked = at.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(at.join("a.exe"), b"MZ").unwrap();
+        fs::write(locked.join("secret.dat"), b"x").unwrap();
+        let me = tos_win::profile::current_user_sid().unwrap();
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&locked)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        struct Unlock<F: Fn(&[&str]) -> bool>(F, String);
+        impl<F: Fn(&[&str]) -> bool> Drop for Unlock<F> {
+            fn drop(&mut self) {
+                (self.0)(&["/remove:d", self.1.as_str()]);
+            }
+        }
+        let grant = format!("*{me}");
+        assert!(icacls(&["/deny", &format!("{grant}:(RD)")]), "icacls /deny");
+        let _unlock = Unlock(icacls, grant);
+        let w = walk_tree(
+            &at,
+            &pf("Acme"),
+            &Exclusions::new(Vec::<String>::new()),
+            100,
+        )
+        .unwrap();
+        assert!(w.skipped >= 1, "thư mục không đọc được phải tính là bỏ sót");
+        assert!(
+            !w.items
+                .iter()
+                .any(|k| matches!(k, ItemKind::File(f) if f.path.rel.ends_with("secret.dat")))
+        );
+        assert!(
+            w.items
+                .iter()
+                .any(|k| matches!(k, ItemKind::File(f) if f.path.rel.ends_with("a.exe")))
+        );
     }
 }
