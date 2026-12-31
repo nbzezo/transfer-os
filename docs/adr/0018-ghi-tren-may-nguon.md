@@ -67,7 +67,7 @@ trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó
 | 1 | `%ProgramData%\TransferOS\staging\` (tạo, DACL, xóa run cũ) | agent, khởi động | Có, nếu `TransferOS\` đã có (máy từng làm đích); máy sạch thì không (`open_root` không tạo gốc) | **Mở trễ theo vai** (mục 2) |
 | 2 | `%LOCALAPPDATA%\com.transferos.gui\EBWebView` (+ Session Storage) | GUI/WebView2, khởi động | Có | **Ngoại lệ hẹp** (mục 1) |
 | 3 | Bản chụp VSS (vùng shadow trong System Volume Information) | agent: `Scan` (giữ tới khi gửi/xuất xong); CLI: `export`, `send` (`tos-cli scan` không chụp) | Có | **Ngoại lệ** (ADR 0002): cần để đọc file đang mở. Không bền (`VSS_CTX_BACKUP`), xóa khi xong; đường WMI có journal ShadowID đang tắt. Làn C xét chụp lúc `start`/`export_to` thay vì lúc `scan` để giữ bản chụp ngắn hơn (việc sau, không chặn). |
-| 4 | `%TEMP%\tos-hive-<pid>-<n>\NTUSER.DAT` (+ `.LOG1/.LOG2`): bản chép hive của user không đăng nhập để nạp bằng `RegLoadAppKeyW` | tos-win (`list_profiles`, collector cài đặt) qua agent, CLI: scan/export/send; **và trước khi biết vai**: `TargetInfo`, `Preflight` gọi `detect_target → list_profiles → UserHive::open` (GUI có thể gọi trước ghép đôi); kèm dọn bản chép sót | Có | **Ngoại lệ tạm**, kèm điều kiện (mục 4); về lâu dài **bỏ** bằng cách đọc hive offline thẳng từ bản chụp (làn W) |
+| 4 | `%TEMP%\tos-hive-<pid>-<n>\NTUSER.DAT` (+ `.LOG1/.LOG2`): bản chép hive của user không đăng nhập để nạp bằng `RegLoadAppKeyW`; cả bản chép `UsrClass.dat` (+ `.LOG1/.LOG2`) của user không đăng nhập (P5-1b, đăng ký lớp của app) | tos-win (`list_profiles`, collector cài đặt, `user_class_sources_from_snapshot`) qua agent, CLI: scan/export/send; **và trước khi biết vai**: `TargetInfo`, `Preflight` gọi `detect_target → list_profiles → UserHive::open` (GUI có thể gọi trước ghép đôi); kèm dọn bản chép sót | Có | **Ngoại lệ tạm**, kèm điều kiện (mục 4); về lâu dài **bỏ** bằng cách đọc hive offline thẳng từ bản chụp (làn W) |
 | 5 | Gói xuất ra thư mục (`chunks\`, `received.jsonl`, `*.tmp`, `tos-export.log`) | CLI, agent: export | Không, khi là ổ rời. Ổ hệ thống và ổ đang chụp bị chặn; **ổ trong khác** (ví dụ `D:`) CLI chỉ cảnh báo, agent không cảnh báo | **Giữ**, siết ổ trong (mục 5) |
 | 6 | Gói xuất vào thư mục OneDrive/Google Drive (P6-3, chưa nối ở máy nguồn) | agent, CLI: export qua đám mây | Chưa | **Ngoại lệ có điều kiện** (mục 6) |
 | 7 | MRU của hộp chọn thư mục (HKCU `ComDlg32`) | Windows, khi GUI mở hộp chọn | Có | **Ngoại lệ của hệ điều hành**: không tránh được khi dùng hộp chọn chuẩn; không chứa dữ liệu chuyển |
@@ -95,6 +95,8 @@ trong khi file chứa bí mật của user khác (hive HKCU). Cho tới khi có 
   khởi động sau thời điểm tạo thư mục (PID bị dùng lại); chủ sở hữu thư mục phải là Administrators/tài khoản đang chạy;
   xóa theo handle, không theo reparse point.
 - Không log đường dẫn hay nội dung hive.
+- Bản chép `UsrClass.dat` (+ `.LOG1`, `.LOG2`) của user không đăng nhập (P5-1b, chép từ bản chụp để đọc đăng ký lớp của
+  app) theo đúng các điều kiện trên: cùng `HiveCopy`, cùng DACL, cùng cách xóa và dọn bản sót.
 
 ### 5. Ổ xuất gói: ổ trong khác
 
