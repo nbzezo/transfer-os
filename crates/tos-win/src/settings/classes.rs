@@ -2327,14 +2327,17 @@ pub struct ClassSource {
 }
 
 /// `HKLM\SOFTWARE\Classes` của máy đang chạy (máy nguồn chỉ đọc), hai nhánh (`KEY_WOW64_64KEY`,
-/// `KEY_WOW64_32KEY`).
+/// `KEY_WOW64_32KEY`). Mở từng cấp không theo liên kết; một cấp là liên kết → `Err`.
 pub fn machine_class_sources() -> crate::Result<Vec<ClassSource>> {
     [ClassView::Native, ClassView::Wow32]
         .into_iter()
         .map(|view| {
-            let key = RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey_with_flags(MACHINE_CLASSES, KEY_READ | view.flag())
-                .map_err(|e| crate::WinError::Invalid(format!("mở HKLM Classes: {e}")))?;
+            let key = open_source_nolink(
+                &RegKey::predef(HKEY_LOCAL_MACHINE),
+                MACHINE_CLASSES,
+                view,
+                "HKLM Classes",
+            )?;
             Ok(ClassSource {
                 scope: ClassScope::Machine,
                 view,
@@ -2345,13 +2348,46 @@ pub fn machine_class_sources() -> crate::Result<Vec<ClassSource>> {
         .collect()
 }
 
+/// Mở nguồn `path` dưới `base` từng cấp không theo liên kết (`walk_nolink`): thiếu, là liên kết hay lỗi → `Err`
+/// (câu cố định với `what`, không đường dẫn).
+fn open_source_nolink(
+    base: &RegKey,
+    path: &str,
+    view: ClassView,
+    what: &str,
+) -> crate::Result<RegKey> {
+    match walk_nolink(base, path, view) {
+        Ok(Walk::Found(k)) => Ok(k),
+        Ok(Walk::Link) => Err(crate::WinError::Invalid(format!(
+            "{what} là liên kết registry, không đọc"
+        ))),
+        Ok(Walk::Missing) => Err(crate::WinError::Invalid(format!("không có {what}"))),
+        Err(source) => Err(crate::WinError::Io {
+            what: format!("mở {what}"),
+            source,
+        }),
+    }
+}
+
 /// Gốc Classes của user từ bản chụp: `classes_root` là gốc hive `UsrClass.dat` (nạp chỉ đọc bởi
-/// bên gọi). Nhánh 32 bit của hive nạp riêng là khóa `Wow6432Node` (không có chuyển hướng WOW64);
-/// mở không theo liên kết, là liên kết thì bỏ nhánh đó.
-pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> Vec<ClassSource> {
+/// bên gọi). Nhánh 32 bit của hive nạp riêng là khóa `Wow6432Node` (không có chuyển hướng WOW64),
+/// mở không theo liên kết: không có → chỉ nhánh gốc; là liên kết hay mở lỗi → `Err` (bên gọi coi đăng ký lớp của
+/// user là không đọc được: hạ app cài theo user, ghi chú "thiếu đăng ký lớp").
+pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> crate::Result<Vec<ClassSource>> {
     let wow = match walk_nolink(&classes_root, "Wow6432Node", ClassView::Native) {
         Ok(Walk::Found(k)) => Some(k),
-        _ => None,
+        Ok(Walk::Missing) => None,
+        Ok(Walk::Link) => {
+            return Err(crate::WinError::Invalid(
+                "nhánh Wow6432Node của lớp user là liên kết registry, không đọc".into(),
+            ));
+        }
+        Err(source) => {
+            return Err(crate::WinError::Io {
+                what: "mở nhánh Wow6432Node của lớp user".into(),
+                source,
+            });
+        }
     }
     .map(|key| ClassSource {
         scope: ClassScope::User,
@@ -2365,7 +2401,7 @@ pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> Vec<ClassSource> 
         owner: Some(owner),
         key: classes_root,
     };
-    std::iter::once(native).chain(wow).collect()
+    Ok(std::iter::once(native).chain(wow).collect())
 }
 
 /// Vị trí hive lớp của user (`UsrClass.dat`), tính từ thư mục hồ sơ.
@@ -2406,13 +2442,25 @@ pub fn user_class_sources_from_snapshot(
     if !crate::profile::is_user_sid(&user.sid.0) {
         return Err(crate::WinError::Invalid("SID không phải của user".into()));
     }
-    if let Ok(root) = RegKey::predef(winreg::enums::HKEY_USERS)
-        .open_subkey_with_flags(format!("{}_Classes", user.sid.0), KEY_READ)
-    {
-        return Ok(UserClasses {
-            sources: user_class_sources(user.sid.clone(), root),
-            _temp: None,
-        });
+    // Hive lớp đã nạp (user đang đăng nhập): mở không theo liên kết; là liên kết → `Err` (hạ app user).
+    match walk_nolink(
+        &RegKey::predef(winreg::enums::HKEY_USERS),
+        &format!("{}_Classes", user.sid.0),
+        ClassView::Native,
+    ) {
+        Ok(Walk::Found(root)) => {
+            return Ok(UserClasses {
+                sources: user_class_sources(user.sid.clone(), root)?,
+                _temp: None,
+            });
+        }
+        Ok(Walk::Link) => {
+            return Err(crate::WinError::Invalid(
+                "hive lớp của user là liên kết registry, không đọc".into(),
+            ));
+        }
+        // Chưa nạp (hay không mở được): đọc bản chép như user không đăng nhập.
+        Ok(Walk::Missing) | Err(_) => {}
     }
     let file = Path::new(&user.profile_dir).join(USR_CLASS_DAT);
     let at = match snapshot {
@@ -2432,7 +2480,7 @@ pub fn user_class_sources_from_snapshot(
             }
         })?;
     Ok(UserClasses {
-        sources: user_class_sources(user.sid.clone(), root),
+        sources: user_class_sources(user.sid.clone(), root)?,
         _temp: Some(temp),
     })
 }
@@ -5327,6 +5375,11 @@ mod tests {
         let a = tk.key("A");
         // Guard khai báo sau `tk`: drop trước, xóa liên kết trước khi xóa đệ quy khóa tạm.
         let Some(_root_link) = make_link(&a_clsid, &g(11), &b(format!(r"CLSID\{}", g(11)))) else {
+            // CI phải tạo được liên kết: không để test bảo mật lặng lẽ xanh.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI không tạo được liên kết registry"
+            );
             return;
         };
         let _child_link = make_link(
@@ -5335,10 +5388,9 @@ mod tests {
             &b(format!(r"CLSID\{}\InprocServer32", g(12))),
         )
         .unwrap();
-        let _wow_link = make_link(&a, "Wow6432Node", &b("Wow6432Node".into())).unwrap();
         let owner = Sid(SRC_SID.into());
-        let sources = user_class_sources(owner.clone(), tk.key("A"));
-        assert_eq!(sources.len(), 1, "Wow6432Node là liên kết: bỏ nhánh 32 bit");
+        let sources = user_class_sources(owner.clone(), tk.key("A")).unwrap();
+        assert_eq!(sources.len(), 1, "không có Wow6432Node: chỉ nhánh gốc");
         let got = collect_classes(
             &sources,
             &[PathBuf::from(acme)],
@@ -5359,6 +5411,27 @@ mod tests {
             Some(&2),
             "{:?}",
             got.skipped
+        );
+        // Soát lần 6: `Wow6432Node` là liên kết → cả nguồn của user lỗi (hạ app user), không lặng lẽ bỏ nhánh.
+        let _wow_link = make_link(&a, "Wow6432Node", &b("Wow6432Node".into())).unwrap();
+        assert!(user_class_sources(owner, tk.key("A")).is_err());
+        // Chính gốc nguồn là liên kết → từ chối.
+        let _src_link = make_link(&tk.key(""), "SrcLink", &b("CLSID".into())).unwrap();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let at = format!(r"{}\SrcLink", tk.0);
+        assert!(open_source_nolink(&hkcu, &at, ClassView::Native, "nguồn thử").is_err());
+        let real = format!(r"{}\A", tk.0);
+        assert!(open_source_nolink(&hkcu, &real, ClassView::Native, "nguồn thử").is_ok());
+    }
+
+    /// `HKLM\SOFTWARE\Classes` mở được không theo liên kết ở cả hai nhánh (máy thật không có liên kết trên đường này).
+    #[test]
+    fn machine_class_sources_open_without_links() {
+        let s = machine_class_sources().unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(
+            s.iter()
+                .all(|c| c.scope == ClassScope::Machine && c.owner.is_none())
         );
     }
 
