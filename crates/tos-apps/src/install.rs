@@ -755,8 +755,11 @@ pub fn machine_codes(manifest: &ManifestCodes, runnable: &[Arch]) -> Option<Vec<
             Some(a) if runnable.contains(&a) => {
                 declared_machine |= i.scope == Some(ManifestScope::Machine);
                 // Hạ chữ ASCII, cùng cách so với tên khóa ở `proof_of_install` (`eq_ignore_ascii_case`).
-                let mut c: Vec<String> =
-                    i.product_codes.iter().map(|s| s.to_ascii_lowercase()).collect();
+                let mut c: Vec<String> = i
+                    .product_codes
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
                 c.sort();
                 c.dedup();
                 sets.push(c);

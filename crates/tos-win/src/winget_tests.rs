@@ -33,17 +33,24 @@ fn args(a: &[&str]) -> Vec<OsString> {
     a.iter().map(OsString::from).collect()
 }
 
-/// Số tiến trình đang chạy có tên ảnh `image`.
-fn alive(image: &str) -> usize {
-    let out = Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH", "/FI"])
-        .arg(format!("IMAGENAME eq {image}"))
-        .output()
+/// Còn tiến trình nào tên ảnh `image` (không đuôi `.exe`)? Quyết định theo mã thoát của PowerShell, không đọc chữ in ra.
+fn alive(image: &str) -> bool {
+    let name = image.trim_end_matches(".exe");
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("if (Get-Process -Name '{name}' -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}"))
+        .status()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| l.to_ascii_lowercase().contains(&image.to_ascii_lowercase()))
-        .count()
+    assert!(matches!(status.code(), Some(0 | 1)), "{status:?}");
+    status.code() == Some(1)
+}
+
+/// Bản chép `ping.exe` tên riêng (cháu sống dai).
+fn fake_ping(dir: &Path) -> (PathBuf, String) {
+    let name = format!("tos-wp-{}.exe", crate::pipe::random_hex(6).unwrap());
+    let exe = dir.join(&name);
+    fs::copy(system32("ping.exe"), &exe).unwrap();
+    (exe, name)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -80,7 +87,10 @@ fn highest_package_at_or_above_minimum_wins() {
     ];
     assert_eq!(pick_package(&names, [1, 21, 0, 0]), Some(names[1].as_str()));
     // So theo số, không theo chữ: 1.9 < 1.21.
-    assert_eq!(pick_package(&names[..1], [1, 21, 0, 0]), Some(names[0].as_str()));
+    assert_eq!(
+        pick_package(&names[..1], [1, 21, 0, 0]),
+        Some(names[0].as_str())
+    );
     assert_eq!(pick_package(&names[2..], [1, 21, 0, 0]), None);
     assert_eq!(pick_package(&names, [1, 31, 0, 0]), None);
     assert_eq!(pick_package(&[], [0, 0, 0, 0]), None);
@@ -89,8 +99,13 @@ fn highest_package_at_or_above_minimum_wins() {
 #[test]
 fn command_line_quotes_like_argv() {
     let exe = r"C:\Program Files\WindowsApps\P\winget.exe";
-    let cl = command_line(exe, &args(&["list", "--id", "Zz.Gia", "a b", "", r#"x"y"#, r"d\", r#"e\"f"#]))
-        .unwrap();
+    let cl = command_line(
+        exe,
+        &args(&[
+            "list", "--id", "Zz.Gia", "a b", "", r#"x"y"#, r"d\", r#"e\"f"#,
+        ]),
+    )
+    .unwrap();
     assert_eq!(
         cl,
         r#""C:\Program Files\WindowsApps\P\winget.exe" list --id Zz.Gia "a b" "" "x\"y" d\ "e\\\"f""#
@@ -116,7 +131,10 @@ fn source_export_is_decoded_strictly() {
         text.replace("PreIndexed", "Rest"),
         text.replace(",\"Type\":\"Microsoft.PreIndexed.Package\"", ""),
         text.replace("\"Name\":\"winget\",", ""),
-        text.replace("\"Name\":\"winget\"", "\"Name\":\"winget\",\"Name\":\"winget\""),
+        text.replace(
+            "\"Name\":\"winget\"",
+            "\"Name\":\"winget\",\"Name\":\"winget\"",
+        ),
         text.replace("\"Name\":\"winget\"", "\"Name\":1"),
         text.replace("}", ",\"Data\":\"other\"}"),
         format!("[{text}]"),
@@ -139,15 +157,25 @@ fn exit_code_is_returned() {
     let (exe, image) = fake_winget(&tmp.0);
     let w = runner(&exe);
     assert_eq!(
-        w.spawn(&args(&["/c", "exit", "7"]), Duration::from_secs(30), NO_CANCEL, None),
+        w.spawn(
+            &args(&["/c", "exit", "7"]),
+            Duration::from_secs(30),
+            NO_CANCEL,
+            None
+        ),
         Ran::Exited(7)
     );
     // HRESULT âm của winget giữ dấu.
     assert_eq!(
-        w.spawn(&args(&["/c", "exit", "-1978335212"]), Duration::from_secs(30), NO_CANCEL, None),
+        w.spawn(
+            &args(&["/c", "exit", "-1978335212"]),
+            Duration::from_secs(30),
+            NO_CANCEL,
+            None
+        ),
         Ran::Exited(-1_978_335_212)
     );
-    assert_eq!(alive(&image), 0);
+    assert!(!alive(&image));
 }
 
 #[test]
@@ -157,7 +185,12 @@ fn stdout_goes_only_to_the_given_file() {
     let w = runner(&exe);
     let name = w.export.new_name().unwrap();
     let out = w.export.create(&name).unwrap();
-    let ran = w.spawn(&args(&["/c", "echo", "ZZTenGia"]), Duration::from_secs(30), NO_CANCEL, Some(&out));
+    let ran = w.spawn(
+        &args(&["/c", "echo", "ZZTenGia"]),
+        Duration::from_secs(30),
+        NO_CANCEL,
+        Some(&out),
+    );
     drop(out);
     assert_eq!(ran, Ran::Exited(0));
     let got = w.export.read(&name).unwrap().unwrap();
@@ -172,13 +205,23 @@ fn failed_source_check_does_not_run_the_command() {
     let (exe, _) = fake_winget(&tmp.0);
     let w = runner(&exe);
     let marker = tmp.0.join("ran");
-    let cmd = vec![OsString::from("/c"), "mkdir".into(), marker.clone().into_os_string()];
+    let cmd = vec![
+        OsString::from("/c"),
+        "mkdir".into(),
+        marker.clone().into_os_string(),
+    ];
     // Lệnh chạy được khi gọi thẳng (đối chứng)...
-    assert_eq!(w.spawn(&cmd, Duration::from_secs(30), NO_CANCEL, None), Ran::Exited(0));
+    assert_eq!(
+        w.spawn(&cmd, Duration::from_secs(30), NO_CANCEL, None),
+        Ran::Exited(0)
+    );
     assert!(marker.is_dir());
     fs::remove_dir(&marker).unwrap();
     // ... nhưng qua `run` thì kiểm nguồn chặn trước.
-    assert_eq!(w.run(&cmd, Duration::from_secs(30), NO_CANCEL), Ran::NotStarted);
+    assert_eq!(
+        w.run(&cmd, Duration::from_secs(30), NO_CANCEL),
+        Ran::NotStarted
+    );
     assert!(!marker.exists());
 }
 
@@ -188,14 +231,21 @@ fn timeout_kills_the_whole_tree() {
     let tmp = normal_temp_dir("tos-wg-timeout");
     let (exe, image) = fake_winget(&tmp.0);
     let w = runner(&exe);
-    // Con cùng tên ảnh chạy `ping` (cháu): đường dẫn tạm không có dấu cách.
-    let mut a = vec![OsString::from("/c"), exe.clone().into_os_string()];
-    a.extend(args(&["/c", "ping", "-n", "120", "127.0.0.1"]));
+    // Con cùng tên ảnh, cháu là bản chép `ping` tên riêng: đường dẫn tạm không có dấu cách.
+    let (ping, ping_image) = fake_ping(&tmp.0);
+    let mut a = vec![
+        OsString::from("/c"),
+        exe.clone().into_os_string(),
+        "/c".into(),
+    ];
+    a.push(ping.into_os_string());
+    a.extend(args(&["-n", "120", "127.0.0.1"]));
     let started = Instant::now();
     let ran = w.spawn(&a, Duration::from_secs(3), NO_CANCEL, None);
     assert_eq!(ran, Ran::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(60));
-    assert_eq!(alive(&image), 0, "còn tiến trình sau khi trả");
+    assert!(!alive(&image), "còn tiến trình sau khi trả");
+    assert!(!alive(&ping_image), "cháu còn sống sau khi trả");
 }
 
 /// Hủy ⇒ như quá hạn.
@@ -205,9 +255,14 @@ fn cancel_stops_like_timeout() {
     let (exe, image) = fake_winget(&tmp.0);
     let w = runner(&exe);
     let cancel = AtomicBool::new(true);
-    let ran = w.spawn(&args(&["/c", "ping", "-n", "120", "127.0.0.1"]), Duration::from_secs(600), &cancel, None);
+    let ran = w.spawn(
+        &args(&["/c", "ping", "-n", "120", "127.0.0.1"]),
+        Duration::from_secs(600),
+        &cancel,
+        None,
+    );
     assert_eq!(ran, Ran::TimedOut);
-    assert_eq!(alive(&image), 0);
+    assert!(!alive(&image));
 }
 
 /// Gán Job lỗi ⇒ giết tiến trình còn treo, `Lost` (đã tạo tiến trình), lệnh không chạy.
@@ -218,10 +273,17 @@ fn job_assign_failure_kills_and_is_lost() {
     let mut w = runner(&exe);
     w.fail_assign = true;
     let marker = tmp.0.join("ran");
-    let cmd = vec![OsString::from("/c"), "mkdir".into(), marker.clone().into_os_string()];
-    assert_eq!(w.spawn(&cmd, Duration::from_secs(30), NO_CANCEL, None), Ran::Lost);
+    let cmd = vec![
+        OsString::from("/c"),
+        "mkdir".into(),
+        marker.clone().into_os_string(),
+    ];
+    assert_eq!(
+        w.spawn(&cmd, Duration::from_secs(30), NO_CANCEL, None),
+        Ran::Lost
+    );
     assert!(!marker.exists());
-    assert_eq!(alive(&image), 0);
+    assert!(!alive(&image));
 }
 
 /// File ảnh của tiến trình không phải exe đã giữ ⇒ giết, `Lost`, lệnh không chạy.
@@ -232,10 +294,17 @@ fn image_identity_mismatch_kills_and_is_lost() {
     let mut w = runner(&exe);
     w.expected.id[0] ^= 0xFF;
     let marker = tmp.0.join("ran");
-    let cmd = vec![OsString::from("/c"), "mkdir".into(), marker.clone().into_os_string()];
-    assert_eq!(w.spawn(&cmd, Duration::from_secs(30), NO_CANCEL, None), Ran::Lost);
+    let cmd = vec![
+        OsString::from("/c"),
+        "mkdir".into(),
+        marker.clone().into_os_string(),
+    ];
+    assert_eq!(
+        w.spawn(&cmd, Duration::from_secs(30), NO_CANCEL, None),
+        Ran::Lost
+    );
     assert!(!marker.exists());
-    assert_eq!(alive(&image), 0);
+    assert!(!alive(&image));
 }
 
 /// Sau phân giải, exe và thư mục cha bị giữ: không đổi tên, xóa, ghi đè hay thay bằng junction được; lần chạy sau vẫn
@@ -247,14 +316,25 @@ fn resolved_exe_and_parent_cannot_be_swapped() {
     fs::create_dir(&dir).unwrap();
     let (exe, _) = fake_winget(&dir);
     let w = runner(&exe);
-    assert!(fs::rename(&dir, tmp.0.join("moved")).is_err(), "đổi tên cha");
+    assert!(
+        fs::rename(&dir, tmp.0.join("moved")).is_err(),
+        "đổi tên cha"
+    );
     assert!(fs::remove_dir_all(&dir).is_err(), "xóa cha");
-    assert!(fs::rename(&exe, dir.join("old.exe")).is_err(), "đổi tên exe");
+    assert!(
+        fs::rename(&exe, dir.join("old.exe")).is_err(),
+        "đổi tên exe"
+    );
     assert!(fs::remove_file(&exe).is_err(), "xóa exe");
     assert!(fs::write(&exe, b"MZ").is_err(), "ghi đè exe");
     assert!(dir.is_dir() && exe.is_file());
     assert_eq!(
-        w.spawn(&args(&["/c", "exit", "3"]), Duration::from_secs(30), NO_CANCEL, None),
+        w.spawn(
+            &args(&["/c", "exit", "3"]),
+            Duration::from_secs(30),
+            NO_CANCEL,
+            None
+        ),
         Ran::Exited(3)
     );
 }
@@ -277,6 +357,79 @@ fn junction_on_the_path_is_refused() {
     assert!(Winget::at(&tmp.0.join(r"link\pkg").join(&name), [1, 0, 0, 0]).is_none());
 }
 
+/// Subscriber `tracing` tối thiểu: thu mọi trường và thông điệp của sự kiện thành chuỗi.
+struct LogCapture(std::sync::Mutex<String>);
+
+impl LogCapture {
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut line = String::new();
+        e.record(&mut Fields(&mut line));
+        let mut all = self.0.lock().unwrap();
+        all.push_str(&line);
+        all.push('\n');
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Log của runner chỉ có mã thoát và loại kết thúc: tên app, mã winget, đường dẫn không lọt vào (ADR 0013 mục 9).
+#[test]
+fn logs_carry_no_app_name_id_or_path() {
+    let tmp = normal_temp_dir("tos-wg-log");
+    let (exe, _) = fake_winget(&tmp.0);
+    let mut w = runner(&exe);
+    let cap = std::sync::Arc::new(LogCapture(std::sync::Mutex::new(String::new())));
+    let a = args(&["/c", "exit", "3", "--id", "Zz.Gia", "ZZTenGia"]);
+    tracing::subscriber::with_default(cap.clone(), || {
+        // Kiểm nguồn lỗi (exe giả) ⇒ NotStarted.
+        assert_eq!(
+            w.run(&a, Duration::from_secs(30), NO_CANCEL),
+            Ran::NotStarted
+        );
+        w.skip_source = true;
+        assert_eq!(
+            w.run(&a, Duration::from_secs(30), NO_CANCEL),
+            Ran::Exited(3)
+        );
+        let cancel = AtomicBool::new(true);
+        assert_eq!(w.run(&a, Duration::from_secs(30), &cancel), Ran::TimedOut);
+    });
+    let log = cap.text();
+    assert!(log.contains("code=3"), "{log}");
+    assert!(log.lines().count() >= 3, "{log}");
+    for secret in [
+        "ZZTenGia",
+        "Zz.Gia",
+        "tos-wg-",
+        &tmp.0.display().to_string(),
+    ] {
+        assert!(!log.contains(secret), "lộ {secret}: {log}");
+    }
+}
+
 /// Biến mật khẩu gói không vào tiến trình winget.
 #[test]
 fn package_password_is_not_inherited() {
@@ -287,7 +440,12 @@ fn package_password_is_not_inherited() {
     // SAFETY: test-only; no other thread of this test reads this variable concurrently.
     unsafe { std::env::set_var(var, "mat-khau-thu") };
     let probe = format!("if defined {var} (exit 9) else (exit 4)");
-    let ran = w.spawn(&[OsString::from("/c"), OsString::from(probe)], Duration::from_secs(30), NO_CANCEL, None);
+    let ran = w.spawn(
+        &[OsString::from("/c"), OsString::from(probe)],
+        Duration::from_secs(30),
+        NO_CANCEL,
+        None,
+    );
     // SAFETY: as above.
     unsafe { std::env::remove_var(var) };
     assert_eq!(ran, Ran::Exited(4));
@@ -308,7 +466,11 @@ fn msi_idle_wait_returns_promptly_when_cancelled() {
 fn uninstall_snapshot_reads_both_scopes() {
     let machine = uninstall_entries(true).expect("đọc HKLM");
     assert!(!machine.is_empty());
-    assert!(machine.iter().all(|e| e.key.starts_with(KEY_MACHINE_64) || e.key.starts_with(KEY_MACHINE_32)));
+    assert!(
+        machine
+            .iter()
+            .all(|e| e.key.starts_with(KEY_MACHINE_64) || e.key.starts_with(KEY_MACHINE_32))
+    );
     assert!(machine.iter().all(|e| e.last_write != 0));
     let user = uninstall_entries(false).expect("đọc HKCU");
     assert!(user.iter().all(|e| e.key.starts_with(KEY_USER)));
@@ -327,11 +489,18 @@ fn download_run_reads_exactly_one_small_yaml_then_removes_itself() {
     assert!(run.single_yaml().is_none(), "rỗng");
     fs::write(path.join("Zz.Gia.installer.exe"), b"MZ").unwrap();
     fs::write(path.join("Zz.Gia.yaml"), b"PackageIdentifier: Zz.Gia\n").unwrap();
-    assert_eq!(run.single_yaml().as_deref(), Some(&b"PackageIdentifier: Zz.Gia\n"[..]));
+    assert_eq!(
+        run.single_yaml().as_deref(),
+        Some(&b"PackageIdentifier: Zz.Gia\n"[..])
+    );
     fs::write(path.join("second.YAML"), b"x").unwrap();
     assert!(run.single_yaml().is_none(), "hai yaml");
     fs::remove_file(path.join("second.YAML")).unwrap();
-    fs::write(path.join("Zz.Gia.yaml"), vec![b'a'; MANIFEST_MAX as usize + 1]).unwrap();
+    fs::write(
+        path.join("Zz.Gia.yaml"),
+        vec![b'a'; MANIFEST_MAX as usize + 1],
+    )
+    .unwrap();
     assert!(run.single_yaml().is_none(), "quá 1 MiB");
     fs::write(path.join("Zz.Gia.yaml"), vec![b'a'; MANIFEST_MAX as usize]).unwrap();
     assert!(run.single_yaml().is_some(), "đúng 1 MiB");
@@ -352,11 +521,31 @@ fn download_run_refuses_links_and_swaps() {
     let path = run.path().to_path_buf();
     crate::walk::tests::junction(&path.join("m.yaml"), &outside);
     assert!(run.single_yaml().is_none());
-    assert!(fs::rename(&path, tmp.0.join("moved")).is_err(), "đổi tên thư mục con");
+    assert!(
+        fs::rename(&path, tmp.0.join("moved")).is_err(),
+        "đổi tên thư mục con"
+    );
     assert!(fs::remove_dir(&path).is_err(), "xóa thư mục con");
     drop(run);
     assert!(!path.exists());
     assert!(outside.is_dir(), "không đi theo junction khi xóa");
+}
+
+/// Junction ở cấp trên `TransferOS-download` ⇒ không mở; các cấp trên bị giữ, không đổi tên được.
+#[test]
+fn download_dir_refuses_link_above_and_holds_ancestors() {
+    let tmp = normal_temp_dir("tos-wg-dl-above");
+    let real = tmp.0.join("real");
+    fs::create_dir(&real).unwrap();
+    crate::walk::tests::junction(&tmp.0.join("link"), &real);
+    assert!(DownloadDir::open(&tmp.0.join("link")).is_err());
+    let dl = DownloadDir::open(&real).unwrap();
+    assert!(
+        fs::rename(&real, tmp.0.join("moved")).is_err(),
+        "đổi tên cấp trên"
+    );
+    drop(dl);
+    fs::rename(&real, tmp.0.join("moved")).unwrap();
 }
 
 /// `sweep` xóa thư mục con sót, bỏ qua thư mục con đang được giữ.
@@ -412,18 +601,39 @@ fn real_winget_resolves_and_runs() {
     assert!(w.version() >= [1, 21, 0, 0]);
     let cancel = AtomicBool::new(false);
     assert!(w.source_ok(&cancel), "kiểm nguồn");
-    assert_eq!(w.run(&args(&["--version"]), Duration::from_secs(120), &cancel), Ran::Exited(0));
+    assert_eq!(
+        w.run(&args(&["--version"]), Duration::from_secs(120), &cancel),
+        Ran::Exited(0)
+    );
 }
 
 #[test]
 fn final_path_must_match_name_by_name() {
     let want = r"C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe";
-    assert!(same_dos_path(r"\\?\C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe", want));
-    assert!(same_dos_path(r"\\?\c:\PROGRAM FILES\windowsapps\pkg_1.0.0.0_X64__8wekyb3d8bbwe", want));
-    assert!(!same_dos_path(r"\\?\D:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe", want));
-    assert!(!same_dos_path(r"\\?\C:\Evil\Pkg_1.0.0.0_x64__8wekyb3d8bbwe", want));
-    assert!(!same_dos_path(r"\\?\C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe\x", want));
-    assert!(!same_dos_path(r"C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe", want));
+    assert!(same_dos_path(
+        r"\\?\C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe",
+        want
+    ));
+    assert!(same_dos_path(
+        r"\\?\c:\PROGRAM FILES\windowsapps\pkg_1.0.0.0_X64__8wekyb3d8bbwe",
+        want
+    ));
+    assert!(!same_dos_path(
+        r"\\?\D:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe",
+        want
+    ));
+    assert!(!same_dos_path(
+        r"\\?\C:\Evil\Pkg_1.0.0.0_x64__8wekyb3d8bbwe",
+        want
+    ));
+    assert!(!same_dos_path(
+        r"\\?\C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe\x",
+        want
+    ));
+    assert!(!same_dos_path(
+        r"C:\Program Files\WindowsApps\Pkg_1.0.0.0_x64__8wekyb3d8bbwe",
+        want
+    ));
     assert!(!same_dos_path(r"\\?\UNC\srv\share\Pkg", r"\\srv\share\Pkg"));
     // So theo NTFS (bảng hoa của volume), không theo Unicode: Kelvin K ≠ K.
     assert!(!same_dos_path("\\\\?\\C:\\\u{212A}", r"C:\K"));

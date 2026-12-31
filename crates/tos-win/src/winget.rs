@@ -44,15 +44,13 @@ use std::time::{Duration, Instant};
 use tos_model::UninstallEntry;
 use windows::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
-    SetHandleInformation,
-    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    SetHandleInformation, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_READ_DATA, GetFinalPathNameByHandleW,
-    FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL,
-    WRITE_DAC, WRITE_OWNER,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    GetFinalPathNameByHandleW, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
@@ -61,11 +59,10 @@ use windows::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, MUTEX_MODIFY_STATE,
-    OpenMutexW, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenMutexW,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ReleaseMutex, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use winreg::RegKey;
@@ -114,7 +111,8 @@ const POLL: Duration = Duration::from_millis(200);
 
 /// Khóa Uninstall dạng đầy đủ (cùng dạng `tos_apps::scan`).
 const KEY_MACHINE_64: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
-const KEY_MACHINE_32: &str = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+const KEY_MACHINE_32: &str =
+    r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
 const KEY_USER: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
 /// Phiên bản gói: bốn số `Major.Minor.Build.Revision`.
@@ -174,7 +172,8 @@ fn family_packages() -> Option<Vec<String>> {
     for _ in 0..4 {
         let (mut count, mut len) = (0u32, 0u32);
         // SAFETY: size query: null arrays, out-params are valid.
-        let first = unsafe { GetPackagesByPackageFamily(&family, &mut count, None, &mut len, None) };
+        let first =
+            unsafe { GetPackagesByPackageFamily(&family, &mut count, None, &mut len, None) };
         if first == ERROR_SUCCESS && count == 0 {
             return Some(Vec::new());
         }
@@ -228,7 +227,8 @@ fn package_path(full_name: &str) -> Option<PathBuf> {
     }
     let mut buf = vec![0u16; len as usize];
     // SAFETY: `buf` holds `len` UTF-16 units, as the size query reported.
-    let second = unsafe { GetPackagePathByFullName(&name, &mut len, Some(PWSTR(buf.as_mut_ptr()))) };
+    let second =
+        unsafe { GetPackagePathByFullName(&name, &mut len, Some(PWSTR(buf.as_mut_ptr()))) };
     if second != ERROR_SUCCESS {
         return None;
     }
@@ -283,7 +283,10 @@ pub fn same_dos_path(fin: &str, want: &str) -> bool {
     }
     let a: Vec<&str> = fin.trim_end_matches('\\').split('\\').collect();
     let b: Vec<&str> = want.trim_end_matches('\\').split('\\').collect();
-    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| tos_model::name::eq_name(x, y))
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| tos_model::name::eq_name(x, y))
 }
 
 /// `winget.exe` đã phân giải theo danh tính gói, handle đã giữ. Đóng handle khi bỏ.
@@ -302,6 +305,9 @@ pub struct Winget {
     /// Chỉ test: giả lỗi gán Job.
     #[cfg(test)]
     fail_assign: bool,
+    /// Chỉ test: coi kiểm nguồn là đạt (exe giả không in JSON nguồn).
+    #[cfg(test)]
+    skip_source: bool,
 }
 
 impl std::fmt::Debug for Winget {
@@ -323,7 +329,7 @@ impl Winget {
         Self::at(&dir.join("winget.exe"), version)
     }
 
-    /// `exe` đã biết: kiểm hình dạng, mở và giữ handle từng cấp, ghi định danh file.
+    /// `exe` đã biết: kiểm hình dạng, mở và giữ handle thư mục gói và exe, ghi định danh file.
     fn at(exe: &Path, version: PackageVersion) -> Option<Self> {
         let exe = exe.to_str()?.to_string();
         check_shape(Path::new(&exe)).ok()?;
@@ -352,6 +358,8 @@ impl Winget {
             msi_idle_max: MSI_IDLE_MAX,
             #[cfg(test)]
             fail_assign: false,
+            #[cfg(test)]
+            skip_source: false,
         })
     }
 
@@ -377,6 +385,10 @@ impl Winget {
 
     /// `source export -n winget` vào file mới trong `ExportDir`, đọc sau khi thoát mã 0.
     fn source_ok(&self, cancel: &AtomicBool) -> bool {
+        #[cfg(test)]
+        if self.skip_source {
+            return true;
+        }
         let Ok(name) = self.export.new_name() else {
             return false;
         };
@@ -504,16 +516,17 @@ impl Winget {
             end_job(job_handle, ph);
             return Ran::Lost;
         }
-        let ran = wait_exit(ph, timeout, cancel);
+        let waited = wait_exit(ph, timeout, cancel);
         let cleaned = end_job(job_handle, ph);
         drop(job);
-        match ran {
-            Some(code) if cleaned => Ran::Exited(code),
-            Some(_) => Ran::Lost,
-            None => {
-                wait_msi_idle(self.msi_idle_max, cancel);
-                Ran::TimedOut
+        match waited {
+            Waited::Exited(code) if cleaned => Ran::Exited(code),
+            Waited::Stopped => {
+                // Hủy không cắt bước chờ này (ADR 4.6): Installer chạy qua dịch vụ, Job rỗng chưa có nghĩa là xong.
+                wait_msi_idle(self.msi_idle_max, &AtomicBool::new(false));
+                if cleaned { Ran::TimedOut } else { Ran::Lost }
             }
+            _ => Ran::Lost,
         }
     }
 }
@@ -530,16 +543,25 @@ impl Winget {
     }
 }
 
-/// Chờ tiến trình thoát trong `timeout`; trả mã thoát, hay `None` khi quá hạn/hủy/lỗi chờ.
-fn wait_exit(ph: HANDLE, timeout: Duration, cancel: &AtomicBool) -> Option<i32> {
+/// Kết quả chờ tiến trình chính.
+enum Waited {
+    Exited(i32),
+    /// Quá hạn hay hủy.
+    Stopped,
+    /// Chờ hay đọc mã thoát lỗi.
+    Failed,
+}
+
+/// Chờ tiến trình thoát trong `timeout`, kiểm cờ hủy mỗi [`POLL`].
+fn wait_exit(ph: HANDLE, timeout: Duration, cancel: &AtomicBool) -> Waited {
     let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            return Waited::Stopped;
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return None;
+            return Waited::Stopped;
         }
         let ms = left.min(POLL).as_millis() as u32;
         // SAFETY: the process handle is open and has SYNCHRONIZE.
@@ -547,12 +569,13 @@ fn wait_exit(ph: HANDLE, timeout: Duration, cancel: &AtomicBool) -> Option<i32> 
         if w == WAIT_OBJECT_0 {
             let mut code = 0u32;
             // SAFETY: the process handle is open; `code` is an out-param.
-            return unsafe { GetExitCodeProcess(ph, &mut code) }
-                .ok()
-                .map(|()| code as i32);
+            return match unsafe { GetExitCodeProcess(ph, &mut code) } {
+                Ok(()) => Waited::Exited(code as i32),
+                Err(_) => Waited::Failed,
+            };
         }
         if w != WAIT_TIMEOUT {
-            return None;
+            return Waited::Failed;
         }
     }
 }
@@ -731,7 +754,7 @@ pub fn wait_msi_idle(max: Duration, cancel: &AtomicBool) -> bool {
         // SAFETY: plain open by name; on success the handle is owned below.
         let opened = unsafe {
             OpenMutexW(
-                SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+                SYNCHRONIZATION_SYNCHRONIZE, // đủ để chờ và nhả; user thường có thể không được quyền khác.
                 false,
                 &HSTRING::from(r"Global\_MSIExecute"),
             )
@@ -827,23 +850,40 @@ pub struct DownloadDir {
     dir: File,
     path: PathBuf,
     sddl: String,
+    /// Handle mọi cấp từ gốc ổ tới `temp` (không chia sẻ xóa): đường dẫn đưa cho winget không đổi ánh xạ được.
+    _ancestors: Vec<File>,
 }
 
 impl DownloadDir {
-    /// Mở (chưa có thì tạo) `temp\TransferOS-download`; đã có mà là liên kết ⇒ lỗi; có sẵn ⇒ đặt lại chủ và DACL.
+    /// Mở (chưa có thì tạo) `temp\TransferOS-download`. Mọi cấp từ gốc ổ tới `temp` mở không theo liên kết (một cấp là
+    /// liên kết ⇒ lỗi) và giữ handle không chia sẻ xóa suốt đời `DownloadDir`, vì winget nhận **đường dẫn**, không nhận
+    /// handle. Thư mục tải đã có mà là liên kết ⇒ lỗi; có sẵn ⇒ đặt lại chủ và DACL.
     pub fn open(temp: &Path) -> Result<Self> {
         let me = crate::profile::current_user_sid()?;
         let sddl = format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-        let path = std::path::absolute(temp)
-            .ctx(format!("đường dẫn {}", temp.display()))?
-            .join(DOWNLOAD_DIR);
-        let parent = open_beneath(
-            temp,
+        let temp = std::path::absolute(temp).ctx(format!("đường dẫn {}", temp.display()))?;
+        let path = temp.join(DOWNLOAD_DIR);
+        let (root, rel) = crate::nofollow::split_volume(&temp)?;
+        let mut ancestors = vec![open_beneath(
+            &root,
             Path::new(""),
             Open::Dir,
-            FILE_LIST_DIRECTORY.0 | FILE_TRAVERSE.0 | FILE_ADD_SUBDIRECTORY.0,
+            FILE_TRAVERSE.0,
             SHARE_ALL,
-        )?;
+        )?];
+        let names: Vec<&OsStr> = rel.iter().collect();
+        for (i, name) in names.iter().enumerate() {
+            // Cấp cha chỉ cần đi qua; riêng `temp` cần tạo thư mục con.
+            let access = if i + 1 == names.len() {
+                FILE_LIST_DIRECTORY.0 | FILE_TRAVERSE.0 | FILE_ADD_SUBDIRECTORY.0
+            } else {
+                FILE_TRAVERSE.0
+            };
+            let last = ancestors.last().expect("có gốc ổ");
+            let next = open_child(last, name, Open::Dir, access, KEEP_SHARE)?;
+            ancestors.push(next);
+        }
+        let parent = ancestors.last().expect("có gốc ổ");
         let access = FILE_LIST_DIRECTORY.0
             | FILE_TRAVERSE.0
             | FILE_ADD_SUBDIRECTORY.0
@@ -851,18 +891,23 @@ impl DownloadDir {
             | WRITE_DAC.0
             | WRITE_OWNER.0;
         let name = OsStr::new(DOWNLOAD_DIR);
-        let dir = match create_child_secure(&parent, name, New::Dir, access, KEEP_SHARE, &sddl) {
+        let dir = match create_child_secure(parent, name, New::Dir, access, KEEP_SHARE, &sddl) {
             Ok(d) => d,
             Err(WinError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::AlreadyExists =>
             {
-                let d = open_child(&parent, name, Open::Dir, access, KEEP_SHARE)?;
+                let d = open_child(parent, name, Open::Dir, access, KEEP_SHARE)?;
                 crate::apps::set_protected(&d, &sddl)?;
                 d
             }
             Err(e) => return Err(e),
         };
-        Ok(Self { dir, path, sddl })
+        Ok(Self {
+            dir,
+            path,
+            sddl,
+            _ancestors: ancestors,
+        })
     }
 
     /// Thư mục con mới cho một lần `download`: tên 128 bit ngẫu nhiên, DACL gắn lúc tạo, handle giữ không chia sẻ xóa.
@@ -968,7 +1013,8 @@ fn remove_tree(dir: &File, depth: usize) -> bool {
     };
     let mut ok = true;
     for c in children {
-        let is_dir = c.attributes & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        let is_dir =
+            c.attributes & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0 != 0;
         if c.attributes & REPARSE != 0 || !is_dir {
             ok &= remove_child(dir, &c.name, Remove::File).is_ok();
             continue;

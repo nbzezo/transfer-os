@@ -354,6 +354,23 @@ fn manifest_codes_refuse_ambiguous_or_empty() {
     assert_eq!(machine_codes(&many, &[Arch::X64]), None);
 }
 
+/// Mã chỉ hạ chữ ASCII, cùng cách `proof_of_install` so tên khóa (`eq_ignore_ascii_case`): chữ ngoài ASCII giữ nguyên,
+/// (`Ứ`, dấu Kelvin), nên "ỨNG" và "ứng" là hai mã khác nhau (không gộp kiểu Unicode).
+#[test]
+fn manifest_codes_fold_ascii_only() {
+    let m = ManifestCodes {
+        installers: vec![machine_x64(&["ỨNG-ABC", "Kelvin\u{212A}"])],
+    };
+    assert_eq!(
+        machine_codes(&m, &[Arch::X64]),
+        codes(&["kelvin\u{212A}", "Ứng-abc"])
+    );
+    let differ = ManifestCodes {
+        installers: vec![machine_x64(&["ỨNG"]), machine_x64(&["ứng"])],
+    };
+    assert_eq!(machine_codes(&differ, &[Arch::X64]), None);
+}
+
 #[test]
 fn manifest_yaml_without_installers_or_bad_size_is_rejected() {
     assert_eq!(
