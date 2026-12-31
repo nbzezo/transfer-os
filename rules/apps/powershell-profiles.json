@@ -9,7 +9,10 @@
     "%USERPROFILE%\\Documents\\WindowsPowerShell\\"
   ],
   "registry": [],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Hồ sơ PowerShell là script tự chạy mỗi lần mở PowerShell, kèm các module đã cài cho riêng bạn; đôi khi có cả khóa API hay token viết thẳng trong script.",
+    "Mặc định không tích; đọc lại nội dung các file profile.ps1 trên máy cũ trước khi chọn."
+  ],
+  "source": "tos"
 }

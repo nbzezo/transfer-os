@@ -2,8 +2,8 @@
   "name": "VS Code",
   "category": "Development",
   "display_match": [
-    "*Visual Studio Code*",
-    "*VSCode*"
+    "*Visual Studio Code",
+    "*Visual Studio Code (User)"
   ],
   "always": false,
   "winget_id": "Microsoft.VisualStudioCode",
@@ -14,6 +14,14 @@
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Chỉ chép cài đặt, phím tắt và đoạn mã mẫu của hồ sơ mặc định. Không chép globalStorage, workspaceStorage và bộ nhớ đệm: chứa phiên đăng nhập, token của tiện ích và dữ liệu gắn với máy cũ. Không chép tasks.json: lệnh, tham số và biến môi trường của tác vụ có thể chứa token hoặc mật khẩu.",
+    "settings.json có thể chứa thông tin đăng nhập proxy của chính user; chép nguyên vì cùng user và gói mã hóa mặc định (lead chính, #183). Không log, không đưa nội dung hay tên khóa của file vào báo cáo hay việc làm tay."
+  ],
+  "post": [
+    "Mở VS Code, đăng nhập lại tài khoản GitHub hoặc Microsoft nếu có dùng, rồi cài lại tiện ích (hoặc bật Settings Sync để tự cài).",
+    "Hồ sơ (profile) khác hồ sơ mặc định không được chép: dùng Profiles → Export trên máy cũ và Import trên máy mới.",
+    "Tác vụ cấp người dùng (tasks.json trong %APPDATA%\\Code\\User) không được chép: nếu cần, kiểm tra file không có token hay mật khẩu rồi tự chép sang máy mới."
+  ],
+  "source": "tos"
 }

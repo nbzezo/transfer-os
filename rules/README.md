@@ -35,6 +35,8 @@
     trong `SAFE_DIRS` kèm lý do; thư mục nhóm A phải có trong `PORTABLE_DIRS`.
   - **C** (bí mật gắn máy hoặc kho mật khẩu của app: SSMS, Thunderbird, KeePass khóa tài khoản Windows): không chép,
     `post` hướng dẫn cách chính thức (xuất/nhập).
+  - **Tự chạy** (`Autorun`: lối tắt Startup, khóa `Run`, hồ sơ PowerShell): không phải bí mật nhưng chép sang là chạy
+    mã của máy cũ; `sensitive: true` (mặc định không tích) và `notes` cảnh báo.
   - Còn lại: quy tắc thường.
 - `stop_processes`: tên file exe (không đường dẫn) phải đóng trên máy đích trước khi chép cài đặt (trình cài hay tự mở app),
   ví dụ `["Zalo.exe"]`. Mỗi tên 1–64 ký tự, đuôi `.exe`, không `\ / : * ? " < > |`, không trùng; tối đa 8 tên.

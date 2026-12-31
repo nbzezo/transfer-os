@@ -18,7 +18,6 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -296,12 +295,14 @@ pub fn harden_dll_search() -> Result<()> {
 /// Khởi động agent.
 /// - `elevate = true`: qua UAC (`ShellExecuteExW` verb `runas`). Người dùng bấm "Không" →
 ///   `WinError::UacCancelled`.
+///   Tiến trình qua `ShellExecuteExW` kế thừa môi trường của tiến trình này, không bỏ biến riêng
+///   được: bên gọi đọc mật khẩu bằng [`crate::take_env_var_at_startup`] đã xóa nó từ đầu `main`.
 /// - `elevate = false`: chế độ test `--no-elevate`. `CreateProcess` với
 ///   `__COMPAT_LAYER=RunAsInvoker`, Windows bỏ qua `requireAdministrator` của manifest. Agent
 ///   chạy như vậy chỉ có quyền của user, không mở thêm quyền gì.
 pub fn launch_agent(exe: &Path, args: &[&str], elevate: bool) -> Result<Peer> {
     if !elevate {
-        let child = Command::new(exe)
+        let child = crate::child_command(exe)
             .args(args)
             .env("__COMPAT_LAYER", "RunAsInvoker")
             .spawn()
@@ -760,6 +761,7 @@ pub fn write_frame(mut w: impl Write, frame: &[u8], max: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use std::sync::Arc;
     use windows::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,

@@ -1,0 +1,56 @@
+# cargo-deny: giấy phép, lỗ hổng (RustSec), crate bị yank, nguồn crate. Áp cho cả workspace gốc và
+# apps/gui/src-tauri (`cargo deny --manifest-path apps/gui/src-tauri/Cargo.toml check --config deny.toml`), job `deny`
+# của .github/workflows/ci.yml.
+
+[graph]
+# Sản phẩm chỉ chạy Windows 11 (x64, và ARM64 theo KE-HOACH): không xét phụ thuộc chỉ dành cho nền tảng khác (ví dụ
+# gtk-rs của Tauri trên Linux).
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+version = 2
+# Crate bị yank (như serde 1.0.229) là lỗi, không chỉ cảnh báo.
+yanked = "deny"
+# Bỏ qua một advisory phải ghi lý do và người duyệt ngay cạnh mã RUSTSEC.
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Danh sách lấy theo cây phụ thuộc thực tế (2026-12-12). Thêm giấy phép mới phải được lead chính duyệt.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+# MPL-2.0 chỉ cho đúng các crate dưới đây (lead chính, 2026-12-12); crate MPL-2.0 mới thì đỏ để quyết lại.
+exceptions = [
+    # Phụ thuộc của Tauri, dùng nguyên không sửa; MPL-2.0 là copyleft mức file.
+    { crate = "cssparser", allow = ["MPL-2.0"] },
+    # Phụ thuộc của Tauri, dùng nguyên không sửa; MPL-2.0 là copyleft mức file.
+    { crate = "cssparser-macros", allow = ["MPL-2.0"] },
+    # Phụ thuộc của Tauri, dùng nguyên không sửa; MPL-2.0 là copyleft mức file.
+    { crate = "dtoa-short", allow = ["MPL-2.0"] },
+    # Phụ thuộc của Tauri, dùng nguyên không sửa; MPL-2.0 là copyleft mức file.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # Phụ thuộc của Tauri, dùng nguyên không sửa; MPL-2.0 là copyleft mức file.
+    { crate = "selectors", allow = ["MPL-2.0"] },
+]
+
+[bans]
+# Nhiều phiên bản cùng crate là chuyện thường trong cây Tauri/windows-rs; không chặn.
+multiple-versions = "allow"
+wildcards = "deny"
+# Phụ thuộc theo đường dẫn giữa các crate nội bộ không phải wildcard.
+allow-wildcard-paths = true
+
+[sources]
+# Chỉ crates.io; thêm git hay registry khác phải sửa ở đây có duyệt.
+unknown-registry = "deny"
+unknown-git = "deny"

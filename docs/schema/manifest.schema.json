@@ -114,6 +114,11 @@
           "description": "Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,\nvẫn cài lại được (ADR 0014 mục 7).",
           "type": "string",
           "const": "install_dir_unmapped"
+        },
+        {
+          "description": "Không đọc được dịch vụ/tác vụ/lối tắt/đăng ký lớp của app nên không biết đủ thành phần để chép nguyên khối:\nkhông chép nguyên khối được, vẫn cài lại được (ADR 0014 mục 7).",
+          "type": "string",
+          "const": "components_unreadable"
         }
       ]
     },

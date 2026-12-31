@@ -710,7 +710,18 @@ impl Fake {
     }
 }
 
+// `winget_installed` chỉ chạy winget theo đường dẫn tuyệt đối (`Path::is_absolute`), mà `C:\...` chỉ tuyệt đối trên
+// Windows. Ngoài Windows dùng một đường dẫn tuyệt đối kiểu Unix để phần logic (mã thoát, file tạm, cảnh báo) vẫn được
+// kiểm trên Linux; trên Windows giữ đường dẫn thật.
+#[cfg(windows)]
 const WINGET: &str = r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_x\winget.exe";
+#[cfg(not(windows))]
+const WINGET: &str = "/opt/WindowsApps/Microsoft.DesktopAppInstaller_x/winget.exe";
+/// Dấu hiệu một đường dẫn tuyệt đối trong chữ cảnh báo (exe winget hay file tạm) trên nền đang chạy.
+#[cfg(windows)]
+const ABS_MARK: &str = r":\";
+#[cfg(not(windows))]
+const ABS_MARK: &str = "/";
 
 impl CommandRunner for Fake {
     fn run(&self, program: &Path, args: &[OsString], timeout: Duration) -> io::Result<RunStatus> {
@@ -809,7 +820,7 @@ fn winget_runner_outcomes() {
             // Cảnh báo không có mã gói hay đường dẫn.
             let w = &got.warnings[0];
             assert!(
-                !w.contains("Git.Git") && !w.contains(r":\"),
+                !w.contains("Git.Git") && !w.contains(ABS_MARK),
                 "case {i}: {w}"
             );
         }
@@ -865,4 +876,46 @@ fn build_carries_winget_set_and_warnings() {
     assert!(r.apps.is_empty());
     assert_eq!(r.winget_installed.len(), 1);
     assert_eq!(r.warnings, ["Không đọc được ứng dụng của B.", "winget lỗi"]);
+}
+
+#[test]
+fn display_icon_is_read_and_merged() {
+    let r = run(inv(
+        vec![
+            (
+                UninstallHive::Machine64,
+                app_key(
+                    "Acme",
+                    "Acme",
+                    &[("DisplayIcon", s(r#"  "C:\Program Files\Acme\acme.exe",0 "#))],
+                ),
+            ),
+            (
+                UninstallHive::Machine64,
+                app_key("Bare", "Bare", &[("DisplayIcon", s("   "))]),
+            ),
+        ],
+        vec![],
+    ));
+    let acme = r.apps.iter().find(|a| a.name == "Acme").unwrap();
+    assert_eq!(
+        acme.display_icon.as_deref(),
+        Some(r#""C:\Program Files\Acme\acme.exe",0"#)
+    );
+    let bare = r.apps.iter().find(|a| a.name == "Bare").unwrap();
+    assert_eq!(bare.display_icon, None);
+
+    // Bản ghi 64-bit không có DisplayIcon, bản WOW có: gộp lấy của bản WOW.
+    let r = run(inv(
+        vec![
+            (UninstallHive::Machine64, app_key("Foo", "Foo", &[])),
+            (
+                UninstallHive::Machine32,
+                app_key("Foo", "Foo", &[("DisplayIcon", s(r"C:\Foo\foo.exe"))]),
+            ),
+        ],
+        vec![],
+    ));
+    assert_eq!(r.apps.len(), 1, "{:#?}", r.apps);
+    assert_eq!(r.apps[0].display_icon.as_deref(), Some(r"C:\Foo\foo.exe"));
 }

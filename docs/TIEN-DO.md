@@ -4,11 +4,21 @@ File này do agent **PM** (`.claude/agents/pm.md`) cập nhật. Người và ag
 muốn ghi tiến độ thì gọi PM (xem `AGENTS.md`, mục "Báo cáo tiến độ"). Trạng thái task lấy từ PR/CI,
 không lấy từ lời tự khai.
 
-Cập nhật lần cuối: 2026-12-11 10:01 (PM, tong-hop P4-P6 sau #116 gộp; tổng 54/70); trước đó: 2026-12-11 08:16 (PM, bao-cao-phien Lead-P4/#128 mở; chưa tính lại tổng quan); trước đó: 2026-12-10 15:00 (PM, bao-cao-phien Lead-P5/#103 mở, gui đỏ; không đổi tổng quan); trước đó: 2026-12-10 14:41 (PM, bao-cao-phien W-5/#102 mở; không đổi tổng quan vì không thuộc task Pn-m); trước đó: 2026-12-10 (PM, tong-hop + ra-soat-ton-dong P1-P3 trên origin/main c6f1169: #66, #67, #69, #71, #75, #82, #83, #85, #90, #91, #92, #93, #68, #87, #95 và P4 #70, #77, #79, #80, #86, #89, P6 #72, #74, #88 đã gộp; P4-1, P4-12 Xong); trước đó: 2026-12-10 07:55 (PM, tong-hop: #87 đã gộp, #89 mở cho P4-1, #83 đã gộp; #76 gui đỏ; tính lại tổng quan, thêm mục Đang dừng chờ người dùng); trước đó: 2026-12-10 07:44 (PM, tong-hop P4-P6: #77, #80 đã gộp; #79, #81, #84, #86, #88 mở; tổng quan tính lại); trước đó: 2026-12-10 05:15 (PM, U-4/#83 việc phiên user thật; CI `gui` đang chạy); trước đó: 2026-12-10 (PM, ra-soat-ton-dong P4-P6); trước đó: 2026-12-10 00:48 (PM, tong-hop: #44..#65 đã gộp; #66, #67 mở; tính lại tổng quan); trước đó: 2026-12-10 (PM, tong-hop P2: #55, #62 đã gộp, P2-2/3/10/11 Xong, tổng quan dưới đây chưa tính lại); trước đó: 2026-12-10 00:31 (PM, U-3/#65 ADR 0011 phần U; CI `gui` đang chạy); trước đó 2026-12-10 00:21 (PM, W-4/#63 khung pipe ADR 0011 mục 4 phần W; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 22:56 (PM, M-7/#60 cài ADR 0011 phần M; #57, #58 đã gộp); trước đó 2026-12-09 22:20 (PM, M-6/#58 ADR 0012 chứng chỉ PFX, đã duyệt, chỉ tài liệu); trước đó 2026-12-09 22:16 (PM, M-5/#57 ADR 0011 đề xuất, chỉ tài liệu); trước đó 2026-12-09 22:00 (PM, Q-3/#54 CI job gui chạy cargo test src-tauri; #48 đã gộp 250e611); trước đó 2026-12-09 20:55 (PM, W-ADR10/#50 font/hình nền sang luồng; CI `rust`, `gui` đang chạy); trước đó 20:49 (PM, Q-2/#48 CI gọn + Playwright; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
+Cập nhật lần cuối: 2026-12-12 (#254 gộp 905c69b, PR mở #241; #248 gộp 08ec88d, PR mở #241; #243 gộp 3d0186e, PR mở #241/#248; #250 gộp 18e9d71, PR mở #241/#243/#248; #247 gộp 9736a52, PR mở #241/#243/#248; #244 gộp ef87f96, PR mở #241/#243, đặc tả Installing duyệt; PM: người dùng xác nhận P6-1, xóa 11 nhánh claude/*; PM kênh cloud, #240 gộp 4dfed94, #241 mở; R-P5-13 đã giao (P6-3, P6-6); lỗ hổng pha Installing chưa nối (P4-6, R-P5-13); P6-3 so đường dẫn đang làm; đặc tả PR C giao P6-5 (C2, C3); #234 gộp 60ba64f, 0 PR mở; #233 gộp aa0b7af; #235 gộp 87e1a67; #235 mở (draft); #233/#234 mở (draft); P5-1b bắt đầu (1b-1, 1b-2), khung PR C; #226 gộp 771ca97, W2 xong, 0 PR mở; #227 gộp 5047f90, job CI linux; #224 gộp 6819724, main xanh; #228 gộp 4c72770, #226/#227 mở, quy tắc build; #161 gộp f8ce21a; W2 (#161, #224, W2c), windows-future bắt đầu; tình trạng W2, dọn máy xong; quyết định người dùng: MSI, dọn dẹp, xóa nhánh; P6-6 Xong (mã), tổng 60/70; quyết định ký số chỉ khi phát hành chính thức; #219 gộp 874f3c1, release.yml lần 2 xanh; #217 gộp a7b04b2, CP-7 ĐẠT (mã); #214 gộp 77d035a, R-P4-1 Xong (mã); #215 gộp c9cd7f4; #214 mở (R-P4-1); #211 gộp cee6e52, CP-6 ĐẠT (mã); #211 mở, thêm CP-7; #208 gộp 6a18530; #208 mở, thêm CP-6; run release.yml 48899796792 xanh; #204 gộp b6dbd13, P6-7 Xong một phần; #202 gộp e26a1a2, CP-5 ĐẠT (portable); P6-6 ĐẠT #202, quyết CP-5 portable/MSI; #202 mở (CP-5 B), ghi chú MSI; P6-1 Xong (mã), tổng 59/70; #199 gộp 4d7635b, (a2) xong; #197 gộp 332501e; #195 gộp d8bf426; #193 gộp 5ae47c7, #195 mở tạm giữ; #191 gộp 1772c29; CP-5 thiết kế bản 2 đã duyệt; #188 gộp fd0aacb; P4-7 Xong, tổng 58/70; #183 gộp eca370b, #188 mở; #180 gộp 3b751f4; thêm CP-5; ghi quyết định tự quyết đến 9h 13/12; Lead cloud trả việc về local, #183 mở; #142 gộp 5f21b0c, #181 gộp 362abfb, PR mở còn #161; trước đó #178 gộp 0d327db; trước đó #176 gộp 39462ab; trước đó #175 gộp 266b9b3; trước đó #172 gộp 507169b; trước đó tong-hop trên origin/main 6f9494d, 57/70, PR mở #172 #161 #142; trước đó 04:30: PM kênh cloud, #170 gộp b4d9ffa, CP-4 ĐẠT; trước đó 04:00: PM kênh cloud, #167 gộp dce1796, CP-3 ĐẠT; trước đó 03:30: PM kênh cloud, #167 mở, thêm CP-4; trước đó 03:00: PM kênh cloud, #164 gộp 08be3e0, CP-2 ĐẠT; trước đó 02:30: PM kênh cloud, #162 đã gộp a4cf891; trước đó 02:00: PM kênh cloud, #142/#161/#162/#164, CP-3; tổng 57/70 không đổi; trước đó 01:30: PM kênh cloud, #160 gộp c71eef3, thêm CP-2; trước đó 01:00: PM kênh cloud, #159 gộp, P4-9 Xong, tổng 57/70; trước đó 00:30: PM kênh cloud, P6-2 Xong, tổng 56/70; trước đó 00:00: PM kênh cloud, #157 đã gộp 50ce70b; trước đó 2026-12-11 23:00: PM kênh cloud, #150 đã gộp 4327145; trước đó 22:45: PM kênh cloud, giao P6-3 việc (a) mở rộng, LC-011; trước đó 22:30: PM kênh cloud, #156 đã gộp ddffd4e, #157 mở; trước đó 22:15: PM kênh cloud, #153 đã gộp 323d5ef; trước đó 22:00: PM kênh cloud, #147, #152, #154 đã gộp; #153 mở; chuyển log Argon2/clippy sang P6-5; tổng 55/70 không đổi; trước đó 21:35: PM kênh cloud, bao-cao-phien Lead cloud CL-004/005: #153 mở, #152 ci-ok xanh; trước đó 21:20: PM kênh cloud, bao-cao-phien Lead-P5: #151 đã gộp 8fe6bbb, tổng 55/70 không đổi; trước đó 21:10: PM kênh cloud, ghi quyết định lead chính về #152, P6-1b, log Argon2; trước đó 20:55: PM kênh cloud, tong-hop + gỡ xung đột 3 chiều TIEN-DO; ghi bao-cao-phien Lead cloud/CL-20261211-001 và -003, #152, quyết định lead chính, #142 chặn vòng 2, #147 CI đỏ; tổng 55/70 không đổi); trước đó: 2026-12-11 18:42 (PM, bao-cao-phien #144 lead chính báo ĐẠT, CP-1); trước đó: 2026-12-11 18:27 (PM, bao-cao-phien #146 đã gộp 68ac122, P6-1 vẫn Xong một phần, tổng 55/70 không đổi); trước đó: 2026-12-11 18:24 (PM, tong-hop trên origin/main 1d02f88: #139, #143, #145 đã gộp; #142, #144, #146 mở, CI xanh; P6-1 Đang làm → Xong một phần; tổng Xong 55/70 không đổi); trước đó: 2026-12-11 17:44 (PM, bao-cao-phien #141, #140 đã gộp; #142, #143 mở; P5-1 chuyển Xong một phần, tổng Xong 55/70 không đổi); trước đó: 2026-12-11 11:47 (PM, bao-cao-phien U/#146 gộp, #148 mở); trước đó: 2026-12-11 10:01 (PM, tong-hop P4-P6 sau #116 gộp; tổng 54/70); trước đó: 2026-12-11 08:16 (PM, bao-cao-phien Lead-P4/#128 mở; chưa tính lại tổng quan); trước đó: 2026-12-10 15:00 (PM, bao-cao-phien Lead-P5/#103 mở, gui đỏ; không đổi tổng quan); trước đó: 2026-12-10 14:41 (PM, bao-cao-phien W-5/#102 mở; không đổi tổng quan vì không thuộc task Pn-m); trước đó: 2026-12-10 (PM, tong-hop + ra-soat-ton-dong P1-P3 trên origin/main c6f1169: #66, #67, #69, #71, #75, #82, #83, #85, #90, #91, #92, #93, #68, #87, #95 và P4 #70, #77, #79, #80, #86, #89, P6 #72, #74, #88 đã gộp; P4-1, P4-12 Xong); trước đó: 2026-12-10 07:55 (PM, tong-hop: #87 đã gộp, #89 mở cho P4-1, #83 đã gộp; #76 gui đỏ; tính lại tổng quan, thêm mục Đang dừng chờ người dùng); trước đó: 2026-12-10 07:44 (PM, tong-hop P4-P6: #77, #80 đã gộp; #79, #81, #84, #86, #88 mở; tổng quan tính lại); trước đó: 2026-12-10 05:15 (PM, U-4/#83 việc phiên user thật; CI `gui` đang chạy); trước đó: 2026-12-10 (PM, ra-soat-ton-dong P4-P6); trước đó: 2026-12-10 00:48 (PM, tong-hop: #44..#65 đã gộp; #66, #67 mở; tính lại tổng quan); trước đó: 2026-12-10 (PM, tong-hop P2: #55, #62 đã gộp, P2-2/3/10/11 Xong, tổng quan dưới đây chưa tính lại); trước đó: 2026-12-10 00:31 (PM, U-3/#65 ADR 0011 phần U; CI `gui` đang chạy); trước đó 2026-12-10 00:21 (PM, W-4/#63 khung pipe ADR 0011 mục 4 phần W; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 22:56 (PM, M-7/#60 cài ADR 0011 phần M; #57, #58 đã gộp); trước đó 2026-12-09 22:20 (PM, M-6/#58 ADR 0012 chứng chỉ PFX, đã duyệt, chỉ tài liệu); trước đó 2026-12-09 22:16 (PM, M-5/#57 ADR 0011 đề xuất, chỉ tài liệu); trước đó 2026-12-09 22:00 (PM, Q-3/#54 CI job gui chạy cargo test src-tauri; #48 đã gộp 250e611); trước đó 2026-12-09 20:55 (PM, W-ADR10/#50 font/hình nền sang luồng; CI `rust`, `gui` đang chạy); trước đó 20:49 (PM, Q-2/#48 CI gọn + Playwright; CI `rust`, `gui` đang chạy); trước đó 2026-12-09 12:10 (PM, tong-hop: #38, #39, #40, #41, #42, #43 đã gộp; #44, #45, #46 mở, CI `rust` đang chạy); trước đó 2026-12-09 11:50 (PM, M-4/#46 cài ADR 0010 phần M; #40 và #38 đã gộp); trước đó 11:35 (PM, T-2/#43); trước đó 11:30 (PM, W2-2/#41; #34 đã gộp); trước đó 11:25 (PM, M-3/#40 ADR 0010; #36 đã gộp 4c6699f); trước đó 11:03 (PM, W1-1/#38); trước đó 10:48 (PM, U-1/#37); trước đó 10:46 (PM, tong-hop: #28, #31, #33 đã gộp; #32, #34 CI xanh; #35, #36 CI chưa có kết quả); trước đó 10:42 (PM, C-1 PR 2/#35); trước đó 10:32 (PM, W2-1/#34); trước đó 10:25 (PM, Q-1/#32); trước đó 10:21 (PM, C-1/#33); trước đó 09:38 (lead)
 
 ## Tổng quan
 
-- **[2026-12-11 10:01, tong-hop P4-P6, theo gh/git sau #116 gộp abc58df]: 54/70 task Xong (77,1%).** P0 10/10, P1 11/12 (P1-12 chờ máy thật), P2 14/14, P3 7/7, **P4 7/12 (58%)** + 2 Xong một phần (P4-3, P4-7) + 3 Chờ (P4-9, P4-10, P4-11), **P5 3/7 (43%)** (P5-2, P5-3 mới xong lớp API) + 3 Chờ (P5-1, P5-5, P5-6) + 1 Chặn (P5-7), **P6 2/7 (29%, không tính P6-8)** + 2 Xong một phần (P6-2, P6-6) + 1 Đang làm (P6-1) + 2 Chờ (P6-4, P6-7); P6-8 ngoài phạm vi. Mới Xong so với dòng bên dưới: P4-4 #115, P4-5 #100/#114, P4-6 #112, P4-8 #124, P6-3 #98, P6-5 #97. Các dòng "Tổng quan" dưới đây là lịch sử, đã cũ.
+- **[2026-12-12, điều phối] Chú thích tổng 60/70:** P4-6 tính Xong (logic) nhưng CHƯA NỐI (pha `Installing` chưa nối vào vòng áp, R-P5-13); P5-4 tính Xong nhưng runtime tầng B chưa cài được vì cùng lý do. Con số không đổi.
+- **[2026-12-12 tong-hop, theo điều phối đóng P6-6]: 60/70 task Xong (85,7%), +1 so với 59/70.** P6-6 Xong một phần → Xong (mã). Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 10/12 (83%), P5 3/7 (43%), P6 5/7 (71%, không tính P6-8). PR mở: #161. Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-12 tong-hop, theo điều phối đóng P6-1; origin/main 4d7635b trở lên]: 59/70 task Xong (84,3%), +1 so với 58/70.** P6-1 Xong một phần → Xong (mã). Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 10/12 (83%), P5 3/7 (43%), P6 4/7 (57%, không tính P6-8). Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-12 tong-hop, theo điều phối đóng P4-7; origin/main eca370b trở lên]: 58/70 task Xong (82,9%), +1 so với 57/70.** P4-7 Xong một phần → Xong. Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 10/12 (83%), P5 3/7 (43%), P6 3/7 (43%, không tính P6-8). Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-12 tong-hop, gh/git trên origin/main 6f9494d]: 57/70 task Xong (81,4%), đã đối chiếu từng hàng bảng task với gh, không lệch.** P0 10/10, P1 11/12 (100% trừ P1-12 chờ VM), P2 14/14, P3 7/7, P4 9/12 (75%), P5 3/7 (43%), P6 3/7 (43%, không tính P6-8). PR mở (đã sửa 2026-12-12: #172 gộp 507169b, #142 gộp 5f21b0c): chỉ còn #161 (P5-6 W2a, nháp, CI xanh). Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-12 01:00, theo gh/git trên origin/main 26b001f]: 57/70 task Xong (81,4%), +1 so với 56/70.** P4-9 Xong một phần → Xong (logic; #159 gộp 26b001f). Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 9/12 (75%), P5 3/7 (43%), P6 3/7 (43%, không tính P6-8). Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-12 00:30, theo quyết định người dùng; gh/git trên origin/main 50ce70b trở lên]: 56/70 task Xong (80,0%), +1 so với 55/70.** P6-2 Xong một phần → Xong (CP-1 tách thành cổng phát hành riêng, vẫn chặn P6-6). Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 8/12 (67%), P5 3/7 (43%), P6 3/7 (43%, không tính P6-8). Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-11 20:55, tong-hop (PM kênh cloud), theo gh/git trên origin/main 25e1fc0]: 55/70 task Xong (78,6%), không đổi.** Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 8/12 (67%), P5 3/7 (43%), P6 2/7 (29%, không tính P6-8). Mới gộp so với 18:24: #146 (68ac122), #144 (860ea34, P6-2c Việc 2), #148 (25e1fc0). P6-1 Xong một phần (còn CLI `--base/--presync`, thử VM); P6-2 Xong một phần (còn PR clippy `disallowed-methods`, CP-1). PR mở: #142 (làn A, CHẶN vòng 2), #152 (kênh cloud, chờ lead duyệt), #147 (P4-3b, nháp, CI đỏ). Ba nhánh cloud chưa PR: `nifty-keller-oag9lr`, `loving-bohr-99wy4h`, nhánh `task_7724f1dd`. Các dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-11 18:24, tong-hop, theo gh/git trên origin/main 1d02f88 (checkout chính vẫn ở 8f6b6a9, chưa pull)]: 55/70 task Xong (78,6%), không đổi so với 16:35.** Theo phase: P0 10/10, P1 11/12, P2 14/14, P3 7/7, P4 8/12 (67%), P5 3/7 (43%), P6 2/7 (29%, không tính P6-8). Đổi trạng thái từ 16:35: **P6-1 Đang làm → Xong một phần** (#139 b2 gộp d087044 09:47Z, #143 GUI gộp 1d02f88 10:46Z; còn CLI `--base/--presync` làm PR riêng, chưa giao, và #146 sửa GUI đang mở); **P5-1 Chờ → Xong một phần** (#141, đã ghi 17:44). Từ 10:39Z cũng gộp #140 (làn A, test quy tắc), #145 (ADR 0014 mục 7). PR mở (2 theo gh lúc 18:27; #146 đã gộp 68ac122): #142 (làn A `serde_norway`, Codex chặn 5 điểm, chờ sửa), #144 (P6-2c làn C, mật khẩu CLI). Dòng "Tổng quan" dưới đây là lịch sử.
+- **[2026-12-11 16:35, tong-hop P4-P6, theo gh/git trên main 8f6b6a9 + PR gộp đến 09:30Z]: 55/70 task Xong (78,6%).** P4 8/12 (67%): thêm P4-10 Xong (#133); P4-9 chuyển Review → Xong một phần (#132 gộp 6e862fa, chưa nối manifest); P4-3 vẫn Xong một phần (#138 gộp, còn tos-agent và nguồn sinh RegistryKey); P4-7 vẫn Xong một phần (#128 gộp, chưa đủ 30 app). P5 3/7 (43%), không đổi (#123 là W0 của ADR 0014, không phải task Pn-m). P6 2/7 (29%): P6-1 Đang làm (1a #117, 1b(a) #126, 1b(b1) #131, 1b(b1c) #134, 1c #122, 1d #127 đã gộp; 1b(b2) #139 mở nháp, CI xanh lúc kiểm), P6-2 Xong một phần (2b #121, 2c Việc 1 #137, 2d #127 đã gộp; còn 2c mật khẩu ở CLI). Tổng: 0 Review, 1 Đang làm, 14 Xong một phần/Chờ/Chặn/ngoài phạm vi. Các dòng "Tổng quan" từ đây xuống là lịch sử, đã cũ.
+- *(lịch sử)* **[2026-12-11 10:01, tong-hop P4-P6, theo gh/git sau #116 gộp abc58df]: 54/70 task Xong (77,1%).** P0 10/10, P1 11/12 (P1-12 chờ máy thật), P2 14/14, P3 7/7, **P4 7/12 (58%)** + 2 Xong một phần (P4-3, P4-7) + 3 Chờ (P4-9, P4-10, P4-11), **P5 3/7 (43%)** (P5-2, P5-3 mới xong lớp API) + 3 Chờ (P5-1, P5-5, P5-6) + 1 Chặn (P5-7), **P6 2/7 (29%, không tính P6-8)** + 2 Xong một phần (P6-2, P6-6) + 1 Đang làm (P6-1) + 2 Chờ (P6-4, P6-7); P6-8 ngoài phạm vi. Mới Xong so với dòng bên dưới: P4-4 #115, P4-5 #100/#114, P4-6 #112, P4-8 #124, P6-3 #98, P6-5 #97. Các dòng "Tổng quan" dưới đây là lịch sử, đã cũ.
 - PR mở thuộc P4-P6: #128 (P4-7, CI `rust`/`gui` đang chạy), #127 (P6-1d, P6-2d, CI xanh), #123 (W0 của P5, nháp, `rust` ĐỎ lần chạy cũ), cùng #111 (T, sửa test mạng, CI xanh, không thuộc Pn-m).
 - **Rủi ro chưa lưu lên GitHub:** (1) `lane/c-p6-1b-b-agent-cli` (worktree `c-p6-5-cli-it-3ec35b`, Lead-P6): 2 commit chưa push, còn file sửa chưa commit, nhánh chưa có trên origin; (2) `lane/t-p6-open-check` (worktree `t-p6-3-cloud-folder-588c86`): 1 commit chưa push, chưa có trên origin; (3) #123 (`lane/w-p5-w0-guard`): commit `75f3840` chưa push, CI đỏ ở lần chạy trước.
 - **Cập nhật Lead-P5 (sau tạm dừng):** #78 P5-2 ĐÃ GỘP (832c0aa) → P5 3 Xong/0 Review/4 Chặn (43%), tổng **48/70 (68,6%)** theo pm của Lead-P5; W0 `guard.rs` đã giao agent (nhánh `lane/w-p5-w0-guard`, PR draft, đặc tả qua 2 lượt Codex). Các dòng tổng dưới chưa tính lại cho #94..#115.
@@ -53,6 +63,25 @@ Các phiên còn lại đang `live` nhưng idle, PR đã gộp, không việc d�
 
 ### Quyết định đã chốt (không cần hỏi lại)
 
+- **[2026-12-12, điều phối]** PR có phần `tos-apps` hoặc việc P5 chỉ gộp khi Lead-P5 báo "đạt Codex" trên SHA cuối.
+- **2026-12-12 (điều phối, sau sự cố ổ C 100%): quy tắc build cho mọi phiên:** `CARGO_INCREMENTAL=0`, dùng `-p <crate>`, một `cargo` mỗi lúc, dừng khi ổ C trống < 15–20 GB, `cargo clean` sau mỗi lượt. (Sự cố: `target` incremental của agent W2 chiếm 85 GiB; đã dọn, 85 GB trống.)
+
+- **2026-12-12 (người dùng, trực tiếp ở phiên PM kênh cloud):** (1) thư mục share 10.10.10.41: bỏ qua, đã xóa khỏi danh sách; (2) duyệt dọn worktree/build cũ (`agent-af2cac86105f3416d`, `agent-a22fa799891ab49bd`, thư mục rỗng `musing-benz`, nhánh rỗng `worktree-agent-*`, `target`/`node_modules` của `q-p6-6-portable`): điều phối thực hiện, hỏi phiên đang dùng trước khi xóa worktree, dọn build trước (ổ C 93%); (3) MSI: chỉ portable, không làm MSI; CP-5 ĐẠT hoàn toàn, thêm MSI khi người dùng cần (notices vào MSI theo cùng cách); (4) nhánh `claude/lane-c-regkey-core-7b3c9d` (#138 đã gộp): người dùng duyệt xóa, PM đã xóa trên remote; remote không còn nhánh `claude/*` nào (`git ls-remote` = 0, PM xác nhận lại) → mục 11 nhánh `claude/*` XONG.
+
+- **2026-12-12 (điều phối, trong quyền tự quyết tới 9h 13/12):** ĐÓNG P6-6 → Xong (mã), cùng nhãn P6-1. Lý do: phần còn lại là ký số (việc khi phát hành chính thức, quyết định người dùng 2026-12-12) và CP-1 (cổng riêng chặn phát hành, thử ở lượt VM). Mở lại P6-6 nếu lượt VM phát hiện lỗi portable/USB. Nêu trong báo cáo 9h để người dùng có thể đảo lại.
+
+- **2026-12-12 (người dùng, nói trực tiếp ở phiên P6-6; điều phối chuyển):** chỉ ký số khi phát hành ứng dụng chính thức; hiện dùng cá nhân bản portable `CHUA-KY` dựng từ `release.yml`. Thiếu chữ ký KHÔNG chặn; không đề xuất chứng chỉ/secret ký; bước ký trong `release.yml` giữ nguyên (tự bỏ qua khi không có secret). "Chứng chỉ ký số" (P6-6) chuyển thành "khi phát hành chính thức", không còn là việc chờ người dùng.
+
+- **2026-12-12 (điều phối, trong quyền tự quyết tới 9h 13/12):** ĐÓNG P6-1 → Xong (mã), như P4-6 "Xong (logic)" và theo tiền lệ tách CP-1 khỏi P6-2. Căn cứ: AGENTS.md coi Xong = CI xanh + tiêu chí kiểm tự động; mọi phần mã P6-1 đã gộp CI xanh, lead chính ĐẠT; còn lại chỉ thử máy thật (mục VM riêng, P6-1 mở lại nếu lượt VM phát hiện lỗi). NGƯỜI DÙNG ĐÃ XÁC NHẬN 2026-12-12 (trực tiếp trong chat): "P6-1 đã được PM đóng là Xong (mã) theo quyền tự quyết. PM đề xuất giữ nguyên=>giữ nguyên". Giữ nguyên Xong (mã); không cần nêu lại trong báo cáo 9h. P6-1 vẫn mở lại nếu lượt VM phát hiện lỗi.
+
+- **2026-12-12 (lead chính duyệt, CP-5):** THIRD-PARTY-NOTICES dùng `cargo-about` (bản quyền gốc từng crate; chạy ở job không cầm secret, không vào binary, ghim phiên bản, `cargo install --locked`); npm: script đọc sourcemap (hoặc đổi plugin Vite nếu không đủ tin cậy); danh sách tay native (CRT MSVC tĩnh, WebView2 loader, runtime Vite); 2 PR: (A) sinh + job CI, (B) gắn bộ cài (`release.yml`, `New-Portable.ps1`, P6-6 không sửa tới khi (B) gộp). Căn cứ: đây là LEAD CHÍNH DUYỆT sau khi tự xem, không phải duyệt thay theo đồng thuận: jev đề trung lập chọn `cargo-about` confidence 0.58 (<0.6, coi như không có đáp án), lần jev khác 0.88; điều phối nhận sai, lead chính sửa.
+
+- **2026-12-12 (người dùng, qua điều phối; memory `tu-quyet-den-9h-2026-12-13`):** "Mọi việc PM tự quyết định đến 9h sáng mai". Tới 2026-12-13 09:00, PM/điều phối tự quyết phân công, thứ tự, các câu hỏi "cần lead/điều phối quyết", và gộp PR đủ điều kiện; câu hỏi điều phối gửi điều phối thay vì chờ người dùng. Ngoại lệ vẫn cần người dùng: xóa vĩnh viễn (11 nhánh `claude/*` cloud cũ: người dùng đã duyệt và đã xóa, xem dưới), billing/visibility/branch protection, mở lại cloud. Điều phối tổng hợp báo cáo người dùng lúc 9h.
+
+- **2026-12-12 (người dùng, qua điều phối):** dừng dùng cloud ("tôi dừng hết việc của cloud rồi, kéo về thực hiện tiếp trên local đi"). Không giao cloud, không gửi giao-viec qua #149 (issue #149 giữ làm nhật ký). Không còn phiên/PR cloud mở.
+
+- **2026-12-12 (người dùng):** tách CP-1 (Cổng phát hành: mật khẩu không vào lịch sử conhost, AppInfo/UAC thừa hưởng `TOS_PACKAGE_PASSWORD`) khỏi tiêu chí xong của P6-2. P6-2 = Xong; CP-1 vẫn chặn P6-6 và thử ở lượt VM.
+
 - ADR 0018 (#104, đã gộp) duyệt: thư mục WebView2 chỉ tài khoản đang chạy và SYSTEM, không cấp ghi cho Users/Everyone; staging mở ở `stage_user_item` đầu tiên của mỗi lần áp; khóa độc quyền cho `cleanup_stale` bắt buộc, phải có test.
 - ADR 0007 mục 7 chọn (a): rollback chạy tiếp sau bước lỗi (khớp ADR 0014 mục 2.4).
 - ADR 0013 mục 7: người dùng chốt (b) TẮT đường WMI (2026-12-10, đã ghi trong ADR trên main), không hỏi lại.
@@ -64,9 +93,9 @@ Các phiên còn lại đang `live` nhưng idle, PR đã gộp, không việc d�
 ### Quyết định / việc đang chờ
 
 Người dùng:
-- Duyệt dọn worktree: `agent-af2cac86105f3416d` (#84 đã gộp), `agent-a22fa799891ab49bd` (mồ côi, nhánh `worktree-agent-a22fa799891ab49bd`), thư mục rỗng `musing-benz`, các thư mục không phải git trong `.claude/worktrees`, nhánh rỗng `worktree-agent-*`; `node_modules`/`dist`/`target` của `q-p6-6-portable-f18f2e` (danh sách dọn build).
-- Duyệt thêm bộ đọc YAML cho manifest winget (phụ thuộc mới, Lead-P4).
-- Bảo vệ nhánh main (gh báo `protected: false`); thư mục share trên 10.10.10.41 (hỏi từ trước, chưa rõ mục đích).
+- Duyệt dọn worktree: XONG (người dùng duyệt 2026-12-12; điều phối làm): đã xóa 27 nhánh local `worktree-agent-*` (đều là tổ tiên origin/main, không mất commit); worktree `agent-af2cac…`, `agent-a22fa…`, `musing-benz` đã không còn; `q-p6-6` không còn `target`/`node_modules`; xóa `target` của `t-base-tests-flaky` (1,3 GB). Giữ `target` 33 GB của agent W2. Chi tiết danh sách gốc: `agent-af2cac86105f3416d` (#84 đã gộp), `agent-a22fa799891ab49bd` (mồ côi, nhánh `worktree-agent-a22fa799891ab49bd`), thư mục rỗng `musing-benz`, các thư mục không phải git trong `.claude/worktrees`, nhánh rỗng `worktree-agent-*`; `node_modules`/`dist`/`target` của `q-p6-6-portable-f18f2e` (danh sách dọn build).
+- Duyệt thêm bộ đọc YAML cho manifest winget (phụ thuộc mới, Lead-P4). ĐÃ XONG: #142 `serde_norway` 0.9 gộp 5f21b0c (2026-12-12, gh).
+- (Đã chốt, không còn chờ: bảo vệ nhánh main chưa bật theo quyết định 2026-12-10, không hỏi lại; thư mục share 10.10.10.41 người dùng quyết bỏ qua 2026-12-12, đã xóa khỏi danh sách.)
 - Chạy lại Codex rà soát ADR 0018 khi máy bớt tải.
 Việc mở, CHƯA RÕ AI NHẬN:
 - PR tài liệu làn M cho ADR 0007 mục 7(a), ghi đủ 4 ý: bước lỗi giữ trong journal; `DirCreated` chỉ xóa thư mục rỗng; ngoại lệ `UndoBlocked{keep}`; kết quả cuối báo đủ các bước lỗi. Cần lead chính chỉ định (có thể liên quan nhánh `lane/c-9-undo-blocked` ở rủi ro 2).
@@ -95,10 +124,10 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | P1 | 12 | 11 | 0 | 0 | 1 | 92% |
 | P2 | 14 | 14 | 0 | 0 | 0 | 100% |
 | P3 | 7 | 7 | 0 | 0 | 0 | 100% |
-| P4 | 12 | 7 | 0 | 0 | 5 (2 Xong một phần: P4-3, P4-7; 3 Chờ: P4-9, P4-10, P4-11) | 58% |
-| P5 | 7 | 3 | 0 | 0 | 4 (3 Chờ: P5-1, P5-5, P5-6; 1 Chặn: P5-7) | 43% |
-| P6 | 8 | 2 | 0 | 1 (P6-1) | 5 (2 Xong một phần: P6-2, P6-6; 2 Chờ: P6-4, P6-7; 1 ngoài phạm vi: P6-8) | 29% (2/7, không tính P6-8) |
-| **Tổng** | **70** | **54** | **0** | **1** | **15** | **77,1%** |
+| P4 | 12 | 10 | 0 | 0 | 2 (1 Xong một phần: P4-3; 1 Chờ: P4-11) | 83% |
+| P5 | 7 | 3 | 0 | 0 | 4 (1 Xong một phần: P5-1 (1a #141); 2 Chờ: P5-5, P5-6; 1 Chặn: P5-7) | 43% |
+| P6 | 8 | 5 | 0 | 0 | 3 (1 Xong một phần: P6-7; 1 Chờ: P6-4; 1 ngoài phạm vi: P6-8) | 71% (5/7, không tính P6-8) |
+| **Tổng** | **70** | **60** | **0** | **0** | **10** | **85,7%** |
 
 ## Bảng task
 
@@ -149,47 +178,117 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | P3-7 | Test Playwright chế độ mock | U | Xong | #37 | Gộp 2026-12-09 04:02 UTC. CI chưa chạy Playwright (chờ làn Q thêm bước vào job `gui`). Narrator/NVDA thật và cửa sổ Tauri thật: chờ thử máy thật (R-P3-9) |
 | P4-1 | Quét ứng dụng | A | Xong | #89 (gộp 2026-12-10 02:33 UTC, 526a62e) | Uninstall HKLM/WOW/HKCU, MSI, Appx, winget export. Test `scan_windows.rs` 2 `#[ignore]` chờ thử máy thật. Mở P5-1 (còn chờ ADR 0014) |
 | P4-2 | Tìm mã winget | A | Xong | #77 (gộp 2026-12-09 21:55 UTC) | CI xanh (rust/gui). Còn: P4-5, P4-6 hết chặn bởi P4-2 |
-| P4-3 | Engine quy tắc | A | Xong một phần | #80 (A) · #86 (W regkey) · #87 (CI admin), đã gộp | Xong: engine, thu/áp khóa registry (`tos-win`). Còn: nối `ItemKind::RegistryKey` vào `tos-core` (làn C, chưa giao) |
+| P4-3 | Engine quy tắc | A | Xong một phần | #80 (A) · #86 (W regkey) · #87 (CI admin), đã gộp | Xong: engine, thu/áp khóa registry (`tos-win`). Còn: nối `ItemKind::RegistryKey` vào `tos-core`: phần C: #138 ĐÃ GỘP (6ded37f, 2026-12-11 09:10Z, gh xác nhận); phần `tos-agent` (P4-3b): #147 ĐÃ GỘP 6d345a6 (gh): agent áp/hoàn tác RegistryKey của app, hive user qua `RegLoadKeyW`, ADR 0013; CI xanh gồm test admin trên 0fe1ed3, lead chính báo ĐẠT 5 điều kiện + ADR 0013 (tự khai qua điều phối). Còn: nguồn sinh RegistryKey vào manifest (P5-1b/làn A) nên chưa chuyển Xong. Nit không chặn: khối doc của `check_hive_file` ở `hive.rs` đang dính trên `check_no_reparse`, P6-5 chuyển về đúng hàm ở PR sau có chạm `hive.rs`. Theo Lead-P5 (tự khai, điều phối): nguồn sinh RegistryKey máy nguồn nằm trong P5-1b; khi 1b-2 gộp thì P4-3 chuyển Xong. Cập nhật: #234 (1/2) đã gộp; P4-3 chuyển Xong khi 1b-2 gộp |
 | P4-4 | Heuristic app chưa có quy tắc | A | Xong | #115 (gộp 2026-12-10, gh xác nhận) | |
 | P4-5 | Phân loại Xanh/Vàng/Đỏ | A | Xong | #100 · #114 (sửa tiếp), đã gộp | App hệ thống không vào manifest, lệch kiến trúc chỉ cảnh báo |
-| P4-6 | Cài trên máy đích bằng winget | A | Xong (logic) | #112 (gộp 2026-12-10) | Đối số, bảng mã, bảng quyết định, hoàn tác. Chạy winget thật chờ máy thật (lượt VM) |
-| P4-7 | Quy tắc 30 app ưu tiên | A | Xong một phần | #120 (8 app VN) · #125 (vá quy tắc đăng nhập) đã gộp · **#128 mở** (rà soát nhóm A/B/C, 189 file; CI `rust`/`gui` đang chạy lúc 2026-12-11 10:00, các job khác xanh) | Chờ CI rồi lead chính duyệt #128. Chưa đủ 30 app |
+| P4-6 | Cài trên máy đích bằng winget | A | Xong (logic), CHƯA NỐI | #112 (gộp 2026-12-10) | Đối số, bảng mã, bảng quyết định, hoàn tác. Chạy winget thật chờ máy thật (lượt VM). **Lỗ hổng (Codex của P6-5 phát hiện, Lead-P5 đối chiếu, tự khai; PM kiểm origin/main):** pha `Installing` (ADR 0013, cài lại app bằng winget ở máy đích) chưa nối vào vòng áp: `Report.apps` luôn `vec![]` ở `tos-agent/src/lib.rs:2541`, `tos-cli/src/target.rs:801`, `:1045` (mã không-test); GUI trả `WingetUnavailable` cho `UserOp::Winget`. Số tổng 60/70 giữ nguyên (P4-6 vẫn tính Xong logic). Cập nhật: lead chính ĐỒNG Ý "Xong (logic), chưa nối"; nối pha `Installing` = R-P5-13, ĐÃ GIAO. Tiến độ nối: I-1 (API) #250 gộp 18e9d71; còn I-2 runner `tos-win`, I-3 nhánh hoàn tác, PR U GUI `UserOp::Winget`; vẫn CHƯA NỐI |
+| P4-7 | Quy tắc 30 app ưu tiên | A | Xong | #120 (8 app VN) · #125 · #128 (497cf2c, rà soát nhóm A/B/C, 189 file) · #140 · #183 (eca370b, đợt 1: VS Code, Notepad++, 7-Zip, Foxit; gh, CI xanh trên d1967f9) | Điều phối đóng 2026-12-12 sau khi tự kiểm trên origin/main: 30 app trong KE-HOACH đều có file `rules/apps` và test `rule_*` trong `crates/tos-apps/tests`. Quyết đợt 1: không làm VS Code Insiders/VSCodium; thêm `%APPDATA%\Code\User\globalStorage` vào `SESSION_DIRS`; `settings.json` VS Code chép nguyên (lead chính quyết, có notes); Foxit bỏ `HKCU\SOFTWARE\Foxit Software` (chỉ cài lại kèm post). eTax là cổng web (P4-8 lo), iCanhan là app điện thoại: không cần quy tắc riêng. **Tồn đọng riêng (ngoài danh sách 30):** đợt 2 iTaxViewer + plugin ký số cổng thuế (chỉ cài lại, không chép chứng thư/token), chưa giao; kiểm VM: Foxit, 7-Zip |
 | P4-8 | Trình duyệt | A | Xong | #124 (gộp 2026-12-10) | Chép theo danh sách cho phép, không mật khẩu/cookie |
-| P4-9 | Outlook PST/OST qua VSS | A | Chờ | — | Hết chặn, chưa giao |
-| P4-10 | GUI sheet chọn thư mục/khóa app | U | Chờ | — | Hết chặn (P3-4, P4-3 xong), chưa giao |
-| P4-11 | E2E 15 app mẫu | Q | Chờ | — | Cuối phase |
-| P4-12 | Việc sau ADR 0002 | W | Xong | #79 (gộp 2026-12-10 00:52 UTC, WMI tắt mặc định, NTUSER.DAT từ bản chụp) · #92 (C-6: tiến độ VSS lên GUI, cảnh báo OneDrive) | Còn chờ người dùng quyết: bật WMI dự phòng hay không (ADR 0013 mục 7, #76); journal ShadowID chờ ADR 0013 |
-| P5-1 | Thu thập toàn bộ app | A | Chờ | — | Hết chặn: ADR 0014 (#73) và hợp đồng M (#103) đã gộp, P4-1 xong, P4-3 phần engine xong. Chưa giao |
-| P5-2 | Service của app | W | Xong (lớp API) | #78 (gộp squash 832c0aa) | Rebase lên 12dbb5f, 4 lệnh qua (824 test), CI xanh. Nối `SettingKind::Service` là việc W1; test VM `creates_and_deletes_real_service` chờ máy thật. Worktree `agent-afb09d416c4b3c973` dọn được (không xóa nhánh) |
-| P5-3 | Scheduled task của app | W | Xong (phần lớp API) | #84 (gộp squash 52a8856, 2026-12-10 10:28Z, gh xác nhận) | `tos-win/settings/task.rs`; chưa nối SettingKind (W1 sau W0 `guard.rs`); hàm "trỏ vào thư mục cài" tạm, W0 phải thay. Chờ thử máy thật (gom lượt VM): real_task_register, user khác SID, s4u, máy không tiếng Anh, task còn chạy khi hoàn tác, tên 8.3 |
-| P5-4 | Phát hiện runtime cần | A | Xong | #81 (gộp squash cb1880f, 2026-12-10 05:21Z; CI rust/gui/changes/ci-ok xanh trên head a66a6f2 theo Lead-P5) | `tos-apps/src/runtime.rs` + `rules/runtimes.json`. Nối còn lại: `AppRecord.runtimes` (PR M ADR 0014), cài trên máy đích qua `install.rs` P4-6 có kiểm `is_trusted`; chờ thử máy thật. Worktree `agent-ad0200eb0efc0f9d3` đã cargo clean, giữ nguyên |
-| P5-5 | Chặn trường hợp không an toàn | A | Chờ | — | Hết chặn: P4-5 (#100), P4-6 (#112), C-4, #103 đã gộp. Chưa giao |
-| P5-6 | Kiểm tra sau chép | A | Chờ | — | Hết chặn: P4-6 (#112) và #103 đã gộp. Chưa giao |
-| P5-7 | E2E 5 app không có trên winget | Q | Chặn | — | Chờ P5-1..P5-6 và lượt VM gom |
-| P6-1 | Chuyển tăng dần | C | Đang làm | 1a #117 · 1b(a) #126 · 1c #122 đã gộp; **1d #127 mở** (CI xanh, chờ duyệt) | 1b(b1) (`lane/c-p6-1b-b-agent-cli`, 2 commit + file chưa commit) và `open_check` (`lane/t-p6-open-check`, 1 commit) CHƯA PUSH, chưa PR |
-| P6-2 | Mã hóa gói AES-256-GCM | M | Xong một phần | ADR #72, #74, #119 · 2a #88 · 2t #106 · 2b #121 đã gộp; 2d (GUI) nằm trong #127 mở | Còn 2c (mật khẩu ở CLI) chưa giao; `take_env_var_at_startup` (W) chưa thấy PR |
+| P4-9 | Outlook PST/OST qua VSS | A | Xong (logic) | #132 (gộp 6e862fa, 2026-12-11 07:42Z) · #159 (nối manifest, P6-5, làn C; gộp 26b001f, gh xác nhận) | `outlook::add_items` trong `tos-core` `prepare` sau chụp VSS, trả `Vec<ItemId>` (mục mới + mục đổi nhóm "Outlook") cho P5-1b gắn vào `AppRecord.components`; `vss=false` vẫn chép .pst kèm cảnh báo (lead chính chốt); không đổi hợp đồng; `tos-core` phụ thuộc `tos-apps` (lead chính chấp nhận). Tự khai: CI xanh trên 2e7f14b, test admin `win_fs_outlook_pst_from_snapshot` ok, lead chính ĐẠT. Chuyển Xong theo điều phối (KE-HOACH chỉ ghi "Outlook: PST/OST qua VSS, chữ ký, hồ sơ", không có tiêu chí chi tiết). Việc đóng nhẹ Outlook ở máy đích thuộc P5-1b/PR C (Lead-P5), ghi ở P5-1; chờ thử máy thật gom lượt VM |
+| P4-10 | GUI sheet chọn thư mục/khóa app | U | Xong | #133 (gộp ffd6477, 2026-12-11 08:53Z, gh xác nhận) | Sheet ứng dụng trong GUI (làn U) |
+| P4-11 | E2E 15 app mẫu | Q | Chờ | — | Cuối phase; chặn bởi P5-1b (theo Lead-P6, #208); kịch bản VM: `docs/LUOT-VM.md`. Cập nhật: chờ 1b-2 + C2 + C3 + PR U kế tiếp, rồi lượt VM gom (tự khai, điều phối). **Ảnh hưởng:** app Reinstall không được cài lại vì pha `Installing` chưa nối → P4-11 không đạt cho tới khi nối (R-P5-13). Cập nhật: R-P5-13 (nối `Installing`) đã giao; P4-11 chờ nối xong. Tiến độ nối `Installing`: I-1 xong (#250); chờ I-2, I-3, PR U |
+| P4-12 | Việc sau ADR 0002 | W | Xong | #79 (gộp 2026-12-10 00:52 UTC, WMI tắt mặc định, NTUSER.DAT từ bản chụp) · #92 (C-6: tiến độ VSS lên GUI, cảnh báo OneDrive) | WMI dự phòng đã chốt TẮT (quyết định 2026-12-10, không hỏi lại; ADR 0013 mục 7, #76); journal ShadowID chờ ADR 0013 |
+| P5-1 | Thu thập toàn bộ app | A | Xong một phần | #141 (P5-1a, gộp 957f77b 2026-12-11 10:39Z, gh: CI xanh trên 0af6a69) | P5-1a xong: logic thuần `tier_b.rs`, `ScannedApp.display_icon`, ADR 0014 mục 9 chọn `main_exe` (lead chính đã duyệt). Còn P5-1b (local): nối collector `tos-win` vào assemble, chờ W2; `tos-core/source.rs` vẫn `apps: vec![]`. `AppBlock::ComponentsUnreadable` XONG: #151 gộp 8fe6bbb (gh), lead chính duyệt hợp đồng, giữ `SCHEMA_VERSION = 3`. Theo dõi mới (XONG: #204 gộp b6dbd13): ADR 0014 mục 10 thêm dòng "từ bản phát hành đầu tiên, mọi biến thể enum mới trong manifest phải tăng `SCHEMA_VERSION`", làm trong PR M kế tiếp. Thêm (P4-9 #159): P5-1b gắn `Vec<ItemId>` của `outlook::add_items` vào `AppRecord.components`; đóng nhẹ Outlook ở máy đích thuộc P5-1b/PR C (Lead-P5). **W2b #224 (loại cài đặt shortcut, P5-1 phần thư viện) ĐÃ GỘP 6819724 (gh; head 87c0936):** lead chính ĐẠT bảo mật 2 lần (bản gốc + bản sửa file tạm/`open_location`); 3 vòng Codex hết CHẶN; 1735 test qua; CI xanh 87c0936 kể cả `testlab` (tự khai). Giới hạn ghi ADR 0014 mục 5 (hồ sơ/Desktop qua junction thật → Failed; thư mục cha bị dời giữa chừng; ca dư xóa file tạm rỗng/giống từng byte có `run_id`). Chờ máy thật: V-A3-15, Desktop OneDrive. Giữ Xong một phần. **W2c #226 (loại cài đặt `class_registration`) ĐÃ GỘP 771ca97 (gh; head 9f1bc53) — W2 XONG cả ba (#161, #224, #226).** Lead chính ĐẠT bảo mật 3 lần (bản gốc, sửa thứ tự guard, chấp nhận ca dư); 2 vòng Codex, 3 CHẶN đã đóng; 2 ca dư "chỉ xóa tên/khóa rỗng" ghi ADR 0014 mục 6; 1764 test; CI xanh 9f1bc53 kể cả `linux`, `testlab` (tự khai). **P5-1 còn:** P5-1b (Lead-P5): nối collector `tos-win` vào `tier_b::assemble` trong `tos-core` `source.rs::prepare`, thay `apps: vec![]`, dùng `_outlook_items` của #159, gắn `AppRecord`; mở chặn P4-11, P5-7. Giữ Xong một phần. **P5-1b bắt đầu (Lead-P5, tự khai, đặc tả `lead-p5-1b-dac-ta.md`, Codex vòng 1: 3 CHẶN đã sửa), chia 2 PR tuần tự:** 1b-1 (`lane/a-p5-1b-build`, làn A, đang làm): `tos-apps/src/build.rs` mới, `build_apps` thuần, test chạy được cả Linux; 1b-2 (làn C, sau 1b-1): nối thật trong `tos-core/src/source.rs` + `apps_src.rs`; tham số `prepare` ở `tos-cli`/`tos-agent` (chỉ chỗ gọi); thêm ổ chứa app vào VSS. Phát hiện: ngoài test chưa có lời gọi nào tới `scan`/`classify`/`assemble`/`collect_*` — P5-1b nối toàn bộ đường app máy nguồn. Không đổi hợp đồng, giữ `SCHEMA_VERSION`; app không chép nguyên khối được → `strategy = ManualOnly`. Việc tách khỏi P5-1b: xem "Tồn đọng P5". **#234 mở (draft, gh: head 938261a, CI: 2 job xong xanh, 2 đang chạy lúc kiểm):** 1b-1, `lane/a-p5-1b-build`; `tos-apps/src/build.rs` mới, `runtime.rs` thêm `pub fn pe_arch`, `tests/build_apps.rs` 20 test (tự khai: Codex đang soát). Lead-P5 gộp. **Cập nhật #234 (gh: vẫn draft, head 938261a, chưa đẩy bản sửa):** Lead-P5 đang sửa 3 CHẶN của Codex (mất cờ sensitive/guessed khi chuyển sở hữu; khử trùng tầng B gộp nhầm; `existing` trùng đường dẫn bị rơi) và chốt Outlook → app Office 365 khi không có app Outlook riêng (tự khai). **Cập nhật: #234 (P5-1b 1/2, làn A) ĐÃ GỘP 60ba64f (gh, 2026-12-12 10:18Z; head a7a838c).** `tos_apps::build::build_apps` (dựng `AppRecord` + mục thành phần, thuần), `tier_b::component_identity` dùng chung, `runtime::pe_arch`; 34 test; Codex 3 vòng 3 → 2 → 0 CHẶN (tự khai). Sửa: cờ sensitive/guessed theo chủ cuối; định danh tầng B đầy đủ; `existing` trùng đường dẫn không rơi; so Unicode khớp `check_apps`; Outlook dự phòng sang Office 365; bỏ guessed trong cây cài app CopyWhole. Còn 1b-2 (làn C, agent local, `lane/c-p5-1b-noi`): giữ Xong một phần. **Cập nhật: #241 (P5-1b 2/2, nối `prepare`) mở, nháp (gh: head 08c7535).** Tự khai: Codex CHẶN 2 (junction đi ra ngoài bản chụp; thiếu `UsrClass.dat`) đã sửa, chờ cargo; sau đó Codex soát lại + lead chính đọc `tos-win` mới (`walk.rs`, `classes.rs`). PR so đường dẫn (P6-3) sửa luôn `build.rs` của #234. P5-1 giữ Xong một phần; P4-3 chuyển Xong khi #241 gộp |
+| P5-2 | Service của app | W | Xong (lớp API) | #78 (gộp squash 832c0aa) | Rebase lên 12dbb5f, 4 lệnh qua (824 test), CI xanh. Nối `SettingKind::Service` là việc W1; test VM `creates_and_deletes_real_service` chờ máy thật. Worktree `agent-afb09d416c4b3c973` dọn được (không xóa nhánh). **W1 #150 ĐÃ GỘP 4327145 (gh)**: `ServiceApplier` hai pha (tạo tắt, `Activate` mới bật), xung đột cùng tên, hoàn tác `UndoBlocked`, nối guard W0, sửa TOCTOU (thao tác đúng đối tượng đã kiểm dấu); applier CHƯA đăng ký vào lõi (PR C). Giữ Xong (lớp API + applier); tính lại thành Xong thật khi PR C đăng ký và VM thử service thật |
+| P5-3 | Scheduled task của app | W | Xong (phần lớp API) | #84 (gộp squash 52a8856, 2026-12-10 10:28Z, gh xác nhận) | `tos-win/settings/task.rs`; chưa nối SettingKind (W1 sau W0 `guard.rs`); hàm "trỏ vào thư mục cài" tạm, W0 phải thay. Chờ thử máy thật (gom lượt VM): real_task_register, user khác SID, s4u, máy không tiếng Anh, task còn chạy khi hoàn tác, tên 8.3. **W1 #150 ĐÃ GỘP 4327145 (gh)**: `TaskApplier` hai pha, xung đột cùng tên, hoàn tác `UndoBlocked`, nối guard W0, sửa TOCTOU; hàm "trỏ vào thư mục cài" tạm đã được guard W0 thay (theo #150, tự khai); applier CHƯA đăng ký vào lõi (PR C). Giữ Xong |
+| P5-4 | Phát hiện runtime cần | A | Xong | #81 (gộp squash cb1880f, 2026-12-10 05:21Z; CI rust/gui/changes/ci-ok xanh trên head a66a6f2 theo Lead-P5) | `tos-apps/src/runtime.rs` + `rules/runtimes.json`. Nối còn lại: `AppRecord.runtimes` (PR M ADR 0014), cài trên máy đích qua `install.rs` P4-6 có kiểm `is_trusted`; chờ thử máy thật. Worktree `agent-ad0200eb0efc0f9d3` đã cargo clean, giữ nguyên. Lưu ý: runtime tầng B chưa được cài trên máy đích vì pha `Installing` chưa nối (xem P4-6, R-P5-13); số tổng giữ Xong |
+| P5-5 | Chặn trường hợp không an toàn | A | Chờ | — | Hết chặn: P4-5 (#100), P4-6 (#112), C-4, #103 đã gộp. PR C (làn C): planner, cổng, hai pha, UndoBlocked, đăng ký applier; W1 (#150) ĐÃ GỘP; còn chờ W2, P5-1b (phần planner thuần tách được lên cloud). Chưa giao. W1, W2 đã gộp (#150, #161, #224, #226); còn chờ P5-1b, rồi PR C (Lead-P5): đăng ký applier tầng B vào lõi, thứ tự Classes, cache ACL theo app, nguồn gốc gói COM machine, `ManualTask` chọn ứng dụng mặc định, chọn phiên + cổng trước `LaunchCheck`. PR C: P6-5 dựng khung (`setting_appliers` + hai pha) theo `lead-p5-pr-c-tra-loi-4-cau.md`, đặc tả đầy đủ sau khi 1b-1 mở PR; Lead-P5 gộp. **#233 mở (draft, gh: head 10619e8, CI xanh):** khung PR C (P6-5). Lead chính ĐẠT 3 hàm `with_tree_check` nhưng CHẶN khóa `TreeCache` (gộp nhầm thư mục do đổi hoa thường Unicode) → P6-5 sửa + 2 test NÊN + sửa ADR; Lead-P5 gộp sau bản sửa (tự khai). **Cập nhật #233 (gh: draft, head b35f4c5):** b35f4c5 sửa CHẶN của lead chính (khóa `TreeCache` nguyên văn) + 2 NÊN + ADR (khớp gói do agent; roots phiên GUI); còn sửa nhỏ: `to_string_lossy` gộp surrogate lẻ khác nhau thành một khóa → P6-5 (tự khai). **Cập nhật: #233 ĐÃ GỘP aa0b7af (gh, 2026-12-12 09:54Z; head 945ea83).** `setting_appliers()` 4 applier tầng B + `TreeCache` (khóa nguyên văn, không cache đường dẫn có surrogate lẻ, cache mới mỗi lần áp); `tier_b::precheck` trong vòng áp agent/CLI (thiếu ngữ cảnh → Manual; service/task context=User → Failed); `SESSION_OWNERS` + `ADMIN_ONLY_SETTINGS`; hàm pha bật có, chưa nối; ADR 0014. Phần sau PR C chờ đặc tả Lead-P5 sau #234. Tự khai: lead chính ĐẠT `with_tree_check` + khóa cache. Cập nhật: Lead-P5 viết đặc tả PR C phần sau ngay, giao P6-5 sau khi chốt (tự khai); xem R-P5-7. **Cập nhật (tự khai, điều phối):** đặc tả PR C phần sau `lead-p5-pr-c-dac-ta.md` giao P6-5, chia 2 PR tuần tự: C2 planner (`AppPlan`, `CopyBlocked`, `PackageOrigin`) rồi C3 vòng áp (mục 8 bước 1–6, pha bật, `LaunchCheck`, `AppOutcome`); Codex phản biện đặc tả trước. Chờ 1b-2 + C2 + C3 + PR U, rồi lượt VM gom. Cập nhật (điều phối): C3 dựng `AppResult` CopyWhole qua hàm dùng chung; `Installing` gộp sau (R-P5-13). **Cập nhật (tự khai):** C2 (P6-5, planner `Job.apps`) đang viết: dò "đã có" bằng khóa Uninstall, bỏ `winget list`; thêm 2 hàm chỉ đọc `tos-win` (`task::exists`, `classes::root_exists`). **Cập nhật: C2 = #243 (P6-5; gh: nháp, head 7e4b1d9).** Gộp sau #244 phải rebase + rà `to_lowercase` mới. **Cập nhật: C2 = #243 ĐÃ GỘP 3d0186e (gh, 2026-12-12 13:50Z, head 12ff546).** Tự khai: planner `Job.apps`, chặn `CopyBlocked`/`elevated_blocked`; `narrowed` chặn bỏ chọn mục trong cây cài (`INSTALL_TREE_INCOMPLETE`); dò "đã có" bằng khóa Uninstall, bỏ `winget list` (ADR 0014 mục 7); `PairedEvidence` khóa; Codex 4 lượt hết CHẶN, lead chính ĐẠT. Còn C3 (P6-5): class phạm vi user chỉ áp trong phiên + chặn đường `ClassApplier::target_hives` (lỗi có sẵn: ghi NTUSER bị UsrClass.dat che); nhánh offline của `root_exists` thiếu UsrClass.dat |
+| P5-6 | Kiểm tra sau chép | A | Chờ | — | Hết chặn: P4-6 (#112) và #103 đã gộp. W1 (#150) đã gộp; W2 (local) shortcut/classes/launch là việc tiếp; U (cloud, TS) chờ W2 + PR C. Chưa giao. W2a (launch) #161 `lane/w-p5-w2a-launch` MỞ, nháp, CI `rust`/`gui`/`ci-ok` xanh trên 96fd56b (gh). W2 (Lead-P5, theo điều phối 2026-12-12): W2a #161 OPEN, nháp, head 2205cb9 (gh), sửa theo lead chính + Codex ở 2205cb9, CI xanh; đang Codex kiểm nhanh + gộp thử với main e122eaa (CP-7 đụng `lib.rs`), sạch thì Lead-P5 gộp. W2b commit 3b079ba trên `lane/w-p5-w2b-shortcut`, chưa đẩy/PR. W2c (`classes.rs`) đang viết. Cập nhật W2 (điều phối, gh): W2a #161 OPEN, nháp, head 5f2de7c (`gui` xanh, `rust` chưa xong lúc kiểm; bản sửa cuối: trần dọn dẹp 30 s, `StartFailed` mã 1460); W2b #224 `lane/w-p5-w2b-shortcut` OPEN, nháp, head e173afe (CI chưa xong); W2c (`classes.rs`) đọc trên 31ea8fd trước khi PR mở, mở PR ngay. Lead chính ĐẠT bảo mật cả ba (tự khai); Lead-P5 gộp từng PR khi Codex không CHẶN + CI xanh; lead chính chỉ đọc lại nếu sửa đụng bảng cho phép, nhánh machine scope hoặc đường xóa. Mục tiêu gộp W2 trong 12/12. **#161 (W2a, `launch_check`, P5-6 phần thư viện) ĐÃ GỘP f8ce21a (gh; head 5f2de7c)**: lead chính ĐẠT; 2 vòng Codex hết CHẶN; CI xanh 5f2de7c; gộp thử với main sạch kể cả `cp7_guard` (tự khai). W2b #224 vẫn OPEN (head e173afe): Codex 2 ý CHẶN ở đường hoàn tác (undo xóa file tạm chưa chứng minh do lần áp tạo; undo đi qua junction tại gốc vị trí Desktop/Programs) → agent sửa sau khi mở PR W2c, lead chính đọc lại. W2c: đang chạy bốn lệnh rồi mở PR. **P5-6 còn:** chọn phiên user, kiểm `main_exe` ∈ `app_files`, cổng mục 8 (PR C), nối GUI/IPC (làn U); 2 test VM chờ máy thật. Giữ trạng thái Chờ (chưa Xong). **CI/VM (2026-12-12):** main đỏ job `testlab` từ #161 (f8ce21a, c738f84) vì `vm-tests.psd1` thiếu 2 test `launch.rs`; #228 (Lead-P5) ĐÃ GỘP 4c72770 (gh): thêm `launch::tests::gui_app_gets_wm_close`, `public_launch_in_user_session` vào Manual (V-A7, cần phiên user không elevated), LUOT-VM 6 dòng TAY + bước 8 V-A7; main xanh lại (tự khai; run CI main 4c72770 chưa có kết luận lúc kiểm). #224 (W2b, OPEN nháp, head 0d77b0b) và #226 (W2c `classes.rs`, OPEN nháp, head 231ac9d) phải tự khai test VM mới (`real_known_folders_apply_and_undo`, `real_hklm_registration_32_and_64`). Giữ Chờ. Cập nhật: CI main sau #228 (4c72770) XANH (gh: completed success). #226 (W2c `classes.rs`, OPEN nháp, head b80b0a9) đang sửa 3 ý Codex CHẶN, một ý đổi thứ tự quanh nhánh machine → lead chính đọc lại. **W2 XONG** (W2a #161 f8ce21a, W2b #224 6819724, W2c #226 771ca97). P5-6 còn: chọn phiên user, `main_exe` ∈ `app_files`, cổng mục 8 (PR C), nối GUI/IPC `LaunchCheck` (làn U); chờ máy thật: V-A3-15 (shortcut), V-A3-16 (HKLM COM 32/64), 2 test launch (V-A7 bước 8), Desktop OneDrive. Giữ Chờ. Song song: P6-6 làm U nối GUI `LaunchCheck` (PR draft). **#235 mở (draft, gh: `lane/u-p5-6-launch-check`, head a89aa7d, CI: 1 xanh, 2 đang chạy lúc kiểm):** phần U; GUI xử lý `LaunchCheck` (kiểm lại exe, sai dạng → `StartFailed{87}` không chạy; đúng → `tos_win::launch::launch_check`); màn Hoàn tất thẻ "Chạy thử ứng dụng chép nguyên khối" gợi ý theo mã từ `vi.json`. Mục có `AppApplyContext` bị từ chối rõ ràng; dựng roots + kiểm run_id/package_id làm ở PR U kế tiếp sau #233. ManualTask "Kiểm tra <app>" do PR C dựng. Lead-P5 gộp. Tự khai: Codex đồng thuận trước khi viết; cục bộ src-tauri 26/26, npm 67/67, Playwright 69/69; cài lỗi giả 3 lần đều đỏ. **Cập nhật: #235 ĐÃ GỘP 87e1a67 (gh, 2026-12-12 09:25Z; phần U).** Còn: PR U kế tiếp sau #233 (roots + kiểm run_id/package_id cho mục có `AppApplyContext`), ManualTask "Kiểm tra <app>" của PR C. Task giữ Chờ. **Cập nhật:** #233 đã gộp (aa0b7af); tiếp P6-6 PR U kế tiếp (roots phiên, kiểm dạng, áp shortcut/class user). **Cập nhật: #240 (P6-6, PR U kế tiếp) ĐÃ GỘP 4dfed94 (gh, 2026-12-12 11:32Z):** GUI áp shortcut/`class_registration` của user trong phiên khi có `AppApplyContext`; gốc từ known folder; `Profile(owner)` chỉ theo `sid_map` (tự khai). Task giữ Chờ |
+| P5-7 | E2E 5 app không có trên winget | Q | Chặn | — | Chờ P5-1..P5-6 và lượt VM gom; chặn bởi P5-1b (theo Lead-P6, #208); kịch bản VM: `docs/LUOT-VM.md`. Cập nhật: chờ 1b-2 + C2 + C3 + PR U kế tiếp, rồi lượt VM gom (tự khai, điều phối) |
+| P6-1 | Chuyển tăng dần | C | Xong (mã) | 1a #117 · 1b(a) #126 · 1b(b1) #131 (481ef17) · 1b(b1c) #134 (e17946c) · `open_check` #129 (8f6b6a9) · 1b(b2) #139 (d087044) · 1c #122 · 1d #127 (f056647) · 1b GUI #143 (1d02f88) · #146 (68ac122) · #148 (25e1fc0, README GUI khớp #146) đều đã gộp (gh 2026-12-11 20:3x) · (a0) #160 c71eef3 · (a1) #164 08be3e0 · CP-3 #167 dce1796 · CP-4 #170 b4d9ffa · (b) #172 507169b · log Argon2 #157 50ce70b · CLI gửi #156 ddffd4e, đều đã gộp (gh) | Còn: (1) (a2) gói tăng dần mã hóa trên ổ rời: lead chính đã duyệt hợp đồng bản 3; P6-3 làm tuần tự: (i) `tos-package` (làn M): `unlock_find_base`, `Pin`, `BaseWrongPassword` XONG: #176 gộp 39462ab (gh; PR 1/4: mở gói tăng dần mã hóa khi chưa biết gói nền; chống tráo gói trên ổ rời; đếm sai mật khẩu theo mã gói nền, cả đường mạng; lead chính ĐẠT tự khai); (ii) `ReceivedStore::update` dưới `state.lock` XONG: #178 gộp 0d327db (gh; PR 2/4: mọi lần ghi `state.json` là đọc-sửa-ghi dưới `state.lock` theo mã gói, chờ tối đa 2 s rồi báo bận; lead chính ĐẠT tự khai; CI lần đầu đỏ do test đua bị bỏ đói trên đĩa chậm của runner, đã sửa test thử lại khi bận, chờ lệch nhịp, tự khai); (iii) làn C: PR 3a XONG: #180 gộp 3b751f4 (gh; máy nguồn xuất ra ổ rời: `export --presync/--base`, `[transfer] base_dir`, agent `ExportTo { base_dir, presync }`; agent đếm sai mật khẩu gói nền, CLI không đếm, lead chính chốt; log không có đường dẫn; tự khai); PR 3b XONG: #193 gộp 5ae47c7 (gh; máy mới nhập gói tăng dần từ ổ rời: CLI `import --from`, agent `ImportFrom { base_dir }`; `state.json` `via = Drive` (phương án A), kiểm đối xứng; `Pin` đối chiếu trước khi tạo hồ sơ; đếm `BaseWrongPassword` theo mã gói nền; lead chính ĐẠT tự khai). Mã lõi (a2) XONG (M #176, update #178, 3a #180, 3b #193); PR ghi chú sau #193 XONG: #197 gộp 332501e (gh; ADR 0016/0017 ghi rõ nhập lại gói ổ rời đã áp là cố ý; 8 dòng log ghi state chỉ còn mã OS, test khóa định dạng; CI main sau #193 (9cf4315) xanh, tự khai); PR 4/4 GUI XONG: #199 gộp 4d7635b (gh; giao diện gói bàn giao trên ổ rời; lead chính ĐẠT phần mật khẩu, tự khai) → (a2) XONG (#176, #178, #180, #193, #197, #199); (iv) GUI (làn U) giao CLOUD sau khi (i)-(iii) gộp, Lead-P6 gửi đặc tả qua điều phối. (a2) KHÔNG thuộc danh sách trước phát hành. `tos-package` mở lại cho cloud (đã báo #149, LC-20261212-008); cloud vẫn tránh `tos-core/src/received.rs` và `tos-cli` export/import; `tos-core/src/received.rs` mở lại cho cloud (đã báo #149, LC-20261212-009), cloud vẫn tránh `tos-cli` export/import; tiếp PR 3/4 làn C (`export --presync/--base`, import gói tăng dần từ ổ rời, P6-3); cloud không giao trùng `tos-package` khi đang làm; việc nhỏ `[transfer]` gộp như một lựa chọn đã XONG: #175 gộp 266b9b3 (gh); (2) lượt VM (lab `New-Lab.ps1`, cloud không chạy): Argon2 thật hai lần qua mạng (hạn 15 giây), `package_locked` → `unlock` thật, gửi trước/bàn giao thật, `list_received` sau mở lại app, AppInfo/UAC có thừa hưởng `TOS_PACKAGE_PASSWORD` không, CP-1 (lịch sử conhost), thử lại CP-2..CP-4. Mã P6-1 đã xong hết (gồm (a2)); phần còn lại chỉ là lượt VM (không còn việc mã). Điều phối quyết ĐÓNG P6-1 → Xong (mã) 2026-12-12 (như P4-6 "Xong (logic)"; theo tiền lệ người dùng tách CP-1 khỏi P6-2): AGENTS.md coi Xong = CI xanh + tiêu chí kiểm tự động, mọi phần mã P6-1 đã gộp CI xanh, lead chính ĐẠT; còn lại chỉ thử máy thật. **P6-1 mở lại nếu lượt VM phát hiện lỗi.** Điều phối sẽ nêu quyết định trong báo cáo 9h để người dùng có thể đảo lại. Phiên cloud "Thử thật P6-1b" tự khai Argon2 ~0,16 s: KHÔNG tính là kết quả VM (Linux). Chi tiết (a0)/(a1)/CP-3/CP-4: xem Nhật ký 2026-12-12 |
+| P6-2 | Mã hóa gói AES-256-GCM | M | Xong | ADR #72, #74, #119 · 2a #88 · 2t #106 · 2b #121 · 2c #137 (3d74ff7), #144 (860ea34) · 2d (GUI) #127 · clippy `disallowed-methods` + log Argon2 #157 (50ce70b), đều đã gộp (gh) | Người dùng quyết 2026-12-12: CP-1 tách thành cổng phát hành riêng, không thuộc tiêu chí xong của P6-2. CP-1 (mật khẩu không vào lịch sử conhost; AppInfo/UAC có thừa hưởng `TOS_PACKAGE_PASSWORD` không) giữ ở mục "Cổng phát hành", vẫn chặn P6-6, thử ở lượt VM. #144 sửa `Cargo.toml` gốc `opt-level=3` (giữ, lead chính duyệt). Tự khai: số liệu thời gian test trong mô tả PR |
 | P6-3 | Đường truyền OneDrive/GDrive | T | Xong | #98 (gộp 2026-12-10) | Bản cũ `lane/t-p6-3-cloud-folder` @bb6c5f8 bỏ được |
 | P6-4 | Thử cáp USB bridge/Thunderbolt | Q | Chờ | — | Cần máy thật |
 | P6-5 | CLI cho IT | C | Xong | #97 (gộp 2026-12-10) | `tos-cli run --config`, mẫu phòng ban, chạy không người. Mật khẩu CLI tính ở P6-2c |
-| P6-6 | Ký số exe, bản chạy từ USB | Q | Xong một phần | #94 (chuẩn bị) · #109 (ADR 0018 WebView2) đã gộp | Ký số chờ chứng chỉ code signing (người dùng) |
-| P6-7 | Tài liệu, thử nghiệm 10 máy | Q | Chờ | — | |
+| P6-6 | Ký số exe, bản chạy từ USB | Q | Xong (mã) | #94 (chuẩn bị) · #109 (ADR 0018 WebView2) · bản portable chưa ký dựng từ `release.yml` (CP-5 #195, #202; run 48899796792 và 48926667506 xanh) đã gộp/chạy | **Ký số: chỉ khi phát hành ứng dụng chính thức (người dùng quyết 2026-12-12, nói trực tiếp ở phiên P6-6, điều phối chuyển); không còn là việc chờ người dùng, thiếu chữ ký không chặn.** Hiện dùng cá nhân bản portable `CHUA-KY` từ `release.yml`; bước ký trong `release.yml` giữ nguyên (tự bỏ qua khi không có secret). Không đề xuất chứng chỉ/secret ký. Phần còn lại: ký số (khi phát hành chính thức) và cổng CP-1 (thử VM, vẫn chặn phát hành). **Điều phối quyết ĐÓNG P6-6 → Xong (mã) 2026-12-12** (cùng nhãn P6-1): phần còn lại là ký số = việc khi phát hành chính thức (quyết định người dùng 2026-12-12) và CP-1 = cổng riêng chặn phát hành, thử ở lượt VM. **Mở lại P6-6 nếu lượt VM phát hiện lỗi portable/USB.** |
+| P6-7 | Tài liệu, thử nghiệm 10 máy | Q | Xong một phần | #204 (phần tài liệu, gộp b6dbd13, gh) | #204: `docs/HUONG-DAN-IT.md`, `docs/HUONG-DAN-NGUOI-DUNG.md`, ADR 0014 mục 10, test `docs_exit_codes` khóa bảng mã thoát, sửa trợ giúp `run --presync`, mẫu `icacls` dùng SID; lead chính ĐẠT phần mật khẩu (tự khai). **Còn:** thử nghiệm thực tế 10 máy trong công ty và sửa lỗi sau lượt VM (chưa làm); giữ chưa Xong. Lượt VM gom: P6-3 chuẩn bị `docs/LUOT-VM.md` + tự động hóa trong `testlab` (KHÔNG chạy VM) |
 | P6-8 | Hỗ trợ Windows 10 22H2 | W | Ngoài phạm vi | — | Người dùng quyết 2026-12-09: chỉ Win11, Win10 làm khi cần. Gồm T0-2, T0-5 |
 
 (Cột Review của P4 tính P4-3 phần W #86 và P4-12 #79; của P6 tính P6-2 (P6-2a #88). Làn ở Phase 2 và các task P4-10, P5, P6 là suy ra từ nội dung vì KE-HOACH.md không ghi làn cho các bảng này; chỉnh nếu lead phân khác.)
 
 ## Phiên đang chạy
 
-### Phiên đang chạy (2026-12-11 10:01, theo list_sessions + worktree; bảng cũ bên dưới là lịch sử)
+### Phiên đang chạy (2026-12-12, tong-hop theo list_sessions + gh)
+
+| Phiên | Việc | PR / nhánh | Trạng thái |
+|---|---|---|---|
+| P6-3 `local_87c7690e` (local, idle) | (b) `[transfer] presync/base` + `run --presync/--base` | #172 `lane/c-b-cau-hinh-presync` ĐÃ GỘP 507169b (gh) | Xong; ADR 0017; lead chính ĐẠT (tự khai). Việc nhỏ `[transfer]` gộp như một lựa chọn: XONG, #175 gộp 266b9b3 (gh). (a2) PR 1/4 #176 ĐÃ GỘP 39462ab (gh); PR 2/4 #178 ĐÃ GỘP 0d327db (gh); PR 3a #180 ĐÃ GỘP 3b751f4 (gh); PR 3b #193 ĐÃ GỘP 5ae47c7 (gh); PR ghi chú #197 ĐÃ GỘP 332501e (gh); PR 4/4 GUI #199 ĐÃ GỘP 4d7635b (gh); (a2) XONG. P6-7 phần tài liệu XONG: #204 gộp b6dbd13 (gh). P6-3 (lượt VM gom: #208 `lane/q-luot-vm` ĐÃ GỘP 6a18530 (gh), Lead-P6 duyệt (tự khai): `docs/LUOT-VM.md` + `testlab` `Run-E2E` sửa lỗi thoát 7, nhóm IncUsb/IncLan, `Build-VmKit`, `Invoke-VmTests`; tiếp: CP-6 XONG: #211 gộp cee6e52 (gh); R-P4-1 (P4-7 đợt 2) = #214 `lane/c-p4-7-dot2` MỞ (gh, head ae4a0ea): 2 quy tắc chỉ hướng dẫn `itaxviewer` (Plain), `tct-esigner` (Bound: eSigner, TCT SigningHub), không files/registry, không chép chứng thư/token; test `rule_itaxviewer.rs`, `rule_tct_esigner.rs`; Codex nêu mẫu `eSigner *` khớp nhầm Gemalto/Barclays → đã thu hẹp `eSigner 1.*`/`2.*` (tự khai); điều phối gộp khi CI xanh. P6-3 rảnh (#215 `docs/LUOT-VM.md` V-A9/V-A10/V-A11 ĐÃ GỘP c9cd7f4, gh), rồi R-P4-1) — nhận tiếp: chuẩn bị lượt VM gom (`docs/LUOT-VM.md` + tự động hóa trong `testlab`, KHÔNG chạy VM; Lead-P6 gộp); thêm P4-7 đợt 2 (R-P4-1) làm SAU CP-6, PR riêng (người gộp điều phối). (a2): lead chính đã duyệt hợp đồng; làm tuần tự (i) `tos-package` làn M, (ii) `ReceivedStore::update`, (iii) làn C `export --presync/--base` + import; (iv) GUI giao phiên LOCAL sau cùng (không còn cloud) | Cập nhật (điều phối): giao thiết kế so đường dẫn làn M (R-P5-6) | Cập nhật (tự khai, điều phối): so đường dẫn theo NTFS (`tos_model::name`), lead chính duyệt thiết kế (`p6-3-so-duong-dan.md`), đang viết mã trên `lane/m-p6-3-so-duong-dan` (từ main e8e99ea); điều phối gộp. Chưa PR (gh: 0 PR mở) | Cập nhật (điều phối): ĐÃ GIAO R-P5-13(a): PR A/C agent + CLI nối pha `Installing`; P6-3 VIẾT ĐẶC TẢ rồi mã, sau PR so đường dẫn (Codex chỉ đọc, lead chính duyệt); 6 bất biến: `dieu-phoi-installing-bat-bien.md` | Cập nhật (tự khai): PR so đường dẫn sửa luôn `build.rs` của #234; pha `Installing` (R-P5-13) đã có chủ: P6-3 (a) + P6-6 (b) | Cập nhật: #244 (so tên/đường dẫn NTFS) ĐÃ GỘP ef87f96 (gh); P6-3 chuyển sang viết đặc tả nối pha `Installing` (R-P5-13a) | Bổ sung (tự khai): còn 1 CHẶN Codex lần 2 sau #244 (ghi chú "mất tệp do va chạm tên" bị cắt khi đủ 8 notes, `build.rs:398`/`:686`; ảnh hưởng thấp) → P6-3 mở PR sửa `lane/m-p6-3-ghi-chu-mat-du-lieu` + test nhiều app + bất biến `install_tree` theo số mục cây cho CopyWhole (cổng C3); sau đó làm I-1/I-2/I-3 theo `p6-3-installing-dac-ta.md` | Cập nhật: #250 (I-1) ĐÃ GỘP 18e9d71 (gh); #248 (gh: mở, head 6075215) còn 2 CHẶN Codex Lead-P5 (`LOSS_WARNINGS` thiếu `NOTE_SHARED_COMPONENT`; đẳng thức `install_tree` vỡ khi trùng đường dẫn khác loại File/Directory) — chờ P6-3 sửa (tự khai). Tiếp: I-2 runner `tos-win` (lead chính đọc); I-3 chờ C2/C3/1b-2 | Cập nhật: #248 (gh: mở, head 1c90508) chờ Codex lần 2 (tự khai) | Cập nhật: #248 ĐÃ GỘP 08ec88d (gh, 14:04Z, head 1c90508); #244 khép, hết CHẶN (tự khai: `LOSS_WARNINGS` đủ gồm `NOTE_SHARED_COMPONENT`; mục trùng đường dẫn khác loại hạ app khỏi CopyWhole; helper `run` khẳng định `install_tree` bằng số mục; 57 test; Lead-P5 ĐẠT Codex lượt 2). Tiếp: I-2 runner `tos-win` (lead chính đọc) |
+| Lead-P5 `local_177eec25` (local) | W2 XONG (W2a #161 f8ce21a · W2b #224 6819724 · W2c #226 771ca97, gh) | — | Không còn PR mở. Lead chính ĐẠT bảo mật W2c 3 lần (tự khai) | Tiếp (theo điều phối): P5-1b (nối collector `tos-win` vào `tier_b::assemble` trong `tos-core` `source.rs::prepare`, dùng `_outlook_items` của #159, gắn `AppRecord`) → PR C (đăng ký applier tầng B vào lõi, thứ tự Classes, cache ACL theo app, nguồn gốc gói COM machine, `ManualTask`, chọn phiên + cổng trước `LaunchCheck`) → U nối GUI/IPC `LaunchCheck`. Ổ C 90 GB trống |
+| Lead-P5 (tiếp) | P5-1b: 1b-1 `lane/a-p5-1b-build` (làn A, đang làm: `tos-apps/src/build.rs`, `build_apps` thuần, test chạy được trên Linux) → 1b-2 (làn C: `tos-core/src/source.rs` + `apps_src.rs`, tham số `prepare` ở `tos-cli`/`tos-agent`, ổ chứa app vào VSS) | `lane/a-p5-1b-build` | Chưa PR (gh: 0 PR mở) | Lead-P5 gộp cả ba (1b-1, PR C, GUI); P4-11/P5-7 vẫn chặn bởi P5-1b | Cập nhật: #234 mở (draft, 1b-1, head 938261a, gh) | Cập nhật: #234 đang sửa 3 CHẶN Codex; #235 đã gộp | Cập nhật: #234 (gh: draft, head 1b56328) đang sửa vòng 3 (tự khai); đặc tả phần sau PR C sau #234 | Cập nhật: #234 ĐÃ GỘP 60ba64f; viết đặc tả PR C phần sau | Cập nhật: song song không chồng file: 1b-2 (agent Lead-P5), PR U (P6-6), C2 (P6-5), thiết kế so đường dẫn (P6-3) | Cập nhật: 1b-2 = #241 (nháp, head 08c7535, gh); Codex CHẶN 2 đã sửa, chờ cargo (tự khai) | Cập nhật: #241 (gh: mở, head 6a990a4) chờ agent đẩy bản rebase (tự khai) |
+| Agent 1b-2 (local) | P5-1b 2/2: nối thật `source.rs` + `apps_src.rs`, `prepare`, ổ chứa app vào VSS | `lane/c-p5-1b-noi` | Chưa PR (gh: 0 PR mở) | Lead-P5 gộp; P4-3 Xong khi gộp | Cập nhật: 1b-2 = #241 (nháp, head 08c7535, gh); Codex CHẶN 2 đã sửa, chờ cargo (tự khai) | Cập nhật: #241 (nháp, head 6a990a4, gh); rebase + rà `to_lowercase` mới sau #244 | Cập nhật: #241 (gh: mở, head 6a990a4) chờ agent đẩy bản rebase (tự khai) |
+| P6-5 `local_d64a6318` | Khung PR C: `setting_appliers` + hai pha theo `lead-p5-pr-c-tra-loi-4-cau.md`; đặc tả đầy đủ sau khi 1b-1 mở PR | — | Chưa PR | Lead-P5 gộp | Cập nhật: #233 mở (draft, `lane/c-pr-c-khung`, head 10619e8, CI xanh, gh); lead chính CHẶN khóa `TreeCache` (đổi hoa thường Unicode gộp nhầm thư mục): sửa + 2 test NÊN + sửa ADR trước khi gộp | Cập nhật: #233 head b35f4c5 (draft) đã sửa CHẶN `TreeCache` + 2 NÊN + ADR; còn sửa `to_string_lossy` (surrogate lẻ gộp một khóa) | Cập nhật: #233 ĐÃ GỘP aa0b7af (gh). Giao thêm (điều phối): sửa test chập chờn `net::peer_declining_is_peer_cancelled` (làn C) | Cập nhật: chờ đặc tả PR C phần sau từ Lead-P5 | Cập nhật: nhận đặc tả `lead-p5-pr-c-dac-ta.md`; làm C2 planner (`AppPlan`, `CopyBlocked`, `PackageOrigin`) rồi C3 vòng áp; test chập chờn R-P5-5 lùi sau C2 | Cập nhật (tự khai): C2 đang viết (planner `Job.apps`, dò "đã có" bằng khóa Uninstall, bỏ `winget list`, thêm `task::exists`, `classes::root_exists`) | Cập nhật: C2 = #243 (nháp, head 7e4b1d9, gh); rebase + rà `to_lowercase` mới sau #244 | Cập nhật: C2 #243 ĐÃ GỘP 3d0186e (gh); tiếp: làm C3 | Cập nhật: #254 (test chập chờn) ĐÃ GỘP 905c69b (gh); tiếp: C3 rồi #71 `inside_data_dir` (R-P5-11) |
+| P6-6 `local_5dbdd2f1` | U nối GUI `LaunchCheck` | — | #235 ĐÃ GỘP 87e1a67 (gh) | Lead-P5 gộp | Tiếp: PR U kế tiếp (roots phiên, kiểm dạng, áp shortcut/class user), sau #233 đã gộp | PR U kế tiếp song song, không chồng file với C2/1b-2 | Cập nhật (điều phối): ĐÃ GIAO R-P5-13(b): PR U GUI `UserOp::Winget`, sau PR U hiện tại | Cập nhật: #240 ĐÃ GỘP 4dfed94 (gh); tiếp: R-P5-13(b), `New-Portable.ps1` đóng gói `rules/`, ca sensitive trong cây ở màn Chọn | Bổ sung: làm phần U `UserOp::Winget` theo `p6-3-installing-dac-ta.md` | Cập nhật: #247 (làn Q) ĐÃ GỘP 9736a52 (gh): gói USB có `rules\` cạnh exe (`rules\apps`, `excluded.json`, `winget-map.json` khớp `AppScanConfig::in_rules_dir` của #241), `New-Portable.ps1`, `Test-PortablePackage.ps1`, `PHAT-HANH.md`; CI xanh a0b9f2d, Lead-P5 đạt phía P5 (tự khai). Đang làm PR U màn Chọn (ca sensitive, R-P5-7) | Cập nhật: PR U GUI `UserOp::Winget` chờ I-1 (đã gộp #250) + I-2 gộp |
+| Cloud làn A `claude/keen-keller-wcgvgb` | `serde_norway` đọc manifest winget | #142 ĐÃ GỘP 5f21b0c (gh, head 9384c57) | Xong; CI xanh trên 9384c57; range-diff: 3 commit mã giống bản lead chính ĐẠT (6957f48), commit cuối chỉ doc `prescan_ok` + ADR 0013 mục 4.5 (tự khai điều phối) |
+| P6-5 `local_d64a6318` | B3 `windows-future` (workspace không build trên Linux): XONG, #227 `lane/c-windows-future` ĐÃ GỘP 5047f90 (gh; head 5d34db9; điều phối gộp) | #227 | Xong. `tos-win`, `tos-cli`, `tos-agent` `cfg(windows)` cấp crate (`main.rs` ngoài Windows in lỗi, thoát 1/2), `tos-core` `cfg` hẹp (`outlook.rs` phần quét, 1 test `import_base`), không `allow`; job CI mới `linux` (ubuntu, `cargo check --workspace --all-targets`, trong `ci-ok`) XANH; số test Windows main 3725cd5 vs PR 5d34db9 bằng nhau (core 154, cli 125, win 548, agent 115, toàn workspace 1796, 0 lỗi) (tự khai). Lead-P5 ĐỒNG Ý phần `tos-win`. **Hàng đợi P6-5 trống.** |
+| P6-5 `local_d64a6318` (local; thứ tự A → serde → `deny.toml` → CP-5 → `windows-future`) | A: P4-7 đợt 1 (VS Code, Notepad++, 7-Zip, Foxit) | #183 ĐÃ GỘP eca370b (gh) | Xong. Codex chặn 2 điểm đã sửa (VS Code bỏ `tasks.json`; Foxit bỏ `HKCU\SOFTWARE\Foxit Software`, chỉ cài lại kèm post, test kiểm registry); Notepad++ cấm `session.xml.inCaseOfCorruption.bak`; `settings.json` VS Code chép nguyên (lead chính quyết, có notes); không làm Insiders/VSCodium (tự khai điều phối). Kế: serde #188 |
+| P6-5 (tiếp) | B1 serde 1.0.229 (yanked) → 1.0.230: XONG, #188 gộp fd0aacb (gh; hai `Cargo.lock`, `src-tauri` lock bổ sung `serde_norway`/`unsafe-libyaml-norway`/`ryu`; CI `rust` + `gui` xanh trên 0736d22, tự khai). B2 `deny.toml` + job `deny`: XONG, #191 gộp 1772c29 (gh) | — | Xong | Thứ tự P6-5 kế: CP-5 (A) → CP-5 (B) → `windows-future` (sau W2c); người gộp: điều phối |
+| P6-5 (tiếp) | CP-5 (cargo-about): PR (A) XONG: #195 gộp d8bf426 (gh); PR (B) gắn bộ cài | — | #202 (B) ĐÃ GỘP e26a1a2 (gh) | Kế: CP-5 (B) → `windows-future` (sau W2c). Khóa file: `release.yml`, `New-Portable.ps1` chỉ P6-5 sửa ở (B); P6-6 không sửa tới khi (B) gộp. Điều kiện (B): lead chính + 4 ghi chú P6-6. Lead chính đọc, điều phối gộp |
+| P6-5 (tiếp) | PR nhỏ sau #202: (1) "`bundle.active=true` thì `resources` phải có notices" — ĐÃ CÓ trong #202 (tự kiểm bundle bật thì resources có notices), bỏ khỏi hàng việc; còn (2) ca lệch linker `tos.exe`; (3) cảnh báo notices cũ trên máy dev | — | Chưa PR | Điều phối quyết 2026-12-12; hàng việc rút còn (2), (3); sau đó `windows-future` (sau W2c) |
+| P6-5 | CP-7 XONG (mã): #217 gộp a7b04b2; PR nhỏ `release.yml` (`--data-dir`): #219 gộp 874f3c1 (gh); chạy tay `release.yml` lần 2 trên 874f3c1 (run 48926667506) XANH | #217, #219 | Xong | Hàng đợi P6-5 hết, trừ `windows-future` (sau W2c) |
+| P6-5 (tiếp) | CP-5: THIRD-PARTY-NOTICES sinh tự động từ cây phụ thuộc (xem "Cổng phát hành") | — | Chưa PR | Làm ngay sau `deny.toml` gộp, trước `windows-future`. Hàng việc P6-5 (điều phối): #183 (head d1967f9, CI `rust`/`gui` chưa xong theo gh) → serde → `deny.toml` → CP-5 → `windows-future` (sau W2c) |
+| Tồn đọng | B4 iTaxViewer + plugin ký số (chỉ cài lại, không chép chứng thư/token): P4-7 đợt 2 | — | Chưa giao |
+| Phiên cloud (tất cả) | Lead cloud TRẢ TOÀN BỘ việc cloud về local (CL-20261211-009, #149 comment 7634177115; người dùng đã xác nhận qua điều phối; PM ack LC-20261212-012) | — | Không còn phiên cloud chạy; các hàng phiên cloud ở trên đã lưu trữ (lịch sử) |
+| Điều phối `local_95ca84ef` (idle), Lead-P6 `local_d0c4817e` (idle), P6-5 `local_d64a6318` (rảnh), Lead-P4, P6-6, c-regkey-core, T | — | — | PR đã gộp; worktree dọn được sau khi hỏi phiên |
+
+### Phiên đang chạy (2026-12-11 18:24, theo list_sessions + gh) (lịch sử)
+
+| Phiên | Việc | PR / nhánh | Trạng thái |
+|---|---|---|---|
+| Cloud làn A `claude/keen-keller-wcgvgb` | `serde_norway` đọc manifest winget | #142 ĐÃ GỘP 5f21b0c (gh) | Xong (bản cũ "chờ sửa 5 điểm" đã hết hiệu lực) |
+| Cloud làn U `claude/eager-fermi-ivbb65` | P6-1b: bỏ tự khóa Unlock theo `invalid_state`, hạn 15 giây tính lại mỗi lần gián đoạn | #146 ĐÃ GỘP 68ac122 (Lead-P6; CI `gui`, `ci-ok` xanh trên d4fefd4) | Xong; chỉ còn việc README dòng 31 |
+| P6-3 `local_87c7690e` (idle) | P6-2c Việc 2 mật khẩu CLI | #144 mở, CI xanh · `lane/c-p6-2c-mat-khau-cli` | Chờ Lead-P6 xem `Cargo.toml` gốc rồi gộp |
+| cloud `session_019XS1N94pBDjzD8N9Zj5kNu` | 10 test `tos-core --lib` chạy trên Linux (làn C, LC-009) | `claude/c-tos-core-lib-linux` | #162 ĐÃ GỘP a4cf891 (gh) | Xong; phiên không còn việc |
+| P6-5 `local_d64a6318` (working) | nối `app_appliers` vào `tos-agent` + `admin_applies_user_item` cho RegistryKey user | `c-p6-5-cli-it-3ec35b` / `lane/c-p4-3b-agent-regkey` | Chưa PR; #139 (b2) đã gộp |
+| Lead-P5 `local_177eec25` | W1 applier Service + ScheduledTask | `agent-a8d5427ae14e1ae23` / `lane/w-p5-w1-applier` | #150 ĐÃ GỘP 4327145 (gh) | Xong; tiếp W2 (local: shortcut, classes, launch/P5-6) → P5-1b → PR C. Lead-P5 đã `cargo clean` `agent-a8d5427` (27 GiB) và `cool-satoshi` (ổ C trống 75 GB); worktree dọn được sau khi hỏi phiên |
+| Phiên con idle, PR đã gộp | Lead-P6 `local_d0c4817e`, Lead-P4 `local_9c91f26d`, P6-6 `local_5dbdd2f1`, c-regkey-core `local_bb8ded36`, t-base-tests-flaky `local_122b3ecc` (chưa PR, không thuộc Pn-m) | | Worktree của nhánh đã gộp có thể dọn, hỏi phiên trước |
+
+### Phiên đang chạy (2026-12-11 16:35, theo list_sessions + worktree + gh) (lịch sử)
+
+Quy ước (lead chính đồng ý 2026-12-11): phiên cloud KHÔNG sửa `docs/TIEN-DO.md`. Báo cáo phiên nằm trong mục "Báo cáo phiên" của mô tả PR; PM chép vào Nhật ký khi PR được gộp.
+
+**Quy trình mới (người dùng duyệt 2026-12-11):** phiên cloud ghi mục "Bàn giao" trong mô tả PR; điều phối rà sau mỗi lượt cloud và khi rà PR, có bàn giao thì giao phiên local; góp ý cho phiên cloud được đăng thành bình luận PR.
 
 | Phiên | Task | Worktree / nhánh | PR | Ghi chú |
 |---|---|---|---|---|
-| Lead-P4 `local_9c91f26d` | P4-7 rà soát quy tắc | `funny-yonath-088685` / `lane/a-ra-soat-quy-tac` | #128 mở, CI đang chạy | Còn P4-9, P4-10, nối RegistryKey (chưa giao) |
+| Lead-P5 `local_177eec25` (working) | W0 xong; W1 nối Service/Task | `cool-satoshi-37e17e`; W1 ở `agent-a8d5427ae14e1ae23` / `lane/w-p5-w1-applier` (locked) | #123 đã gộp (216e7fb) | W1 ĐÃ GỘP #150 (4327145, gh): applier Service + ScheduledTask; trước đó ghi chưa PR;  P5-2/P5-3 xong mức applier (đăng ký applier thuộc PR C). Sau đó W2, P5-1, P5-5, P5-6 |
+| 4 phiên cloud do điều phối mở 2026-12-11 | (1) làn A `serde_norway` (người gộp: điều phối) | cloud `claude/keen-keller-wcgvgb` | #142 mở, CI xanh; Codex CHẶN 5 điểm (alias bomb/độ sâu, giới hạn kiểm muộn, khử trùng O(n²), API công khai mới, thiếu deny/audit); điều phối đã đăng bình luận PR, chờ phiên cloud sửa | Chưa gộp |
+| (tiếp) | (2) làn A test `never::parts` + #128 ý 3-5 | cloud `claude/sweet-pascal-13steq` | #140 ĐÃ GỘP (906df52) | Xong |
+| (tiếp) | (3) làn U GUI gửi/nhận gói mã hóa qua mạng P6-1b (người gộp: Lead-P6) | cloud `claude/focused-ramanujan-wztyru` | #143 mở; Lead-P6 duyệt ĐẠT trên 9242ea0; CI chưa xong lúc kiểm (1 check đang chạy) | Chờ CI + lead chính đọc phần mật khẩu; Lead-P6 gộp |
+| (tiếp) | (4) làn A P5-1a `tier_b` (người gộp: Lead-P5) | cloud `lane/a-p5-1a-tier-b-logic` | #141 ĐÃ GỘP (957f77b) | Xong |
+| P6-5 `local_d64a6318` | thêm: nối `app_appliers` vào `tos-agent` + bật `admin_applies_user_item` cho RegistryKey user | `c-p6-5-cli-it-3ec35b` | chưa PR | Người gộp: điều phối |
+| P6-5 `local_d64a6318` | clippy `disallowed-methods` + log Argon2 (#157 gộp 50ce70b); P4-9 nối Outlook | (nhánh của #159) | #159 ĐÃ GỘP 26b001f (gh) | Xong; P6-5 rảnh |
+| Lead-P6 `local_d0c4817e` (unread) | P6-1/P6-2 điều phối | `optimistic-payne-d929e6` / `lane/m-p6-adr0015-mang` (#119 đã gộp) | | Điều phối |
+| P6-5/1b `local_d64a6318` (idle) | P6-1b(b2) | `c-p6-5-cli-it-3ec35b` / `lane/c-p6-1b-b2-source` | #139 ĐÃ GỘP d087044 (gh) | Nhánh đã gộp |
+| P6-3 `local_87c7690e` | `send --base/--presync` (#156 ĐÃ GỘP ddffd4e, gh); việc tiếp: `receive` cung cấp gói nền, cấu hình IT `[transfer]` | `t-p6-3-cloud-folder-588c86` | #144, #129, #137, #156 đã gộp | (a0) XONG: #160 gộp c71eef3 (gh). (a1) XONG: #164 gộp 08be3e0 (gh). CP-3 XONG: #167 gộp dce1796 (gh); CP-4 XONG: #170 gộp b4d9ffa (gh); (b) XONG: #172 gộp 507169b (gh); (a2) để sau. Làn `tos-cli` (local), cloud không giao trùng. Đã giao việc (a) theo đặc tả `lead-p6-dac-ta-cli-dich-goi-nen.md` (gồm phía áp ở `receive` và `import`, hàm điều kiện gói nền về `tos-core`; có thể 2 PR; thiết kế + Codex phản biện trước, lead chính đọc). Rủi ro chồng file với LC-009 (xem Cần lead chú ý) |
+| cloud `session_019XS1N94pBDjzD8N9Zj5kNu` | 10 test `tos-core --lib` chạy trên Linux (làn C, LC-009) | `claude/c-tos-core-lib-linux` | #162 ĐÃ GỘP a4cf891 (gh) | Xong; phiên không còn việc |
+| Lead-P4 `local_9c91f26d` (idle) | P4-9, P4-10 xong | `funny-yonath-088685` / `p4-10-rebase`; `agent-a5bef206c114df992` / `lane/u-p4-10-sheet-app` | #132, #133 đã gộp | Việc sau: nối manifest P4-9 |
+| P6-6/GUI `local_5dbdd2f1` (idle) | P6-1d, P6-2d | `q-p6-6-portable-f18f2e` / `lane/u-p6-1d-gui` | #127 đã gộp f056647 | Dọn được (hỏi phiên trước) |
+| c-regkey-core `local_bb8ded36` (idle) | P4-3 phần C | `lane-c-regkey-core-7b3c9d` | #138 đã gộp | Dọn được |
+| t-base-tests-flaky `local_122b3ecc` (unread) | test base_tests chập chờn | `t-base-tests-flaky-bb5a26` / `claude/t-base-tests-flaky-bb5a26` | chưa PR | Không thuộc Pn-m; #136 đã gộp |
+| Điều phối `local_95ca84ef`, Ứng dụng `local_466b8707`, PM `local_ade7e64e` | điều phối | thư mục chính | | #116, #130 đã gộp |
+
+Bảng dưới (10:01) là lịch sử:
+
+| Phiên | Task | Worktree / nhánh | PR | Ghi chú |
+|---|---|---|---|---|
+| Lead-P4 `local_9c91f26d` | P4-9 Outlook | `funny-yonath-088685` / `lane/a-p4-9-outlook` | #132 mở, CI đang chạy (14:29) | Lead chính duyệt bảo mật ĐẠT; chờ CI xanh để điều phối gộp. #128 đã gộp (497cf2c). #133 (P4-10, `lane/u-p4-10-sheet-app`) chờ người dùng quyết |
 | Lead-P5 `local_177eec25` | W0 `guard.rs` | `cool-satoshi-37e17e` (detached); agent W0 ở `agent-ac8cbf362aa0170d6` / `lane/w-p5-w0-guard` | #123 nháp, `rust` đỏ (lần cũ) | Commit `75f3840` chưa push; sau W0 nối SettingKind, rồi P5-1, P5-5, P5-6 |
 | Lead-P6 `local_d0c4817e` | P6-1/P6-2 | `optimistic-payne-d929e6` / `lane/m-p6-adr0015-mang` (#119 đã gộp) | | Điều phối; mở PR cho 2 nhánh chưa push |
-| P6-5/1b `local_d64a6318` | P6-1b(b1) | `c-p6-5-cli-it-3ec35b` / `lane/c-p6-1b-b-agent-cli` | chưa PR (#126 gộp) | **2 commit chưa push + file chưa commit; nhánh chưa có trên origin** |
-| P6-3/open_check `local_87c7690e` | `NetReceiver::set_open_check` | `t-p6-3-cloud-folder-588c86` / `lane/t-p6-open-check` | chưa PR | **1 commit chưa push; nhánh chưa có trên origin** |
-| P6-6/GUI `local_5dbdd2f1` | P6-1d, P6-2d | `q-p6-6-portable-f18f2e` / `lane/u-p6-1d-gui` | #127 mở, CI xanh | Chờ duyệt |
-| T `local_b5211b3b` | sửa test mạng | `lane-t-p1-9bbc5c` / `lane/t-flaky-tai` | #111 mở, CI xanh | Không thuộc Pn-m |
+| P6-5/1b `local_d64a6318` | P6-1b(b1) | `c-p6-5-cli-it-3ec35b` / `lane/c-p6-1b-b-agent-cli` | #131 ĐÃ GỘP 481ef17, #134 e17946c (gh) | (bản cũ 'chưa push' đã hết hiệu lực) |
+| P6-3/open_check `local_87c7690e` | `NetReceiver::set_open_check` | `t-p6-3-cloud-folder-588c86` / `lane/t-p6-open-check` | #129 ĐÃ GỘP 8f6b6a9 (gh) | (bản cũ 'chưa push' đã hết hiệu lực) |
+| P6-6/GUI `local_5dbdd2f1` | P6-1d, P6-2d | `q-p6-6-portable-f18f2e` / `lane/u-p6-1d-gui` | #127 ĐÃ GỘP f056647 (gh) | Dọn được (hỏi phiên trước) |
+| lane-c-regkey-core | P4-3 (phần C) | `lane-c-regkey-core-7b3c9d` / `claude/lane-c-regkey-core-7b3c9d` | #138 ĐÃ GỘP 6ded37f | Nhánh đã gộp, worktree có thể dọn (hỏi phiên trước) |
+| U cloud `session_019XS1N9WbyGHFsFuavEcy73` | P6-1b (GUI) | `claude/eager-fermi-ivbb65` | #146 (68ac122), #148 (25e1fc0) ĐÃ GỘP | Xong việc; không cần dọn cục bộ |
+| Lead cloud `session_019XS1N6iyGUK6zrnZRGjUKv` | Kênh đồng bộ cloud-PM qua issue #149; `docs/DONG-BO-CLOUD.md` + `AGENTS.md` | `claude/nifty-keller-oag9lr` | #152 ĐÃ GỘP 5b4f3fa (gh) | Xong; việc kế: 10 test `tos-core --lib` đỏ trên Linux (LC-20261211-009, #149 comment 7622619930) |
+| cloud `session_019XS1N9vb7QHUHQFtFR49G2` (loving-bohr) | Test `tos-apps` chạy trên Linux (làn A, không thuộc Pn-m) | `claude/loving-bohr-99wy4h` | #153 ĐÃ GỘP 323d5ef (gh), CI xanh trên d9b331d | Xong. Điều phối đọc diff: chỉ đổi nối đường dẫn theo thành phần và hằng winget/ABS_MARK theo nền, không nới assert (tự khai điều phối). Đã báo Lead cloud (#149 comment 7622840655) |
+| cloud `session_019XS1N898rXV5oButaLPDwo` | "Thử thật P6-1b trên hai máy Windows" | (không rõ) | — | Số đo Argon2 trên Linux (Xeon 2,1 GHz VM, release, argon2 0.5.3 một luồng): mặc định (64 MiB,t=3,p=4) 0,15-0,19 s; biên trên (256 MiB,t=6,p=8) 1,26-1,36 s; ~1/4 CPU: 0,70 s / 5,15 s; ~1/8 CPU: 1,33 s / 10,76 s. Hạn 15 s có vẻ đủ, cần số đo Windows máy yếu ở lượt VM để chốt. KHÔNG tính kết quả VM (cloud chạy Linux). Nhánh gốc `claude/loving-planck-syks12` đã xóa 2026-12-12 |
+| cloud (điều phối) `task_ddf7c3c5` | #142 `serde_norway` (làn A) | `claude/keen-keller-wcgvgb` | #142 ĐÃ GỘP 5f21b0c (gh) | Xong |
+| [LƯU TRỮ 2026-12-12, đã trả về local] cloud (LC-20261212-005, giao qua #149, TUẦN TỰ sau #142 gộp) | Việc 1: cập nhật `serde`/`serde_core`/`serde_derive` 1.0.229 (yanked) bằng `cargo update` ở `Cargo.lock` gốc và `apps/gui/src-tauri/Cargo.lock`, không đổi `Cargo.toml`. Việc 2 (sau Việc 1): `deny.toml` + job `cargo deny check` trong CI (được giao rõ quyền sửa `.github/workflows`), allowlist giấy phép theo cây thực tế, bật advisories | — | chưa PR | Lead chính đọc trước khi gộp; người gộp cả hai: điều phối |
+| [LƯU TRỮ 2026-12-12, đã trả về local] cloud (LC-20261212-011, #149 comment 7633849024) | Việc 1 serde 1.0.229 yanked: cập nhật `serde`/`serde_core`/`serde_derive` ở `Cargo.lock` gốc + `apps/gui/src-tauri/Cargo.lock`; Việc 2 `cargo deny` chỉ sau khi Việc 1 gộp | — | chưa PR (gh) | Đã giao; người gộp điều phối |
+| [LƯU TRỮ 2026-12-12, đã trả về local] cloud `session_019XS1N83bj5SMpUKV1w46iu` (CL-20261211-008) | P4-7 đợt 1 (VS Code, Notepad++, 7-Zip, Foxit) | — | chưa PR (gh) | Đã giao phiên cloud; người gộp điều phối. `windows-future` chờ #161 + giao-viec |
+| cloud (điều phối) `task_7724f1dd` | `AppBlock::ComponentsUnreadable`: tos-model, schema, classify.rs, tier_b.rs, ADR 0014 mục 7 | — | #151 ĐÃ GỘP 8fe6bbb (gh); CI Windows xanh trên a8a0524 (tự khai) | Xong; lead chính duyệt hợp đồng, giữ `SCHEMA_VERSION = 3` |
+| (P4-3b, làn C) `lane/c-p4-3b-agent-regkey` | P4-3b | — | #147 ĐÃ GỘP 6d345a6 (gh) | Xong; nhánh dọn được (hỏi phiên trước) |
+| T `local_b5211b3b` | sửa test mạng | `lane-t-p1-9bbc5c` / `lane/t-flaky-tai` | #111 ĐÃ GỘP 2f0ffd6 (gh, 2026-12-11 06:42Z) | Không thuộc Pn-m; worktree dọn được (hỏi phiên trước) |
 
 ### Bảng cũ (lịch sử)
 
@@ -231,7 +330,6 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | Q-2 (cùng phiên Q-1, worktree `musing-benz-77cd02`) | Q | CI gọn + Playwright (khối Q-2; thuộc R-P3-1/R-P3-2 phần CI) | `lane/q-2-ci` | #48 (đã gộp 250e611) | Idle; đã dọn node_modules/dist/playwright-report/test-results |
 | C-2b (worktree `modest-proskuriakova-71cf82`, phiên con của `local_466b8707-5df8-4b56-ab54-e61e02fb5bf7`) | C | R-P1-14, R-P1-15, R-P3-7 (#51 đã gộp); R-P1-9, R-P1-17 (#53); R-P2-2, R-P2-3, R-P2-9, R-P2-11 (#56) | `lane/c-2b-t2`, `lane/c-2b-p2` | #51, #53, #56 (đã gộp; #56 = dde67f8) | Xong; chuyển sang C-3 |
 | Q-3 (cùng phiên Q-1/Q-2, worktree `musing-benz-77cd02`) | Q | `cargo test` cho `apps/gui/src-tauri` trong CI (đề nghị từ U-2/#52) | `lane/q-3-tauri-test` | #54 (đã gộp 15:07 UTC) | Xong |
-| Thư mục share trên 10.10.10.41 | — | chưa rõ (không thuộc task nào) | checkout chính | — | Chờ người dùng trả lời |
 | U-2 (worktree `sad-cartwright-ba20e2`, tiếp từ U-1) | U | P3-6, R-P3-5, R-P3-7 (phần U) | `lane/u-2-agent-that` | #52 (đã gộp 14:41 UTC) | Xong |
 | P3-5 rồi P3-7 / U-1 (phiên `local_1ee1c949-3c98-4ba5-913a-9953a7114bba`) | U | P3-7, R-P3-1, R-P3-2 (trước đó P3-5, #19 đã gộp) | `lane/u-p3-7-playwright` / `sad-cartwright-ba20e2` | #37 (mở, MERGEABLE, CI `rust` đang chạy) | Chờ CI và lead gộp |
 | P3-4: màn Quét + Chọn | U | P3-4 | `lane/u-p3-4-quet-chon` / `magical-saha-b06cc6` | #22 (đã gộp) | Idle, có thể đóng |
@@ -247,6 +345,121 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 | Các phiên đã gộp xong (P1-5/6, P1-7..10, P1-1..3, P1-4, P0-6, P0-9, P0-7/8, P0-5) | — | — | — | #13, #10, #11, #12, #9, #6, #7, #5, #3 | Idle |
 
 ## Cần lead chú ý
+
+**[MỨC CAO → ĐÃ GIAO (R-P5-13), ảnh hưởng P4-11] Pha `Installing` (ADR 0013) chưa nối vào vòng áp.** Lead chính đồng ý; (a) P6-3, (b) P6-6, điều phối gộp. Codex (P6-5) phát hiện, Lead-P5 đối chiếu (tự khai); PM kiểm trên origin/main: `apps: vec![]` ở `crates/tos-agent/src/lib.rs:2541`, `crates/tos-cli/src/target.rs:801` và `:1045`; GUI trả `WingetUnavailable` cho `UserOp::Winget`. Hệ quả: app Reinstall không được cài lại, P4-11 không đạt, runtime tầng B (P5-4) chưa cài. P4-6 ghi "Xong (logic), CHƯA NỐI". Đề xuất (R-P5-13, chưa giao, chờ lead chính xác nhận): (a) agent + CLI giao P6-3 sau PR so đường dẫn; (b) U GUI `UserOp::Winget` giao P6-6 sau PR U; đặc tả lead chính, điều phối gộp.
+
+**PR mở (gh, 2026-12-12, sau #248 gộp 08ec88d): chỉ #241 (head 6a990a4); CHẶN còn lại của #244 đã đóng (#248); mọi dòng "PR mở" cũ bên dưới về #243 là lịch sử.** **Thứ tự gộp (lead chính, tự khai):** PR P6-3 (so đường dẫn) và 1b-2, cái nào xanh trước gộp trước; cái sau rà `git diff` so với main mới mọi `to_lowercase`/`eq_ignore_ascii_case`/fold mới trên đường dẫn, đổi sang `tos_model::name`, ghi kết quả rà vào PR. **#244 (P6-3, so tên/đường dẫn NTFS, `tos_model::name`) ĐÃ GỘP ef87f96 (gh, 12:44Z):** #241 và #243 gộp sau phải rebase + rà `to_lowercase` mới trên đường dẫn, đổi sang `tos_model::name`, ghi kết quả vào PR. **PR mở (gh): #241 (1b-2, nháp, head 6a990a4), #243 (C2, nháp, head 7e4b1d9).** Đã gộp thêm #240 4dfed94. P5 đã gộp: #233 aa0b7af, #234 60ba64f, #235 87e1a67. Việc kế: 1b-2 (`lane/c-p5-1b-noi`), đặc tả PR C phần sau, PR U kế tiếp. Chú ý R-P5-7: mục sensitive trong cây cài CopyWhole mặc định không tích, planner từ chối bỏ chọn tệp trong cây → GUI phải báo. Test chập chờn `net::peer_declining_is_peer_cancelled` đã sửa (#254 gộp 905c69b, R-P5-5 Xong); không còn theo dõi. Tồn đọng chưa giao (R-P5-6, lead chính): `tos-model::is_strict_ancestor` so ASCII/Unicode lệch; `app_files` so bằng `normalize_file_path` (Unicode lowercase) có thể gộp nhầm.
+
+**Vai PM từ 2026-12-11 tối:** phiên "PM kênh cloud" giữ `docs/TIEN-DO.md`; phiên Agent PM dự án (điều phối) gửi báo cáo cho phiên này. Kênh đồng bộ cloud-PM: issue #149.
+
+**Rủi ro chồng file (điều phối, 2026-12-11 tối):** việc (a) của P6-3 (`tos-cli`, đưa hàm điều kiện gói nền về chỗ dùng chung, có thể `tos-core`) có thể chồng file với việc cloud LC-009 (10 test `tos-core --lib` đỏ trên Linux). Đã gửi điều kiện LC-20261211-011 qua #149: cloud chỉ sửa trong module test `applier_tests`/`journal::tests`/`received::tests`, không di chuyển/đổi tên hàm, không sửa mã sản phẩm, rebase trước khi đẩy.
+
+**bao-cao-phien 2026-12-12 (điều phối, kiểm gh; Lead cloud CL-20261211-006/007, #149 comment 7625672507, 7626844855; PM ack LC-20261212-002/003/004):**
+- Quyết định điều phối (LC-004, comment 7626976873): (a) `windows-future` đi vào qua `windows` 0.62 ← `tos-win` ← `tos-cli`: GIAO CLOUD nhưng CHỜ #161 (W2) gộp và PM báo cửa sổ không có PR `tos-win` mở; một PR nhỏ chỉ `cfg` + `crates/tos-win/Cargo.toml` + `Cargo.lock`, không đổi mã chạy Windows, CI windows xanh, lead chính đọc phần Cargo, người gộp điều phối, không sửa `Cargo.toml` gốc. (b) và (c): xem hàng P4-7.
+- **Cửa sổ `tos-win` (PM báo):** #161 (W2a launch, làn W) còn mở (nháp, CI xanh trên 96fd56b theo gh); chưa gửi giao cloud `windows-future`.
+- #162 (10 test `tos-core --lib` chạy trên Linux, phiên cloud `session_019XS1N94pBDjzD8N9Zj5kNu`) ĐÃ GỘP a4cf891 (gh); CI xanh trên d190817 sau update-branch (tự khai điều phối); chỉ sửa `mod tests` (`cfg(windows)` cho test FILETIME/ADS/`C:\`, join đường dẫn), không nới assert. Đã báo Lead cloud (#149, LC-20261212-006). Điều phối đã báo Lead-P6 update-branch #164 trước khi gộp.
+- #164 (P6-3 a1, `lane/c-a1-cli-goi-nen`): mở, head 349b124; lead chính ĐẠT (tự khai), Lead-P6 gộp khi CI xanh; CP-2 đạt khi #164 gộp.
+- Cổng mới CP-3 (xem "Cổng phát hành"): lead chính chốt, giao P6-3 sau #164.
+- #142: Codex vòng 3 KHÔNG CHẶN trên 6957f48 (tự khai; gh: `rust`/`gui`/`ci-ok` xanh); chờ lead chính đọc phụ thuộc/giới hạn và quyết mục Bàn giao. Dòng "#142 vẫn CHẶN vòng 2" ở dưới là cũ.
+- **#142 cập nhật:** lead chính ĐẠT (tự khai): `serde_norway` 0.9.42 + `unsafe-libyaml-norway` 0.2.15 + `ryu`, MIT/Apache, `cargo audit` sạch; giới hạn trước parse đủ; có test billion laughs/lồng sâu. Bàn giao: giữ cách hiện tại, không `unsafe` ngoài `tos-win`, chấp nhận từ chối thừa. Điều phối đăng bình luận nhờ cloud thêm doc (hàm kiểm + ADR 0013 mục 4.5), rebase, chờ CI; điều phối gộp (thay cho dòng "chờ lead chính" ở trên).
+- **(đã trả về local; Việc 1 serde XONG qua #188 gộp fd0aacb, còn Việc 2 `deny.toml` do P6-5)** Giao cloud LC-20261212-005 (#149), TUẦN TỰ sau #142 gộp: Việc 1 `cargo update` serde 1.0.229 (yanked) ở hai `Cargo.lock`, không đổi `Cargo.toml`; Việc 2 `deny.toml` + job `cargo deny check` trong CI (được giao rõ quyền sửa `.github/workflows`), allowlist giấy phép theo cây thực tế, bật advisories; lead chính đọc trước khi gộp; người gộp cả hai: điều phối.
+- Lead cloud không nhận được chuông (local không có công cụ nhắn phiên cloud).
+
+**#219 (P6-5, `release.yml` bước `--data-dir`) ĐÃ GỘP 874f3c1 (gh):** cache `$p.Handle`, `WaitForExit()`, sửa chú thích. Chạy tay `release.yml` lần 2 trên 874f3c1 (run 48926667506) XANH (gh: completed success; `notices`, `portable` success; repo 0 release): bước "Bản phát hành không nhận --data-dir" success (CP-7 kiểm trên bản phát hành thật); bước ký skipped (0 secret); không tạo release; artifact chưa ký hết hạn 2027-01-11 (tự khai). Hàng đợi P6-5 hết, trừ `windows-future` (sau W2c). PR mở: #161.
+
+**#217 (CP-7, P6-5) ĐÃ GỘP a7b04b2 (gh; CI xanh 225eab3):** gốc `%ProgramData%\TransferOS` admin-only ngay từ lần tạo đầu; từ chối thay vì sửa khi SD lệch mẫu hoặc gặp junction; `tos-cli` mã 11, agent `DataDirUntrusted`; không admin → `NotElevated`; lead chính ĐẠT bảo mật + chuẩn hóa SDDL; 3 test admin `win_fs_data_root_*` ok (tự khai). CP-7 ĐẠT (mã). **Lưu ý vận hành:** máy dev/VM/máy thử từng chạy bản cũ phải xóa `%ProgramData%\TransferOS` một lần (HUONG-DAN-IT). Còn: PR nhỏ của P6-5 sửa bước `--data-dir` trong `release.yml` (Lead-P6 gộp), rồi điều phối chạy tay `release.yml` một lần nữa. PR mở: #161.
+
+**#214 (P6-3, R-P4-1 P4-7 đợt 2) ĐÃ GỘP 77d035a (gh; CI xanh trên ae4a0ea; điều phối gộp; không chồng file với main, tự khai). R-P4-1 → Xong (mã); tên hiển thị xác nhận ở V-A9. PR mở còn #161.** Nội dung: 2 quy tắc chỉ hướng dẫn `itaxviewer` (Plain), `tct-esigner` (Bound: eSigner, TCT SigningHub), không files/registry, không chép chứng thư/token; test `rule_itaxviewer.rs`, `rule_tct_esigner.rs`; mẫu `eSigner 1.*`/`2.*` (đã thu hẹp sau Codex, tự khai). Điều phối gộp khi CI xanh. P6-3 rảnh. PR mở: #161, #214.
+
+**#211 (CP-6) ĐÃ GỘP cee6e52 (gh):** nhật ký `tos-agent` (mở trễ theo vai) + `tos-cli` khóa `RUST_LOG`, cờ `--log-debug`; CI xanh 4d88d29, lead chính ĐẠT bảo mật, job admin chạy thật 2 test `win_fs_agent_log_*` ok (tự khai). CP-6 ĐẠT (mã); phần máy thật vào lượt VM. CP-7: lead chính duyệt thiết kế P6-5 kèm điều kiện (từ chối thay vì đặt lại DACL; known folder thay biến môi trường; mã lỗi riêng; mã thoát 2 cho `--data-dir` ở portable); P6-5 đang viết mã, Lead-P6 gộp. P6-3 → R-P4-1 (P4-7 đợt 2), điều phối gộp. PR mở: #161.
+
+**Cổng mới CP-7 (2026-12-12, lead chính phát hiện, lỗ bảo mật có từ trước):** gốc `%ProgramData%\TransferOS` tạo bằng `create_dir_all` kế thừa ACL ProgramData; user thường có thể cài sẵn `incoming`/`packages`/`journal` dạng junction. Sửa bằng hàm `tos-win` kiểu `open_data_root` (handle không theo liên kết, `ADMIN_ONLY_DIR_SDDL`, owner BA + DACL bảo vệ khi đã có), gọi ở mọi điểm ghi đầu tiên; test admin junction → agent từ chối. Chưa làm, chặn phát hành; người làm đề xuất P6-5 (chờ Lead-P6 xác nhận); Lead-P6 gộp, lead chính đọc. R-P4-1 lùi sau CP-7. CP-6: #211 MỞ, head 8000e93, lead chính ĐẠT phần bảo mật (tự khai). PR mở: #161, #211.
+
+**#208 (P6-3, lượt VM gom) ĐÃ GỘP 6a18530 (gh):** kịch bản lượt VM gom một lần: `docs/LUOT-VM.md` chia lượt 0/A/B (vi-VN)/C có bảng kết quả; `Run-E2E` sửa lỗi thoát 7, nhóm IncUsb/IncLan; `Build-VmKit.ps1`, `Invoke-VmTests.ps1` (14 test `#[ignore]`); `Test-Scripts` kiểm danh sách khớp mã nguồn. P4-11, P5-7 ghi chặn bởi P5-1b. **Cần người dùng:** chạy lượt VM gom theo `docs/LUOT-VM.md` (kịch bản đã sẵn). CP-6: lead chính đã chốt thiết kế log agent (tự khai), thêm `tos-cli` khóa `RUST_LOG`, cờ `--log-debug`, chung PR CP-6; P6-3 đang làm. PR mở: #161.
+
+**Cổng mới CP-6 (2026-12-12, Lead-P6 phát hiện, điều phối đồng ý):** `tos-agent` không dựng tracing subscriber (`init_file_log` chỉ `tos-cli` gọi) → mọi log của agent mất (Argon2 #157, lỗi ghi state, `ExportTo`/`ImportFrom`, lỗi pipe). Chưa làm, chặn phát hành. Thiết kế gửi lead chính chốt (vị trí `ProgramData` + DACL, giới hạn cỡ, máy nguồn có ghi không: phải là ngoại lệ ADR 0018 vì máy nguồn chỉ đọc, test không lộ mật khẩu). P6-3 làm sau #208; Lead-P6 gộp. P4-7 đợt 2 (R-P4-1) làm sau CP-6, PR riêng, điều phối gộp. PR mở: #161, #208 (`lane/q-luot-vm`, head 8997765, CI chưa xong; Lead-P6 đã duyệt, tự khai).
+
+**#204 (P6-7 phần tài liệu, Lead-P6) ĐÃ GỘP b6dbd13 (gh):** `docs/HUONG-DAN-IT.md`, `docs/HUONG-DAN-NGUOI-DUNG.md`, ADR 0014 mục 10 (enum mới trong manifest phải tăng `SCHEMA_VERSION` từ bản phát hành đầu; việc theo dõi sau #151 XONG), test `docs_exit_codes`, sửa trợ giúp `run --presync`, mẫu `icacls` dùng SID; lead chính ĐẠT phần mật khẩu (tự khai). P6-7 còn thử 10 máy sau lượt VM (chưa Xong). Giao P6-3: chuẩn bị lượt VM gom (`docs/LUOT-VM.md` + tự động hóa `testlab`, không chạy VM), thêm P4-7 đợt 2 (R-P4-1) nếu còn thời gian. Run `release.yml` 48899796792 đã XANH (xem CP-5).
+
+**#202 (CP-5 PR B, P6-5) ĐÃ GỘP e26a1a2 (gh; CP-5 ĐẠT (portable); khóa `release.yml`/`New-Portable.ps1` đã gỡ; điều phối chạy tay `release.yml` run 48899796792, KẾT QUẢ: run 48899796792 XANH (gh: completed success; job `notices` = success, `portable` = success; repo 0 release). Artifact `TransferOS-portable-0.1.0-x64-CHUA-KY` (14,4 MB) + `third-party-notices`, hết hạn 2027-01-10 (theo điều phối); không ký (0 secret), không tạo GitHub Release. Luồng notices → portable đã kiểm thật trên GitHub. Không đưa link artifact cho người dùng cuối). PR mở còn #161. Bản ghi trước khi gộp:** P6-6 ĐẠT (tự khai). Điều phối quyết: CP-5 ĐẠT (portable) khi #202 gộp; MSI là điều kiện khi bật MSI (tauri `bundle.active=false`, chưa có WiX) — thay cho câu "cần xem kế hoạch MSI" bên dưới. P6-5 làm PR nhỏ sau #202: kiểm `bundle.active=true` thì `resources` phải có notices, ca lệch linker `tos.exe`, cảnh báo notices cũ trên máy dev. (Bản ghi trước:) lead chính ĐẠT 519bf65 (đủ 5 điều kiện + 4 ghi chú P6-6, tự khai), chờ P6-6 đọc và CI. **Chưa có bước dựng MSI:** `release.yml` chỉ dựng bản portable, repo không có wix/msi; (đã quyết: MSI là điều kiện khi bật MSI) (KE-HOACH.md không có dòng P6 nào yêu cầu bước dựng MSI; chữ MSI chỉ gặp ở P4-1 quét app). Khi thêm MSI, notices phải vào MSI theo cùng cách (artifact cùng lần chạy, kiểm hash + image trước khi ký). CP-5 đạt cho portable khi #202 gộp. PR mở: #161, #202.
+
+**#199 (a2 PR 4/4 GUI, Lead-P6) ĐÃ GỘP 4d7635b (gh):** giao diện gói bàn giao trên ổ rời; lead chính ĐẠT phần mật khẩu (tự khai). (a2) XONG. P6-1: phần còn lại chỉ là lượt VM; điều phối chưa nói đóng nên giữ Xong một phần (đủ điều kiện chuyển Xong nếu điều phối coi VM là cổng riêng). Giao P6-3 (người gộp Lead-P6): P6-7 phần tài liệu IT + hướng dẫn GUI + dòng ADR 0014 mục 10; thử 10 máy để sau VM. P6 còn: CP-1 (VM), CP-5 PR B (P6-5, P6-6 đọc); lượt VM Argon2 15 s, AppInfo/UAC.
+
+**Rủi ro ổ đĩa (điều phối, 2026-12-12; đã dọn):** trước đó ổ C còn 37 GiB (93%); sau dọn (27 nhánh local, worktree cũ, `target` của `q-p6-6` và `t-base-tests-flaky`) còn 58 GB trống (88% dùng). Giữ `target` 33 GB của agent W2 (Lead-P5 còn build W2b/W2c); báo Lead-P5 nếu ổ C < 20 GB. Điều phối vẫn nhắc các phiên `cargo clean` khi xong việc.
+
+**#227 (P6-5, `windows-future`) ĐÃ GỘP 5047f90 (gh; điều phối gộp):** `tos-win`, `tos-cli`, `tos-agent` `cfg(windows)` cấp crate; `tos-core` `cfg` hẹp; không `allow`; job CI mới `linux` (ubuntu, `cargo check --workspace --all-targets`, trong `ci-ok`) xanh; số test Windows trước/sau bằng nhau (core 154, cli 125, win 548, agent 115, toàn workspace 1796, 0 lỗi; tự khai). Lead-P5 ĐỒNG Ý phần `tos-win`. Đóng mục `windows-future` (LC-004 mục 1 / B3). **CI giờ có thêm job `linux`.** Backlog mới: `apps/gui/src-tauri` trên Linux (R-P6-1); chạy test trên Linux (R-P6-2). #226 (W2c) rebase lên 5047f90 (OPEN nháp, head cb75a6c). PR mở: #226.
+
+**Sự cố ổ C 100% (điều phối, 2026-12-12 tối):** `target` incremental của agent W2 chiếm 85 GiB làm ổ đầy; đã dọn, còn 85 GB trống. Quy tắc build mới (xem "Quyết định đã chốt"): `CARGO_INCREMENTAL=0`, dùng `-p`, một `cargo` mỗi lúc, dừng khi < 15–20 GB, `cargo clean` sau mỗi lượt. PR mở: #224, #226, #227. Cập nhật: ổ C 90 GB trống (sau W2 xong).
+
+**#197 (ghi chú sau #193, Lead-P6) ĐÃ GỘP 332501e (gh):** ADR 0016/0017 ghi nhập lại gói ổ rời đã áp là cố ý; 8 dòng log ghi state chỉ còn mã OS, test khóa định dạng; CI main sau #193 (9cf4315) xanh (tự khai). P6-3 đang làm (a2) PR 4/4 GUI (thiết kế đã duyệt).
+
+**#195 (CP-5 PR A, P6-5) ĐÃ GỘP d8bf426 (gh); tạm giữ trước đó (số WebView2 sai) đã sửa.** Lead chính ĐẠT 30dc0ee, P6-6 đọc lại ĐẠT (thử sai đều đỏ) (tự khai). CI có thêm job `notices`. CP-5 còn PR B. PR mở: #161. (Bản ghi trước, lịch sử) tạm giữ: lead chính ĐẠT ae4f113 (tự khai) nhưng P6-6 phát hiện `native.json` ghi WebView2 1.0.3650.58 trong khi `webview2-com-sys` 0.39.1 mang loader 1.0.3800.47, không có test đối chiếu; artifact thiếu `third-party-notices.json` và `SHA256SUMS`. P6-5 sửa trong PR A; CRT (`VCToolsVersion`) để PR B. gh: head ae4f113, `deny` xanh, `rust`/`gui` chưa xong. PR mở: #161, #195.
+
+**#193 (a2 PR 3b, Lead-P6) ĐÃ GỘP 5ae47c7 (gh):** máy mới nhập gói tăng dần từ ổ rời: CLI `import --from`, agent `ImportFrom { base_dir }`; `state.json` `via = Drive` (phương án A), kiểm đối xứng; `Pin` đối chiếu trước khi tạo hồ sơ; đếm `BaseWrongPassword` theo mã gói nền; lead chính ĐẠT (tự khai). Mã lõi (a2) XONG (M #176, update #178, 3a #180, 3b #193). Còn: PR ghi chú sau #193 (ADR: nhập lại gói ổ rời đã áp là cố ý; log ghi state chỉ mã OS) và PR 4/4 GUI: điều phối quyết giao P6-3 sau PR ghi chú, người gộp Lead-P6.
+
+**#191 (B2 `deny.toml`) ĐÃ GỘP 1772c29 (gh):** `deny.toml` + job `deny` trong `ci-ok` (giấy phép theo cây thực tế; MPL-2.0 chỉ ngoại lệ đích danh 5 crate Tauri; advisories RustSec; `yanked = deny`; chỉ crates.io; targets x86_64 + `aarch64-pc-windows-msvc`; action ghim SHA v2.1.5) + `.github/workflows/deny-weekly.yml` chạy thứ Hai 02:00 UTC, ngoài `ci-ok`. Lead chính ĐẠT; phần sửa sau ĐẠT chỉ 2 điểm lead chính yêu cầu (điều phối đọc diff). CI xanh toàn bộ trên be84625 (tự khai). **CI giờ có thêm job `deny` (trong `ci-ok`) và workflow `deny-weekly`.** P6-5 đang code CP-5 PR (A).
+
+**CP-5 thiết kế bản 2 ĐÃ DUYỆT (lead chính, 2026-12-12):** chọn `cargo-about` (lý do và chia 2 PR ở "Quyết định đã chốt"); căn cứ là lead chính tự xem, KHÔNG phải duyệt thay theo đồng thuận (jev 0.58 < 0.6 và 0.88; điều phối nhận sai, đã sửa). Khóa file `release.yml`, `New-Portable.ps1` tới khi PR (B) gộp (P6-6 không sửa). Lead chính đọc, điều phối gộp. Chưa PR.
+
+**Cổng mới CP-5 (2026-12-12, lead chính đặt qua Lead-P6, điều phối báo):** bộ cài MSI + portable phải kèm THIRD-PARTY-NOTICES sinh tự động (MIT/Apache toàn văn; MPL-2.0 kèm chỗ lấy mã nguồn cho 5 crate Tauri, ngoại lệ đích danh trong `deny.toml`). Trạng thái: chưa làm. Điều phối quyết: P6-5 làm ngay sau `deny.toml` gộp (trước `windows-future`); thiết kế so `cargo-about` với `cargo deny list` + script trước; `cargo-about` là công cụ build mới cần Codex + jev đồng thuận; phần gắn bộ cài phối hợp P6-6; người gộp điều phối, lead chính đọc.
+
+**Lead cloud trả toàn bộ việc cloud về local (2026-12-12, CL-20261211-009, #149 comment 7634177115; PM ack LC-20261212-012):** Người dùng đã xác nhận (qua điều phối): "tôi dừng hết việc của cloud rồi, kéo về thực hiện tiếp trên local đi"; không còn phiên cloud chạy, không còn PR cloud mở. Phân công local của điều phối: P6-5 làm tuần tự A #183 (P4-7 đợt 1) → B1 serde 1.0.229 yanked → B2 `deny.toml` + job `cargo deny` (lead chính đọc); người gộp điều phối. B3 `windows-future` chờ #161 gộp, điều phối giao Lead-P5 hoặc P6-5. B4 iTaxViewer + plugin ký số: tồn đọng P4-7 đợt 2, chưa giao. **Cần người dùng quyết: không còn mục mở (11 nhánh `claude/*` cloud đã xóa trên remote, `git ls-remote` = 0; xem Quyết định đã chốt).**
+
+**bao-cao-phien 2026-12-12 (Lead-P6, qua điều phối):** #157 (P6-5) ĐÃ GỘP 50ce70b (gh); lead chính ĐẠT (tự khai). Thiết kế: (a1) hàm chung ở `tos-core` sau feature `net`; (a0) khóa đọc-ghi `held.lock`, trạng thái "đã dọn" trong `state.json`; (b) làm sau (a1). **Tồn đọng P6 mới:** (a2) gói tăng dần mã hóa trên ổ rời, cần hàm `tos-package` mới (làn M), đi cùng `export --base`. **Giao mới:** P6-5 nhận P4-9 phần còn lại (nối Outlook vào manifest + test tích hợp VSS/`stop_processes`), local, người gộp điều phối. P4-7 giao cloud (LC-20261212-001): quy tắc app cho đủ 30 app, người gộp điều phối. P6-3 đang code (a0): sửa lỗi agent xóa gói nền khi còn gói tăng dần khác dùng (khóa `held.lock`, trạng thái "đã dọn"). Tiếp: (a1) CLI đích nhận và áp gói tăng dần qua mạng; (b) `[transfer] presync/base`; (a2) để sau: gói tăng dần mã hóa trên ổ rời. P6-5 rảnh. P6-1 còn a0/a1/b/a2 + VM; P6-2 chỉ còn CP-1 (VM). Tổng 55/70 không đổi.
+
+**bao-cao-phien 2026-12-11 tối muộn (Lead-P5, qua điều phối):** #150 (W1, P5-2/P5-3, làn W) ĐÃ GỘP 4327145 (gh, head 76d06c0): `ServiceApplier` + `TaskApplier` hai pha, xung đột cùng tên, hoàn tác `UndoBlocked`, nối guard W0, sửa TOCTOU Codex tìm; applier CHƯA đăng ký vào lõi (PR C). Tự khai: lead chính duyệt bảo mật 2 lần, Codex hết chặn, CI xanh 76d06c0, gộp thử với main 388225f qua. Dọn: `cargo clean` `agent-a8d5427` (27 GiB) và `cool-satoshi`, ổ C trống 75 GB. Tiếp P5: W2 (local) → P5-1b → PR C. VM thêm: xem danh sách máy thật. P5-2/P5-3 giữ Xong; tổng 55/70 không đổi.
+
+**bao-cao-phien 2026-12-11 tối muộn (Lead-P6, qua điều phối):** #156 (P6-3, `tos-cli send --base/--presync`; `receive` giữ bản gửi trước, không áp) ĐÃ GỘP ddffd4e (gh: `ci-ok` xanh trên 7bd7606); lead chính ĐẠT (tự khai). #157 (P6-5, clippy cấm `Command::new` ngoài `child_command` + log Argon2) MỞ, lead chính ĐẠT (tự khai), chờ CI trên c8b807d; Lead-P6 gộp. Việc tiếp P6-3 (local, `tos-cli`): (a) `receive` cung cấp gói nền, (b) cấu hình IT `[transfer] presync/base`. VM thêm: AppInfo/UAC có thừa hưởng `TOS_PACKAGE_PASSWORD` không. P6-1, P6-2 vẫn Xong một phần; tổng 55/70 không đổi.
+
+**bao-cao-phien 2026-12-11 tối (điều phối, kiểm gh):** #147 (P4-3b) ĐÃ GỘP 6d345a6; #152 ĐÃ GỘP 5b4f3fa; #154 (TIEN-DO) ĐÃ GỘP b7c1f48; #153 (lúc đó còn mở) nay ĐÃ GỘP 323d5ef. P4-3 vẫn Xong một phần (còn nguồn sinh RegistryKey vào manifest); tổng 55/70 không đổi. Điều phối quyết: 10 test `tos-core --lib` đỏ trên Linux (làn C) đã giao cloud qua #149 (LC-20261211-009, comment 7622619930), cắt từ main >= 6d345a6, chỉ gắn `cfg`/đổi phần dựng test, không nới/xóa assert, người gộp điều phối. `windows-future` (W/Q): chưa giao, chờ cloud nói rõ crate phụ thuộc và cách sửa; nếu phải sửa `Cargo.toml` gốc thì Lead-P6 hoặc lead chính quyết trước. Lead-P6: P6-5 làm một PR clippy + log Argon2 (xem quyết định 4); nit `hive.rs` ghi ở hàng P4-3. Dòng "#147 CI ĐỎ" ở mục dưới là cũ.
+
+**bao-cao-phien 2026-12-11 (Lead cloud, tin CL-20261211-004/-005, issue #149 comment 7622377683):** #153 (`claude/loving-bohr-99wy4h`, phiên `session_019XS1N9vb7QHUHQFtFR49G2`, làn A, không thuộc Pn-m; test `tos-apps` chạy trên Linux; 4 file `crates/tos-apps`, không chạm TIEN-DO) head d9b331d, CI Windows đang chạy (gh: `changes` xanh, `rust`/`gui` chưa xong); người gộp: điều phối. Tự khai: `test -p tos-apps` 543 xanh trên Linux. Việc ngoài làn chưa giao, đã chuyển điều phối quyết: (a) `windows-future` làm workspace không build trên Linux (W/Q); (b) 10 test `tos-core --lib` đỏ trên Linux (`applier_tests`, `journal::tests`, `received::tests`; làn C). CL-005: #152 đã sửa đúng hai đoạn `AGENTS.md`, head 3d74738, `ci-ok` xanh (gh), đã báo điều phối gộp. Đính chính: CL-003 đăng 13:33Z.
+
+**bao-cao-phien 2026-12-11 (Lead-P5, qua điều phối):** #151 (P5-1a, `AppBlock::ComponentsUnreadable`, phiên cloud `task_7724f1dd`) ĐÃ GỘP 8fe6bbb (gh); CI Windows xanh trên a8a0524 (tự khai); lead chính duyệt hợp đồng, giữ `SCHEMA_VERSION = 3`. Theo dõi `ComponentsUnreadable`: xong. Theo dõi mới: ADR 0014 mục 10 thêm "từ bản phát hành đầu tiên, mọi biến thể enum mới trong manifest phải tăng `SCHEMA_VERSION`", làm trong PR M kế tiếp. #150 (W1) đang sửa lỗi TOCTOU Codex tìm thấy; lead chính đọc phần sửa trước khi gộp. #147: đã sửa test admin (0fe1ed3), CI đang chạy. Lệch: dòng #147 "CI đỏ" ở mục dưới là cũ.
+
+**Quyết định lead chính 2026-12-11 (đã đăng #149, comment 7621745715):**
+- #142 (`serde_norway`): GIỮ. Sửa 5 điểm Codex + test chống bom alias/anchor YAML và lồng sâu; trần 1 MiB trước parse; trần 64 installers; ghim 0.9.x; kết quả `cargo deny`/`audit` trong mô tả. Lead chính đọc phụ thuộc/giới hạn trước khi gộp.
+- #148: đồng ý (đã gộp 25e1fc0).
+- `nifty-keller` (`docs/DONG-BO-CLOUD.md` + `AGENTS.md`): sửa (a) người gộp theo phân công: điều phối P4/C/T và M/A chung, Lead-P5 gộp P5, Lead-P6 gộp P6, lead chính chỉ đọc hợp đồng/bảo mật; (b) thêm quy tắc mục "Bàn giao", góp ý bằng bình luận PR, PR chạm ADR/schema/phụ thuộc mới/mã mật khẩu-khóa-registry-ACL gửi lead chính đọc, cloud không sửa `AGENTS.md`/`CLAUDE.md`/`.github`/lint-CI trừ khi được giao; (c) lịch kiểm mỗi giờ chỉ bật khi người dùng tự yêu cầu; (d) không đưa tên máy/user/đường dẫn hồ sơ/email vào #149. Rồi mở PR; lead chính duyệt câu chữ `AGENTS.md`.
+- `loving-bohr` (`claude/loving-bohr-99wy4h` @a326b8c): đồng ý; bỏ commit a326b8c, rebase, mở PR. Không trùng việc local (nối Outlook/trình duyệt vào manifest chưa giao; trước khi giao kiểm PR này đã gộp).
+
+**bao-cao-phien 2026-12-11 (Lead cloud, tin CL-20261211-001, issue #149 comment 7619642392):** (1) kênh đồng bộ cloud-PM qua #149; (2) `claude/nifty-keller-oag9lr` (`docs/DONG-BO-CLOUD.md` + `AGENTS.md`, chưa PR); (3) #142 `serde_norway`; (4) `claude/loving-bohr-99wy4h` @a326b8c (sửa build `tos-apps` trên Linux, chưa PR); (5) phiên cloud "Thử thật P6-1b trên hai máy Windows" tự khai Argon2 ~0,16 s: CHƯA tính là kết quả VM vì cloud chạy Linux, đã hỏi chạy trên máy nào; (6) phiên cloud của điều phối: `task_ddf7c3c5` (#142), `task_7724f1dd` (`AppBlock::ComponentsUnreadable`, chưa PR). Lệch/rủi ro: ba nhánh cloud chưa PR, không có trên bảng PR của gh.
+
+**bao-cao-phien 2026-12-11 (Lead cloud, tin CL-20261211-003, issue #149 comment 7622128267):** (1) #148 gộp 25e1fc0 kèm sửa TIEN-DO (+12/−2), đã gộp vào bản này; (2) #152 mở (`claude/nifty-keller-oag9lr`, `AGENTS.md` + `docs/DONG-BO-CLOUD.md`, head 8db6c93 theo gh): chờ lead chính duyệt câu chữ mục "Phiên cloud" và quyết bước 4 `AGENTS.md` ("Chỉ lead gộp vào main" lệch cách chia người gộp mới); người gộp: điều phối; (3) loving-bohr đã giao `session_019XS1N9vb7QHUHQFtFR49G2` (bỏ a326b8c, rebase, mở PR), chưa có số PR; (4) Lead cloud không có lịch kiểm hẹn giờ, local nhắn chuông sau mỗi tin gửi lead-cloud; (5) phiên "Thử thật P6-1b" (`session_019XS1N898rXV5oButaLPDwo`) chạy cloud Linux, KHÔNG tính lượt VM; 6 mục kiểm agent thật chưa kiểm. Tự khai: Argon2 Xeon 2,1 GHz VM Linux release một luồng: mặc định 0,15–0,19 s; biên trên (256 MiB, t=6, p=8) 1,26–1,36 s; CPU ~1/8: 1,33 s / 10,76 s; kết luận tạm hạn 15 s có vẻ đủ, cần đo trên Windows máy yếu; e2e `network-package.spec.ts` 18/18 Chromium; kiểm tĩnh: mật khẩu không vào log/console/storage. Báo cáo gốc ở commit 3aeb7e1 nhánh `claude/loving-planck-syks12` (không PR; xóa khi người dùng đồng ý).
+- **Đã quyết tối 2026-12-11 (lead chính, qua điều phối):**
+  1. #152 (8db6c93): đạt về ý; cloud sửa hai đoạn `AGENTS.md`: mục "Phiên cloud" theo câu chữ lead chính; bước 4 đổi thành "Chỉ phiên lead được giao gộp vào main: điều phối gộp P4, làn C/T và làn M/A chung; Lead-P5 gộp P5; Lead-P6 gộp P6; phiên làn, Codex, cloud không tự gộp; PR chạm hợp đồng/bảo mật cần lead chính đọc trước". Sửa xong, CI xanh thì điều phối gộp, không gửi lại lead chính. Góp ý đã đăng #152 (comment 7622204825), báo cloud qua #149 (comment 7622209123).
+  2. P6-1b thử thật Windows: chạy trong lượt VM gom ở local (lab `New-Lab.ps1`); phiên cloud không chạy/không khai; số đo Linux chỉ tham khảo.
+  3. Log thời gian Argon2: đồng ý; `tracing::info` chỉ kèm mã gói và số ms (không mật khẩu, tham số hay độ dài); ghi ở máy nguồn (`prepare`, `take_base`) và máy đích (`unlock`); `tos-agent` làn local, Lead-P6 giao P6-5 hoặc P6-3 làm kèm PR kế tiếp chạm agent. Đã ghi thành việc còn lại của P6-1.
+  4. Lead-P6 chuyển việc: P6-5 làm MỘT PR gồm clippy `disallowed-methods` (cấm `Command::new` ngoài `tos_win::child_command`) + log Argon2 (trước ghi là P6-3, nay P6-5); P6-3 chỉ còn PR CLI `send --base/--presync`; hai PR có thể cùng chạm `tos-cli` `main.rs`, PR gộp sau rebase; người gộp cả hai: Lead-P6; cloud không nhận việc chạm các file này. Phạm vi log: chỉ sửa `tos-agent` `source.rs` (`prepare`, `open_base`/`take_base`) và `received.rs` (`unlock`) để tránh `lib.rs` của #147. Thử thật Windows P6-1b và cổng CP-1 (lịch sử conhost) đã vào danh sách VM của Lead-P6 (file ghi nhớ `lead-p6-cong-phat-hanh-va-vm.md`).
+
+**Lệch/chặn cập nhật 2026-12-11 (nguồn: phiên Agent PM dự án/điều phối; gh chỉ xác nhận trạng thái PR):**
+- #142: vẫn CHẶN vòng 2 trên head 7b51cab (theo điều phối; gh lúc kiểm báo head 6957f48, có thể đã push thêm): bộ quét chữ bị lách bằng ngoặc trong chuỗi, từ chối nhầm URL có `&` và ReleaseNotes có `*`, "dừng sớm" chưa đủ. Góp ý vòng 2 đã đăng trên PR.
+- #147 (P4-3b, nháp): CI ĐỎ ở test admin `regkey_admin_ntuser_new_key_inherits_target_acl_and_unloads` (RegSetKeySecurity Access denied); đã báo P6-5.
+- #148 đã gộp 25e1fc0, Lead-P6 giữ phần TIEN-DO (gh: MERGED 2026-12-11T13:23Z).
+
+**Quy ước báo cáo phiên cloud (lead chính đồng ý 2026-12-11):** phiên cloud không sửa `docs/TIEN-DO.md`. Báo cáo phiên nằm trong mục "Báo cáo phiên" của mô tả PR; PM chép vào Nhật ký khi gộp.
+
+**bao-cao-phien 2026-12-11 18:27 (#146):** đã gộp 68ac122. Bàn giao: `apps/gui/README.md` dòng 31 còn ghi "sai 3 lần (khóa nút của gói đó)", nay sai; chờ, ghép vào PR GUI làn U kế tiếp. Theo dõi VM: bàn giao thật bỏ kết nối hai lần với Argon2 thật, hạn 15 giây có đủ không (đã nằm trong danh sách máy thật). Worktree/nhánh `claude/eager-fermi-ivbb65` là phiên cloud, không cần dọn cục bộ.
+
+**tong-hop 2026-12-11 18:24:** (1) #143 (GUI gửi/nhận gói mã hóa) và #139 (b2) đã gộp; lỗi GUI đã biết ở #143 (khóa theo `invalid_state`) đang được sửa ở #146 (mở, CI xanh). (2) #144 (P6-2c) mở, CI xanh; mô tả PR sửa `Cargo.toml` gốc (`opt-level = 3` cho argon2/blake2 ở bản debug) và nhờ Lead-P6 xem vì file dùng chung. (3) #142 chờ sửa 5 điểm Codex. (4) Việc chưa giao: CLI `--base/--presync` (P6-1); `AppBlock::ComponentsUnreadable` (PR M); ADR cảnh báo GUI cho `Autorun`. (5) Checkout chính còn ở 8f6b6a9, origin/main 1d02f88: cần pull trước khi dọn/gộp. Lệch lời tự khai: điều phối nói cloud làn U "chưa PR", gh cho thấy #146 đã mở.
+
+**bao-cao-phien 2026-12-11 17:44 (cloud #140, #141, #142, #143):**
+- #141 (P5-1a) và #140 đã gộp, CI xanh (gh). #139 (P6-1b b2) cũng đã gộp d087044 (09:47Z); #144 (P6-2c, làn C) đang mở.
+- Cần lead / theo dõi: (a) `AppBlock::ComponentsUnreadable` làm cùng PR M kế tiếp (tos-model, schema, ADR 0014); (b) câu cảnh báo GUI riêng cho mã tự chạy (nhóm `Autorun`) cần ADR, chưa làm; (c) #143: GUI chỉ nên khóa gói khi đúng "sai 3 lần", không khóa với mọi `invalid_state` từ Unlock, làn U, giao phiên GUI kế tiếp (local, không còn cloud); (d) 11 test `tos-apps` chỉ chạy được trên Windows (browser 7, outlook 3, scan 1).
+- Thêm vào danh sách máy thật: sap-gui thu hẹp về `%APPDATA%\SAP\Common`, còn thử Secure Login/SNC và khóa `HKCU\SOFTWARE\SAP`; VM đo hạn 15 giây có đủ khi chạy Argon2 thật hai lần (#143).
+- #142: chờ phiên cloud sửa 5 điểm Codex chặn.
+
+**tong-hop 2026-12-11 16:35:** các PR đã gộp mà bảng trước chưa ghi, đã cập nhật: #132 (P4-9, 6e862fa), #127 (P6-1d/2d, f056647), #128 (P4-7, 497cf2c), #131 (P6-1b b1, 481ef17), #134 (P6-1b b1c, e17946c), #137 (P6-2c Việc 1, 3d74ff7), #133 (P4-10, ffd6477), #138 (P4-3 phần C, 6ded37f), #123 (W0, 216e7fb); thêm #129 (open_check, 8f6b6a9). Worktree của nhánh đã gộp, có thể dọn (cần hỏi phiên trước): `q-p6-6-portable-f18f2e` (#127), `lane-c-regkey-core-7b3c9d` (#138), `agent-ac8cbf362aa0170d6` (#123, locked), `agent-a5bef206c114df992` và `funny-yonath-088685` (#133). Việc còn mở: #139 (P6-1b b2) nháp CI xanh; `lane/w-p5-w1-applier` chưa PR; P4-9 chưa nối manifest.
+
+**bao-cao-phien 2026-12-11 16:32 (Lead-P5):** #123 (W0 `guard.rs`, làn W) đã gộp 216e7fb. gh xác nhận cũng đã gộp hôm nay: #133 (P4-10, ffd6477), #138 (P4-3 phần C, 6ded37f), #135 (làn M, 6068281), #136 (làn M, 8a15f76), #137 (P6-2c Việc 1, 3d74ff7). Lệch: các dòng bảng task P4-3 (ghi #138 mở), P4-10 (ghi #133 mở, chờ người dùng quyết), Tổng quan và Phiên đang chạy chưa cập nhật; gh còn cho thấy #127, #128, #131, #132, #134 đã gộp; cần `tong-hop` tính lại. Cần quyết: ADR cho hợp đồng `app_files` giữ chữ gốc. Theo dõi sau: tên 8.3 (`GetLongPathNameW`) ở PR làn W sau. Thử máy thật thêm: đếm số app rơi về chép nguyên khối vì có `~`. Worktree `agent-ac8cbf362aa0170d6` (`lane/w-p5-w0-guard`) và `cool-satoshi-37e17e`: nhánh đã gộp, đã cargo clean, có thể dọn (hỏi phiên trước).
+
+**bao-cao-phien 15:52 (lane-c-regkey-core, #138):** #138 (P4-3 phần C) chờ CI xanh (`rust`, `gui` đang chạy). Cần lead quyết: có bật áp RegistryKey của user bằng quyền admin trong tos-cli (`admin_applies_user_item`) không (hiện làm tay). Việc sau: tos-agent dùng `app_appliers()` trong apply_item/rollback; nguồn sinh RegistryKey (P5-1/làn A). Sau #138 P4-3 vẫn Xong một phần.
+
+**bao-cao-phien 14:29 (Lead-P4, #132):** #132 (P4-9) chờ CI xanh (`rust`, `gui` đang chạy) rồi điều phối gộp. Điều kiện cho PR nối manifest: module chưa nối, chưa có test tích hợp VSS/stop_processes. #133 (P4-10) chờ NGƯỜI DÙNG quyết giữ hay đóng. Việc sau, chưa giao: (1) PR làn M viết tay Debug cho ManualTask; (2) đưa hằng WINGET_CONFIDENT vào schema; (3) ý 3-5 của lead chính trên #128: startup-programs/powershell-profiles mặc định bỏ chọn, sap-gui thu hẹp, qbittorrent trùng, đổi tên windows-task-scheduler-custom-tasks.
+
+**bao-cao-phien 11:47 (U cloud, #146/#148) ĐÃ XỬ LÝ:** #146 đã gộp (68ac122), #148 đã gộp (25e1fc0). (1) Lead-P6 gộp #148 và giữ phần TIEN-DO; (2) câu "gián đoạn" nhận diện theo tiền tố câu agent (treo từ #143): lead chính đã quyết chấp nhận, không đổi hợp đồng. Máy thật: P6-1b chờ lượt VM (xem Nhật ký).
+
+**bao-cao-phien 08:20 (Claude cloud, #136) ĐÃ XỬ LÝ:** #136 (`claude/pensive-tesla-m61cqg`, làn M) đã gộp 8a15f76 (xem tong-hop 16:35).
 
 **bao-cao-phien 08:16 (Lead-P4, #128):** #128 (`lane/a-ra-soat-quy-tac`, 189 file) chờ lead chính duyệt; CI `rust`, `gui` chưa xong (gh 08:16), các check khác xanh. Việc: nhóm A (bí mật mang được) `sensitive: true` thu hẹp đúng file; nhóm B (đăng nhập lại qua máy chủ) và C (gắn máy/kho mật khẩu) không chép, có post hướng dẫn. Test `repo_rules_secrets.rs` (bảng GROUPS 168 quy tắc), 83 file `rule_<slug>.rs` do Codex viết theo mẫu, CI chạy test Python script nhập Win11Migrator; Codex phản biện 3 vòng chỉ đọc. Thay đổi so với #120: Zalo không chép. Cần lead: duyệt/gộp #128 khi CI xanh; #125 (vá cùng hướng) đã gộp, lưu ý trùng phạm vi khi rebase.
 
@@ -371,6 +584,41 @@ Máy thật/VM (gom một lượt): P1-12, P4-11, P5-7, P6-4, P6-7, T0-x/T1-x/T2
 
 Đã giao: Lead-P4, Lead-P5, Lead-P6 chạy từ 2026-12-10, chạy lại 2026-12-11. Nội dung rà soát cũ đã bỏ vì lỗi thời; thứ tự gộp PR chạm `tos-model`/`tos-ipc`/`docs/schema` đã áp dụng (0013, 0014, 0016 đều gộp). Việc VM/máy thật gom một lượt: P4-11, P5-7, P6-4, P6-6 (chứng chỉ), P6-7, phần chạy thật winget/service/task.
 
+## Tồn đọng P5
+
+| ID | Phase | Làn | Việc | Nguồn | Loại | Giao cho | Trạng thái |
+|---|---|---|---|---|---|---|---|
+| R-P5-1 | P5 | A | P5-1c: quy tắc `always` (khóa SSH, phông chữ); Lead-P5 chốt quy ước sau | Lead-P5 (tách khỏi P5-1b) | agent | Chưa giao | Chờ |
+| R-P5-2 | P5 | M/A | `AppBlock::Antivirus` / `MachineLicense` (chưa có nguồn dữ liệu) | Lead-P5 | agent | Chưa giao | Chờ |
+| R-P5-3 | P5 | W | `SourceHive` đọc HKCU từ bản chụp (1b-2 tạm dùng hive sống, ghi rõ lệch thời điểm) | Lead-P5 | agent | Chưa giao | Chờ |
+| R-P5-4 | P5 | W | `TaskCollection` trả thêm task không chuyển được | Lead-P5 | agent | Chưa giao | Chờ |
+| R-P5-5 | P5 | C | Test chập chờn `tos-agent net::peer_declining_is_peer_cancelled` (hỏng 1 lần cục bộ) | điều phối | agent | P6-5 (điều phối gộp) | Xong (#254, 905c69b) |
+| R-P5-6 | P5 | M | `tos-model::is_strict_ancestor` so ASCII/Unicode lệch; `app_files` so bằng `normalize_file_path` (Unicode lowercase) có thể gộp nhầm | lead chính | agent | P6-3 (phần thiết kế) | Xong (#244, ef87f96) |
+| R-P5-7 | P5 | U/C | Mục sensitive trong cây cài app CopyWhole mặc định không tích nhưng planner từ chối bỏ chọn tệp trong cây → GUI phải báo (đặc tả PR C/U) | Lead-P5 (điều phối) | agent | Lead-P5 đưa vào đặc tả PR C/U | Chưa giao | Cập nhật: planner (#243) nay chặn bỏ chọn trong cây bằng mã `INSTALL_TREE_INCOMPLETE`; GUI vẫn phải báo |
+| R-P5-8 | P5 | M | VIỆC SAU so đường dẫn (số `#NN` là số chỗ trong bảng `p6-3-bang-cho-so.md`, KHÔNG phải số PR GitHub): #24 #26 #44 #45 (loại trừ dữ liệu đồng bộ, không phải an ninh) | thiết kế P6-3 mục 3 | agent | Chưa giao | Chờ |
+| R-P5-9 | P5 | M | Cắt chuỗi theo byte: chỗ #27, #61 (lỗi riêng, không thuộc so đường dẫn) | thiết kế P6-3 mục 3 | agent | Chưa giao | Chờ |
+| R-P5-10 | P5 | M | Chỗ #69, #75 và #66 (`TierBSource` bản thật phải dùng hàm mới `tos_model::name`) | thiết kế P6-3 mục 3 | agent | Chưa giao | Chờ |
+| R-P5-11 | P5 | C | Chỗ #71 `inside_data_dir` (`\\?\`, `\\.\`, tên 8.3, junction); thuộc CP-7 | thiết kế P6-3 mục 3 | agent | P6-5 | Đã giao (tự khai) |
+| R-P5-12 | P5 | W | Đề xuất: guard từ chối khi thư mục cài hoặc tổ tiên bật phân biệt hoa thường (WSL, `FILE_CS_FLAG_CASE_SENSITIVE_DIR`) | thiết kế P6-3 | agent | Chưa giao (đề xuất) | Chờ |
+| R-P5-13 | P4/P5 | A/C/U | **Nối pha `Installing` (ADR 0013) vào vòng áp**, 2 PR: (a) agent + CLI (P6-3: viết đặc tả rồi mã, sau PR so đường dẫn); (b) U GUI `UserOp::Winget` (P6-6, sau PR U hiện tại). Đặc tả: lead chính; điều phối gộp | Codex (P6-5) + Lead-P5; PM kiểm `apps: vec![]` trên origin/main | agent | P6-3 (a), P6-6 (b); điều phối gộp | Đã giao (lead chính đồng ý) | Đặc tả `p6-3-installing-dac-ta.md` lead chính DUYỆT (Codex 2 vòng 16 + 8 ý; 5 quyết định mục 12): I-1 API, I-2 runner (lead chính đọc), I-3 nhánh hoàn tác (lead chính đọc); P6-3 làm sau PR sửa #244; P6-6 làm U (tự khai) | **Tiến độ: I-1 XONG (#250 gộp 18e9d71, gh).** Tự khai: Codex chỉ đọc của điều phối KHÔNG CHẶN; lead chính ĐẠT `machine_codes` + `reversible` fail-closed; nit dời sang I-2/I-3: `machine_codes` dùng `to_lowercase` Unicode → `eq_name` hoặc ASCII. Còn I-2, I-3, PR U | Cập nhật: P6-3 bắt đầu I-2 (runner `tos-win`) |
+| R-P5-14 | P5 | M | `UserTaskOutcome` mang `UndoBlocked { reason, keep }` | điều phối | agent | Chưa giao | Chờ |
+| R-P5-15 | P5 | W | Hàm phân giải `winget.exe` an toàn ở máy nguồn; gộp `guard.rs::known_folder` vào `tos_win::known_folder` | Lead-P5 (điều phối) | agent | Chưa giao | Chờ |
+| R-P5-16 | P5 | U | `New-Portable.ps1` đóng gói `rules/`; ca sensitive trong cây ở màn Chọn (liên quan R-P5-7) | Lead-P5 (điều phối) | agent | P6-6 | Đã giao, một phần xong | **Cập nhật: phần `New-Portable.ps1` đóng gói `rules/` XONG (#247 gộp 9736a52, gh, 2026-12-12 13:05Z).** Còn: ca sensitive trong cây ở màn Chọn (P6-6 đang làm PR U, liên quan R-P5-7) |
+
+## Tồn đọng P6 (hạ tầng build)
+
+| ID | Phase | Làn | Việc | Nguồn | Loại | Giao cho | Trạng thái |
+|---|---|---|---|---|---|---|---|
+| R-P6-1 | P6 | W/Q | `apps/gui/src-tauri` build trên Linux (ngoài phạm vi #227) | #227 | agent | Chưa giao | Chưa giao |
+| R-P6-2 | P6 | Q | Chạy test (không chỉ `cargo check`) trên Linux ở job CI `linux` | #227 | agent | Chưa giao | Chưa giao |
+
+## Tồn đọng P4
+
+| ID | Phase | Làn | Việc | Nguồn | Loại | Giao cho | Trạng thái |
+|---|---|---|---|---|---|---|---|
+| R-P4-1 | P4 | A | Đợt 2 P4-7: iTaxViewer + plugin ký số cổng thuế, chỉ cài lại, không chép chứng thư/token (ngoài danh sách 30; eTax là cổng web, P4-8 lo) | Điều phối, 2026-12-12 (đóng P4-7) | agent | P6-3, PR riêng; #214 `lane/c-p4-7-dot2` ĐÃ GỘP 77d035a (gh; CI `rust`/`gui`/`ci-ok` xanh trên ae4a0ea; điều phối gộp); tên hiển thị xác nhận ở V-A9 (`docs/LUOT-VM.md`) (người gộp điều phối) | Xong (mã) (#214)
+| R-P4-2 | P4 | — | Kiểm VM: Foxit (không còn chép HKCU, chỉ cài lại), 7-Zip | #183 | máy thật | Người dùng (lượt VM gom) | Chờ người dùng |
+
 ## Tồn đọng P1, P2, P3
 
 Rà soát `ra-soat-ton-dong` 2026-12-09 09:40, trên `origin/main` `bdb2b91` (PR #1..#29 đã gộp, trừ #28 của PM). Mục tiêu: P1, P2, P3 trọn vẹn.
@@ -428,6 +676,18 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 - Điều kiện trước: (1) T0-7 dựng testlab (`testlab/New-Lab.ps1`) và T0-8; (2) build release `tos-cli` (và `tos-agent`, GUI nếu thử R-P3-9); (3) gộp #32 (có `Run-E2E.ps1`, đã siết kiểm chủ sở hữu file: file của user cũ phải do user mới sở hữu ở máy đích) và #35; (4) lead thêm dòng T1-7, T1-8, T2-x, T3-x vào `TON-DONG.md`; (5) `Run-E2E.ps1` chạy trên host (đã đồng ý), cần chuyển VHDX và ngắt mạng.
 - T0-2, T0-5 ngoài phạm vi: người dùng chỉ làm Win11 (quyết định 2026-12-09).
 
+- Thêm 2026-12-12 (điều phối, P4-7 đợt 1, #183 gộp eca370b): trong 3 mục kiểm máy thật trước đó, `DisplayName` thật của VS Code ("Microsoft Visual Studio Code (User)") và Notepad++ ("Notepad++ (64-bit x64)") đã kiểm trên máy thật, BỎ khỏi danh sách VM; mục `HKCU\SOFTWARE\Foxit Software` không còn cần (đã bỏ chép registry). Foxit, 7-Zip còn trong lượt VM (tự khai điều phối).
+- Lượt VM thêm (đã đưa vào `docs/LUOT-VM.md` bằng #215 gộp c9cd7f4, gh): V-A9 (tên hiển thị thật iTaxViewer/eSigner/TCT SigningHub, #214), V-A10 (CP-6 trên máy thật), V-A11 (khung CP-7, P6-5 điền khi CP-7 gộp); đều lượt A, có trong bảng kết quả.
+- Lượt VM / vận hành thêm (CP-7, #217): máy dev/VM/máy thử từng chạy bản cũ phải xóa `%ProgramData%\TransferOS` một lần trước khi thử (HUONG-DAN-IT; máy dev đã kiểm 2026-12-12: không có thư mục này, không tiến trình/dịch vụ TOS, không Hyper-V/VM; các máy VM/máy thử khác chưa kiểm, người dùng được hướng dẫn tự chạy `Remove-Item -LiteralPath "$env:ProgramData\TransferOS" -Recurse -Force` bằng admin trước V-A11); thử V-A11 (junction/SD lệch → từ chối, `tos-cli` mã 11, agent `DataDirUntrusted`).
+- Lượt VM thêm (W2b #224, W2c #226): V-A3-15 (shortcut); V-A3-16 (HKLM COM 32/64, `real_hklm_registration_32_and_64`); 2 test launch (V-A7 bước 8); Desktop OneDrive.
+- Lượt VM thêm (R-P5-13, điều phối): alias AppExecLink và `winget` trên VM; phiên làm việc ghi vào `docs/LUOT-VM.md`, không chặn PR.
+- Lượt VM thêm (điều phối, tự khai): V-A3-17, V-A3-18 (thêm vào `docs/LUOT-VM.md` do phiên làm việc).
+- **Lượt VM gom: kịch bản sẵn, chờ người dùng chạy:** #208 gộp 6a18530 (gh): `docs/LUOT-VM.md` (lượt 0/A/B (vi-VN)/C, có bảng kết quả), `Build-VmKit.ps1`, `Invoke-VmTests.ps1` (14 test `#[ignore]`), `Run-E2E` sửa lỗi thoát 7, nhóm IncUsb/IncLan, `Test-Scripts` kiểm danh sách khớp mã nguồn. Mọi mục VM dưới đây trỏ tới `docs/LUOT-VM.md`.
+- Tồn đọng VM riêng của P6-1 (Xong (mã); **P6-1 mở lại nếu lượt VM phát hiện lỗi**): Argon2 thật hạn 15 giây với hai lần ngắt; AppInfo/UAC có thừa hưởng biến môi trường (`TOS_PACKAGE_PASSWORD`) không; gửi trước/bàn giao thật; `list_received` sau mở lại app; CP-2..CP-4 thử thật. Điều phối sẽ nêu quyết định đóng P6-1 trong báo cáo 9h để người dùng có thể đảo lại.
+- Thêm 2026-12-11 tối muộn (Lead-P5, lead chính duyệt, #150): SCM có từ chối tạo service cùng tên khi còn handle tới service đã đánh dấu xóa; khi đó còn đọc được dấu trong registry không; `IRegisteredTask::SetEnabled/Stop` có tra lại theo đường dẫn không; thêm 2 test VM: service thật, task thật.
+- Thêm 2026-12-11 tối (Lead-P6): AppInfo/UAC có thừa hưởng `TOS_PACKAGE_PASSWORD` không (lượt VM).
+- Thêm 2026-12-11 (Lead-P6, #139/#143/#144/#146): bàn giao qua mạng với Argon2 thật, hạn 15 giây có đủ khi bỏ kết nối hai lần; `Unlock`, gửi trước, bàn giao, `list_received` thật (sau khi mở lại app); CLI `send` mã hóa với máy nhận là agent (#144 mới thử máy nhận CLI); CP-1 ở "Cổng phát hành".
+
 ### Kế hoạch giao (khối = một phiên)
 
 | Khối | Phiên | Làn / thư mục | ID | Vòng |
@@ -443,7 +703,512 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 | vòng 2 | W1-2 (R-P2-6); W2-2 (`DeleteProfileW`, mở handle còn lại; Đã giao vòng 2, phiên `local_26d19edf-ba2c-4cd2-82c0-85d165b5954c`); M-2 (cài ADR 0009); C-2 (R-P1-14, R-P1-15, R-P2-9, R-P3-4, R-P3-7); T-2 (R-P1-17, hủy ghép đôi ADR 0009, R-P1-9 phần transport; Đã giao vòng 2, phiên cũ `local_b5211b3b-2da9-422e-bc45-221d3275a4c0`); U-2 (R-P3-5, R-P3-7); Q-2 (job Playwright vào CI sau khi U-1 gộp) | | | giao khi vòng 1 gộp |
 | vòng 3 | W1-3 (R-P2-7, Claude); C-3 (R-P2-10; không còn bị chặn bởi R-P2-11 đã quyết (a); phần còn lại gộp vào C-1 PR 2 hoặc chờ các loại cài đặt user của W1-2/W1-3) | | | |
 
+## Cổng phát hành
+
+Điều kiện PHẢI QUA trước P6-6 (ký số) / phát hành; lead chính xếp 2026-12-11. Nguồn: ghi chú Lead-P6.
+
+| ID | Điều kiện | Cách thử (VM Win11, conhost và Windows Terminal) | Nếu lộ | Kết quả |
+|---|---|---|---|---|
+| CP-1 | Mật khẩu do tos-cli hỏi (`tos_win::read_console_password`, chế độ dòng, từ #144) không lọt vào lịch sử lệnh conhost | `tos-cli export`, câu "Nhập lại": mũi tên lên, F7, F8; chạy `tos-cli` lần sau cùng cửa sổ, câu hỏi mật khẩu: mũi tên lên, F7; `doskey /history` sau khi thoát | Lộ ở bất kỳ ca nào: đổi `console.rs` sang đọc từng ký tự (tắt `ENABLE_LINE_INPUT`, tới `\r`, tự xử lý Backspace, Ctrl+C hủy, bộ đệm `Zeroizing`), làn W; không dùng `SetConsoleHistoryInfo`. Chấp nhận: Ctrl+C lúc gõ kết thúc tiến trình trước khi khôi phục chế độ hiện chữ | Chờ thử VM |
+| CP-2 | `tos-cli` dùng chung cơ chế `held.lock`/`removed_unix` của agent khi dọn gói nền (hiện `tos-cli` vẫn gọi `remove_dir_all` trực tiếp sau khi áp nên có thể xóa gói nền agent đang giữ). Đạt khi (a1) gộp, có test | Test tự động của (a1); VM: agent giữ gói nền, `tos-cli` áp gói tăng dần xong thì gói nền còn nguyên | Mất gói nền, gói tăng dần còn lại không mở được | **ĐẠT**: #164 gộp 08be3e0 (gh): CLI dùng chung `held.lock`/`removed_unix` qua `remove_received`, khóa dùng gói nền suốt lần áp; agent #160 (c71eef3). Lead chính ĐẠT (tự khai). Vẫn nên thử VM theo cột "Cách thử" |
+| CP-3 | Áp một gói ĐẦY ĐỦ P nhận qua mạng (agent và CLI) phải phát hiện tiến trình khác đang giữ P làm nền | Hai tiến trình: một giữ P làm nền (gói tăng dần đang nhận), tiến trình kia áp gói đầy đủ P | Hiện không mất dữ liệu nhưng gói tăng dần đang nhận phải gửi lại bản đầy đủ. Sửa: PR nhỏ, ghi `applying` rồi thử khóa Clean của P và nhả ngay, không được thì từ chối mã 4 | **ĐẠT**: #167 gộp dce1796 (gh): áp gói P nhận qua mạng (agent `Start` và CLI `apply`) phát hiện chương trình khác giữ P làm nền qua `net::not_held_elsewhere` (ghi `applying` rồi thử khóa dọn); không được thì trả `apply` về cũ, mã 4 / `HELD_AS_BASE`. Lead chính ĐẠT (tự khai). Giữ cột "Cách thử" cho lượt VM |
+| CP-4 | Chặn áp gói tăng dần R chồng lên Q khi cùng nền P (trái ADR 0016 mục 5): trả mã 2 | Có Q (tăng dần trên P) đã nhận/áp; thử áp R (cũng tăng dần trên P) chồng lên Q | Áp chồng sai thứ tự/nền, trái ADR 0016 mục 5. Sửa: PR nhỏ của P6-3, làm trước (b); người gộp Lead-P6 | **ĐẠT**: #170 gộp b4d9ffa (gh): một gói nền chỉ cho một gói tăng dần áp; áp R chồng Q cùng nền P bị chặn, mã 2 (`use_base`, `base_candidate`, ADR 0016 mục 5). Lead chính ĐẠT (tự khai). Giữ cột "Cách thử" cho lượt VM |
+| CP-5 | Bộ cài MSI + portable kèm THIRD-PARTY-NOTICES sinh tự động từ cây phụ thuộc: toàn văn MIT/Apache; MPL-2.0 kèm chỗ lấy mã nguồn cho 5 crate Tauri (`cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext`, `selectors`; ngoại lệ đích danh trong `deny.toml`) | Dựng bộ cài, kiểm file THIRD-PARTY-NOTICES có trong MSI và bản portable, đủ giấy phép, có đường dẫn mã nguồn MPL; so khớp với cây `Cargo.lock` | Thiếu thông báo giấy phép: không đủ điều kiện phát hành (MPL-2.0 cần kèm chỗ lấy mã nguồn) | **ĐẠT (portable):** PR (A) #195 gộp d8bf426; PR (B) #202 gộp e26a1a2 (gh, head 3bb1243): THIRD-PARTY-NOTICES vào portable (job `notices` riêng không secret → artifact → job portable kiểm hash/image/Rust/nội dung + `-Exe` trước khi ký; `New-Portable -Step Package` từ chối gói thiếu/hỏng notices; tự kiểm bundle bật thì `resources` phải có notices; `Test-*.ps1` exit 0/1 tường minh). Lead chính + P6-6 ĐẠT; CI xanh trên 3bb1243 (tự khai). MSI là điều kiện khi bật MSI (dòng kế). Khóa `release.yml`/`New-Portable.ps1` cho P6-6 đã GỠ. Điều phối chạy tay `release.yml` trên main e26a1a2 (run 48899796792, `workflow_dispatch`, đang chạy theo gh; 0 secret → không ký, không tạo release, chỉ artifact giữ 30 ngày; lead chính xác nhận an toàn) để kiểm luồng notices → portable; KẾT QUẢ: run 48899796792 XANH (gh: completed success; job `notices` = success, `portable` = success; repo 0 release). Artifact `TransferOS-portable-0.1.0-x64-CHUA-KY` (14,4 MB) + `third-party-notices`, hết hạn 2027-01-10 (theo điều phối); không ký (0 secret), không tạo GitHub Release. Luồng notices → portable đã kiểm thật trên GitHub. Không đưa link artifact cho người dùng cuối |
+| CP-5 (MSI) | Điều phối quyết (2026-12-12): CP-5 ĐẠT (portable) khi #202 gộp — #202 đang chờ CI; MSI là điều kiện khi bật MSI (`tauri bundle.active=false`, chưa có WiX; `release.yml` chỉ dựng portable). Khi thêm MSI, THIRD-PARTY-NOTICES phải vào MSI theo cùng cách: artifact của cùng lần chạy, kiểm hash + image trước khi ký (lead chính) | Khi có MSI: kiểm hash + image notices trong MSI trước khi ký | MSI thiếu thông báo giấy phép | CP-5 = ĐẠT (portable): #202 đã gộp e26a1a2; lead chính + P6-6 ĐẠT (tự khai): 5 điều kiện + 4 ghi chú; portable có `THIRD-PARTY-NOTICES.txt` + `RUST-STD-COPYRIGHT.html` ở gốc gói cạnh `tos.exe`, có trong `SHA256SUMS` và README-USB; cấu trúc #94 không đổi; `Test-PortablePackage` 14/14 |
+| CP-5 (kết luận MSI) | Người dùng quyết trực tiếp 2026-12-12: chỉ portable, không làm MSI → CP-5 ĐẠT hoàn toàn; bỏ điều kiện "MSI khi bật MSI" khỏi danh sách chặn. Khi nào người dùng cần MSI thì thêm, lúc đó notices phải vào MSI theo cùng cách (artifact cùng lần chạy, kiểm hash + image trước khi ký) | — | — | **CP-5 ĐẠT hoàn toàn** |
+| CP-6 | `tos-agent` dựng tracing subscriber (hiện `init_file_log` chỉ `tos-cli` gọi nên mọi log của agent mất: Argon2 #157, lỗi ghi state, `ExportTo`/`ImportFrom`, lỗi pipe; hỗ trợ khách không có nhật ký agent) | Chạy agent, gây lỗi/đường Argon2, kiểm có file log; kiểm không lộ mật khẩu | Không có nhật ký agent khi hỗ trợ khách | **ĐẠT (mã):** #211 gộp cee6e52 (gh, head 4d88d29): nhật ký `tos-agent` (mở trễ theo vai) + `tos-cli` khóa `RUST_LOG`, cờ `--log-debug`; CI xanh 4d88d29, lead chính ĐẠT bảo mật, job admin chạy thật 2 test `win_fs_agent_log_*` ok (tự khai). Phần máy thật: `docs/LUOT-VM.md` V-A10 (#215) |
+| CP-7 | **Bảo mật, lỗ có từ trước (lead chính phát hiện):** gốc `%ProgramData%\TransferOS` tạo bằng `create_dir_all` (`real.rs:439` incoming, `received.rs:349`, `journal.rs:227`) nên kế thừa ACL ProgramData (Users tạo được file/thư mục con); gốc chỉ admin-only khi journal mở → trước đó user thường có thể cài sẵn `incoming`/`packages`/`journal` dạng junction hoặc thư mục của mình. Sửa: một hàm trong `tos-win` (kiểu `open_data_root`) mở/tạo gốc theo handle không theo liên kết, tạo mới gắn `ADMIN_ONLY_DIR_SDDL` ngay, có sẵn thì đặt lại owner BA + DACL bảo vệ; mọi điểm ghi đầu tiên (incoming, received store, journal, staging, logs, `tos-cli`) gọi trước | Test admin: user thường tạo sẵn `TransferOS\incoming` dạng junction → agent từ chối; Codex read-only trước khi viết | User thường chiếm thư mục dữ liệu của agent (leo thang/ghi sai chỗ) | **ĐẠT (mã):** #217 gộp a7b04b2 (gh, head 225eab3): gốc `%ProgramData%\TransferOS` admin-only ngay từ lần tạo đầu (known folder thay biến môi trường; so `FileId` cha; từ chối, không sửa, khi SD lệch mẫu hoặc gặp junction; `tos-cli` mã 11, agent `DataDirUntrusted`; không admin → `NotElevated`; `release.yml` kiểm `--data-dir` trả mã 2). CI xanh; lead chính ĐẠT bảo mật + chuẩn hóa SDDL; job admin chạy thật 3 test `win_fs_data_root_*` ok (tự khai). Phần máy thật: V-A11 (`docs/LUOT-VM.md`). **Đã kiểm trên bản phát hành thật:** #219 gộp 874f3c1 (gh; `release.yml` bước `--data-dir` cache `$p.Handle`, `WaitForExit()`, sửa chú thích); chạy tay `release.yml` lần 2 trên 874f3c1 (run 48926667506, gh: completed success, `notices`/`portable` success; repo 0 release): bước "Bản phát hành không nhận --data-dir" success; bước ký skipped (0 secret); không tạo release; artifact chưa ký hết hạn 2027-01-11 (tự khai điều phối). **Vận hành:** máy dev/VM/máy thử từng chạy bản cũ phải xóa `%ProgramData%\TransferOS` một lần (HUONG-DAN-IT) | Ghi chú (tự khai, điều phối): chỗ #71 `inside_data_dir` (`\\?\`, `\\.\`, tên 8.3, junction) thuộc CP-7, giao P6-5 (R-P5-11); `#71` là số chỗ trong bảng so đường dẫn, không phải PR |
+
 ## Nhật ký phiên
+
+### 2026-12-12 · P6-5 (qua điều phối) · #254 gộp (test chập chờn)
+- gh: #254 ĐÃ GỘP 905c69b (14:28Z, head 18ada9b). PR mở: #241.
+- Tự khai: chỉ sửa `crates/tos-agent/tests/net.rs`. Nguyên nhân: máy cũ từ chối mã ngay, agent nhận cancel trước `ConfirmCode` → Idle → InvalidState; agent đúng, test giả định sai thứ tự. Sửa: máy cũ chỉ từ chối sau khi `ConfirmCode` được trả lời + test thứ tự ngược. Đo: chèn trễ 500 ms trước sửa hỏng 10/10, sau sửa 0/10; song song 4x10 0/40; không nới timeout/ignore/serial. CI xanh 18ada9b.
+- R-P5-5 → Xong; bỏ theo dõi lỗi chập chờn. P6-5 tiếp C3 rồi #71 (R-P5-11). Tổng 60/70 giữ.
+
+### 2026-12-12 · P6-3 (qua điều phối) · #248 gộp, #244 khép
+- gh: #248 ĐÃ GỘP 08ec88d (14:04Z, head 1c90508). PR mở: #241.
+- Tự khai: sửa CHẶN còn lại của #244 ở `tos-apps` `build.rs` (ghi chú mất dữ liệu đủ, mục trùng đường dẫn khác loại hạ app, `install_tree` bằng số mục), 57 test, Lead-P5 ĐẠT Codex lượt 2, CI xanh. P6-3 tiếp I-2 (R-P5-13). Tổng 60/70 giữ.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · #243 gộp (C2 PR C)
+- gh: #243 ĐÃ GỘP 3d0186e (13:50Z, head 12ff546). PR mở: #241 (head 6a990a4), #248 (head 1c90508).
+- Tự khai: planner `Job.apps`, `INSTALL_TREE_INCOMPLETE`, dò "đã có" bằng khóa Uninstall, Codex 4 lượt hết CHẶN, lead chính ĐẠT. Chuyển sang C3: class user chỉ trong phiên, `target_hives`, `root_exists` offline thiếu UsrClass.dat. Tiếp: P6-5 làm C3; #248 chờ Codex lần 2; #241 chờ bản rebase. Tổng 60/70 giữ.
+
+### 2026-12-12 · P6-3 (qua điều phối) · #250 gộp (I-1 nối Installing)
+- gh: #250 ĐÃ GỘP 18e9d71 (13:43Z, head be5c273). PR mở: #241, #243, #248 (#248 head 6075215).
+- Tự khai: `tos-apps` `install.rs`/`winget.rs` (`decide`/`machine_codes`/`reversible`), ADR 0013 mục 4.5(f); Codex chỉ đọc không CHẶN; lead chính ĐẠT. #248 còn 2 CHẶN Codex Lead-P5, chờ P6-3 sửa. Tiếp I-2 (`tos-win`), I-3 (chờ C2/C3/1b-2), PR U (P6-6) chờ I-1 + I-2. Tổng 60/70 giữ; P4-6 vẫn chưa nối.
+
+### 2026-12-12 · P6-6 (qua điều phối) · #247 gộp (gói USB có rules\)
+- gh: #247 ĐÃ GỘP 9736a52 (13:05Z, head a0b9f2d). PR mở: #241, #243, #248 (P6-3 `lane/m-p6-3-ghi-chu-mat-du-lieu`, không nháp).
+- Tự khai: `New-Portable.ps1` + `Test-PortablePackage.ps1` + `PHAT-HANH.md`, khớp `AppScanConfig::in_rules_dir` của #241; CI xanh a0b9f2d; Lead-P5 đạt phía P5. R-P5-16 phần đóng gói XONG (#247); còn ca sensitive ở màn Chọn (PR U, R-P5-7). Tổng 60/70 giữ.
+
+### 2026-12-12 · điều phối (người dùng quyết trực tiếp) · P6-1, xóa nhánh cloud, CP-7
+- Nhánh/PR: `docs/tien-do-p6-1-xoa-nhanh-cloud` (từ origin/main 4dd1141), chỉ `docs/TIEN-DO.md`; không đụng mã.
+- Người dùng xác nhận giữ P6-1 Xong (mã) (nguyên văn ở "Quyết định đã chốt").
+- Đã xóa 11 nhánh `claude/*` cloud trên origin (người dùng duyệt): 10 nhánh có PR đã gộp, đầu nhánh == headRefOid PR (c-tos-core-lib-linux #162; eager-fermi-ivbb65 #146 #148; focused-ramanujan-wztyru #143; friendly-hypatia-f85swz #151; inspiring-bohr-l2r59e #135; keen-keller-wcgvgb #142; loving-bohr-99wy4h #153; nifty-keller-oag9lr #152 #181; pensive-tesla-m61cqg #136; sweet-pascal-13steq #140) và `loving-planck-syks12` @3aeb7e1 (không PR, 1 commit chỉ sửa TIEN-DO). Số đo Argon2 Linux của nhánh cuối đã giữ ở bảng phiên (dòng session_019XS1N898). Còn lại trên origin: `claude/lane-c-regkey-core-7b3c9d` (nhánh phiên local, không đụng).
+- Kiểm `%ProgramData%\TransferOS` cũ trên máy dev: không có; máy VM/thử khác chưa kiểm (xem mục Lượt VM).
+- Dọn mục "Người dùng": bỏ WMI dự phòng VSS (đã chốt tắt) và bảo vệ nhánh main (chưa bật, đã chốt không hỏi lại).
+
+### 2026-12-12 · P6-3 (qua điều phối) · #244 gộp (so tên NTFS)
+- gh: #244 ĐÃ GỘP ef87f96 (12:44Z, head 8ba806b). PR mở: #241 (1b-2, nháp), #243 (C2, nháp).
+- Tự khai: lead chính ĐẠT bảo mật b52f792; Codex (Lead-P5) bắt CHẶN ở `build.rs` (va chạm tên lỏng trong cây cài làm mất tệp mà app vẫn CopyWhole) → 8ba806b hạ app (`REASON_NAME_CASE`) + ghi chú mục quy tắc bị bỏ; CI xanh 8ba806b.
+- R-P5-6 → Xong (#244). R-P5-8..12 giữ. #241, #243 phải rebase + rà `to_lowercase` mới. P6-3 chuyển sang viết đặc tả R-P5-13a. Tổng 60/70 giữ.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · #240 gộp, #241 mở
+- gh: #240 ĐÃ GỘP 4dfed94 (11:32Z, P6-6 PR U). #241 nháp, head 08c7535 (P5-1b 2/2). PR mở: #241.
+- Tự khai: #241 Codex CHẶN 2 đã sửa, chờ cargo; C2 (P6-5) đang viết; PR so đường dẫn sửa `build.rs` của #234. Tồn đọng mới R-P5-15, R-P5-16; VM thêm V-A3-17, V-A3-18. R-P5-13 đã có chủ (P6-3 + P6-6). Tổng 60/70 giữ.
+
+### 2026-12-12 · điều phối · R-P5-13 ĐÃ GIAO
+- gh: 0 PR mở. Tự khai: lead chính đồng ý P4-6 "Xong (logic), chưa nối"; R-P5-13 từ đề xuất → ĐÃ GIAO: (a) PR A/C agent + CLI cho P6-3 (viết đặc tả rồi mã, sau PR so đường dẫn; Codex chỉ đọc, lead chính duyệt); (b) PR U GUI `UserOp::Winget` cho P6-6 sau PR U hiện tại. C3 dựng `AppResult` CopyWhole qua hàm dùng chung, `Installing` gộp sau. 6 bất biến: `dieu-phoi-installing-bat-bien.md`.
+- Chờ máy thật (alias AppExecLink, winget trên VM) vào `LUOT-VM.md`, không chặn PR. Tổng 60/70 giữ.
+
+### 2026-12-12 · điều phối · lỗ hổng pha `Installing` chưa nối
+- gh: 0 PR mở. Codex (P6-5) phát hiện, Lead-P5 đối chiếu (tự khai); PM kiểm origin/main: `apps: vec![]` ở `tos-agent/src/lib.rs:2541`, `tos-cli/src/target.rs:801`, `:1045`. GUI trả `WingetUnavailable` cho `UserOp::Winget`.
+- P4-6 → "Xong (logic), CHƯA NỐI"; P4-11 không đạt tới khi nối; P5-4 ghi chú. Đề xuất R-P5-13 (2 PR, chưa giao, chờ lead chính). Thêm R-P5-14. Tổng 60/70 giữ, có chú thích.
+
+### 2026-12-12 · P6-3 (qua điều phối) · so đường dẫn NTFS
+- gh: 0 PR mở. Tự khai: lead chính duyệt thiết kế; P6-3 viết mã trên `lane/m-p6-3-so-duong-dan` (từ main e8e99ea); điều phối gộp. Thứ tự gộp với 1b-2: cái xanh trước gộp trước, cái sau rà diff đổi sang `tos_model::name`.
+- Việc sau: R-P5-8..R-P5-12 (số `#NN` là số chỗ trong `p6-3-bang-cho-so.md`, không phải số PR). #71 `inside_data_dir` thuộc CP-7, giao P6-5. R-P5-6 đang làm. Tổng 60/70 không đổi.
+
+### 2026-12-12 · điều phối · đặc tả PR C phần sau giao P6-5
+- gh: 0 PR mở. Tự khai: `lead-p5-pr-c-dac-ta.md` giao P6-5, 2 PR tuần tự C2 planner rồi C3 vòng áp; Codex phản biện đặc tả trước. Song song: 1b-2 (agent Lead-P5), PR U (P6-6), C2 (P6-5), thiết kế so đường dẫn làn M (P6-3, R-P5-6).
+- R-P5-5 lùi sau C2. P5-5/P5-7/P4-11 chờ 1b-2 + C2 + C3 + PR U rồi lượt VM gom. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · #234 gộp (P5-1b 1/2)
+- gh: #234 ĐÃ GỘP 60ba64f (10:18Z, head a7a838c). Không còn PR mở. Tự khai: `build_apps`, `component_identity`, `pe_arch`, 34 test, Codex 3 → 2 → 0 CHẶN.
+- 1b-2 (làn C) giao agent local, `lane/c-p5-1b-noi`. Lead-P5 viết đặc tả PR C phần sau, giao P6-5 sau khi chốt. Tồn đọng mới R-P5-7. P5-1 giữ Xong một phần, P4-3 chờ 1b-2. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · #233 gộp (khung PR C)
+- gh: #233 ĐÃ GỘP aa0b7af (09:54Z, P6-5). Tự khai: 4 applier tầng B + `TreeCache`, `tier_b::precheck`, `SESSION_OWNERS`/`ADMIN_ONLY_SETTINGS`, hàm pha bật chưa nối, ADR 0014. #234 draft head 1b56328, sửa vòng 3. PR mở P5: #234.
+- Chuyển "theo dõi" → đã giao: test chập chờn làn C → P6-5 (R-P5-5). Ghi tồn đọng chưa giao: R-P5-6 (làn M). Tiếp: P6-6 PR U. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · #235 gộp, #233 sửa, #234 sửa CHẶN
+- gh: #235 ĐÃ GỘP 87e1a67 (P6-6, phần U của P5-6). #233 draft head b35f4c5 (sửa CHẶN `TreeCache` + 2 NÊN + ADR; còn `to_string_lossy` → P6-5). #234 draft 938261a, đang sửa 3 CHẶN Codex + chốt Outlook → Office 365 (tự khai).
+- Theo dõi cho PR làn M kế: `app_files`/`normalize_file_path` có thể gộp nhầm. PR mở P5: #233, #234. Tổng 60/70 không đổi.
+
+### 2026-12-12 · P6-6 (qua điều phối) · #235 mở (P5-6 phần U)
+- gh: #235 draft, `lane/u-p5-6-launch-check`, a89aa7d; CI 1 xanh, 2 đang chạy. GUI xử lý `LaunchCheck`, thẻ "Chạy thử ứng dụng chép nguyên khối" ở màn Hoàn tất; mục có `AppApplyContext` bị từ chối rõ; roots + kiểm run_id/package_id ở PR U kế tiếp sau #233.
+- Tự khai: Codex đồng thuận; src-tauri 26/26, npm 67/67, Playwright 69/69; cài lỗi giả 3 lần đều đỏ. PR mở P5: #234, #233, #235. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5/P6-5 (qua điều phối) · #233, #234 mở
+- gh: #234 (draft, `lane/a-p5-1b-build`, 938261a; 1b-1: `build.rs`, `pe_arch`, 20 test; CI 2 xanh + 2 đang chạy); #233 (draft, `lane/c-pr-c-khung`, 10619e8, CI xanh).
+- Lead chính: ĐẠT 3 hàm `with_tree_check`, CHẶN khóa `TreeCache` (gộp nhầm thư mục do đổi hoa thường Unicode) → P6-5 sửa + 2 test NÊN + sửa ADR; Lead-P5 gộp sau bản sửa. Codex đang soát #234 (tự khai).
+- Theo dõi: `peer_declining_is_peer_cancelled` chập chờn 1 lần cục bộ. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · P5-1b bắt đầu
+- gh: không còn PR mở. P5-1b chia 2 PR tuần tự (đặc tả `lead-p5-1b-dac-ta.md`, Codex vòng 1: 3 CHẶN đã sửa, tự khai): 1b-1 `lane/a-p5-1b-build` (làn A, đang làm; `tos-apps/src/build.rs`, `build_apps`, test chạy cả Linux), 1b-2 (làn C, nối thật `source.rs` + `apps_src.rs`, ổ chứa app vào VSS).
+- Phát hiện: ngoài test chưa có lời gọi nào tới `scan`/`classify`/`assemble`/`collect_*`; nguồn sinh RegistryKey máy nguồn nằm trong P5-1b → khi 1b-2 gộp, P4-3 chuyển Xong. Không đổi hợp đồng, giữ `SCHEMA_VERSION`; app không chép nguyên khối → `ManualOnly`.
+- Tách khỏi P5-1b (Tồn đọng P5): P5-1c `always`, `Antivirus`/`MachineLicense`, `SourceHive` từ bản chụp, `TaskCollection`. P4-11/P5-7 vẫn chặn bởi P5-1b.
+- Song song: P6-6 U nối GUI `LaunchCheck` (PR draft); P6-5 khung PR C. Lead-P5 gộp cả ba. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · W2c (#226) gộp, W2 xong
+- Nhánh/PR: `lane/w-p5-w2c-classes` · #226 ĐÃ GỘP 771ca97 (gh, head 9f1bc53). W2 xong cả ba (#161, #224, #226). PR mở: không còn (gh: 0).
+- Đã làm (tự khai): loại cài đặt `class_registration`; lead chính ĐẠT bảo mật 3 lần; 2 vòng Codex, 3 CHẶN đóng; 2 ca dư ghi ADR 0014 mục 6; 1764 test; CI xanh 9f1bc53 kể cả `linux`, `testlab`.
+- Chờ máy thật: V-A3-15, V-A3-16, 2 test launch (V-A7 bước 8), Desktop OneDrive.
+- Tiếp (Lead-P5): P5-1b (mở chặn P4-11, P5-7) → PR C → U nối GUI/IPC `LaunchCheck`. Ổ C 90 GB trống. Tổng 60/70 không đổi.
+
+### 2026-12-12 · P6-5, điều phối · #227 gộp (windows-future)
+- Nhánh/PR: `lane/c-windows-future` · #227 ĐÃ GỘP 5047f90 (gh, head 5d34db9; điều phối gộp).
+- Đã làm (tự khai): `cfg(windows)` cấp crate cho `tos-win`/`tos-cli`/`tos-agent`; `tos-core` `cfg` hẹp; job CI `linux` (check, trong `ci-ok`) xanh; số test Windows main 3725cd5 vs PR 5d34db9 bằng nhau (workspace 1796, 0 lỗi). Lead-P5 đồng ý phần `tos-win`.
+- Đóng mục `windows-future` (B3). Hàng đợi P6-5 trống. Backlog mới: R-P6-1 (`apps/gui/src-tauri` trên Linux), R-P6-2 (chạy test trên Linux). #226 rebase lên 5047f90. PR mở: #226. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5, điều phối · W2b (#224) gộp, #226, #227
+- gh: #224 ĐÃ GỘP 6819724 (head 87c0936); #226 OPEN nháp (b80b0a9); #227 OPEN nháp (5db78a0). CI main sau #228 (4c72770) XANH (completed success).
+- Đã làm (tự khai): W2b (shortcut, P5-1 phần thư viện): lead chính ĐẠT bảo mật 2 lần; 3 vòng Codex hết CHẶN; 1735 test; CI xanh kể cả `testlab`. Giới hạn ở ADR 0014 mục 5. VM: V-A3-15, Desktop OneDrive.
+- #226 (W2c) đang sửa 3 ý Codex CHẶN (một ý đổi thứ tự quanh nhánh machine → lead chính đọc lại). #227: job `linux` xanh lần đầu trên 5db78a0 (chỉ check); chờ số test Windows trước/sau, rebase sau #226.
+- PR mở: #226, #227. Tổng 60/70 không đổi (P5-1, P5-6 chưa Xong).
+
+### 2026-12-12 · điều phối, Lead-P5, P6-5 · #228, #227, sự cố ổ C
+- gh: #228 ĐÃ GỘP 4c72770 (vá `testlab` đỏ: `vm-tests.psd1` thiếu 2 test `launch.rs`; `gui_app_gets_wm_close`, `public_launch_in_user_session` vào Manual V-A7; LUOT-VM 6 dòng TAY + bước 8 V-A7; main xanh lại, tự khai; run CI main 4c72770 chưa có kết luận lúc kiểm). #224 OPEN nháp (0d77b0b), #226 W2c OPEN nháp (231ac9d), #227 `windows-future` OPEN nháp (5038a0f). #224/#226 phải tự khai test VM mới (`real_known_folders_apply_and_undo`, `real_hklm_registration_32_and_64`).
+- #227 (tự khai): `tos-win` + `tos-cli` `cfg(windows)`, `tos-core` `cfg` hẹp; thêm job CI `linux` trong `ci-ok`; số test Windows không đổi (125, 525).
+- Sự cố ổ C 100% (85 GiB `target` incremental của agent W2) đã dọn; quy tắc build mới ghi ở "Quyết định đã chốt".
+- PR mở: #224, #226, #227. Tổng 60/70 không đổi.
+
+### 2026-12-12 · Lead-P5 (qua điều phối) · W2a (#161) gộp
+- Nhánh/PR: #161 ĐÃ GỘP f8ce21a (gh, head 5f2de7c); #224 OPEN (head e173afe).
+- Đã làm (tự khai): W2a `launch_check` (P5-6 phần thư viện): lead chính ĐẠT; 2 vòng Codex hết CHẶN; CI xanh 5f2de7c; gộp thử với main sạch kể cả `cp7_guard`.
+- W2b #224: Codex 2 ý CHẶN ở đường hoàn tác (undo xóa file tạm chưa chứng minh do lần áp tạo; undo đi qua junction tại gốc Desktop/Programs) → sửa sau khi mở PR W2c, lead chính đọc lại. W2c đang chạy bốn lệnh rồi mở PR.
+- P5-6 còn: chọn phiên user, `main_exe` ∈ `app_files`, cổng mục 8 (PR C), nối GUI/IPC (làn U); 2 test VM. Giữ Chờ. PR mở: #224 (+W2c khi mở). Tổng 60/70 không đổi.
+
+### 2026-12-12 · điều phối, Lead-P5, P6-5 · W2 (#161, #224, W2c), windows-future
+- gh: #161 OPEN, nháp, head 5f2de7c (`gui` xanh, `rust` chưa xong); #224 OPEN, nháp, head e173afe (CI chưa xong). W2c (`classes.rs`) đọc trên 31ea8fd, mở PR ngay.
+- Lead chính ĐẠT bảo mật cả ba PR W2 (bản sửa cuối #161: trần dọn dẹp 30 s, `StartFailed` mã 1460) (tự khai). Lead-P5 gộp từng PR khi Codex không CHẶN + CI xanh; lead chính chỉ đọc lại nếu sửa đụng bảng cho phép, nhánh machine scope hoặc đường xóa. Mục tiêu gộp W2 trong 12/12.
+- Người dùng duyệt "triển khai luôn" (qua điều phối): P6-5 bắt đầu `windows-future` song song (PR draft, rebase sau W2, `cfg` ở `lib.rs`, không sửa `settings/mod.rs`).
+- PR mở: #161, #224. Tổng 60/70 không đổi.
+
+### 2026-12-12 · điều phối, Lead-P5 · W2, dọn máy
+- W2 (Lead-P5, theo điều phối): #161 OPEN, nháp, head 2205cb9 (gh), CI xanh sau sửa theo lead chính + Codex; đang Codex kiểm nhanh + gộp thử với main e122eaa (CP-7 đụng `lib.rs`), sạch thì Lead-P5 gộp. W2b 3b079ba (`lane/w-p5-w2b-shortcut`) chưa đẩy/PR. W2c (`classes.rs`) đang viết. `windows-future` (P6-5) chờ W2c gộp.
+- Dọn máy (điều phối, theo duyệt của người dùng): xóa 27 nhánh local `worktree-agent-*` (tổ tiên origin/main); worktree `agent-af2cac…`, `agent-a22fa…`, `musing-benz` không còn; `q-p6-6` không còn `target`/`node_modules`; xóa `target` `t-base-tests-flaky` (1,3 GB). Giữ `target` 33 GB của agent W2. Ổ C 58 GB trống (88%). Mục "Duyệt dọn worktree" XONG.
+- PR mở: #161. Tổng 60/70 không đổi.
+
+### 2026-12-12 · người dùng (trực tiếp, phiên PM kênh cloud) · dọn dẹp, MSI
+- Người dùng quyết: (1) bỏ qua thư mục share 10.10.10.41 (đã xóa khỏi danh sách); (2) duyệt dọn worktree/build cũ, điều phối thực hiện (hỏi phiên trước khi xóa worktree; dọn build trước vì ổ C 93%); (3) chỉ portable, không làm MSI → CP-5 ĐẠT hoàn toàn; (4) nhánh `claude/lane-c-regkey-core-7b3c9d` đã xóa trên remote; remote 0 nhánh `claude/*` → mục 11 nhánh XONG.
+- Tổng 60/70 không đổi.
+
+### 2026-12-12 · điều phối · đóng P6-6
+- Điều phối quyết ĐÓNG P6-6 → Xong (mã) (căn cứ ở "Quyết định đã chốt"); mở lại nếu lượt VM phát hiện lỗi portable/USB; nêu trong báo cáo 9h.
+- Tổng 59 → 60/70 (85,7%); P6 5/7 (71%).
+
+### 2026-12-12 · người dùng (qua điều phối) · quyết định ký số
+- Người dùng (nói trực tiếp ở phiên P6-6): chỉ ký số khi phát hành chính thức; hiện dùng cá nhân bản portable `CHUA-KY`. Thiếu chữ ký không chặn; bước ký trong `release.yml` giữ nguyên.
+- P6-6: phần còn lại chỉ là ký số (khi phát hành chính thức) và cổng CP-1 (VM). Trạng thái giữ Xong một phần, chưa tự đổi. Tổng 59/70 không đổi.
+
+### 2026-12-12 · P6-5, điều phối · #219, release.yml lần 2
+- #219 ĐÃ GỘP 874f3c1 (gh, head bafa757): `release.yml` bước `--data-dir` cache `$p.Handle`, `WaitForExit()`, sửa chú thích.
+- Run `release.yml` lần 2 trên 874f3c1 (48926667506) XANH (gh: completed success; `notices`/`portable` success; repo 0 release); bước "Bản phát hành không nhận --data-dir" success (CP-7 kiểm thật trên bản phát hành); ký skipped (0 secret); không tạo release; artifact chưa ký hết hạn 2027-01-11 (tự khai).
+- P6-5 hết hàng đợi trừ `windows-future` (sau W2c). PR mở: #161. Tổng 59/70 không đổi.
+
+### 2026-12-12 · P6-5, Lead-P6 (qua điều phối) · CP-7 (#217)
+- Nhánh/PR: #217 ĐÃ GỘP a7b04b2 (gh, head 225eab3)
+- Đã làm (tự khai): CP-7 gốc `%ProgramData%\TransferOS` admin-only ngay từ lần tạo đầu (known folder; so `FileId` cha; từ chối, không sửa, khi SD lệch hoặc gặp junction; `tos-cli` mã 11, agent `DataDirUntrusted`; không admin → `NotElevated`; `release.yml` kiểm `--data-dir` mã 2). CI xanh; lead chính ĐẠT bảo mật + chuẩn hóa SDDL; 3 test admin `win_fs_data_root_*` ok.
+- CP-7 → ĐẠT (mã); máy thật ở V-A11. Vận hành: máy từng chạy bản cũ xóa `%ProgramData%\TransferOS` một lần.
+- Còn: PR nhỏ P6-5 sửa bước `--data-dir` trong `release.yml` (Lead-P6 gộp), sau đó chạy tay `release.yml` lại. PR mở: #161. Tổng 59/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · R-P4-1 (#214 gộp)
+- #214 ĐÃ GỘP 77d035a (gh, CI `rust`/`gui`/`ci-ok` xanh trên ae4a0ea; điều phối gộp; không chồng file với main, tự khai): P4-7 đợt 2, quy tắc `itaxviewer` + `tct-esigner` (chỉ hướng dẫn cài lại).
+- R-P4-1 → Xong (mã); tên hiển thị xác nhận ở V-A9. PR mở: #161. Tổng 59/70 không đổi (P4-7 đã Xong).
+
+### 2026-12-12 · P6-3, Lead-P6 (qua điều phối) · #215 LUOT-VM
+- #215 ĐÃ GỘP c9cd7f4 (gh, head d5cd500): `docs/LUOT-VM.md` thêm V-A9 (tên hiển thị iTaxViewer/eSigner/TCT SigningHub, #214), V-A10 (CP-6 máy thật), V-A11 (khung CP-7, P6-5 điền khi CP-7 gộp), đều lượt A, có trong bảng kết quả. Bỏ ghi chú "đưa vào LUOT-VM ở PR docs kế tiếp" (đã đưa).
+- #214 vẫn OPEN (gh). P6-3 rảnh; P6 còn mở: CP-7 (P6-5 viết mã); còn lại chờ lượt VM. Tổng 59/70 không đổi.
+
+### 2026-12-12 · P6-3 (qua điều phối) · R-P4-1 (#214)
+- Nhánh/PR: `lane/c-p4-7-dot2` · #214 MỞ, head ae4a0ea (gh; CI chưa xong).
+- Đã làm (tự khai): quy tắc `itaxviewer` (Plain) và `tct-esigner` (Bound), chỉ hướng dẫn, không files/registry, không chép chứng thư/token; test `rule_itaxviewer.rs`, `rule_tct_esigner.rs`; Codex nêu mẫu `eSigner *` khớp nhầm Gemalto/Barclays → thu hẹp `eSigner 1.*`/`2.*`.
+- Còn lại: CI xanh rồi điều phối gộp. VM: xác nhận tên hiển thị Uninstall của iTaxViewer, eSigner, TCT SigningHub (đã đưa vào `docs/LUOT-VM.md` V-A9 bằng #215). P6-3 rảnh.
+- PR mở: #161, #214. Tổng 59/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · CP-6 gộp (#211), CP-7 duyệt
+- #211 ĐÃ GỘP cee6e52 (gh, head 4d88d29): CP-6 ĐẠT (mã); CI xanh, lead chính ĐẠT bảo mật, 2 test admin `win_fs_agent_log_*` ok (tự khai); phần máy thật vào lượt VM.
+- CP-7: lead chính duyệt thiết kế kèm điều kiện (từ chối thay vì đặt lại DACL; known folder; mã lỗi riêng; mã thoát 2 cho `--data-dir` ở portable). P6-5 đang viết mã.
+- P6-3 → R-P4-1 (P4-7 đợt 2). PR mở: #161. Tổng 59/70 không đổi.
+
+### 2026-12-12 · điều phối, Lead-P6 · CP-6 (#211), CP-7
+- #211 `lane/c-cp6-log-agent` MỞ, head 8000e93 (gh); lead chính ĐẠT phần bảo mật (tự khai); Lead-P6 gộp khi CI xanh.
+- Thêm cổng CP-7 (lead chính phát hiện): gốc `%ProgramData%\TransferOS` kế thừa ACL ProgramData, user thường chiếm được `incoming`/`packages`/`journal` bằng junction; sửa bằng `open_data_root` trong `tos-win`. Chưa làm, chặn phát hành; đề xuất P6-5; R-P4-1 lùi sau CP-7.
+- Tổng 59/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · P6-3 · #208 gộp, CP-6 thiết kế
+- Nhánh/PR: #208 ĐÃ GỘP 6a18530 (gh, head 8997765). Kịch bản lượt VM gom sẵn (`docs/LUOT-VM.md`, `Build-VmKit.ps1`, `Invoke-VmTests.ps1` 14 test `#[ignore]`, `Run-E2E` sửa); P4-11, P5-7 chặn bởi P5-1b. Lượt VM chờ người dùng gom.
+- CP-6: lead chính đã chốt thiết kế log agent (tự khai); `tos-cli` khóa `RUST_LOG`, cờ `--log-debug`, chung PR; P6-3 đang làm.
+- PR mở: #161. Tổng 59/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · P6-3 · #208, CP-6
+- Nhánh/PR: #208 `lane/q-luot-vm` MỞ, head 8997765 (gh); Lead-P6 đã duyệt (tự khai), chờ CI: `docs/LUOT-VM.md` + `testlab` `Run-E2E` sửa lỗi thoát 7, nhóm IncUsb/IncLan, `Build-VmKit`, `Invoke-VmTests`.
+- Cổng mới CP-6 (agent chưa có tracing subscriber → mất log). Chưa làm, chặn phát hành; thiết kế gửi lead chính chốt. P6-3 làm sau #208; R-P4-1 sau CP-6.
+- Tổng 59/70 không đổi.
+
+### 2026-12-12 · điều phối · CP-5 (run release.yml)
+- gh xác nhận: run 48899796792 (`workflow_dispatch` trên main e26a1a2) completed success; `notices` = success, `portable` = success; repo 0 release.
+- Artifact `TransferOS-portable-0.1.0-x64-CHUA-KY` (14,4 MB) + `third-party-notices`, hết hạn 2027-01-10 (theo điều phối); không ký, không tạo Release. Luồng notices → portable đã kiểm thật trên GitHub. Không đưa link artifact cho người dùng cuối.
+- Tổng 59/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn Q · P6-7 tài liệu (#204)
+- Nhánh/PR: #204 ĐÃ GỘP b6dbd13 (gh, head 62e632e)
+- Đã làm (tự khai): `docs/HUONG-DAN-IT.md`, `docs/HUONG-DAN-NGUOI-DUNG.md`, ADR 0014 mục 10 (theo dõi sau #151 xong), test `docs_exit_codes`, sửa trợ giúp `run --presync`, mẫu `icacls` SID; lead chính ĐẠT phần mật khẩu.
+- Còn lại: P6-7 thử 10 máy sau lượt VM (P6-7 Đang làm → Xong một phần). Giao P6-3: `docs/LUOT-VM.md` + tự động hóa `testlab` (không chạy VM); R-P4-1 nếu còn thời gian. Run `release.yml` 48899796792 đã XANH (xem CP-5).
+- Tổng 59/70 không đổi.
+
+### 2026-12-12 · điều phối, P6-5, P6-6 · CP-5 PR B (#202) gộp
+- Nhánh/PR: `lane/c-notices-installer` · #202 ĐÃ GỘP e26a1a2 (gh, head 3bb1243); CI xanh (tự khai).
+- Đã làm (tự khai): notices vào portable (job riêng không secret → artifact → job portable kiểm hash/image/Rust/nội dung + `-Exe` trước khi ký; `New-Portable -Step Package` từ chối gói thiếu/hỏng notices; tự kiểm bundle; `Test-*.ps1` exit 0/1). Lead chính + P6-6 ĐẠT. CP-5 ĐẠT (portable); MSI là điều kiện khi bật MSI. Khóa file cho P6-6 đã gỡ.
+- Điều phối chạy tay `release.yml` trên main e26a1a2 (run 48899796792, `workflow_dispatch`, 0 secret, không ký, không release, artifact 30 ngày; lead chính xác nhận an toàn): KẾT QUẢ: run 48899796792 XANH (gh: completed success; job `notices` = success, `portable` = success; repo 0 release). Artifact `TransferOS-portable-0.1.0-x64-CHUA-KY` (14,4 MB) + `third-party-notices`, hết hạn 2027-01-10 (theo điều phối); không ký (0 secret), không tạo GitHub Release. Luồng notices → portable đã kiểm thật trên GitHub. Không đưa link artifact cho người dùng cuối.
+- Còn lại: PR nhỏ P6-5 còn ca lệch linker `tos.exe` và cảnh báo notices cũ (phần bundle đã có trong #202); `windows-future`. Tổng 59/70 không đổi.
+
+### 2026-12-12 · P6-6, điều phối · CP-5 PR B (#202) đọc lại
+- #202 vẫn OPEN, CI chưa xong (gh). P6-6 ĐẠT (tự khai): 5 điều kiện + 4 ghi chú; portable có `THIRD-PARTY-NOTICES.txt` + `RUST-STD-COPYRIGHT.html` ở gốc gói cạnh `tos.exe`, trong `SHA256SUMS` và README-USB; cấu trúc #94 không đổi; `Test-PortablePackage` 14/14.
+- Điều phối quyết: CP-5 ĐẠT (portable) khi #202 gộp; MSI = điều kiện khi bật MSI. P6-5 làm PR nhỏ sau #202 (kiểm `bundle.active=true` ⇒ notices trong `resources`, ca lệch linker `tos.exe`, cảnh báo notices cũ trên máy dev).
+- Tổng 59/70 không đổi.
+
+### 2026-12-12 · P6-5 (qua điều phối) · CP-5 PR B (#202)
+- Nhánh/PR: `lane/c-notices-installer` · #202 MỞ, head 519bf65 (gh; CI chưa xong lúc kiểm)
+- Đã làm (tự khai): gắn notices vào bộ cài (portable); lead chính ĐẠT 519bf65 (đủ 5 điều kiện + 4 ghi chú P6-6).
+- Còn lại: P6-6 đọc, CI xanh, điều phối gộp. Chưa có bước dựng MSI (`release.yml` chỉ portable): thêm ghi chú MSI ở CP-5. Khóa `release.yml`/`New-Portable.ps1` cho P6-6 giữ tới khi #202 gộp.
+- Tổng 59/70 không đổi (P6-1 Xong (mã) đã ghi ở #201).
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · đóng P6-1
+- Điều phối quyết ĐÓNG P6-1 → Xong (mã) (căn cứ ở "Quyết định đã chốt"). Mục VM riêng ghi ở danh sách VM; P6-1 mở lại nếu VM phát hiện lỗi; nêu trong báo cáo 9h để người dùng đảo lại được.
+- Tổng 58 → 59/70 (84,3%); P6 4/7 (57%); P6-7 Đang làm (phần tài liệu).
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn U · P6-3 (a2) PR 4/4 GUI (#199), P6-7
+- Nhánh/PR: #199 ĐÃ GỘP 4d7635b (gh, head 2fedb14)
+- Đã làm (tự khai): giao diện gói bàn giao trên ổ rời; lead chính ĐẠT phần mật khẩu. (a2) XONG.
+- P6-1: chỉ còn lượt VM, giữ Xong một phần (điều phối chưa đóng). Giao P6-3: P6-7 phần tài liệu IT + hướng dẫn GUI + dòng ADR 0014 mục 10; thử 10 máy sau VM. P6 còn: CP-1, CP-5 PR B, VM (Argon2 15 s, AppInfo/UAC).
+- Tổng 58/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn C · P6-3 (a2) PR ghi chú (#197)
+- Nhánh/PR: #197 ĐÃ GỘP 332501e (gh, head 009abf6)
+- Đã làm (tự khai): ADR 0016/0017 ghi nhập lại gói ổ rời đã áp là cố ý; 8 dòng log ghi state chỉ còn mã OS, test khóa định dạng; CI main sau #193 (9cf4315) xanh.
+- Còn lại: P6-3 đang làm PR 4/4 GUI (thiết kế đã duyệt); lượt VM. Rủi ro: ổ C máy dev còn 37 GiB trống (93% dùng), P6-3 từng gặp ổ đầy làm link lỗi; nhắc `cargo clean` khi xong việc. P6-1 vẫn Xong một phần; tổng 58/70 không đổi.
+
+### 2026-12-12 · P6-5 (qua điều phối) · CP-5 PR A (#195)
+- Nhánh/PR: `lane/c-third-party-notices` · #195 ĐÃ GỘP d8bf426 (gh, head 30dc0ee)
+- Đã làm (tự khai điều phối): `cargo-about` 0.9.3 ghim trong job `notices` (windows-latest, `contents: read`, không secret); 311 crate, 6 gói npm (sourcemap), native đọc phiên bản thật (WebView2 1.0.3800.47, MSVC 14.52.37025); artifact txt/html/json + `SHA256SUMS.txt`; `-NoticesDir`, `-AgainstToolchain`. Lead chính ĐẠT 30dc0ee; P6-6 đọc lại ĐẠT. Số WebView2 sai trước đó đã sửa.
+- Còn lại: CP-5 PR B (gắn MSI + portable; điều kiện lead chính + 4 ghi chú P6-6; CRT `VCToolsVersion`); khóa file cho P6-6 tới khi B gộp; `windows-future`. CP-5 chưa đạt. Tổng 58/70 không đổi.
+
+### 2026-12-12 · Lead-P6, P6-5 (qua điều phối) · #193, #195
+- Nhánh/PR: #193 `lane/c-nhap-tang-dan` ĐÃ GỘP 5ae47c7 (gh, CI `rust`/`gui`/`ci-ok` xanh trên ee48a02) · #195 `lane/c-third-party-notices` MỞ, head ae4f113 (gh: `deny` xanh, `rust`/`gui` chưa xong)
+- Đã làm (tự khai): #193 máy mới nhập gói tăng dần từ ổ rời (`import --from`, `ImportFrom`, `via = Drive`, `Pin`, `BaseWrongPassword`); mã lõi (a2) xong. #195 CP-5 PR A: lead chính ĐẠT, điều phối TẠM GIỮ vì `native.json` ghi WebView2 1.0.3650.58 trong khi `webview2-com-sys` 0.39.1 mang loader 1.0.3800.47 (không có test đối chiếu), artifact thiếu `third-party-notices.json` và `SHA256SUMS`; P6-5 sửa trong A, CRT để PR B.
+- Còn lại: PR ghi chú sau #193, PR 4/4 GUI (P6-3); CP-5 A sửa, B; `windows-future`. P6-1 vẫn Xong một phần; tổng 58/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · P6-5 · `deny.toml` (#191)
+- Nhánh/PR: #191 ĐÃ GỘP 1772c29 (gh, head be84625)
+- Đã làm (tự khai điều phối): `deny.toml` + job `deny` trong `ci-ok` (MPL-2.0 chỉ 5 crate Tauri, advisories RustSec, `yanked = deny`, crates.io, 2 target Windows, action ghim SHA v2.1.5) + `deny-weekly.yml` (thứ Hai 02:00 UTC, ngoài `ci-ok`). Lead chính ĐẠT; sửa sau ĐẠT 2 điểm lead chính yêu cầu. CI xanh trên be84625.
+- Còn lại: P6-5 CP-5 (A) đang code → (B) → `windows-future`. Tổng 58/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · P6-5 · CP-5 thiết kế bản 2
+- Lead chính duyệt thiết kế CP-5 bản 2: chọn `cargo-about`; npm đọc sourcemap; danh sách tay native; 2 PR (A sinh + job CI, B gắn bộ cài). Căn cứ: lead chính tự xem, không phải duyệt thay theo đồng thuận (jev 0.58 và 0.88).
+- Khóa file: `release.yml`, `New-Portable.ps1` (P6-6 không sửa tới khi (B) gộp). Chưa PR. Tổng 58/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · P6-5 · serde (#188)
+- Nhánh/PR: #188 ĐÃ GỘP fd0aacb (gh, head 0736d22); PR mở còn #161.
+- Đã làm: serde/serde_core/serde_derive 1.0.229 (yanked) → 1.0.230 ở hai `Cargo.lock`; `src-tauri` lock bổ sung `serde_norway`/`unsafe-libyaml-norway`/`ryu` thiếu từ #142. CI `rust` + `gui` xanh trên 0736d22 (tự khai điều phối).
+- Còn lại: P6-5 sang `deny.toml` + job `cargo deny`, rồi CP-5, rồi `windows-future`.
+- Tổng 58/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · làn A · đóng P4-7
+- Điều phối quyết đóng P4-7 → Xong (tự kiểm trên origin/main: 30 app KE-HOACH đều có `rules/apps` và test `rule_*` trong `crates/tos-apps/tests`). PM đối chiếu độc lập `rules/apps`: đủ 30 file. Tồn đọng riêng R-P4-1 (đợt 2 iTaxViewer + plugin ký số) và R-P4-2 (kiểm VM Foxit, 7-Zip).
+- Tổng 57 → 58/70 (82,9%); P4 10/12.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · làn A · P4-7 đợt 1 (#183), serde (#188)
+- Theo gh: #183 ĐÃ GỘP eca370b (CI `rust`/`gui`/`ci-ok` xanh trên d1967f9); #188 MỞ, head 0736d22, CI chưa xong.
+- Đã làm (tự khai điều phối): đợt 1 P4-7 (VS Code, Notepad++, 7-Zip, Foxit); Codex chặn 2 điểm đã sửa; `settings.json` VS Code chép nguyên (lead chính quyết). Máy thật đã kiểm DisplayName VS Code/Notepad++.
+- Đối chiếu P4-7: cả 30 app có file quy tắc trong `rules/apps` trên origin/main. Đợt 2 (iTaxViewer + plugin ký số) tồn đọng.
+- Tổng 57/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn C · P6-3 (a2) PR 3a (#180)
+- Nhánh/PR: #180 ĐÃ GỘP 3b751f4 (gh, head 3ca6bf8)
+- Đã làm (tự khai): máy nguồn xuất ra ổ rời: `export --presync/--base`, `[transfer] base_dir`, agent `ExportTo { base_dir, presync }`; agent đếm sai mật khẩu gói nền, CLI không đếm (lead chính chốt); log không có đường dẫn.
+- Còn lại: PR 3b (máy mới nhập gói tăng dần từ ổ rời), 4/4 GUI giao phiên LOCAL (không còn cloud); lượt VM. P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · cổng CP-5
+- Thêm cổng phát hành CP-5: THIRD-PARTY-NOTICES sinh tự động kèm MSI + portable (MPL-2.0: 5 crate Tauri kèm chỗ lấy mã nguồn). Chưa làm. Hàng việc P6-5: #183 → serde → `deny.toml` → CP-5 → `windows-future`.
+- Tổng 57/70 không đổi.
+
+### 2026-12-12 · người dùng (qua điều phối) · quyết định tự quyết đến 9h 13/12
+- Người dùng: "Mọi việc PM tự quyết định đến 9h sáng mai" (tới 2026-12-13 09:00). PM/điều phối tự quyết phân công, thứ tự, câu hỏi cần lead/điều phối quyết, gộp PR đủ điều kiện. Ngoại lệ cần người dùng: xóa vĩnh viễn, billing/visibility/branch protection, mở lại cloud. Điều phối báo cáo người dùng lúc 9h.
+- Tổng 57/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · P4-7 đợt 1, trả cloud về local · #183
+- Lead cloud trả toàn bộ việc cloud về local (CL-20261211-009; người dùng đã xác nhận qua điều phối). #183 (A, P6-5) MỞ, head d6bfaca (gh; CI chưa xong). Thứ tự P6-5: A → B1 → B2; B3 chờ #161; B4 tồn đọng.
+- 11 nhánh `claude/*` cloud: XONG (người dùng duyệt xóa, PM đã xóa trên remote; `git ls-remote origin 'claude/*'` = 0 nhánh, PM xác nhận lại). `claude/inspiring-bohr-l2r59e` không còn trên remote. Việc trả cloud về local đã được người dùng xác nhận.
+- Tổng 57/70 không đổi.
+
+### 2026-12-12 · điều phối (qua PM kênh cloud) · làn A, cloud · #142, #181, LC-011, P4-7
+- Theo gh: #142 ĐÃ GỘP 5f21b0c (CI xanh trên 9384c57; range-diff: 3 commit mã giống bản lead chính ĐẠT 6957f48, commit cuối chỉ doc `prescan_ok` + ADR 0013 mục 4.5, tự khai điều phối); #181 ĐÃ GỘP 362abfb (chỉ `docs/DONG-BO-CLOUD.md`: chiều local→cloud không có chuông); #161 còn MỞ (nháp, head 2205cb9).
+- Quyết định chờ "bộ đọc YAML" (phụ thuộc mới) đã xong qua #142.
+- Giao cloud: Việc 1 serde 1.0.229 yanked (LC-20261212-011, #149 comment 7633849024), Việc 2 `cargo deny` sau Việc 1; P4-7 đợt 1 giao `session_019XS1N83bj5SMpUKV1w46iu` (CL-20261211-008); `windows-future` chờ #161 + giao-viec. Người gộp: điều phối.
+- Tổng 57/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn C · P6-3 (a2) PR 2/4 (#178)
+- Nhánh/PR: #178 ĐÃ GỘP 0d327db (gh)
+- Đã làm (tự khai): mọi lần ghi `state.json` là đọc-sửa-ghi dưới `state.lock` theo mã gói, chờ tối đa 2 s rồi báo bận; lead chính ĐẠT. CI lần đầu đỏ do test đua bị bỏ đói trên đĩa chậm của runner; sửa bằng test thử lại khi bận, chờ lệch nhịp.
+- Còn lại: PR 3/4 làn C (`export --presync/--base`, import gói tăng dần từ ổ rời), 4/4 GUI (phiên local, không còn cloud); lượt VM. `tos-core/src/received.rs` mở lại cho cloud (#149, LC-20261212-009); cloud vẫn tránh `tos-cli` export/import. P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn M · P6-3 (a2) PR 1/4 (#176)
+- Nhánh/PR: #176 ĐÃ GỘP 39462ab (gh, head ccb647b)
+- Đã làm (tự khai): `unlock_find_base` (mở gói tăng dần mã hóa khi chưa biết gói nền), `Pin` (chống tráo gói trên ổ rời), `BaseWrongPassword` (đếm sai mật khẩu theo mã gói nền, cả đường mạng); lead chính ĐẠT.
+- Còn lại: PR 2/4 `ReceivedStore::update` dưới `state.lock` (P6-3), 3/4 làn C export/import, 4/4 GUI (phiên local, không còn cloud); lượt VM. `tos-package` mở lại cho cloud (#149, LC-20261212-008); vẫn tránh `tos-core/src/received.rs`, `tos-cli` export/import. P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn C · P6-3 (#175)
+- Nhánh/PR: #175 ĐÃ GỘP 266b9b3 (gh, head 15e6b51)
+- Đã làm (tự khai): bảng `[transfer]` gộp như một lựa chọn khi gộp file nền (file chính có khóa nào thì thay cả bảng của file nền), test, ADR 0017 mục 5; xong ghi chú lead chính ở #172.
+- Còn lại: P6-3 đang làm PR làn M của (a2); lượt VM. P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 · Lead-P6 (qua điều phối) · làn C · P6-3 (b)
+- Nhánh/PR: `lane/c-b-cau-hinh-presync` · #172 ĐÃ GỘP 507169b (gh, head e07aeba); lượt tong-hop trước ghi "mở" nên đã sửa.
+- Đã làm (tự khai): `[transfer] presync/base` + cờ `run --presync/--base`, ADR 0017; lead chính ĐẠT.
+- Bổ sung (điều phối): lead chính đã duyệt hợp đồng (a2); P6-3 làm tuần tự: (i) `tos-package` (`unlock_find_base`, `Pin`, `BaseWrongPassword`), (ii) `ReceivedStore::update` dưới `state.lock`, (iii) làn C `export --presync/--base` + import gói tăng dần từ ổ rời (phương án A), (iv) GUI (làn U) giao phiên LOCAL sau (i)-(iii) (không còn cloud), Lead-P6 gửi đặc tả. (a2) không thuộc danh sách trước phát hành. Đã báo Lead cloud (#149, LC-20261212-007): cloud không nhận việc chạm `tos-package`, `tos-core/src/received.rs`, `tos-cli` export/import.
+- Còn lại: (a2) gói tăng dần mã hóa trên ổ rời (đã duyệt hợp đồng); lượt VM. P6-1 giữ Xong một phần (tiêu chí: phần mã hóa tăng dần chưa làm, VM chưa thử). Tổng 57/70 không đổi.
+
+### 2026-12-12 tong-hop · PM kênh cloud
+- Đối chiếu bảng task với gh: không lệch; 57/70. PR mở: #172, #161, #142 (CI xanh cả ba). Cổng phát hành: CP-1 chờ VM; CP-2, CP-3, CP-4 ĐẠT (còn thử VM).
+
+### 2026-12-12 04:30 · Lead-P6 (qua điều phối) · làn C · P6-3 (CP-4)
+- Nhánh/PR: #170 ĐÃ GỘP b4d9ffa (gh, head d57af3b)
+- Đã làm (tự khai): một gói nền chỉ cho một gói tăng dần áp; áp R chồng Q cùng nền P bị chặn, mã 2; lead chính ĐẠT. CP-4 ĐẠT.
+- Còn lại: P6-3 sắp mở PR (b) `[transfer] presync/base` + cờ `run --presync/--base`; (a2) để sau. Trước phát hành còn lượt VM: CP-1 lịch sử conhost; AppInfo/UAC thừa hưởng biến môi trường; Argon2 thật hạn 15 giây.
+- P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 04:00 · Lead-P6 (qua điều phối) · làn C · P6-3 (CP-3)
+- Nhánh/PR: `lane/c-khoa-ap-goi-nen` · #167 ĐÃ GỘP dce1796 (gh, head 2dcb18a)
+- Đã làm (tự khai): áp gói P nhận qua mạng phát hiện chương trình khác giữ P làm nền (`net::not_held_elsewhere`); mã 4 / `HELD_AS_BASE`; lead chính ĐẠT. CP-3 ĐẠT.
+- Còn lại: PR CP-4 (chặn áp R chồng Q cùng nền P, mã 2), rồi (b); (a2) để sau; thử VM.
+- P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 03:30 · Lead-P6 (qua điều phối) · làn C · P6-3 (CP-3, CP-4)
+- Nhánh/PR: #167 `lane/c-khoa-ap-goi-nen` MỞ, head 2dcb18a (gh)
+- Đã làm (tự khai): CP-3 khóa khi áp gói đầy đủ P; lead chính ĐẠT; Lead-P6 gộp khi CI xanh.
+- Quyết định lead chính: thêm cổng CP-4 (chặn áp gói tăng dần R chồng lên Q khi cùng nền P, mã 2), PR nhỏ của P6-3 làm trước (b); người gộp Lead-P6.
+- P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 03:00 · Lead-P6 (qua điều phối) · làn C · P6-3 (a1)
+- Nhánh/PR: `lane/c-a1-cli-goi-nen` · #164 ĐÃ GỘP 08be3e0 (gh, head 774f87b)
+- Đã làm (tự khai): `tos-cli` đích nhận và áp gói tăng dần qua mạng; `tos_core::received::net` sau feature `net`; dọn qua `remove_received`, khóa dùng gói nền suốt lần áp. Lead chính ĐẠT; rebase lên #162, range-diff không đổi.
+- CP-2 ĐẠT (xem Cổng phát hành). Còn lại: PR CP-3 (đã code, sắp mở), (b) `[transfer] presync/base`, (a2) để sau; thử VM.
+- P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 02:30 · điều phối (qua PM kênh cloud) · cloud, làn C · #162
+- Nhánh/PR: `claude/c-tos-core-lib-linux` · #162 ĐÃ GỘP a4cf891 (gh, head d190817)
+- Đã làm (tự khai điều phối): 10 test `tos-core --lib` chạy trên Linux; chỉ sửa `mod tests`, không nới assert; CI xanh sau update-branch. Báo Lead cloud (#149, LC-20261212-006); báo Lead-P6 update-branch #164 trước khi gộp.
+- Việc LC-009 xong; tổng 57/70 không đổi (không thuộc Pn-m).
+
+### 2026-12-12 02:00 · điều phối (qua PM kênh cloud) · cloud, làn W, C · #142, #161, #162, #164, CP-3
+- Theo gh: #142 mở, CI xanh trên 6957f48 (Codex vòng 3 không chặn, tự khai); #161 mở nháp, CI xanh trên 96fd56b; #162 mở, head d190817, CI chạy lại; #164 mở, head 349b124, CI chưa xong.
+- Quyết định điều phối: windows-future giao cloud sau #161 gộp; P4-7 đợt 1 (VS Code, Notepad++, 7-Zip, Foxit); eTax/iCanhan không cần quy tắc riêng.
+- Cổng mới CP-3; CP-2 chờ #164.
+- #142: lead chính ĐẠT (tự khai), chờ cloud thêm doc rồi điều phối gộp. Giao cloud LC-20261212-005 (serde yanked, rồi `cargo deny` trong CI) tuần tự sau #142.
+- Tổng 57/70 không đổi.
+
+### 2026-12-12 01:30 · Lead-P6 (qua điều phối) · làn C · P6-3 (a0)
+- Bổ sung (điều phối): lead chính ĐẠT #160 (tự khai). CP-2 ở "Cổng phát hành" đạt khi (a1) gộp, CLI dùng chung `held.lock`/`removed_unix`, có test; chặn phát hành như CP-1.
+- Nhánh/PR: #160 ĐÃ GỘP c71eef3 (gh, head eaf7833)
+- Đã làm (tự khai): sửa lỗi agent xóa gói nền khi còn gói tăng dần khác dùng; khóa đọc-ghi `held.lock`, dấu `removed_unix`.
+- Còn lại: (a1) CLI đích nhận/áp gói tăng dần, dọn gói qua khóa (đang làm); (b) `[transfer] presync/base`; (a2) để sau. Sửa lỗi phải xong trước phát hành: ghi CP-2 ở "Cổng phát hành".
+- P6-1 vẫn Xong một phần; tổng 57/70 không đổi.
+
+### 2026-12-12 01:00 · P6-5 (qua điều phối) · làn C · P4-9 (nối Outlook)
+- Nhánh/PR: #159 ĐÃ GỘP 26b001f (gh, head 2e7f14b)
+- Đã làm (tự khai): `outlook::add_items` trong `tos-core` `prepare` sau chụp VSS; `vss=false` vẫn chép .pst kèm cảnh báo; không đổi hợp đồng; `tos-core` phụ thuộc `tos-apps`. CI xanh trên 2e7f14b, test admin `win_fs_outlook_pst_from_snapshot` ok, lead chính ĐẠT.
+- Còn lại: P5-1b gắn `ItemId` vào `AppRecord.components` và đóng nhẹ Outlook ở máy đích (PR C, Lead-P5); thử máy thật gom VM. P6-5 rảnh.
+- P4-9 Xong (logic); tổng 56 → 57/70.
+
+### 2026-12-12 00:30 · PM kênh cloud · quyết định người dùng · P6-2, CP-1
+- Người dùng quyết: tách CP-1 khỏi tiêu chí xong của P6-2. P6-2 Xong một phần → Xong (đủ PR: ADR #72/#74/#119, 2a #88, 2t #106, 2b #121, 2c #137/#144, 2d #127, clippy #157, đều đã gộp theo gh).
+- CP-1 giữ ở "Cổng phát hành": vẫn chặn P6-6, thử ở lượt VM (thêm AppInfo/UAC thừa hưởng `TOS_PACKAGE_PASSWORD`).
+- Tổng 55/70 → 56/70 (80,0%); P6 3/7.
+
+### 2026-12-12 00:00 · Lead-P6 (qua điều phối) · làn C · #157, P6-3 (a0)
+- Nhánh/PR: #157 ĐÃ GỘP 50ce70b (gh); P6-3 (a0) đang code, chưa PR.
+- Đã làm: clippy `disallowed-methods` + log Argon2 (P6-5) xong.
+- Còn lại: P6-3 a0, a1, b, a2; VM; CP-1 (P6-2).
+- Giao thêm: P6-5 nhận P4-9 phần còn lại; cloud nhận P4-7 (LC-20261212-001). Tồn đọng P6: (a2) gói tăng dần mã hóa trên ổ rời (làn M, cùng `export --base`).
+- P6-1, P6-2 vẫn Xong một phần; tổng 55/70 không đổi.
+
+### 2026-12-11 23:00 · Lead-P5 (qua điều phối) · làn W · P5-2, P5-3 (W1)
+- Nhánh/PR: `lane/w-p5-w1-applier` · #150 ĐÃ GỘP 4327145 (gh, head 76d06c0)
+- Đã làm (tự khai): `ServiceApplier`/`TaskApplier` hai pha, xung đột cùng tên, `UndoBlocked`, guard W0, sửa TOCTOU; lead chính duyệt bảo mật 2 lần; Codex hết chặn.
+- Kiểm tra: CI xanh trên 76d06c0 (tự khai); gộp thử với main 388225f qua.
+- Còn lại: đăng ký applier vào lõi (PR C); W2 → P5-1b → PR C; VM thêm 4 mục + 2 test VM.
+- Tổng 55/70 không đổi.
+
+### 2026-12-11 22:45 · Lead-P6 (qua điều phối) · làn C · P6-3 việc (a)
+- Giao việc: P6-3 làm (a) theo `lead-p6-dac-ta-cli-dich-goi-nen.md`, mở rộng gồm phía áp gói tăng dần ở `receive` và `import` và đưa hàm điều kiện gói nền của agent về chỗ dùng chung; thiết kế + Codex phản biện trước code, lead chính đọc; có thể 2 PR. Chưa có PR.
+- Rủi ro: chồng file với cloud LC-009; đã gửi LC-20261211-011 (#149).
+- P6-1 vẫn Xong một phần; tổng 55/70 không đổi.
+
+### 2026-12-11 22:30 · Lead-P6 (qua điều phối) · làn C, P · P6-3, P6-5, P6-1, P6-2
+- Nhánh/PR: #156 ĐÃ GỘP ddffd4e (CI xanh theo gh) · #157 mở, head c8b807d, CI `rust`/`gui` chưa xong (gh)
+- Đã làm (tự khai): #156 CLI gửi trước/bàn giao tăng dần; #157 clippy `disallowed-methods` + log Argon2. Lead chính ĐẠT cả hai.
+- Còn lại: P6-3 (local): `receive` cung cấp gói nền, cấu hình IT `[transfer]`; #157 chờ CI; VM thêm AppInfo/UAC với `TOS_PACKAGE_PASSWORD`.
+- Trạng thái: P6-1 và P6-2 vẫn Xong một phần; tổng 55/70 không đổi.
+
+### 2026-12-11 22:15 · PM kênh cloud (qua điều phối) · làn A · #153
+- Nhánh/PR: `claude/loving-bohr-99wy4h` · #153 ĐÃ GỘP 323d5ef (gh), CI xanh trên d9b331d.
+- Đã làm: test `tos-apps` chạy trên Linux; điều phối đọc diff: chỉ đổi nối đường dẫn theo thành phần và hằng winget/ABS_MARK theo nền, không nới assert (tự khai điều phối).
+- Còn lại: không (phiên xong). Tổng 55/70 không đổi (không thuộc Pn-m).
+
+### 2026-12-11 22:00 · PM kênh cloud (qua điều phối) · làn C, M · P4-3b, #152, #153
+- Theo gh: #147 MERGED 6d345a6 (P4-3b), #152 MERGED 5b4f3fa, #154 MERGED b7c1f48; #153 OPEN d9b331d.
+- P4-3: phần `tos-agent` xong; còn nguồn sinh RegistryKey (P5-1b), vẫn Xong một phần. Tổng 55/70 không đổi.
+- Giao: 10 test `tos-core --lib` đỏ trên Linux cho cloud (LC-009); P6-5 một PR clippy + log Argon2; P6-3 chỉ còn CLI `--base/--presync`.
+- Cần lead: `windows-future`: nếu sửa `Cargo.toml` gốc thì Lead-P6 hoặc lead chính quyết.
+
+### 2026-12-11 21:35 · Lead cloud (CL-004, CL-005) · làn A · #153, #152
+- Nhánh/PR: #153 `claude/loving-bohr-99wy4h` mở, head d9b331d (CI Windows đang chạy theo gh) · #152 head 3d74738 mở, `ci-ok` xanh (gh)
+- Đã làm (tự khai): #153 cho test `tos-apps` chạy trên Linux (543 xanh); #152 sửa hai đoạn `AGENTS.md` theo quyết định lead chính.
+- Còn lại / chặn: #153 chờ CI Windows; #152 chờ điều phối gộp. Chưa giao: `windows-future` làm workspace không build trên Linux; 10 test `tos-core --lib` đỏ trên Linux.
+- Cần lead/điều phối: quyết giao hai việc ngoài làn trên. Tổng 55/70 không đổi.
+
+### 2026-12-11 21:20 · Lead-P5 (qua điều phối) · làn M, A, W · P5-1a (ComponentsUnreadable), #150, #147
+- Nhánh/PR: #151 ĐÃ GỘP 8fe6bbb (gh) · #150 (W1) mở, đang sửa TOCTOU · #147 nháp, CI đang chạy sau 0fe1ed3
+- Đã làm (tự khai): #151 thêm `AppBlock::ComponentsUnreadable`; CI Windows xanh trên a8a0524; lead chính duyệt hợp đồng, giữ `SCHEMA_VERSION = 3`. #147: test admin mở khóa bằng WRITE_DAC, assert giữ nguyên.
+- Còn lại / chặn: PR M kế thêm dòng "mọi biến thể enum mới phải tăng SCHEMA_VERSION" vào ADR 0014 mục 10; #150 lead chính đọc phần sửa TOCTOU trước khi gộp.
+- Cần lead: đọc #150 trước khi gộp. Tổng 55/70 không đổi (P5-1 vẫn Xong một phần, còn P5-1b).
+
+### 2026-12-11 21:10 · PM kênh cloud · quyết định lead chính tối 2026-12-11 · #152, P6-1b
+- #152: đạt về ý, cloud sửa 2 đoạn `AGENTS.md`, điều phối gộp khi CI xanh. P6-1b thử Windows gom lượt VM local. Log Argon2 ở agent: đồng ý, thêm vào việc còn lại của P6-1. Chi tiết ở "Cần lead chú ý". Không đổi tổng 55/70.
+
+### 2026-12-11 20:55 · PM kênh cloud (qua điều phối) · Lead cloud, tin CL-20261211-003 · kênh cloud
+- Nhánh/PR: #152 `claude/nifty-keller-oag9lr` mở (gh) · loving-bohr: phiên `session_019XS1N9vb7QHUHQFtFR49G2`, chưa PR · báo cáo gốc phiên thử thật ở `claude/loving-planck-syks12` @3aeb7e1 (không PR; nhánh ĐÃ XÓA 2026-12-12, số đo giữ ở dòng bảng phiên cloud `session_019XS1N898…`)
+- Đã làm (tự khai): chi tiết ở "Cần lead chú ý" (CL-003). Đo Argon2 trên Linux: không tính lượt VM.
+- Còn lại / chặn: #152 chờ duyệt; 6 mục kiểm agent thật P6-1b chờ lượt VM/máy thật.
+- Cần lead: quyết ai chạy phần Windows; log Argon2 ở agent; duyệt #152.
+
+### 2026-12-11 20:40 · PM kênh cloud (qua điều phối) · Lead cloud + quyết định lead chính · P6-1, P6-2, #142, #147
+- Nhánh/PR: `claude/nifty-keller-oag9lr` (chưa PR) · `claude/loving-bohr-99wy4h` @a326b8c (chưa PR) · #142 mở (CHẶN vòng 2) · #147 nháp, CI đỏ · #148 đã gộp 25e1fc0
+- Đã làm (tự khai Lead cloud, CL-20261211-001): kênh đồng bộ cloud-PM qua issue #149; `docs/DONG-BO-CLOUD.md` + `AGENTS.md`; #142 `serde_norway`; sửa build `tos-apps` trên Linux; phiên "Thử thật P6-1b" tự khai Argon2 ~0,16 s (không tính VM); `task_ddf7c3c5` (#142), `task_7724f1dd` (`AppBlock::ComponentsUnreadable`, chưa PR).
+- Quyết định lead chính: xem "Cần lead chú ý" (đã đăng #149 comment 7621745715).
+- Theo gh: #117, #126, #131, #129, #134, #139, #122, #127, #143, #146, #148, #137, #144, #111, #136 đều MERGED; P6-1 và P6-2 vẫn Xong một phần; tổng 55/70 không đổi.
+- Còn lại / chặn: P6-1 CLI `--base/--presync` + thử VM; P6-2 PR clippy `disallowed-methods` + CP-1; #142 vòng 3; #147 CI đỏ; 3 nhánh cloud chưa PR.
+- Cần lead: không thêm.
+
+### 2026-12-11 18:42 · PM (qua điều phối, theo lead chính/Lead-P6) · làn C, W · P6-2c, P6-6
+- Nhánh/PR: `lane/c-p6-2c-mat-khau-cli` · #144 mở, head 4ab7a35, `changes` xanh, `rust`/`gui` đang chạy (gh 18:42)
+- Đã làm (tự khai lead chính): ĐẠT sau thay `rpassword` bằng `tos_win::read_console_password`; giữ `opt-level` gốc
+- Còn lại / chặn: Lead-P6 gộp khi CI xanh; #144 trước, #147 rebase sau. P6-6 chặn bởi cổng CP-1; 3 việc VM thêm vào lượt VM
+- Cần lead: không
+
+### 2026-12-11 18:27 · cloud làn U (`claude/eager-fermi-ivbb65`, qua Lead-P6) · làn U · P6-1b GUI
+- Nhánh/PR: `claude/eager-fermi-ivbb65` · #146 đã gộp 68ac122 (CI `gui`, `ci-ok` xanh trên d4fefd4, theo gh)
+- Đã làm (tự khai, chép từ mô tả PR): GUI bỏ tự khóa "Mở gói" theo `invalid_state` (chỉ hiện câu agent; mật khẩu vẫn xóa trước khi gọi `unlock`; bộ đếm 3 lần ở agent). Hạn 15 giây của 3b đặt lại mỗi lần gián đoạn, các câu bị giữ gộp chung một `Held`; `progress`/`package_locked`/`package_ready` vẫn bỏ toàn bộ. Chỉ sửa `apps/gui` (Locked.tsx, package.ts, dang-chuyen/index.tsx, e2e/network-package.spec.ts).
+- Kiểm tra: theo CI `gui`, `ci-ok` xanh (tự khai: build, npm test 55/55, prettier, Playwright 62/62 gồm 2 e2e đồng hồ + 1 e2e ca "bận"; 4 ca kiểm ngược đỏ rồi trả lại)
+- Còn lại / chặn: `apps/gui/README.md` dòng 31 còn ghi "sai 3 lần (khóa nút của gói đó)" (ngoài phạm vi file giao), ghép vào PR GUI làn U kế tiếp. Máy thật gom lượt VM: bàn giao thật bỏ kết nối hai lần với Argon2 thật, hạn 15 giây có đủ không.
+- Cần lead: không
+
+### 2026-12-11 18:24 · PM · tong-hop
+- Theo gh: #139 (d087044), #143 (1d02f88), #145 (1b8f301, ADR 0014 mục 7), #140, #141 đã gộp; #142, #144, #146 mở, CI `ci-ok` xanh cả ba. Tổng 55/70 không đổi; P6-1 Đang làm → Xong một phần.
+- Tự khai chưa kiểm: số liệu test/thời gian trong mô tả #144, #146; lời Codex/Lead-P6 duyệt #143, #146 (chưa có review chính thức trên GitHub: reviewDecision trống).
+
+### 2026-12-11 17:44 · điều phối (4 phiên cloud) · làn A, U · P5-1a, #140, #142, P6-1b GUI
+- Nhánh/PR: #141 `lane/a-p5-1a-tier-b-logic` ĐÃ GỘP 957f77b (CI xanh trên 0af6a69); #140 `claude/sweet-pascal-13steq` ĐÃ GỘP 906df52 (CI xanh); #142 `claude/keen-keller-wcgvgb` mở, CI xanh; #143 `claude/focused-ramanujan-wztyru` mở, CI chưa xong.
+- Đã làm: #141 `tier_b.rs` + `ScannedApp.display_icon` + ADR 0014 mục 9 (`main_exe`), lead chính duyệt. #140 test `never::parts` có dấu; nhóm quy tắc mới `Autorun` (startup-programs, powershell-profiles: sensitive + notes; PM+Codex+jev đồng thuận, duyệt thay); sap-gui thu hẹp về `%APPDATA%\SAP\Common`; gộp qbittorrent-settings vào qbittorrent; đổi tên windows-task-scheduler-custom-tasks thành windows-task-manager-settings; `scan.rs` gắn `cfg(windows)` để `tos-apps` biên dịch trên Linux. #142 serde_norway: Codex CHẶN 5 điểm, đã đăng bình luận PR. #143 GUI gửi/nhận gói mã hóa (P6-1b): Lead-P6 duyệt ĐẠT trên 9242ea0.
+- Kiểm tra: theo CI gh, #141 và #140 xanh. 11 test `tos-apps` chỉ chạy trên Windows.
+- Còn lại / chặn: P5-1b (local) chờ W2; #142 chờ sửa; #143 chờ CI và lead chính đọc phần mật khẩu.
+- Cần lead: theo dõi `ComponentsUnreadable` (PR M kế), ADR cảnh báo GUI cho `Autorun`, khóa gói chỉ khi "sai 3 lần" (làn U), thêm mục máy thật (sap-gui SNC/HKCU, hạn 15 giây Argon2). Quy trình "Bàn giao" trong mô tả PR đã ghi ở "Phiên đang chạy".
+
+### 2026-12-11 · Lead-P5 (qua điều phối) · làn W, A, C, điều phối · tình trạng P5
+- Nhánh/PR: gh xác nhận đã gộp #73, #81, #84, #78, #103, #123 (W0 `guard.rs`, 216e7fb). W1 `lane/w-p5-w1-applier` ở worktree `agent-a8d5427ae14e1ae23`, chưa PR.
+- Xong: #73 ADR 0014; #81 P5-4; #103 PR M; #84 P5-3 (lớp API); #78 P5-2 (lớp API); #123 W0.
+- Đang làm (tự khai): W1 (local, làn W) applier Service + ScheduledTask; gộp xong thì P5-2/P5-3 xong mức applier. P5-1a (cloud, làn A) logic thuần tầng B + đoạn ADR 0014 mục 9 về main_exe: phiên cloud đã mở 2026-12-11, chưa PR; có PR thì lead chính đọc phần ADR trước khi gộp, người gộp Lead-P5.
+- Chờ: W2 shortcut/classes/launch (P5-6) chờ W1; P5-1b chờ W2 + P5-1a, `tos-core/source.rs` chưa dựng AppRecord (`apps: vec![]`), phụ thuộc P4; PR C / P5-5 chờ W1, W2, P5-1 (planner thuần tách được lên cloud); U (cloud, TS) chờ W2 + PR C; P5-7 chờ lượt VM gom.
+- Theo dõi sau: tên 8.3 (`GetLongPathNameW`) PR làn W sau; hợp đồng `app_files` giữ chữ gốc cần ADR (làn M/C); thử máy thật: đếm app rơi về chép nguyên khối vì có `~`.
+- Đếm: không đổi (P5 3/7, tổng 55/70).
+
+### 2026-12-11 16:35 · PM · tong-hop P4-P6
+- Theo gh: #123, #127, #128, #129, #131, #132, #133, #134, #137, #138 đã gộp; #139 mở nháp (CI xanh). Tổng 55/70 (78,6%); P4 8/12; P4-10 Xong; P4-9 Review → Xong một phần; P6-1 vẫn Đang làm; P6-2 vẫn Xong một phần.
+- Ghi quy ước: phiên cloud không sửa TIEN-DO.md, báo cáo phiên ở mô tả PR, PM chép khi gộp.
+
+### 2026-12-11 16:32 · Lead-P5 (qua điều phối) · làn W, điều phối · W0 `guard.rs` (ADR 0014; không phải task Pn-m riêng) + PR điều phối đã gộp hôm nay
+- Nhánh/PR: #123 `lane/w-p5-w0-guard` đã gộp 216e7fb (gh: MERGED 2026-12-11 09:29Z). gh xác nhận thêm đã gộp: #133 ffd6477 (P4-10, làn U), #138 6ded37f (P4-3 phần C: RegistryKey vào tos-core/tos-cli), #135 6068281 (làn M, Debug che ManualTask, phiên cloud), #136 8a15f76 (làn M, test `resolves_under_root` chạy Linux, phiên cloud), #137 3d74ff7 (P6-2c Việc 1, làn W: `take_env_var_at_startup`, `child_command`; Lead-P6 gộp).
+- Đã làm (#123, tự khai): `guard.rs` kiểm tra dùng chung tầng B (ADR 0014 mục 2.2/2.2a/2.4/2.9): chuẩn hóa đường dẫn mặc định chặn, so với thư mục cài theo từng thành phần, `check_role`, ACL cây và tổ tiên, `runs_elevated`. Codex phản biện 5 lượt.
+- Kiểm tra: theo gh: #123 MERGED (CI chưa tra lại từng job); tự khai: 4 lệnh qua trên 12ddce5 (1391 test qua, 0 lỗi, 42 bỏ qua), CI xanh, gộp thử với 6ded37f: clippy + 410 test `tos-win` qua.
+- Dọn: Lead-P5 đã `cargo clean` worktree `agent-ac8cbf36` (20 GiB) và `cool-satoshi`; không xóa worktree/nhánh.
+- Còn lại: W1 (local) nối Service và Task vào Applier (đặc tả `lead-p5-w1-dac-ta.md`); sắp gửi brief cloud cho P5-1 và U.
+- Theo dõi sau: tên 8.3 (`GetLongPathNameW`) ở PR làn W sau; hợp đồng `app_files` giữ chữ gốc, cần ADR; thử máy thật: đếm số app rơi về chép nguyên khối vì có `~`.
+- Cần lead: ADR cho `app_files` giữ chữ gốc.
+
+### 2026-12-11 15:52 · lane-c-regkey-core (worktree `lane-c-regkey-core-7b3c9d`) · làn C · P4-3 (phần C)
+- Nhánh/PR: `claude/lane-c-regkey-core-7b3c9d` · #138 (mở, mergeable; CI: `changes` xanh, `rust`, `gui` đang chạy, spikes/testlab bỏ qua)
+- Đã làm: `tos_core::win::app_appliers()` (RegistryApplier); planner xếp RegistryKey theo thứ tự manifest; tos-cli áp/hoàn tác RegistryKey máy qua setting_appliers+app_appliers; test regkey_tests.rs, win.rs, tos-cli/tests/flow.rs (2 test). Codex phản biện chỉ đọc 2 lượt.
+- Kiểm tra: theo CI: chưa xong (đang chạy) (tự khai: fmt, clippy, test workspace xanh trên Win11 sau rebase lên e17946c)
+- Còn lại / chặn: tos-agent dùng app_appliers(); nguồn sinh RegistryKey (P5-1/làn A). Không bị chặn.
+- Cần lead: bật áp RegistryKey của user bằng admin trong tos-cli hay không.
+
+### 2026-12-11 14:29 · Lead-P4 (worktree `funny-yonath-088685`) · làn A · P4-9 (Outlook cổ điển)
+- Nhánh/PR: `lane/a-p4-9-outlook` · #132 (mở, mergeable; CI: `changes` xanh, `rust`, `gui` đang chạy, spikes/testlab/workflows bỏ qua). Commit bf08fa2.
+- Đã làm: chép .pst trong hồ sơ user, mẫu thư .oft, tự điền (Stream_Autocomplete*.dat, .nk2); tài khoản và .pst ngoài hồ sơ (junction/UNC/tên 8.3) thành ManualTask; không chép khóa hồ sơ, token, .ost/.nst, cả thư mục Local\Microsoft\Outlook; Outlook mới (olk.exe) chỉ post; ADR 0013 ghi hồ sơ Outlook không chép. Lead chính duyệt bảo mật ĐẠT, Codex vòng 2 đã xử lý (tự khai).
+- Kiểm tra: theo CI: chưa xong (14:29).
+- Còn lại / chặn: chưa nối module vào manifest; chưa test tích hợp VSS/stop_processes (điều kiện cho PR nối manifest). #133 (P4-10) mở chờ người dùng quyết, không gộp/đóng. #128 đã gộp (497cf2c) và #129 (8f6b6a9) theo git log.
+- Cần lead: gộp #132 khi CI xanh; giao sau: Debug tay cho ManualTask (làn M), WINGET_CONFIDENT vào schema, ý 3-5 trên #128.
+
+### 2026-12-11 11:47 · U cloud (session_019XS1N9WbyGHFsFuavEcy73) · làn U · P6-1b (phần GUI, tiếp #143)
+- Nhánh/PR: `claude/eager-fermi-ivbb65` · #146 (ĐÃ GỘP 68ac122, theo REST) · #148 (mở, chỉ README + TIEN-DO; CI đang chạy)
+- Đã làm: (1) bỏ việc GUI tự khóa nút "Mở gói" khi agent trả `invalid_state` (xóa lockOut/isLockedOut trong `apps/gui/src/screens/dang-nhan/package.ts` và nhánh trong `Locked.tsx`); mọi `invalid_state` chỉ hiện nguyên câu agent, bộ đếm 3 lần nằm ở agent. (2) Hạn 15 giây (RECONNECT_GRACE_MS, điều kiện 3b) tính lại cho mỗi Warning gián đoạn mới ở Đang nhận (`apps/gui/src/screens/dang-chuyen/index.tsx`); câu bị giữ gộp chung; progress/package_locked/package_ready vẫn bỏ. e2e: ca "sai 3 lần" đổi (lần 4 vẫn bấm được, agent trả TOO_MANY_WRONG); thêm ca agent bận; thêm 2 ca đồng hồ giả hai lần gián đoạn. #148: `apps/gui/README.md` khớp #146.
+- Kiểm tra: theo CI (#146): windows-latest `gui` success, `ci-ok` success (tự khai: npm run build xanh; npm test 55/55; prettier xanh; Playwright 62/62 Linux; kiểm ngược: bỏ đặt lại đồng hồ thì 2 ca đỏ, trả lockOut thì 2 ca đỏ). #148: prettier --check README xanh (tự khai), CI đang chạy.
+- Còn lại / chặn: không chặn. Thử thật P6-1b trên 2 máy Windows (gom lượt VM): Argon2 thật, 15 giây mỗi lần gián đoạn có đủ không; bàn giao bỏ kết nối hai lần; unlock thật (đúng/sai/sai 3 lần/agent bận); gửi trước và bàn giao đầu cuối; list_received sau khi mở lại app; không còn mật khẩu ở storage/URL/console.
+- Cần lead: xem mục "Cần lead chú ý" (giữ/bỏ bản TIEN-DO trong #148; câu "gián đoạn" nhận diện theo tiền tố, cần hợp đồng nếu muốn chắc hơn).
+
 
 ### 2026-12-11 10:01 · PM · tong-hop P4-P6
 - Nhánh/PR: checkout chính `pm/tong-hop-2026-12-11`; #116 đã gộp (abc58df). Giữ nguyên bao-cao-phien Lead-P4/#128 lúc 08:16.
@@ -451,6 +1216,13 @@ Người dùng quyết 2026-12-09: máy hiện không đủ tài nguyên, nên m
 - Kiểm tra: số theo gh (CI #123 `rust` đỏ lần chạy cũ; #127, #111 xanh; #128 đang chạy).
 - Rủi ro: `lane/c-p6-1b-b-agent-cli` (file chưa commit, 2 commit chưa push), `lane/t-p6-open-check` (1 commit chưa push), #123 (commit `75f3840` chưa push).
 - Cần lead: duyệt #127, #128; nhắc Lead-P6 push hai nhánh; dọn nhánh cũ `lane/t-p6-3-cloud-folder` @bb6c5f8 khi phiên đồng ý.
+
+### 2026-12-11 08:20 · Claude cloud (session_019XS1N7t5VYyCUJgpH6aFkH) · làn M · sửa test Linux (không thuộc task Pn-m)
+- Nhánh/PR: `claude/pensive-tesla-m61cqg` · #136 (mở, chưa gộp; theo REST: `rust`/`gui` đang xếp hàng, `changes` xanh, còn lại bỏ qua)
+- Đã làm: `path::tests::resolves_under_root` (crates/tos-model/src/path.rs) so PathBuf với chuỗi kiểu Windows nên đỏ trên Linux; viết lại giá trị mong đợi bằng join từng thành phần. Không đổi mã sản phẩm.
+- Kiểm tra: theo CI: chưa xong (tự khai: fmt, clippy -p tos-model, test -p tos-model xanh trên Linux)
+- Còn lại / chặn: chờ CI (gồm Windows) trên #136; không chặn.
+- Cần lead: gộp #136 khi CI xanh.
 
 ### 2026-12-11 08:16 · Lead-P4 (worktree `funny-yonath-088685`) · làn A · P4-7 (rà soát `rules/apps`)
 - Nhánh/PR: `lane/a-ra-soat-quy-tac` · #128 (mở, chưa có đánh giá review; CI lúc 08:16: `rust`, `gui` đang chạy, `changes`, spikes, testlab, workflows xanh)

@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use tos_model::name::LooseKeys;
 use tos_model::{
     ItemId, ItemKind, LogicalPath, MAX_SETTING_PAYLOAD, MAX_SETTING_STREAMS, Manifest, ModelError,
-    SettingStream,
+    PathRoot, SettingStream,
 };
 
 mod base;
@@ -20,12 +21,13 @@ mod write;
 pub use base::BaseInput;
 pub use crypt::{
     Completeness, Encryption, KdfParams, MIN_PASSWORD_CHARS, PackageKey, Password, PasswordError,
-    UnlockError, UnlockedWithBase, blob_raw_len, check_complete, check_complete_with_base,
-    encryption, is_encrypted_blob, unlock, unlock_with_base,
+    Pin, UnlockError, Unlocked, UnlockedWithBase, blob_raw_len, check_complete,
+    check_complete_with_base, check_complete_with_base_pinned, encryption, is_encrypted_blob,
+    plain_pin, unlock, unlock_find_base, unlock_pinned, unlock_with_base,
 };
 pub use read::{ItemReader, PackageReader};
 pub use write::{
-    write_package, write_package_encrypted, write_package_incremental,
+    reused_bytes, write_package, write_package_encrypted, write_package_incremental,
     write_package_incremental_encrypted,
 };
 
@@ -57,6 +59,17 @@ pub trait PackageSource {
     fn list(&mut self) -> io::Result<Vec<String>>;
     /// Bên gọi tự kiểm băm theo index trước khi giải nén.
     fn get(&mut self, name: &str) -> io::Result<Vec<u8>>;
+}
+
+/// Nguồn mượn (`&mut nguồn`), để truyền nguồn đang giữ vào hàm nhận nguồn theo giá trị (`unlock_with_base` qua
+/// `unlock_find_base`).
+impl<S: PackageSource + ?Sized> PackageSource for &mut S {
+    fn list(&mut self) -> io::Result<Vec<String>> {
+        (**self).list()
+    }
+    fn get(&mut self, name: &str) -> io::Result<Vec<u8>> {
+        (**self).get(name)
+    }
 }
 
 pub const MANIFEST: &str = "manifest.json";
@@ -263,11 +276,13 @@ fn check_manifest(manifest: &Manifest) -> Result<BTreeMap<StreamKey<'_>, u64>, M
     // Mục: id không trùng, đường dẫn và tên luồng hợp lệ, không trùng; ghi nhớ kích thước từng luồng.
     let mut ids = BTreeSet::new();
     let mut streams: BTreeMap<StreamKey, u64> = BTreeMap::new();
-    // NTFS không phân biệt hoa thường: hai mục `A.txt` và `a.txt` sẽ ghi đè nhau ở máy đích.
-    let mut paths = BTreeSet::new();
+    // NTFS không phân biệt hoa thường: hai mục `A.txt` và `a.txt` sẽ ghi đè nhau ở máy đích. Chặn: bậc lỏng của
+    // `tos_model::name` (gồm mọi cặp NTFS coi là một và mọi cặp `to_lowercase` cũ coi là một), không bắc cầu nên
+    // dùng ba tập, trùng ở tập nào cũng là trùng (P6-3).
+    let mut paths: [BTreeSet<(PathRoot, String)>; 3] = Default::default();
     let mut unique_path = |p: &LogicalPath| {
         p.validate()?;
-        if !paths.insert((p.root.clone(), p.rel.to_lowercase())) {
+        if !insert_loose(&mut paths, &p.root, &p.rel) {
             return Err(ModelError::InvalidPackage(format!(
                 "trùng đường dẫn {:?}",
                 p.rel
@@ -282,7 +297,7 @@ fn check_manifest(manifest: &Manifest) -> Result<BTreeMap<StreamKey<'_>, u64>, M
         match &item.kind {
             ItemKind::File(f) => {
                 unique_path(&f.path)?;
-                let mut ads = BTreeSet::new();
+                let mut ads: [BTreeSet<((), String)>; 3] = Default::default();
                 if f.blake3.as_deref().is_some_and(|h| !is_hex64(h)) {
                     return bad(format!("băm không hợp lệ ở {:?}", item.id));
                 }
@@ -294,7 +309,7 @@ fn check_manifest(manifest: &Manifest) -> Result<BTreeMap<StreamKey<'_>, u64>, M
                     if s.name.is_empty() || s.name.chars().any(|c| c < ' ' || "\\/:".contains(c)) {
                         return bad(format!("tên luồng ADS không hợp lệ: {:?}", s.name));
                     }
-                    if !ads.insert(s.name.to_lowercase()) {
+                    if !insert_loose(&mut ads, &(), &s.name) {
                         return bad(format!("trùng luồng ADS {:?}", s.name));
                     }
                     streams.insert((item.id, Some(&s.name)), s.size);
@@ -423,6 +438,23 @@ pub(crate) fn validate_index(index: &PackageIndex) -> Result<(), ModelError> {
 
 /// (mục, luồng ADS hoặc None = nội dung chính).
 type StreamKey<'a> = (ItemId, Option<&'a str>);
+
+/// Thêm `name` vào ba tập khóa lỏng ([`LooseKeys`]); `false` nếu trùng ở bất kỳ tập nào.
+fn insert_loose<R: Ord + Clone>(
+    sets: &mut [BTreeSet<(R, String)>; 3],
+    root: &R,
+    name: &str,
+) -> bool {
+    let keys = LooseKeys::new(name);
+    let dup = sets
+        .iter()
+        .zip(keys.keys())
+        .any(|(set, k)| set.contains(&(root.clone(), k.clone())));
+    for (set, k) in sets.iter_mut().zip(keys.keys()) {
+        set.insert((root.clone(), k.clone()));
+    }
+    !dup
+}
 
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -605,6 +637,31 @@ mod tests {
             f.alt_streams.push(again);
         }
         assert!(validate(&m, &index(vec![]), None).is_err());
+    }
+
+    /// Trùng theo NTFS mà `to_lowercase` cũ để lọt (`ΑΣ`/`ασ`: Σ cuối thành `ς`), và trùng theo `to_lowercase` cũ mà
+    /// NTFS coi là khác (Kelvin `\u{212A}`/`k`): cả hai đều bị từ chối (bậc lỏng ⊇ NTFS ∪ bản cũ; P6-3).
+    #[test]
+    fn rejects_duplicates_under_loose_names() {
+        for (a, b) in [
+            ("ΑΣ", "ασ"),
+            ("\u{212A}.txt", "k.txt"),
+            ("\u{1F88}", "\u{1F80}"),
+            ("\u{131}x", "Ix"),
+        ] {
+            let mut m = manifest();
+            if let ItemKind::File(f) = &mut m.items[0].kind {
+                f.path.rel = a.into();
+                f.alt_streams.clear();
+            }
+            let mut dup = m.items[0].clone();
+            dup.id = ItemId(2);
+            if let ItemKind::File(f) = &mut dup.kind {
+                f.path.rel = b.into();
+            }
+            m.items.push(dup);
+            assert!(validate(&m, &index(vec![]), None).is_err(), "{a:?} {b:?}");
+        }
     }
 
     #[test]

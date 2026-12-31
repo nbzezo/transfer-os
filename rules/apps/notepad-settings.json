@@ -7,10 +7,26 @@
   "always": false,
   "winget_id": "Notepad++.Notepad++",
   "files": [
-    "%APPDATA%\\Notepad++\\"
+    "%APPDATA%\\Notepad++\\config.xml",
+    "%APPDATA%\\Notepad++\\shortcuts.xml",
+    "%APPDATA%\\Notepad++\\stylers.xml",
+    "%APPDATA%\\Notepad++\\langs.xml",
+    "%APPDATA%\\Notepad++\\contextMenu.xml",
+    "%APPDATA%\\Notepad++\\tabContextMenu.xml",
+    "%APPDATA%\\Notepad++\\toolbarButtonsConf.xml",
+    "%APPDATA%\\Notepad++\\nativeLang.xml",
+    "%APPDATA%\\Notepad++\\userDefineLang.xml",
+    "%APPDATA%\\Notepad++\\userDefineLangs\\",
+    "%APPDATA%\\Notepad++\\themes\\",
+    "%APPDATA%\\Notepad++\\functionList\\"
   ],
   "registry": [],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Không chép backup\\ và session.xml (nội dung tài liệu chưa lưu, danh sách file đang mở trên máy cũ), plugins\\config\\ (cấu hình plugin, có plugin như NppFTP lưu mật khẩu máy chủ)."
+  ],
+  "post": [
+    "Cài lại plugin bằng Plugins → Plugins Admin và cấu hình lại plugin nếu cần."
+  ],
+  "source": "tos"
 }

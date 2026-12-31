@@ -1,11 +1,13 @@
 //! P4-6: cài lại app trên máy đích bằng winget (ADR 0013 mục 4). Phần **logic thuần**: dựng đối số, bảng mã thoát
 //! từng lệnh, dò trước khi cài, bảng quyết định sau cài, điều kiện tự hoàn tác (a)–(f), thử lại, hoàn tác
-//! `AppInstalled`; và trình tự cài/gỡ qua [`WingetRunner`] tiêm được (test dùng runner giả).
+//! `AppInstalled`. P6-3 (I-1): xác minh mã theo dữ liệu máy đích ([`verify`]), công nhận phiên bản V và (f) theo mọi
+//! installer chạy được ([`prepare_request`], [`machine_codes`]), trình tự cài qua ngữ cảnh tiêm được ([`WingetOps`]:
+//! agent dùng [`LocalOps`] trên [`WingetRunner`], phiên user dùng `UserOp::Winget`) với kết thúc lệnh [`RunEnd`].
 //!
-//! Chưa có ở đây (việc sau): phân giải `winget.exe` theo danh tính gói App Installer và kiểm nguồn (làn W), chạy
-//! tiến trình thật có thời gian chờ và dừng cây tiến trình, đọc ảnh chụp khóa Uninstall, nối vào planner/agent (làn C),
-//! đóng app trước khi chép (mục 4.7), GUI (P4-10). **Đọc manifest YAML** cho điều kiện (f) cần một bộ đọc YAML (phụ
-//! thuộc mới, chờ duyệt): tới khi có, [`read_manifest_codes`] trả `None` nên mọi bản cài là `reversible = false`.
+//! Chưa có ở đây (việc sau): runner thật — phân giải `winget.exe` theo danh tính gói App Installer, kiểm nguồn, chạy
+//! tiến trình có thời gian chờ và dừng cây tiến trình, ảnh chụp khóa Uninstall, `winget download` (I-2, làn W); vòng
+//! `Installing` và applier hoàn tác (I-3, làn C). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes`]
+//! (bộ đọc `serde_norway`, chỉ các trường cần, có giới hạn kích thước và số installer).
 //!
 //! Quyết định chỉ bằng mã thoát và dữ liệu cấu trúc, không đọc chữ in ra của winget. Không log tên app, mã winget,
 //! khóa hay đường dẫn (ADR 0013 mục 9).
@@ -14,11 +16,11 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
-use tos_model::{AppOutcome, Arch, InstallScope, JournalAction, UninstallEntry};
+use tos_model::{AppOutcome, AppRecord, Arch, InstallScope, JournalAction, UninstallEntry};
 
-use crate::rules::glob_match;
+use crate::rules::{RuleSet, glob_match};
 use crate::scan::normalize_name;
-use crate::winget::is_winget_id;
+use crate::winget::{WingetMap, is_winget_id};
 
 // ---------------------------------------------------------------------------------------------
 // Hằng (ADR 0013 mục 4.6, 4.5 (f))
@@ -450,37 +452,317 @@ pub struct ManifestCodes {
     pub installers: Vec<ManifestInstaller>,
 }
 
-/// Đọc manifest YAML của V. Kiểm kích thước trước. **Chưa có bộ đọc YAML** (phụ thuộc mới chờ duyệt): luôn `None`,
-/// nên (f) không đạt và mọi bản cài là `reversible = false`.
-pub fn read_manifest_codes(yaml: &[u8]) -> Option<ManifestCodes> {
-    if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES {
-        return None;
+/// Số mục `AppsAndFeaturesEntries` tối đa ở gốc hay ở một installer; vượt ⇒ (f) không đạt.
+const MAX_MANIFEST_ARP_ENTRIES: usize = 16;
+/// Tổng số mã của mọi installer (đếm trước khử trùng, kể cả mã kế thừa từ gốc); vượt ⇒ (f) không đạt.
+const MAX_MANIFEST_PRODUCT_CODES: usize = 256;
+/// Độ dài tối đa (ký tự) một `ProductCode` (schema winget: 255); kiểm trước khi cấp phát.
+const MAX_PRODUCT_CODE_CHARS: usize = 255;
+/// Độ dài tối đa (ký tự) `PackageIdentifier`, `PackageVersion` (schema winget: 128); kiểm trước khi cấp phát.
+const MAX_ID_VERSION_CHARS: usize = 128;
+/// Độ dài tối đa (ký tự) giá trị `Scope`, `Architecture` (`machine`, `neutral`…); kiểm trước khi cấp phát.
+const MAX_ENUM_CHARS: usize = 16;
+/// Tổng số ký tự `[` và `{` tối đa trong cả tệp, đếm thô trước khi parse. libyaml tốn thời gian theo **bình phương độ
+/// lồng flow** (đo: 16 000 tầng 0,55–1,1 s; 500 000 tầng > 30 s), và loader của `serde_norway` chạy hết bộ parse trước
+/// khi deserialize. Độ lồng flow ≤ tổng số ngoặc mở, kể cả ngoặc trong chuỗi trích dẫn hay khối văn bản, nên giới hạn
+/// này không lách được (1 024 tầng: ~5 ms). Độ lồng dạng block không cần giới hạn riêng: libyaml tuyến tính với nó (đo:
+/// 16 000 tầng 3,6 ms), `serde_norway` bỏ qua trường không dùng bằng vòng lặp (không đệ quy), trường được đọc có giới
+/// hạn đệ quy 128 của nó.
+const MAX_MANIFEST_FLOW_OPENERS: usize = 1024;
+
+/// Quét thô trước khi parse, O(n), không cấp phát. Từ chối (`false`):
+/// - quá [`MAX_MANIFEST_FLOW_OPENERS`] ký tự `[`/`{`;
+/// - **anchor/alias**: alias có thể bắt bộ đọc duyệt lại một nút lớn ở mọi chỗ được đọc (bộ nhớ, thời gian vượt xa cỡ
+///   tệp) hay "billion laughs"; manifest winget không dùng. Bộ quét của libyaml (mà `serde_norway` dùng) đọc một token
+///   anchor/alias là `&` hay `*`, rồi ≥ 1 ký tự `[0-9A-Za-z_-]`, rồi bắt buộc khoảng trắng, xuống dòng, hết tệp hay một
+///   trong `?:,]}%@` và dấu backtick; sai mẫu ở đầu token là lỗi cú pháp (đã ra `None`). Ở đây cờ **mọi** chỗ khớp
+///   đủ mẫu mà không đứng ngay sau chữ/số ASCII (token không thể bắt đầu ngay sau chữ/số), kể cả khi thật ra là chữ
+///   trong chuỗi hay khối văn bản (ví dụ dòng ghi chú `*Added support`): từ chối thừa chỉ làm (f) không đạt, không
+///   bao giờ để lọt alias.
+///
+/// **Giới hạn còn lại (đã chấp nhận, ADR 0013 mục 4.5):** văn bản có đúng mẫu token anchor/alias (ví dụ dòng ghi chú
+/// `*Added support`) bị từ chối thừa: app đó chỉ mất bằng chứng (f) (về cài lại/làm tay), không bao giờ có bằng chứng
+/// sai. Nhận dạng đúng theo ngữ cảnh YAML cần luồng sự kiện của parser (không viết `unsafe` ngoài `tos-win`): nếu cần
+/// thì làm ADR để thay parser.
+fn prescan_ok(yaml: &[u8]) -> bool {
+    let mut openers = 0usize;
+    for (i, &b) in yaml.iter().enumerate() {
+        match b {
+            b'[' | b'{' => {
+                openers += 1;
+                if openers > MAX_MANIFEST_FLOW_OPENERS {
+                    return false;
+                }
+            }
+            b'&' | b'*' => {
+                let after_word = i
+                    .checked_sub(1)
+                    .and_then(|p| yaml.get(p))
+                    .is_some_and(u8::is_ascii_alphanumeric);
+                if !after_word && is_anchor_token(&yaml[i + 1..]) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
     }
-    None
+    true
 }
 
-/// Mã của các installer khớp scope `Machine` và kiến trúc `arch` đã cài. Khớp nghĩa là **đã khai và bằng**: installer
-/// không khai scope hay kiến trúc, hoặc không biết kiến trúc đã cài, không chứng minh được gì nên không khớp. `None`
-/// (⇒ (f) không đạt) khi: quá [`MAX_MANIFEST_INSTALLERS`] mục; không installer nào khớp; installer khớp không khai mã; hay
-/// nhiều installer khớp mà khai mã khác nhau.
-pub fn machine_codes(manifest: &ManifestCodes, arch: Option<Arch>) -> Option<Vec<String>> {
+/// `rest` (sau `&`/`*`) có bắt đầu bằng tên anchor hợp lệ với libyaml không: ≥ 1 ký tự `[0-9A-Za-z_-]`, rồi hết tệp hay
+/// một ký tự kết thúc. Byte ≥ 0x80 tính là kết thúc (libyaml nhận NEL, LS, PS là xuống dòng): chỉ có thể cờ thừa.
+fn is_anchor_token(rest: &[u8]) -> bool {
+    let name = rest
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        .count();
+    name > 0
+        && rest.get(name).is_none_or(|&c| {
+            c >= 0x80
+                || matches!(
+                    c,
+                    b' ' | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | 0
+                        | b'?'
+                        | b':'
+                        | b','
+                        | b']'
+                        | b'}'
+                        | b'%'
+                        | b'@'
+                        | b'`'
+                )
+        })
+}
+
+/// Dãy YAML có tối đa `N` phần tử. Khi đã có `N`, phần tử kế tiếp chỉ được dò có hay không (bỏ qua, không dựng, không
+/// cấp phát) rồi lỗi ngay; không đọc tiếp.
+struct Bounded<T, const N: usize>(Vec<T>);
+
+impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::Deserialize<'de> for Bounded<T, N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T, const N: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for V<T, N> {
+            type Value = Bounded<T, N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a sequence of at most {N} items")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while items.len() < N {
+                    match seq.next_element()? {
+                        Some(item) => items.push(item),
+                        None => return Ok(Bounded(items)),
+                    }
+                }
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(N + 1, &self));
+                }
+                Ok(Bounded(items))
+            }
+        }
+        d.deserialize_seq(V(std::marker::PhantomData))
+    }
+}
+
+/// Chuỗi YAML dài tối đa `N` ký tự: kiểm trên chuỗi mượn từ bộ đọc, trước khi chép.
+struct Text<const N: usize>(String);
+
+impl<'de, const N: usize> serde::Deserialize<'de> for Text<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const N: usize>;
+        impl<const N: usize> serde::de::Visitor<'_> for V<N> {
+            type Value = Text<N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a string of at most {N} characters")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Text<N>, E> {
+                if v.chars().nth(N).is_some() {
+                    return Err(E::invalid_length(N + 1, &self));
+                }
+                Ok(Text(v.to_owned()))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+type ArpEntries = Bounded<RawArpEntry, MAX_MANIFEST_ARP_ENTRIES>;
+type Code = Text<MAX_PRODUCT_CODE_CHARS>;
+type EnumText = Text<MAX_ENUM_CHARS>;
+
+/// Phần của manifest YAML mà (f) cần. Các trường khác của winget bị bỏ qua (không cấp phát); khai trùng một trường ⇒
+/// lỗi (mơ hồ).
+#[derive(serde::Deserialize)]
+struct RawManifest {
+    #[serde(rename = "PackageIdentifier")]
+    package_identifier: Text<MAX_ID_VERSION_CHARS>,
+    /// Chuỗi YAML thường như `1.10` vẫn được đọc nguyên chữ (không qua số), có test.
+    #[serde(rename = "PackageVersion")]
+    package_version: Text<MAX_ID_VERSION_CHARS>,
+    #[serde(rename = "Scope")]
+    scope: Option<EnumText>,
+    #[serde(rename = "ProductCode")]
+    product_code: Option<Code>,
+    #[serde(rename = "AppsAndFeaturesEntries")]
+    apps_and_features_entries: Option<ArpEntries>,
+    #[serde(rename = "Installers")]
+    installers: Bounded<RawInstaller, MAX_MANIFEST_INSTALLERS>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawInstaller {
+    #[serde(rename = "Architecture")]
+    architecture: EnumText,
+    #[serde(rename = "Scope")]
+    scope: Option<EnumText>,
+    #[serde(rename = "ProductCode")]
+    product_code: Option<Code>,
+    #[serde(rename = "AppsAndFeaturesEntries")]
+    apps_and_features_entries: Option<ArpEntries>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawArpEntry {
+    #[serde(rename = "ProductCode")]
+    product_code: Option<Code>,
+}
+
+fn parse_scope(s: &str) -> Option<Option<ManifestScope>> {
+    match s {
+        "machine" => Some(Some(ManifestScope::Machine)),
+        "user" => Some(Some(ManifestScope::User)),
+        _ => None,
+    }
+}
+
+/// Kiến trúc winget → [`Arch`]. `arm`, `neutral` hợp lệ nhưng không gắn với kiến trúc nào (`Some(None)`; có installer như
+/// vậy ⇒ [`machine_codes`] coi là mơ hồ); giá trị lạ ⇒ `None` (manifest bị từ chối).
+fn parse_arch(s: &str) -> Option<Option<Arch>> {
+    match s {
+        "x64" => Some(Some(Arch::X64)),
+        "x86" => Some(Some(Arch::X86)),
+        "arm64" => Some(Some(Arch::Arm64)),
+        "arm" | "neutral" => Some(None),
+        _ => None,
+    }
+}
+
+/// Đọc manifest YAML của đúng gói `winget_id`, phiên bản `version` (do `winget download` ghi ra) cho điều kiện (f).
+///
+/// `None` (⇒ (f) không đạt) khi: rỗng hay quá [`MAX_MANIFEST_BYTES`]; có anchor/alias hay quá 1 024 ngoặc `[`/`{`
+/// (quét trước khi parse, có thể từ chối thừa); YAML lỗi, nhiều tài liệu, kiểu sai, khai trùng trường hay lồng quá giới
+/// hạn của `serde_norway`; thiếu `PackageIdentifier`, `PackageVersion` hay `Installers`; `PackageIdentifier` khác
+/// `winget_id` (không phân biệt hoa thường ASCII, như winget) hay `PackageVersion` khác đúng nguyên văn `version`; không
+/// có hoặc quá [`MAX_MANIFEST_INSTALLERS`] installer, quá 16 mục `AppsAndFeaturesEntries` một chỗ, chuỗi quá dài
+/// (`ProductCode` 255, mã gói/phiên bản 128, `Scope`/`Architecture` 16 ký tự) — các giới hạn này kiểm ngay lúc đọc;
+/// tổng quá 256 mã; `Scope` hay `Architecture` có giá trị lạ; một `ProductCode` rỗng.
+///
+/// `Scope`, `ProductCode`, `AppsAndFeaturesEntries` ở gốc được áp vào installer không tự khai trường đó (khai ở installer
+/// thì thay gốc, từng trường riêng). `product_codes` của mỗi installer đã sắp xếp, không trùng.
+pub fn read_manifest_codes(yaml: &[u8], winget_id: &str, version: &str) -> Option<ManifestCodes> {
+    if yaml.is_empty() || yaml.len() > MAX_MANIFEST_BYTES || !prescan_ok(yaml) {
+        return None;
+    }
+    // Lỗi cú pháp, kiểu sai, trường trùng, nhiều tài liệu ⇒ `None`. Không log lỗi: nó có thể chứa nội dung (mục 9).
+    let raw: RawManifest = serde_norway::from_slice(yaml).ok()?;
+    let (id, ver) = (raw.package_identifier.0, raw.package_version.0);
+    if id.is_empty() || ver.is_empty() || !id.eq_ignore_ascii_case(winget_id) || ver != version {
+        return None;
+    }
+    let raw_installers = raw.installers.0;
+    if raw_installers.is_empty() {
+        return None;
+    }
+    let root_scope = match &raw.scope {
+        Some(s) => parse_scope(&s.0)?,
+        None => None,
+    };
+    let root_arp = raw.apps_and_features_entries.as_ref().map(|a| &a.0[..]);
+    let mut total_codes = 0usize;
+    let mut installers = Vec::with_capacity(raw_installers.len());
+    for i in &raw_installers {
+        let scope = match &i.scope {
+            Some(s) => parse_scope(&s.0)?,
+            None => root_scope,
+        };
+        let arch = parse_arch(&i.architecture.0)?;
+        let code = i.product_code.as_ref().or(raw.product_code.as_ref());
+        let arp = i
+            .apps_and_features_entries
+            .as_ref()
+            .map(|a| &a.0[..])
+            .or(root_arp)
+            .unwrap_or_default();
+        let mut codes = std::collections::BTreeSet::new();
+        for c in code
+            .into_iter()
+            .chain(arp.iter().filter_map(|e| e.product_code.as_ref()))
+        {
+            total_codes += 1;
+            if total_codes > MAX_MANIFEST_PRODUCT_CODES || c.0.trim().is_empty() {
+                return None;
+            }
+            codes.insert(c.0.as_str());
+        }
+        installers.push(ManifestInstaller {
+            scope,
+            arch,
+            product_codes: codes.into_iter().map(str::to_owned).collect(),
+        });
+    }
+    Some(ManifestCodes { installers })
+}
+
+/// Kiến trúc của installer chạy được trên máy kiến trúc `machine` (ARM64 chạy được x64 và x86 qua giả lập, x64 chạy được
+/// x86).
+pub fn runnable_arches(machine: Arch) -> &'static [Arch] {
+    match machine {
+        Arch::X64 => &[Arch::X64, Arch::X86],
+        Arch::Arm64 => &[Arch::Arm64, Arch::X64, Arch::X86],
+        Arch::X86 => &[Arch::X86],
+    }
+}
+
+/// Mã (f) của manifest V cho lệnh `install --scope machine` trên máy chạy được các kiến trúc `runnable`
+/// ([`runnable_arches`]). Không có bằng chứng độc lập về installer mà winget đã chọn (view registry của khóa mới không
+/// chứng minh kiến trúc), nên xét **mọi** installer winget có thể chọn (ADR 0013 mục 4.5 (f), bản làm rõ P6-3, lead
+/// chính duyệt 2026-12-12): installer không khai scope `user`, kiến trúc chạy được. Đạt (`Some`) chỉ khi có ít nhất một
+/// installer khai scope `machine` trong số đó và **mọi** installer đó khai **cùng một** tập mã khác rỗng.
+///
+/// `None` (⇒ (f) không đạt) khi: quá [`MAX_MANIFEST_INSTALLERS`] mục; có installer `neutral`/`arm`/kiến trúc không
+/// biết mà không khai scope `user` (winget có thể chọn nó, mã của nó không gắn với kiến trúc nào); không installer nào
+/// khớp; không installer khớp nào khai scope `machine`; một installer khớp không khai mã; hay các installer khớp khai mã
+/// khác nhau (thường gặp: MSI x64 và x86 khác `ProductCode` ⇒ không tự hoàn tác, chỉ mất `reversible`, không gỡ nhầm).
+pub fn machine_codes(manifest: &ManifestCodes, runnable: &[Arch]) -> Option<Vec<String>> {
     if manifest.installers.len() > MAX_MANIFEST_INSTALLERS {
         return None;
     }
-    let mut sets: Vec<Vec<String>> = manifest
-        .installers
-        .iter()
-        .filter(|i| i.scope == Some(ManifestScope::Machine))
-        .filter(|i| i.arch.is_some() && i.arch == arch)
-        .map(|i| {
-            let mut c: Vec<String> = i.product_codes.iter().map(|s| s.to_lowercase()).collect();
-            c.sort();
-            c.dedup();
-            c
-        })
-        .collect();
+    let mut sets: Vec<Vec<String>> = Vec::new();
+    let mut declared_machine = false;
+    for i in &manifest.installers {
+        if i.scope == Some(ManifestScope::User) {
+            continue;
+        }
+        match i.arch {
+            None => return None,
+            Some(a) if runnable.contains(&a) => {
+                declared_machine |= i.scope == Some(ManifestScope::Machine);
+                let mut c: Vec<String> = i.product_codes.iter().map(|s| s.to_lowercase()).collect();
+                c.sort();
+                c.dedup();
+                sets.push(c);
+            }
+            Some(_) => {}
+        }
+    }
     let first = sets.pop()?;
-    if first.is_empty() || sets.iter().any(|s| *s != first) {
+    if !declared_machine || first.is_empty() || sets.iter().any(|s| *s != first) {
         return None;
     }
     Some(first)
@@ -661,13 +943,69 @@ pub fn after_uninstall(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Trình tự qua runner tiêm được
+// Trình tự qua ngữ cảnh tiêm được
 
-/// Chạy winget và đọc ảnh chụp khóa Uninstall trong một ngữ cảnh (agent cho `Machine`, GUI cho `User`).
+/// Kết thúc một lệnh winget trong một ngữ cảnh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    /// winget thoát bình thường.
+    Exited(i32),
+    /// Quá hạn hay hủy: đã dừng cả cây tiến trình và chờ Installer rảnh (mục 4.6). Bảng dòng 1.
+    TimedOut,
+    /// **Chắc chắn chưa khởi chạy** lệnh này: không phân giải được `winget.exe`, kiểm nguồn lỗi (trước khi tạo tiến
+    /// trình), đối số không dựng được, GUI trả `WingetUnavailable`.
+    NotStarted,
+    /// Mất phản hồi hay phản hồi sai loại **sau khi đã giao** lệnh: coi như quá hạn (`Uncertain`).
+    Lost,
+}
+
+impl RunEnd {
+    /// Mã thoát khi winget thoát bình thường.
+    pub fn exit_code(self) -> Option<i32> {
+        match self {
+            Self::Exited(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// Kết quả dò một ngữ cảnh: lệnh `list` và ảnh chụp khóa Uninstall của cả scope (`None` = đọc lỗi).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    pub list: RunEnd,
+    pub entries: Option<Vec<UninstallEntry>>,
+}
+
+impl Probe {
+    fn result(self) -> ProbeResult {
+        ProbeResult {
+            list_exit_code: self.list.exit_code(),
+            entries: self.entries,
+        }
+    }
+}
+
+/// Một ngữ cảnh chạy winget (agent cho `Machine`: [`LocalOps`]; phiên user cho `User`: qua `UserOp::Winget`, làn C).
+/// Bên thực hiện tự dựng đối số (`*_args`) và tự kiểm nguồn trước **mỗi** lệnh.
+pub trait WingetOps {
+    /// `list --id <id>` rồi ảnh chụp khóa Uninstall của cả scope.
+    fn probe(&mut self, id: &str, scope: CommandScope) -> Probe;
+    fn install(&mut self, id: &str, version: Option<&str>, scope: CommandScope) -> RunEnd;
+    /// Chờ trước lần thử lại.
+    fn wait(&mut self, d: Duration);
+}
+
+/// Lấy manifest YAML của phiên bản `V` (chỉ agent, chỉ app `Machine`), cho điều kiện (f).
+pub trait ManifestFetch {
+    /// `Some` **chỉ khi** `winget download` thoát mã nhóm `Success` và thư mục tải có **đúng một** tệp `.yaml` (≤
+    /// [`MAX_MANIFEST_BYTES`], đọc qua handle không theo reparse point); mọi trường hợp khác `None`, không phân biệt lý do.
+    fn manifest(&mut self, id: &str, version: &str) -> Option<Vec<u8>>;
+}
+
+/// Chạy `winget.exe` và đọc ảnh chụp khóa Uninstall trong tiến trình hiện tại (agent). Bản thật ở làn W (`tos-win`).
 pub trait WingetRunner {
-    /// Chạy `winget.exe` (đường dẫn tuyệt đối đã phân giải) với mảng đối số; `None` = quá hạn hay bị hủy (đã dừng cây
-    /// tiến trình và chờ Installer rảnh).
-    fn run(&mut self, args: &[OsString], timeout: Duration) -> Option<i32>;
+    /// Chạy `winget.exe` (đường dẫn tuyệt đối đã phân giải, nguồn đã kiểm ngay trước lệnh) với mảng đối số.
+    fn run(&mut self, args: &[OsString], timeout: Duration) -> RunEnd;
     /// Ảnh chụp khóa Uninstall của cả scope, mọi view; `None` = đọc lỗi.
     fn uninstall_entries(&mut self, scope: CommandScope) -> Option<Vec<UninstallEntry>>;
     /// Chờ trước lần thử lại.
@@ -676,17 +1014,177 @@ pub trait WingetRunner {
     fn wait_installer_idle(&mut self, max: Duration);
 }
 
+impl<R: WingetRunner + ?Sized> WingetRunner for &mut R {
+    fn run(&mut self, args: &[OsString], timeout: Duration) -> RunEnd {
+        (**self).run(args, timeout)
+    }
+    fn uninstall_entries(&mut self, scope: CommandScope) -> Option<Vec<UninstallEntry>> {
+        (**self).uninstall_entries(scope)
+    }
+    fn wait(&mut self, d: Duration) {
+        (**self).wait(d)
+    }
+    fn wait_installer_idle(&mut self, max: Duration) {
+        (**self).wait_installer_idle(max)
+    }
+}
+
+impl<R: ManifestFetch + ?Sized> ManifestFetch for &mut R {
+    fn manifest(&mut self, id: &str, version: &str) -> Option<Vec<u8>> {
+        (**self).manifest(id, version)
+    }
+}
+
+/// Ngữ cảnh agent: dựng đối số bằng [`list_args`]/[`install_args`] rồi chạy qua runner. Đối số không dựng được ⇒
+/// [`RunEnd::NotStarted`].
+pub struct LocalOps<R>(pub R);
+
+impl<R: WingetRunner> WingetOps for LocalOps<R> {
+    fn probe(&mut self, id: &str, scope: CommandScope) -> Probe {
+        let list = match list_args(id, scope) {
+            Ok(a) => self.0.run(&a, RUN_TIMEOUT),
+            Err(_) => RunEnd::NotStarted,
+        };
+        Probe {
+            list,
+            entries: self.0.uninstall_entries(scope),
+        }
+    }
+
+    fn install(&mut self, id: &str, version: Option<&str>, scope: CommandScope) -> RunEnd {
+        match install_args(id, version, scope) {
+            Ok(a) => self.0.run(&a, RUN_TIMEOUT),
+            Err(_) => RunEnd::NotStarted,
+        }
+    }
+
+    fn wait(&mut self, d: Duration) {
+        self.0.wait(d);
+    }
+}
+
+impl<R: ManifestFetch> ManifestFetch for LocalOps<R> {
+    fn manifest(&mut self, id: &str, version: &str) -> Option<Vec<u8>> {
+        self.0.manifest(id, version)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chuẩn bị yêu cầu cài trên máy đích (mục 4.3 (a), 4.4, 4.5 (f))
+
+/// Xác minh mã winget của app bằng dữ liệu **của máy đích**.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    /// (a) đạt.
+    pub verified: bool,
+    /// Tiêu chí khớp app: cùng bằng chứng với mã khi `verified`; không thì tên chuẩn hóa của app (chỉ để dò "đã có").
+    pub match_names: Vec<String>,
+}
+
+/// Xác minh `rec.winget_id` theo bộ quy tắc và bảng map **của máy đích**; tên và mã phải đến từ **cùng một** bằng chứng
+/// (không lấy `display_match` của một quy tắc mà mã lại từ bảng):
+/// 1. quy tắc tên `rec.rule` có `winget_id` bằng mã (không phân biệt hoa thường ASCII, như winget) và `display_match`
+///    khác rỗng ⇒ `match_names` = `display_match` của quy tắc đó;
+/// 2. không thì các khóa của bảng map trỏ tới đúng mã ⇒ `match_names` = các khóa đó (quy tắc của `rec.rule` khai mã
+///    khác bị bỏ qua);
+/// 3. còn lại ⇒ không xác minh, `match_names` = tên chuẩn hóa của app.
+pub fn verify(rec: &AppRecord, rules: &RuleSet, map: &WingetMap) -> Verified {
+    let unverified = || {
+        let n = normalize_name(&rec.name);
+        Verified {
+            verified: false,
+            match_names: if n.is_empty() { vec![] } else { vec![n] },
+        }
+    };
+    let Some(id) = rec.winget_id.as_deref().filter(|id| is_winget_id(id)) else {
+        return unverified();
+    };
+    let rule = rec.rule.as_deref().and_then(|name| rules.by_name(name));
+    if let Some(r) = rule
+        && r.winget_id
+            .as_deref()
+            .is_some_and(|w| w.eq_ignore_ascii_case(id))
+        && !r.display_match.is_empty()
+    {
+        return Verified {
+            verified: true,
+            match_names: r.display_match.clone(),
+        };
+    }
+    let names = map.names_for(id);
+    if names.is_empty() {
+        return unverified();
+    }
+    Verified {
+        verified: true,
+        match_names: names,
+    }
+}
+
+/// Lý do không dựng được yêu cầu cài; người gọi báo việc làm tay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareError {
+    /// App không có mã winget hợp lệ.
+    NoWingetId,
+    /// Không biết scope (gói tạo trước ADR 0013): không tự đoán.
+    NoScope,
+}
+
+/// Dựng yêu cầu cài cho app `rec` trên máy đích có kiến trúc `machine` (`None` = không biết ⇒ (f) không đạt).
+///
+/// `V` (chỉ app `Machine` đã xác minh): ứng viên là `rec.version` nếu [`is_winget_version`]; **chỉ công nhận** khi
+/// `fetch` trả manifest và [`read_manifest_codes`] đọc được với đúng mã và `V`. Không công nhận ⇒ `version = None`
+/// (`install` không `--version`, `reversible = false`). Lỗi tải không thử lại, không chặn cài. App `User` không bao giờ
+/// gọi `fetch`.
+pub fn prepare_request(
+    rec: &AppRecord,
+    verified: Verified,
+    machine: Option<Arch>,
+    fetch: &mut dyn ManifestFetch,
+) -> Result<InstallRequest, PrepareError> {
+    let id = rec
+        .winget_id
+        .as_deref()
+        .filter(|id| is_winget_id(id))
+        .ok_or(PrepareError::NoWingetId)?;
+    let scope = rec.scope.clone().ok_or(PrepareError::NoScope)?;
+    let mut version = None;
+    let mut manifest = None;
+    if scope.is_machine()
+        && verified.verified
+        && let Some(v) = rec.version.as_deref().filter(|v| is_winget_version(v))
+        && let Some(m) = fetch
+            .manifest(id, v)
+            .and_then(|yaml| read_manifest_codes(&yaml, id, v))
+    {
+        version = Some(v.to_string());
+        manifest = Some(m);
+    }
+    Ok(InstallRequest {
+        winget_id: id.to_string(),
+        version,
+        scope,
+        verified: verified.verified,
+        match_names: verified.match_names,
+        manifest,
+        runnable: machine.map(runnable_arches).unwrap_or_default().to_vec(),
+    })
+}
+
 /// Yêu cầu cài một app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallRequest {
     pub winget_id: String,
-    /// Phiên bản V (đã chọn cho (f)); `None` = cài bản mặc định, khi đó (f) không đạt.
+    /// Phiên bản V đã công nhận ([`prepare_request`]); `None` = cài bản mặc định, khi đó (f) không đạt. App `User`
+    /// phải là `None` (`Some` ⇒ [`install_app`] trả `Manual`, không âm thầm bỏ).
     pub version: Option<String>,
     pub scope: InstallScope,
     pub verified: bool,
     pub match_names: Vec<String>,
-    /// (f) đã tính bằng [`machine_codes`]; bỏ qua khi `version` là `None`.
-    pub manifest_codes: Option<Vec<String>>,
+    /// Manifest V đầy đủ; bỏ qua khi `version` là `None`.
+    pub manifest: Option<ManifestCodes>,
+    /// Kiến trúc installer chạy được trên máy đích ([`runnable_arches`]); rỗng = không biết ⇒ (f) không đạt.
+    pub runnable: Vec<Arch>,
 }
 
 /// Kết quả cài một app, cho `AppResult`.
@@ -694,10 +1192,14 @@ pub struct InstallRequest {
 pub struct InstallReport {
     pub outcome: AppOutcome,
     pub reversible: bool,
+    /// Số lần `install` đã thực sự chạy.
     pub attempts: u32,
+    /// Mã thoát của lần `install` cuối đã chạy.
     pub exit_code: Option<i32>,
     /// Câu tiếng Việt cho người dùng, không chứa chữ in ra của winget.
     pub message: Option<String>,
+    /// `display_version` của mục khớp app khi `AlreadyInstalled` (mục đầu tiên khớp; `None` khi chỉ `list` thấy).
+    pub found_version: Option<String>,
 }
 
 fn report(outcome: AppOutcome, attempts: u32, exit_code: Option<i32>, msg: &str) -> InstallReport {
@@ -707,43 +1209,51 @@ fn report(outcome: AppOutcome, attempts: u32, exit_code: Option<i32>, msg: &str)
         attempts,
         exit_code,
         message: (!msg.is_empty()).then(|| msg.to_string()),
-    }
-}
-
-fn probe(r: &mut dyn WingetRunner, id: &str, scope: CommandScope) -> ProbeResult {
-    let list_exit_code = match list_args(id, scope) {
-        Ok(a) => r.run(&a, RUN_TIMEOUT),
-        Err(_) => None,
-    };
-    ProbeResult {
-        list_exit_code,
-        entries: r.uninstall_entries(scope),
+        found_version: None,
     }
 }
 
 /// Cài một app: dò, ghi `AppInstallStarted`, chạy `install` (thử lại lỗi tạm), hậu kiểm, ghi `AppInstalled` khi
 /// chứng minh được. Hợp đồng của `journal`: chỉ trả `Ok` sau khi dòng đã ghi **và flush** xuống đĩa (ADR 0013 mục 4.5);
 /// trả lỗi ⇒ dừng an toàn (không cài, hoặc cài được mà `reversible = false`).
+///
+/// [`RunEnd::NotStarted`]: ở lần dò trước cài ⇒ `Manual`; ở lần `install` đầu ⇒ `Manual` (`attempts = 0`; đã ghi
+/// `AppInstallStarted` ⇒ hoàn tác nhắc kiểm tay như mọi `Started` không cặp); ở lần thử lại ⇒ `Failed`, giữ `attempts`
+/// và `exit_code` của lần chạy trước. `TimedOut`/`Lost` ở `install` ⇒ dòng 1; ở lần dò sau cài ⇒ dòng 2.
 pub fn install_app(
-    runner: &mut dyn WingetRunner,
+    ops: &mut dyn WingetOps,
     req: &InstallRequest,
     journal: &mut dyn FnMut(JournalAction) -> Result<(), String>,
 ) -> InstallReport {
     let scope = CommandScope::of(&req.scope);
-    let args = match install_args(&req.winget_id, req.version.as_deref(), scope) {
-        Ok(a) => a,
-        Err(_) => {
-            return report(
-                AppOutcome::Manual,
-                0,
-                None,
-                "Mã winget không hợp lệ: cài tay.",
-            );
-        }
-    };
-    let before = probe(runner, &req.winget_id, scope);
+    if scope == CommandScope::User && req.version.is_some() {
+        return report(
+            AppOutcome::Manual,
+            0,
+            None,
+            "Lỗi nội bộ khi chuẩn bị cài: cài tay.",
+        );
+    }
+    if install_args(&req.winget_id, req.version.as_deref(), scope).is_err() {
+        return report(
+            AppOutcome::Manual,
+            0,
+            None,
+            "Mã winget không hợp lệ: cài tay.",
+        );
+    }
+    let before = ops.probe(&req.winget_id, scope).result();
     match pre_check(&before, &req.match_names) {
-        PreCheck::AlreadyInstalled => return report(AppOutcome::AlreadyInstalled, 0, None, ""),
+        PreCheck::AlreadyInstalled => {
+            let mut r = report(AppOutcome::AlreadyInstalled, 0, None, "");
+            r.found_version = before
+                .entries
+                .iter()
+                .flatten()
+                .find(|e| entry_matches(e, &req.match_names))
+                .and_then(|e| e.display_version.clone());
+            return r;
+        }
         PreCheck::Manual => {
             return report(
                 AppOutcome::Manual,
@@ -754,12 +1264,16 @@ pub fn install_app(
         }
         PreCheck::Install => {}
     }
+    let manifest_codes = match (&req.version, &req.manifest) {
+        (Some(_), Some(m)) if scope == CommandScope::Machine => machine_codes(m, &req.runnable),
+        _ => None,
+    };
     let facts = InstallFacts {
         scope: req.scope.clone(),
         verified: req.verified,
         match_names: req.match_names.clone(),
         before: before.entries.unwrap_or_default(),
-        manifest_codes: req.version.as_ref().and(req.manifest_codes.clone()),
+        manifest_codes,
     };
     if journal(JournalAction::AppInstallStarted {
         winget_id: req.winget_id.clone(),
@@ -775,18 +1289,39 @@ pub fn install_app(
         );
     }
     let mut attempt = 1;
+    let mut last_exit = None;
     loop {
-        let exit = runner.run(&args, RUN_TIMEOUT);
-        if exit.is_none() {
-            // Dòng 1: runner đã dừng cây tiến trình và chờ Installer rảnh; dò thêm không đổi kết quả.
-            return report(
-                AppOutcome::Uncertain,
-                attempt,
-                None,
-                "Quá thời gian chờ khi cài: kiểm tra app trên máy mới.",
-            );
-        }
-        let after = probe(runner, &req.winget_id, scope);
+        let exit = match ops.install(&req.winget_id, req.version.as_deref(), scope) {
+            RunEnd::Exited(c) => c,
+            RunEnd::NotStarted if attempt == 1 => {
+                return report(
+                    AppOutcome::Manual,
+                    0,
+                    None,
+                    "Không chạy được winget trên máy mới: cài tay.",
+                );
+            }
+            RunEnd::NotStarted => {
+                return report(
+                    AppOutcome::Failed,
+                    attempt - 1,
+                    last_exit,
+                    "Cài không thành công; lần thử lại không chạy được winget.",
+                );
+            }
+            RunEnd::TimedOut | RunEnd::Lost => {
+                // Dòng 1: bên thực hiện đã dừng cây tiến trình và chờ Installer rảnh; dò thêm không đổi kết quả.
+                return report(
+                    AppOutcome::Uncertain,
+                    attempt,
+                    None,
+                    "Quá thời gian chờ khi cài: kiểm tra app trên máy mới.",
+                );
+            }
+        };
+        let exit = Some(exit);
+        last_exit = exit;
+        let after = ops.probe(&req.winget_id, scope).result();
         match decide(exit, &after, &facts) {
             Decision::Uncertain => {
                 return report(
@@ -809,7 +1344,7 @@ pub fn install_app(
             }
             Decision::Retry => match retry_delay(attempt + 1) {
                 Some(d) => {
-                    runner.wait(d);
+                    ops.wait(d);
                     attempt += 1;
                 }
                 None => {
@@ -874,7 +1409,7 @@ pub fn undo_app(
             let Ok(args) = uninstall_args(&product_code, cmd_scope) else {
                 return UndoDecision::Manual;
             };
-            let exit = runner.run(&args, RUN_TIMEOUT);
+            let exit = runner.run(&args, RUN_TIMEOUT).exit_code();
             let after = runner.uninstall_entries(cmd_scope);
             after_uninstall(exit, &installed[0], after.as_deref())
         }

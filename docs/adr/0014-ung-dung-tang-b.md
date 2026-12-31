@@ -94,7 +94,7 @@ pub struct ApplyContext {
     pub package_id: String,
     /// Ngẫu nhiên (32 hex) cho mỗi lần chạy `start`; dấu sở hữu của thứ applier tạo (mục 2.4).
     pub run_id: String,
-    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, chữ thường, `\`) của các file thuộc `components` của **app đang áp**
+    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, `\`, giữ nguyên chữ; so theo mục 2.2b) của các file thuộc `components` của **app đang áp**
     /// mà lần chạy này đã ghi xong (`ItemResult` `Done`). Lõi điền trước khi áp các mục `Setting` tầng B của app; rỗng
     /// với mọi mục khác.
     pub app_files: BTreeSet<String>,
@@ -172,6 +172,35 @@ mọi gói). **Kiểm trước khi ghi**: planner máy đích, với app có ph�
 quyết định ngay từ đầu mọi phần chạy quyền cao của app là `Manual` (không chờ chép xong) và thêm vào `CheckCode::CopyBlocked`
 (`Warning`, lý do "quyền tệp từ máy cũ cho người dùng thường sửa"). File vẫn chép; kiểm sau khi ghi vẫn chạy (bắt ACE kế
 thừa từ máy đích).
+
+**2.2b So tên tệp và đường dẫn (P6-3).** Mọi phép so đường dẫn không phân biệt hoa thường đi qua `tos_model::name`
+(Rust thuần), chọn bậc theo hướng sai an toàn của chỗ gọi:
+- Quy tắc NTFS (đo trên ổ thật): bảng `$UpCase` ánh xạ **mỗi đơn vị UTF-16 → đúng một đơn vị**, không mở rộng (`ß` ≠
+  `SS`, `İ` giữ nguyên), surrogate (kể cả lẻ) giữ nguyên; `u` gấp về `U` khi `U` là chữ hoa một ký tự của `u` **và** chữ
+  thường của `U` quay về đúng `u`. Vì vậy Kelvin `\u{212A}`/`K`, `ı`/`I`, `ς`/`Σ`, `ſ`/`S`, `µ`/`Μ`, `ǅ`/`Ǆ` là **khác**;
+  `σ`/`Σ`, `ǆ`/`Ǆ`, `ᾀ`/`ᾈ` là **bằng**.
+- **Bậc chặt** (`eq_name`, `rel_under`, `path_under`, `strict_key`): chỗ "khớp = cấp lòng tin" (thuộc `app_files`, dưới
+  `install_dir`, `install_dir` trong Program Files, exe chính dưới thư mục cài, thu service/task/COM/lối tắt của app ở
+  nguồn, khóa tra cứu). Chỉ gấp trong các khối Latin, Hy Lạp, Kirin, Armenia, Latin mở rộng thêm, Hy Lạp mở rộng, Latin
+  toàn độ rộng; trừ `NOT_NTFS` (`ϳ` U+03F3/`Ϳ` U+037F). Số cặp và tổng kiểm được ghim bằng test; mọi cặp bằng ⊆
+  `CompareStringOrdinal(…, TRUE)` (test toàn BMP ở tos-win) và ⊆ `$UpCase` của ổ hệ thống (test tạo tệp thật). So sai chỉ
+  ra "khác" → `Manual`/`NotCopied`/`OutsideInstall`. Quan hệ tương đương, dùng làm khóa được.
+- **Bậc lỏng** (`LooseKeys`, `eq_name_loose`, `path_under_loose`, `path_strictly_under_loose`): chỗ "khớp = chặn/giữ
+  lại/loại" (`points_into*`, driver trong thư mục cài, `check_apps` đếm/sở hữu/"thành phần là cha", `journal::is_within`,
+  trùng đường dẫn và luồng ADS trong gói). Bằng khi một trong ba khóa bằng: `str::to_lowercase`, từng ký tự
+  `to_uppercase` một ký tự, từng ký tự `to_lowercase` một ký tự. ⊇ NTFS và ⊇ phép `to_lowercase` cũ, nên không chặn ít
+  hơn trước. **Không bắc cầu**: không dùng làm khóa map; phát hiện trùng bằng ba tập. "Hẳn dưới" xét theo số thành phần,
+  không bằng "khác nhau ∧ là tiền tố".
+- `app_files`, `install_dir` **giữ nguyên chữ** (`service::normalize_file_path` chỉ bỏ `\\?\` và đổi `/` thành `\`).
+  Không bao giờ mở chuỗi đã gấp/hạ chữ. `app_files` không nằm trong gói; `app_files` cũ đã hạ chữ Unicode so với tên thật
+  theo bậc chặt thì không khớp ở mọi tên mà hạ chữ làm mất thông tin (`kapp.exe` hạ từ `\u{212A}app.exe`, `i̇app` hạ từ
+  `İApp`) → `NotCopied`. Bên nhận `app_files` từ tiến trình khác bản (IPC) phải bỏ cả ngữ cảnh.
+- `tos-apps::build` (dựng `Manifest.apps` ở nguồn) gọi đúng các hàm mà `check_apps` dùng, không chép riêng.
+- **Giới hạn đã biết.** (1) Chỉ cam kết cho ổ format bằng Windows 10/11 (phạm vi dự án là Windows 11): bảng `$UpCase`
+  ghi lúc format, ổ cũ hơn có thể thiếu cặp mà bậc chặt gấp; `check_role` vẫn mở đúng đối tượng bằng handle, nên phép so
+  chuỗi không phải hàng rào duy nhất. (2) Thư mục bật phân biệt hoa thường (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`, WSL): mọi
+  phép so không phân biệt hoa thường ở đó là gộp nhầm; user thường đặt được cờ này trên thư mục mình sở hữu. Việc làn W
+  (guard từ chối khi thư mục cài hay tổ tiên có cờ) là **điều kiện chặn trước khi gỡ `tier_b::not_ready`** trong sản phẩm.
 
 **2.3 Chỉ tạo mới; phân biệt "đã giống" với "xung đột".** Thứ cùng tên đã có trên máy đích thì không sửa, không ghi
 bản ghi nhận sở hữu (riêng xung đột phát hiện lúc áp ghi bản ghi bảo vệ, dưới), không đi qua pha `Activate`, và applier xếp loại:
@@ -414,9 +443,26 @@ Applier:
 6. Chép vào `temp` (`CREATE_NEW`), flush, rồi đổi tên `temp` → `path` không ghi đè (`MoveFileExW` không
    `REPLACE_EXISTING`); đích vừa xuất hiện → xóa `temp`, `Skipped`.
 
-`undo`: xóa `temp` nếu còn (tên mang `run_id`, chỉ lần chạy này tạo); `path` còn và băm khớp → xóa. Băm khớp nghĩa là
-"nội dung vẫn là bản Transfer OS đã tạo": xóa một shortcut người dùng tạo lại giống hệt từng byte được chấp nhận (không
-mất dữ liệu). Bản ghi thư mục: còn và rỗng → xóa (sâu trước).
+Thứ tự bước 5–6 là **bản ghi trước, rồi `CREATE_NEW` file tạm** (quy tắc "bản ghi trước mỗi bước tạo").
+
+`undo`: `temp` còn → mở bằng `nofollow`, băm từ chính handle, xóa qua handle chỉ khi **rỗng hoặc đúng băm** `.lnk`;
+khác thì giữ. **Ca dư được chấp nhận:** file `~tos-<run_id>.lnk.tmp` rỗng hay giống hệt từng byte bản `.lnk` bị xóa kể
+cả khi do bên khác tạo (ví dụ đã có sẵn lúc `CREATE_NEW`, hay xuất hiện sau bản ghi khi mất điện). Lý do: không mất dữ
+liệu (rỗng, hay đúng bản Transfer OS); xóa qua handle `nofollow` nên không bị chuyển hướng sang chỗ khác; ở nhánh
+`common_*`, thư mục vị trí chỉ admin ghi được. `path` còn và băm khớp → xóa. Băm khớp nghĩa là "nội dung vẫn là bản Transfer OS đã tạo":
+xóa một shortcut người dùng tạo lại giống hệt từng byte được chấp nhận (không mất dữ liệu). Bản ghi thư mục: còn và rỗng
+→ xóa (sâu trước). `temp` đã có lúc `CREATE_NEW` → `Failed`, không ghi gì vào file đó.
+
+Thư mục vị trí (đường dẫn `SHGetKnownFolderPath` lúc áp, ghi trong bản ghi) mở từ gốc ổ, từng cấp không đi theo liên
+kết, cả lúc áp lẫn lúc hoàn tác; cấp nào là liên kết tên (junction, symlink, mount point: reparse tag có bit name
+surrogate), kể cả chính thư mục vị trí → không đi qua. Reparse point không chuyển hướng (thư mục OneDrive Files
+On-Demand) được nhận.
+
+**Giới hạn đã biết:** máy có hồ sơ user hay Desktop đi qua junction thật (ví dụ `C:\Users` là junction sang ổ khác,
+hoặc Desktop chuyển hướng bằng junction thủ công) nhận `Failed` cho shortcut ở vị trí đó, thông báo "thư mục vị trí là
+liên kết" (không kèm đường dẫn). Đây là hướng an toàn: không ghi hay xóa xuyên qua liên kết.
+Nếu một thư mục cha bị dời đi (đổi tên, chuyển chỗ) giữa chừng thì shortcut nằm ở thư mục đã dời: mọi thao tác đi tới
+đúng đối tượng đã mở theo handle nên không ghi hay xóa nhầm đối tượng khác. Đây cũng là giới hạn được chấp nhận.
 
 ### 6. `class_registration` (đăng ký COM và liên kết đuôi file)
 
@@ -499,6 +545,20 @@ hoặc được lần chạy này tạo `Done`); mỗi tên một bản ghi `{"a
 đổi mặc định, không ghi marker vào gốc có sẵn. `undo`: giá trị còn và dữ liệu còn bằng → xóa; không đụng gì khác. Không
 có gì để thêm → `Skipped`. `file_ext` gốc chưa có: giá trị mặc định (ProgID chính) chỉ đặt khi ProgID đó đã có hoặc vừa
 tạo `Done`; không thì bỏ giá trị mặc định.
+Chưa có khóa `OpenWithProgids` → bản ghi `{"added_key": [scope, view, root]}` trước khi tạo khóa; `undo` xóa khóa đó
+(qua handle mở không theo liên kết) chỉ khi rỗng: không giá trị nào (kể cả giá trị mặc định) và không khóa con nào. Ngay
+trước khi ghi một tên, applier kiểm lại tên đó trên chính handle ghi: đã có → bỏ tên đó, không ghi đè.
+
+**Giới hạn đã biết (`OpenWithProgids` của đuôi có sẵn):**
+- (a) Còn khe hở một lời gọi giữa lần kiểm lại (`read_raw` trên handle ghi) và `RegSetValueExW`: registry không có
+  "ghi nếu chưa có".
+- (b) Bản ghi `added` ghi trước lần kiểm lại. Nếu bên khác đã có đúng tên đó với dữ liệu rỗng `""`, bước áp bỏ qua tên
+  đó nhưng hoàn tác vẫn có thể xóa nó.
+- (c) Hoàn tác `added_key` xóa khóa `OpenWithProgids` rỗng kể cả khi khóa rỗng đó do bên khác tạo (sau bản ghi, trước
+  khi Transfer OS tạo; hay giữa hai lần chạy hoàn tác).
+
+Chấp nhận cả ba vì chỉ xóa một tên có dữ liệu rỗng hoặc một khóa rỗng, nên không mất dữ liệu; mọi xóa đi qua handle mở
+không theo liên kết. Đóng hẳn phải đặt dấu sở hữu dưới gốc có sẵn, mà mục này không cho.
 
 Thứ tự (lõi sắp): `type_lib` → `clsid` → `prog_id` → `file_ext`. `scope = user` hoàn tác ở nơi khác dùng hive của
 `JournalEntry::user` (`common::UserRegistry`). Lõi (không phải applier) thêm `ManualTask` "Chọn ứng dụng mặc định cho
@@ -515,12 +575,17 @@ Dùng `AppBlock` của ADR 0013 (máy nguồn) và `Check` của planner (máy �
 | `AppBlock::Driver` | ADR 0013; thêm: driver có ImagePath trong thư mục cài, hoặc file `.sys` trong thư mục cài |
 | `AppBlock::System`, `Packaged`, `Antivirus`, `MachineLicense` | ADR 0013 |
 | **`AppBlock::InstallDirUnmapped`** (mới) | `install_dir` không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)` (ví dụ `D:\Apps\X`, `C:\X`, `ProgramData`). Không chặn `Reinstall` |
+| **`AppBlock::ComponentsUnreadable`** (mới, P5-1a) | Collector tầng B lỗi khi đọc dịch vụ/tác vụ/lối tắt/đăng ký lớp trỏ vào thư mục cài (`TierBSource::components_in`): không biết đủ thành phần thực thi nên không chép nguyên khối; `notes` có `NOTE_COMPONENTS_UNREADABLE`. Không chặn `Reinstall` |
 
 **Bắt buộc ở planner, không dựa GUI.** Planner máy đích kiểm lại khi `set_plan`/`start`: `AppChoice` `CopyWhole` cho app
 có mã chặn ở trên → `CheckCode::PlanInvalid` (`Error`). Mục `Setting` của 4 loại mới, và mục `File`/`Directory` dưới
 `install_dir`, gọi chung là **thành phần thực thi**, chỉ được áp khi app sở hữu nó có `strategy = CopyWhole` không bị chặn;
 có trong `selected` mà app không như thế → `Skipped` ("ứng dụng không chép nguyên khối"). Mỗi thành phần thực thi thuộc
 đúng một app (`validate`, mục 10). Thành phần khác (dữ liệu AppData/ProgramData, khóa cài đặt) theo `selected` như ADR 0011.
+**Gắn thành phần `Setting` 4 loại vào app (P5-1, `tos-apps/src/tier_b.rs`).** Thành phần trỏ vào thư mục cài của
+nhiều app thì thuộc app có thư mục cài **sâu nhất**, khi các thư mục đó lồng nhau. Nếu nó trỏ vào hai thư mục cài không lồng nhau,
+nó không thuộc app nào (không vào manifest, nên không được tạo lại trên máy đích), và **mọi** app liên quan có ghi chú
+`NOTE_SHARED_COMPONENT` ("có thành phần dùng chung với ứng dụng khác") trong `notes`.
 
 **Quan hệ với quy tắc ghép mục của ADR 0013 (mục 2, 4).** Quy tắc "mục của app chỉ áp khi app `Installed*`/
 `AlreadyInstalled`; app `Manual`/`Failed` thì mọi `components` thành `Skipped`" chỉ áp cho app `strategy = Reinstall`.
@@ -542,6 +607,10 @@ App `CopyWhole` theo bảng sau (ADR 0013 ghi chú tham chiếu tới đây):
   `path` cùng tên** với một thành phần của app đã có (mục 2.3).
   Cùng phiên bản cũng chặn; muốn thì chọn `Reinstall`. (Thư mục cài đích không tồn tại ⇒ không có trùng tên file trong đó,
   `KeepBoth` không đổi tên exe.)
+  **Không dò `winget list`** (Lead-P5, PR C2): planner chạy trong agent, còn winget chỉ chạy trong phiên user (ADR 0013
+  mục 4.7); app MSIX đã bị chặn ở máy nguồn (`Packaged`). Khóa Uninstall đọc HKLM, WOW6432Node và HKCU của user đích đã
+  ánh xạ (hive chưa nạp: bản chép chỉ đọc); user đích chưa có hồ sơ thì không có HKCU (coi là "chưa có"); lỗi đọc, hay lỗi
+  dò bất kỳ ở đây, chặn app với lý do "không kiểm tra được máy mới".
 - **Runtime không cài được**: một mã trong `runtimes` (mục 9), có trong bảng tin cậy của chương trình, cài lỗi hoặc máy
   đích không chạy được winget (lúc chạy). Mã không có trong bảng không chặn (mục 9).
 
@@ -596,6 +665,16 @@ pub install_tree: InstallTree,
 
 `InstallTree { files: u32, dirs: u32 }` (`tos-model`, `Default` = 0, 0).
 
+**Chọn `main_exe` (P5-1, `tos-apps/src/tier_b.rs`).** Máy nguồn chọn theo thứ tự, không chạy thử để đoán:
+(1) `DisplayIcon` của khóa Uninstall: bỏ khoảng trắng hai đầu, bỏ hậu tố `,<số>` (có thể âm), bỏ cặp ngoặc kép bao
+ngoài; không nhận chuỗi còn `"`, ký tự điều khiển, `%…%` chưa giải, UNC hay tiền tố `\\?\`, `\??\`, `\\.\`, hay không ở dạng
+`X:\…`; chỉ nhận đuôi `.exe` (không phân biệt hoa thường); đường dẫn phải đổi được sang `LogicalPath` dưới `install_dir`
+bằng guard W0 (so theo thành phần, không phân biệt hoa thường, chặn `~`) và có `File` tương ứng trong cây đã thu.
+(2) Không có thì: đúng **một** `.exe` ở thẳng gốc `install_dir` (không đệ quy) sau khi loại tên chứa `unins`, `setup`,
+`install`, `update`, `updater`, `crash`, `helper`, `report` (không phân biệt hoa thường; hằng `MAIN_EXE_EXCLUDED`).
+(3) Còn lại (không có, hoặc từ hai exe trở lên) → `None`, ghi `notes` "không chạy thử". `arch` = kiến trúc PE của
+`main_exe`; không có `main_exe` hoặc không đọc được PE → giữ kiến trúc theo quét.
+
 `tos-apps/src/runtime.rs` dò trên máy nguồn (DLL/manifest trong thư mục cài, `*.runtimeconfig.json`, Java đi kèm) theo
 bảng `rules/runtimes.json`, nhúng vào chương trình lúc biên dịch (`include_str!`), không đọc từ đĩa hay từ gói. **Máy đích
 không tin danh sách trong gói**: chỉ cài mã có trong bảng nhúng của chính chương trình đang chạy
@@ -639,8 +718,30 @@ giây, `TerminateJobObject`. Job không phải sandbox: chạy thử có thể g
 không có journal; ADR chấp nhận vì đó là việc người dùng sẽ làm, và người dùng tắt được (dưới).
 
 `AppApplyContext { package_id: String, run_id: String, app_files: Vec<String>, install_dir: String }` (`tos-ipc`; mục
-user luôn pha `Create`). Agent là bên tin cậy của
-pipe (ADR 0003, 0007); GUI kiểm `package_id` khớp gói đang áp và `run_id` 32 hex.
+user luôn pha `Create`).
+
+**Khớp gói là trách nhiệm của agent** (lead chính, PR C):
+1. Agent dựng `package_id`, `run_id` của `AppApplyContext` từ **job đang áp**, không bao giờ lấy từ dữ liệu client gửi lên.
+2. GUI chỉ nhận `UserOp` từ pipe đã xác minh đầu kia là agent (kiểm danh tính pipe hiện có, ADR 0003, 0007). Đó là cơ
+   sở để GUI tin `package_id`; GUI không tự đối chiếu với gói nào.
+3. GUI chỉ kiểm dạng:
+   - `run_id` đúng 32 ký tự hex thường;
+   - `package_id` theo quy tắc mã gói: 1–64 ký tự `[A-Za-z0-9_-]`, như `tos_package`.
+
+   Sai dạng → mục `Failed`, không gọi applier.
+
+**`roots` của mục user áp trong phiên GUI** (lead chính, PR C; không đổi IPC). GUI tự dựng `ApplyContext.roots` trong
+phiên user đích:
+- Gốc lấy từ known folder của máy đích bằng `SHGetKnownFolderPath`, dùng lại hàm của `tos-win`. Không đọc biến môi
+  trường, không lấy gì từ gói.
+- `PathRoot::Profile(owner)` chỉ ánh xạ vào hồ sơ của user phiên khi `owner` đúng là SID nguồn mà `sid_map` đã ghép với
+  user đó.
+  - `owner` khác, hay `Profile` của người khác → không ánh xạ → `resolve` lỗi → mục `Failed`/`Manual`.
+  - Không bao giờ ánh xạ sang hồ sơ khác.
+- Gốc không tra được → không có mặc định (fail-closed).
+- `roots` này chỉ dùng cho mục `RunContext::User`, không nâng quyền. Mục của máy (`common_*`, `scope = machine`, service,
+  task) chỉ agent áp.
+- Test: `owner` khớp; `owner` không khớp; gốc không tra được.
 
 `tos-model` (`plan.rs`):
 
@@ -672,7 +773,7 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
   hay trường mới của mục 9 (kiểm gói báo lỗi); `install_tree` thiếu = 0 nên app `CopyWhole` của gói cũ tự bị chặn (mục
   9). Bản cũ gặp gói 3 thì từ chối rõ ràng theo số phiên bản, không lỗi giải mã giữa chừng. `PROTOCOL_VERSION` giữ 1
   (giao thức mạng VERSION 3 đã chặn khác bản). ADR 0016 (Lead-P6), nếu đổi manifest, tăng tiếp lên 4.
-- Biến thể thêm vào enum của ADR 0013: `AppBlock::InstallDirUnmapped`, `AppOutcome::{Copied, CopiedPartly}`,
+- Biến thể thêm vào enum của ADR 0013: `AppBlock::{InstallDirUnmapped, ComponentsUnreadable}`, `AppOutcome::{Copied, CopiedPartly}`,
   `AppState::Checking`, `CheckCode::CopyBlocked`.
 - Kiểm gói (cùng chỗ ADR 0013 kiểm `AppRecord`): `main_exe` hợp lệ và là `File` trong `components` dưới `install_dir`;
   `install_tree.files`/`dirs` không nhỏ hơn số `File`/`Directory` dưới `install_dir` còn trong manifest; app `CopyWhole`
@@ -680,6 +781,8 @@ app>" kèm gợi ý theo mã: `0xC0000135`/`0xC000007B` → thiếu runtime/DLL;
   `runtimes` đúng ràng buộc; app có mã chặn mà `strategy = CopyWhole` → lỗi; mục `Setting` của 4 loại mới và `File` dưới
   `install_dir` của app `CopyWhole` thuộc đúng một app. Payload 4 loại không kiểm ở đây (applier tự kiểm).
 - Tạo lại `docs/schema/`; `types.ts` GUI sinh lại.
+- Từ bản phát hành đầu tiên, mọi biến thể enum mới trong manifest phải tăng `SCHEMA_VERSION` (lead chính, khi duyệt
+  #151).
 
 ### 11. Applier `RegistryKey`
 

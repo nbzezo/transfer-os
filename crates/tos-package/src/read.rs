@@ -6,7 +6,7 @@ use std::io::{self, Read};
 
 use tos_model::{ItemData, ItemId, ItemKind, Manifest, ModelError};
 
-use crate::crypt::{self, ReadKey};
+use crate::crypt::{self, Pin, ReadKey};
 use crate::{
     BaseInput, INDEX, MANIFEST, MAX_METADATA_BLOB, PackageIndex, PackageKey, PackageSource,
     chunk_name, is_encrypted_blob, validate, validate_index,
@@ -52,17 +52,45 @@ struct Stream {
 impl<S: PackageSource> PackageReader<S> {
     /// Đọc và kiểm manifest + index của gói **không mã hóa**. Trả manifest riêng để bên gọi duyệt
     /// mục trong lúc đọc dữ liệu. Gói mã hóa → lỗi "cần mật khẩu" (dùng `open_encrypted`).
-    pub fn open(mut source: S) -> Result<(Manifest, Self), ModelError> {
+    pub fn open(source: S) -> Result<(Manifest, Self), ModelError> {
+        Self::open_core(source, None)
+    }
+
+    /// Như `open`, và byte `index.json`/`manifest.json` phải đúng bản đã kiểm (`pin` từ `plain_pin`): lệch →
+    /// `BaseMismatch("gói đã đổi sau khi mở khóa")` (hợp đồng P6-3 (a2)).
+    pub fn open_pinned(source: S, pin: &Pin) -> Result<(Manifest, Self), ModelError> {
+        Self::open_core(source, Some(pin))
+    }
+
+    fn open_core(mut source: S, pin: Option<&Pin>) -> Result<(Manifest, Self), ModelError> {
         let manifest_blob = get_meta(&mut source, MANIFEST)?;
-        let (manifest, index) = read_plain(&mut source, &manifest_blob)?;
+        let (manifest, index) = read_plain(&mut source, &manifest_blob, pin)?;
         let reader = Self::build(source, &manifest, index, None);
         Ok((manifest, reader))
     }
 
     /// Mở gói **đã mã hóa** bằng khóa (từ `unlock`): xác thực lại manifest + index với khóa, kiểm
     /// salt theo `package_id` và khóa đúng gói. Gói không mã hóa → lỗi, không bao giờ hạ cấp.
-    pub fn open_encrypted(mut source: S, key: &PackageKey) -> Result<(Manifest, Self), ModelError> {
-        let (manifest, index, key) = crypt::open_encrypted_parts(&mut source, key)?;
+    pub fn open_encrypted(source: S, key: &PackageKey) -> Result<(Manifest, Self), ModelError> {
+        Self::open_encrypted_core(source, key, None)
+    }
+
+    /// Như `open_encrypted`, và byte đọc lại phải đúng bản đã mở khóa (`pin` từ `unlock_pinned` hay
+    /// `unlock_find_base`).
+    pub fn open_encrypted_pinned(
+        source: S,
+        key: &PackageKey,
+        pin: &Pin,
+    ) -> Result<(Manifest, Self), ModelError> {
+        Self::open_encrypted_core(source, key, Some(pin))
+    }
+
+    fn open_encrypted_core(
+        mut source: S,
+        key: &PackageKey,
+        pin: Option<&Pin>,
+    ) -> Result<(Manifest, Self), ModelError> {
+        let (manifest, index, key) = crypt::open_encrypted_parts(&mut source, key, pin)?;
         let reader = Self::build(source, &manifest, index, Some(key));
         Ok((manifest, reader))
     }
@@ -71,9 +99,24 @@ impl<S: PackageSource> PackageReader<S> {
     /// `BaseInput::open` (mỗi blob một lần) → so băm hai blob nền với `manifest.base` (`BaseMismatch`) → `validate`
     /// với index nền. Đoạn mượn đọc khối từ `base_source`, kiểm cỡ + băm theo index nền như mọi khối. Gói không phải
     /// gói tăng dần → lỗi (dùng `open`).
-    pub fn open_with_base(
+    pub fn open_with_base(source: S, base_source: S) -> Result<(Manifest, Self), ModelError> {
+        Self::open_with_base_core(source, base_source, None)
+    }
+
+    /// Như `open_with_base`, và byte đọc lại của gói tăng dần phải đúng bản đã kiểm (`pin` từ `plain_pin`). Gói nền
+    /// được khóa qua `manifest.base` (băm hai blob nền) của chính manifest đó.
+    pub fn open_with_base_pinned(
+        source: S,
+        base_source: S,
+        pin: &Pin,
+    ) -> Result<(Manifest, Self), ModelError> {
+        Self::open_with_base_core(source, base_source, Some(pin))
+    }
+
+    fn open_with_base_core(
         mut source: S,
         mut base_source: S,
+        pin: Option<&Pin>,
     ) -> Result<(Manifest, Self), ModelError> {
         let manifest_blob = get_meta(&mut source, MANIFEST)?;
         if is_encrypted_blob(&manifest_blob) {
@@ -81,8 +124,10 @@ impl<S: PackageSource> PackageReader<S> {
                 "gói đã mã hóa, cần mật khẩu".into(),
             ));
         }
+        let index_bytes = get_meta(&mut source, INDEX)?;
+        Pin::check(pin, &index_bytes, &manifest_blob)?;
         let manifest: Manifest = parse(&manifest_blob, MANIFEST)?;
-        let index: PackageIndex = parse(&get_meta(&mut source, INDEX)?, INDEX)?;
+        let index: PackageIndex = parse(&index_bytes, INDEX)?;
         validate_index(&index)?;
         let Some(r) = &manifest.base else {
             return Err(ModelError::InvalidPackage(
@@ -106,13 +151,40 @@ impl<S: PackageSource> PackageReader<S> {
     /// Như `open_with_base` cho gói tăng dần **đã mã hóa**: `key` của gói tăng dần, `base_key` của gói nền (từ
     /// `unlock_with_base`). Hai manifest được xác thực lại từ byte vừa đọc. Trộn mã hóa/không mã hóa → lỗi.
     pub fn open_encrypted_with_base(
+        source: S,
+        key: &PackageKey,
+        base_source: S,
+        base_key: &PackageKey,
+    ) -> Result<(Manifest, Self), ModelError> {
+        Self::open_encrypted_with_base_core(source, key, base_source, base_key, None)
+    }
+
+    /// Như `open_encrypted_with_base`, và byte đọc lại của gói tăng dần phải đúng bản đã mở khóa (`keys.pin` từ
+    /// `unlock_with_base`/`unlock_find_base`). Gói nền được khóa qua `manifest.base` của chính manifest đó.
+    pub fn open_encrypted_with_base_pinned(
+        source: S,
+        key: &PackageKey,
+        base_source: S,
+        base_key: &PackageKey,
+        pin: &Pin,
+    ) -> Result<(Manifest, Self), ModelError> {
+        Self::open_encrypted_with_base_core(source, key, base_source, base_key, Some(pin))
+    }
+
+    fn open_encrypted_with_base_core(
         mut source: S,
         key: &PackageKey,
         mut base_source: S,
         base_key: &PackageKey,
+        pin: Option<&Pin>,
     ) -> Result<(Manifest, Self), ModelError> {
-        let p =
-            crypt::open_encrypted_parts_with_base(&mut source, key, &mut base_source, base_key)?;
+        let p = crypt::open_encrypted_parts_with_base(
+            &mut source,
+            key,
+            &mut base_source,
+            base_key,
+            pin,
+        )?;
         let mut reader = Self::build(source, &p.manifest, p.index, Some(p.key));
         reader.base = Some(BaseSide {
             source: base_source,
@@ -324,14 +396,17 @@ impl<S: PackageSource> Read for StreamReader<'_, S> {
 pub(crate) fn read_plain(
     source: &mut impl PackageSource,
     manifest_blob: &[u8],
+    pin: Option<&Pin>,
 ) -> Result<(Manifest, PackageIndex), ModelError> {
     if is_encrypted_blob(manifest_blob) {
         return Err(ModelError::InvalidPackage(
             "gói đã mã hóa, cần mật khẩu".into(),
         ));
     }
+    let index_bytes = get_meta(source, INDEX)?;
+    Pin::check(pin, &index_bytes, manifest_blob)?;
     let manifest: Manifest = parse(manifest_blob, MANIFEST)?;
-    let index: PackageIndex = parse(&get_meta(source, INDEX)?, INDEX)?;
+    let index: PackageIndex = parse(&index_bytes, INDEX)?;
     validate(&manifest, &index, None)?;
     Ok((manifest, index))
 }

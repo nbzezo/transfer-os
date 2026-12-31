@@ -105,16 +105,19 @@ mod tests {
 
     #[test]
     fn resolves_under_root() {
+        // Kết quả mong đợi dựng bằng `join` theo từng thành phần, không viết sẵn chuỗi có `\`,
+        // để test chạy được cả trên Linux (ở đó `\` không phải dấu phân cách của `PathBuf`).
+        let base = r"C:\Users\newuser";
         let p = LogicalPath::new(profile(), r"Documents\Báo cáo\a.txt").unwrap();
         assert_eq!(
-            p.resolve(r"C:\Users\newuser").unwrap(),
-            PathBuf::from(r"C:\Users\newuser\Documents\Báo cáo\a.txt")
+            p.resolve(base).unwrap(),
+            PathBuf::from(base)
+                .join("Documents")
+                .join("Báo cáo")
+                .join("a.txt")
         );
         let root = LogicalPath::new(profile(), "").unwrap();
-        assert_eq!(
-            root.resolve(r"C:\Users\newuser").unwrap(),
-            PathBuf::from(r"C:\Users\newuser")
-        );
+        assert_eq!(root.resolve(base).unwrap(), PathBuf::from(base));
     }
 
     #[test]

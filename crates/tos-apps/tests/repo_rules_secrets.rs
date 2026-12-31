@@ -8,82 +8,8 @@ use std::path::Path;
 use tos_apps::load_rules;
 use tos_apps::rules::glob_match;
 
-/// Thư mục không bao giờ chép, viết theo `%USERPROFILE%`. Trong mẫu, `*` khớp một thành phần (glob).
-const NEVER_DIRS: &[&str] = &[
-    r"%USERPROFILE%\AppData\Local\Microsoft\Credentials",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Credentials",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Protect",
-    r"%USERPROFILE%\AppData\Local\Microsoft\Vault",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Vault",
-    r"%USERPROFILE%\AppData\Local\Microsoft\TokenBroker",
-    r"%USERPROFILE%\AppData\Local\Microsoft\IdentityCache",
-    r"%USERPROFILE%\AppData\Local\Microsoft\OneAuth",
-    r"%USERPROFILE%\AppData\Local\Microsoft\Office\Licenses",
-    r"%USERPROFILE%\AppData\Local\Microsoft\Office\*.0\Licensing",
-    r"%USERPROFILE%\AppData\Local\.IdentityService",
-    // Token Azure CLI; `config`, `clouds.config` thì được.
-    r"%USERPROFILE%\.azure\msal_token_cache*",
-    r"%USERPROFILE%\.azure\msal_http_cache*",
-    r"%USERPROFILE%\.azure\service_principal_entries*",
-    r"%USERPROFILE%\.azure\accessTokens.json",
-    // Hồ sơ Electron/WebView2 (cookie, token đăng nhập Microsoft) của Teams cổ điển, Teams mới, Skype.
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Teams",
-    r"%USERPROFILE%\AppData\Local\Packages\MSTeams_*",
-    r"%USERPROFILE%\AppData\Roaming\Microsoft\Skype for Desktop",
-    r"%USERPROFILE%\AppData\Local\Packages\Microsoft.AAD.BrokerPlugin_*",
-    // .ost/.nst, .pst, RoamCache: chỉ module Outlook (P4-9) chọn từng file, quy tắc không chép thư mục này.
-    r"%USERPROFILE%\AppData\Local\Microsoft\Outlook",
-    // Bộ đệm ảnh bitmap màn hình các phiên RDP: lộ nội dung máy từ xa, vô dụng trên máy mới.
-    r"%USERPROFILE%\AppData\Local\Microsoft\Terminal Server Client\Cache",
-];
-
-/// Đuôi file không bao giờ chép: bộ đệm hộp thư Exchange/M365/IMAP, đồng bộ lại từ máy chủ.
-const NEVER_EXT: &[&str] = &[".ost", ".nst"];
-
-/// Khóa HKCU không bao giờ chép. `*.0` khớp số phiên bản Office (12.0…16.0), không khớp `Office\Teams`.
-const NEVER_KEYS: &[&str] = &[
-    r"HKCU\SOFTWARE\Microsoft\Office\*.0\Outlook\Profiles",
-    r"HKCU\SOFTWARE\Microsoft\Office\*.0\Common\Identity",
-    r"HKCU\SOFTWARE\Microsoft\Office\*.0\Common\Licensing",
-    // Không theo phiên bản: chưa kiểm hết nội dung, muốn chép khóa con nào phải liệt kê và được duyệt.
-    r"HKCU\SOFTWARE\Microsoft\Office\Common",
-    r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles",
-    r"HKCU\SOFTWARE\Microsoft\IdentityCRL",
-    r"HKCU\SOFTWARE\Microsoft\Protected Storage System Provider",
-];
-
-/// Thành phần chữ thường, biến hồ sơ quy về `%USERPROFILE%`, hive quy về `hkcu`/`hklm`.
-fn parts(path: &str) -> Vec<String> {
-    let mut p = path.replace('/', r"\");
-    for (var, full) in [
-        ("%APPDATA%", r"%USERPROFILE%\AppData\Roaming"),
-        ("%LOCALAPPDATA%", r"%USERPROFILE%\AppData\Local"),
-        ("HKEY_CURRENT_USER", "HKCU"),
-        ("HKEY_LOCAL_MACHINE", "HKLM"),
-    ] {
-        if p.len() >= var.len() && p[..var.len()].eq_ignore_ascii_case(var) {
-            p = format!("{full}{}", &p[var.len()..]);
-        }
-    }
-    p.split('\\')
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// `path` nằm trên, bằng hoặc dưới mẫu `never` (so từng thành phần, `*` trong mẫu là glob).
-fn overlaps(never: &str, path: &str) -> bool {
-    let (n, p) = (parts(never), parts(path));
-    n.iter().zip(&p).all(|(n, p)| glob_match(n, p))
-}
-
-fn hits(path: &str, never: &[&str]) -> Vec<String> {
-    never
-        .iter()
-        .filter(|n| overlaps(n, path))
-        .map(|n| n.to_string())
-        .collect()
-}
+mod common;
+use common::never::{NEVER_DIRS, NEVER_EXT, NEVER_KEYS, hits, overlaps, parts};
 
 #[test]
 fn overlap_compares_whole_components() {
@@ -195,6 +121,9 @@ enum Group {
     Session,
     /// C: bí mật gắn máy (DPAPI) hoặc kho mật khẩu của app: không chép, hướng dẫn trong `post`.
     Bound,
+    /// Mã tự chạy trên máy mới (lối tắt Startup, khóa Run, hồ sơ PowerShell; lead chính, #128): không phải bí mật
+    /// nhưng chép sang là chạy mã của máy cũ. `sensitive: true` (mặc định không tích) và `notes` cảnh báo.
+    Autorun,
 }
 use Group::*;
 
@@ -258,6 +187,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("inkscape", Plain),
     ("insomnia", Session),
     ("irfanview", Plain),
+    ("itaxviewer", Plain),
     ("itunes", Session),
     ("jetbrains-ides", Bound),
     ("joplin", Session),
@@ -295,6 +225,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("onedrive-settings", Session),
     ("openvpn", Portable),
     ("opera", Session),
+    ("outlook-new", Session),
     ("paint-net", Plain),
     ("pdf-xchange-editor", Plain),
     ("pip-configuration", Portable),
@@ -302,11 +233,10 @@ const GROUPS: &[(&str, Group)] = &[
     ("pnpm-configuration", Portable),
     ("postman", Session),
     ("powerbi-desktop", Session),
-    ("powershell-profiles", Plain),
+    ("powershell-profiles", Autorun),
     ("process-hacker", Plain),
     ("putty-sessions", Portable),
     ("qbittorrent", Portable),
-    ("qbittorrent-settings", Portable),
     ("razer-synapse", Session),
     ("rdp-connection-history", Plain),
     ("remote-desktop-manager", Portable),
@@ -326,13 +256,14 @@ const GROUPS: &[(&str, Group)] = &[
     ("spotify-preferences", Session),
     ("sql-server-management-studio", Bound),
     ("ssh-keys", Portable),
-    ("startup-programs", Plain),
+    ("startup-programs", Autorun),
     ("steam", Session),
     ("sticky-notes", Plain),
     ("sublime-text-settings", Plain),
     ("sumatrapdf", Plain),
     ("tableau", Session),
     ("tailscale", Session),
+    ("tct-esigner", Bound),
     ("teamviewer", Session),
     ("telegram", Session),
     ("terraform", Portable),
@@ -353,7 +284,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("vs-code", Plain),
     ("whatsapp", Session),
     ("windows-quick-access-pins", Plain),
-    ("windows-task-scheduler-custom-tasks", Plain),
+    ("windows-task-manager-settings", Plain),
     ("windows-terminal", Plain),
     ("windsurf-ide", Plain),
     ("winmerge", Plain),
@@ -445,6 +376,8 @@ const SESSION_DIRS: &[&str] = &[
     r"%APPDATA%\obs-studio\basic\profiles",
     // Zalo: chưa tách được tin nhắn khỏi phiên đăng nhập (chờ thử máy thật).
     r"%LOCALAPPDATA%\ZaloPC",
+    // VS Code: state.vscdb của globalStorage giữ phiên GitHub/Microsoft và token tiện ích (P4-7).
+    r"%APPDATA%\Code\User\globalStorage",
 ];
 
 /// Khóa cũ của quy tắc nhóm B/C; như `SESSION_DIRS`.
@@ -617,7 +550,7 @@ const PORTABLE_DIRS: &[(&str, &str)] = &[
     ("libreoffice", r"%APPDATA%\LibreOffice\4\user\"),
     // Cài đặt, torrent đang tải (BT_backup có tracker kèm passkey).
     ("qbittorrent", r"%APPDATA%\qBittorrent\"),
-    ("qbittorrent-settings", r"%LOCALAPPDATA%\qBittorrent\"),
+    ("qbittorrent", r"%LOCALAPPDATA%\qBittorrent\"),
     // Hồ sơ Wireshark (bảng khóa giải mã).
     ("wireshark", r"%APPDATA%\Wireshark\"),
     // Cấu hình Beyond Compare, hồ sơ kết nối FTP/đám mây.
@@ -660,7 +593,7 @@ fn listed(list: &[(&str, &str)], slug: &str, item: &str) -> bool {
 /// Vi phạm của một quy tắc thuộc nhóm `g`.
 fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
     let mut bad = Vec::new();
-    if (g == Portable) != r.sensitive {
+    if matches!(g, Portable | Autorun) != r.sensitive {
         bad.push(format!("{slug}: nhóm {g:?} mà sensitive = {}", r.sensitive));
     }
     for f in &r.files {
@@ -708,6 +641,9 @@ fn violations(slug: &str, g: Group, r: &tos_apps::AppRule) -> Vec<String> {
         if matches!(g, Session | Bound) && !listed(SAFE_KEYS, slug, k) {
             bad.push(format!("{slug}: nhóm {g:?} chép khóa {k} chưa được duyệt"));
         }
+    }
+    if g == Autorun && r.notes.iter().all(|n| n.trim().is_empty()) {
+        bad.push(format!("{slug}: nhóm {g:?} cần notes cảnh báo"));
     }
     if matches!(g, Session | Bound) && r.post.iter().all(|p| p.trim().is_empty()) {
         bad.push(format!("{slug}: nhóm {g:?} cần post hướng dẫn"));
@@ -863,6 +799,38 @@ fn violations_catch_each_case() {
         &fake(&[r"%APPDATA%\obsidian\obsidian.json"], &[], false, &post),
     );
     ok("zalo", Session, &fake(&[], &[], false, &post));
+    // Mã tự chạy: phải `sensitive` (mặc định không tích) và có `notes` cảnh báo; vẫn không được chạm bí mật nhóm A.
+    let startup = r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\";
+    let run = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    let warned = |mut r: tos_apps::AppRule| {
+        r.notes = vec!["Tự chạy khi đăng nhập; mặc định không tích.".into()];
+        r
+    };
+    bad(
+        "x",
+        Autorun,
+        &warned(fake(&[startup], &[run], false, &[])),
+        "sensitive",
+    );
+    bad(
+        "x",
+        Autorun,
+        &fake(&[startup], &[run], true, &[]),
+        "notes cảnh báo",
+    );
+    bad(
+        "x",
+        Autorun,
+        &warned(fake(&[r"%USERPROFILE%\.ssh\"], &[], true, &[])),
+        "không thuộc nhóm A",
+    );
+    bad(
+        "x",
+        Plain,
+        &warned(fake(&[startup], &[run], true, &[])),
+        "sensitive",
+    );
+    ok("x", Autorun, &warned(fake(&[startup], &[run], true, &[])));
     // Quy tắc thường không chạm gì cấm thì qua.
     ok(
         "x",

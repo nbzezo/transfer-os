@@ -18,8 +18,8 @@
 //! | 4 | có quy tắc (`rule`) | Xanh | `CopyWhole`, hoặc `ManualOnly` nếu bị cấm chép nguyên khối |
 //! | 5 | còn lại (mã winget dưới ngưỡng hay `Fuzzy`, không có mã) | Vàng | như dòng 4 |
 //!
-//! Chép nguyên khối bị cấm khi `blocks` có `Driver`, `System`, `Packaged` hoặc `InstallDirUnmapped` (ADR 0013 mục 5,
-//! ADR 0014 mục 7). Mức Đỏ luôn
+//! Chép nguyên khối bị cấm khi `blocks` có `Driver`, `System`, `Packaged`, `InstallDirUnmapped` hoặc
+//! `ComponentsUnreadable` (ADR 0013 mục 5, ADR 0014 mục 7). Mức Đỏ luôn
 //! đi cùng `Driver`/`Antivirus`/`MachineLicense`, đúng ràng buộc `Manifest::check_apps`.
 //!
 //! Khác kiến trúc **không** đổi mức hay chiến lược (ADR 0013 mục 1, 5): đó là việc của planner phía đích. Với
@@ -83,12 +83,16 @@ pub fn forces_red(blocks: &[AppBlock]) -> bool {
     })
 }
 
-/// `blocks` cấm chép nguyên khối (ADR 0013 mục 5; ADR 0014 mục 7 thêm `InstallDirUnmapped`).
+/// `blocks` cấm chép nguyên khối (ADR 0013 mục 5; ADR 0014 mục 7 thêm `InstallDirUnmapped`, `ComponentsUnreadable`).
 pub fn forbids_copy_whole(blocks: &[AppBlock]) -> bool {
     blocks.iter().any(|b| {
         matches!(
             b,
-            AppBlock::Driver | AppBlock::System | AppBlock::Packaged | AppBlock::InstallDirUnmapped
+            AppBlock::Driver
+                | AppBlock::System
+                | AppBlock::Packaged
+                | AppBlock::InstallDirUnmapped
+                | AppBlock::ComponentsUnreadable
         )
     })
 }
@@ -221,6 +225,9 @@ pub fn block_reason(b: AppBlock) -> &'static str {
         AppBlock::Packaged => "Là gói Microsoft Store, chỉ cài lại được.",
         AppBlock::InstallDirUnmapped => {
             "Thư mục cài nằm ngoài Program Files và hồ sơ người dùng, không chép nguyên khối được."
+        }
+        AppBlock::ComponentsUnreadable => {
+            "Không đọc được dịch vụ, tác vụ định kỳ, lối tắt hay đăng ký COM của ứng dụng, không chép nguyên khối được."
         }
     }
 }

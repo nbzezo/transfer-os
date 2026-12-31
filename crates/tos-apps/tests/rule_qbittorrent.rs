@@ -59,17 +59,18 @@ fn matches_real_display_names_only() {
 fn resolves_for_one_user() {
     let t = this_rule().resolve(&[user()], None).unwrap();
     let sid = Sid(USER.into());
+    // Gồm cả phần của quy tắc trùng `qbittorrent-settings` cũ (#128): `qBittorrent.ini` nằm trong thư mục Roaming.
+    let dir = |rel: &str| FileTarget {
+        path: LogicalPath::new(PathRoot::Profile(sid.clone()), rel).unwrap(),
+        is_dir: true,
+        owner: Some(sid.clone()),
+    };
     assert_eq!(
         t.files,
-        [FileTarget {
-            path: LogicalPath::new(
-                PathRoot::Profile(sid.clone()),
-                r"AppData\Roaming\qBittorrent"
-            )
-            .unwrap(),
-            is_dir: true,
-            owner: Some(sid.clone()),
-        }]
+        [
+            dir(r"AppData\Roaming\qBittorrent"),
+            dir(r"AppData\Local\qBittorrent")
+        ]
     );
     assert!(t.registry.is_empty() && t.excludes.is_empty());
     assert!(t.sensitive);

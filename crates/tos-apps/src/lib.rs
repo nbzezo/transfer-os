@@ -14,18 +14,26 @@
 //! | [`install`] | P4-6 cài trên máy đích |
 //! | [`browser`] | P4-8 trình duyệt |
 //! | [`outlook`] | P4-9 Outlook |
+//! | [`never`] | Đường dẫn/khóa không bao giờ chép (dùng chung) |
 //! | [`runtime`] | P5-4 runtime app tầng B cần |
+//! | [`tier_b`] | P5-1 phần tầng B của `AppRecord` (thành phần, exe chính, chặn), logic thuần |
 //!
 //! Quy tắc từng app (P4-7) là file `rules/apps/<slug>.json` và test `tests/rule_<slug>.rs`, không sửa mã ở đây.
 
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod browser;
+pub mod build;
 pub mod classify;
 pub mod heuristic;
 pub mod install;
+pub mod never;
 pub mod outlook;
 pub mod rules;
 pub mod runtime;
 pub mod scan;
+pub mod tier_b;
 pub mod winget;
 
 pub use rules::{AppRule, PATH_VARS, load_rules, slug};

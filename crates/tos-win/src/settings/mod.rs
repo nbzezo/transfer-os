@@ -29,6 +29,7 @@
 //!   `HKCU\Software\TransferOS-test\<tên duy nhất>` (xóa khi xong); test không đụng cài đặt thật.
 
 pub mod certificate;
+pub mod classes;
 pub mod cloud;
 pub(crate) mod common;
 pub mod credential;
@@ -36,6 +37,7 @@ pub mod devconfig;
 pub mod drive;
 pub mod env;
 pub mod font;
+pub mod guard;
 pub(crate) mod hive;
 pub mod hosts;
 pub mod personalization;
@@ -44,8 +46,11 @@ pub mod printer;
 pub mod proxy;
 pub mod regional;
 pub mod service;
+pub mod shortcut;
 pub mod space;
 pub(crate) mod stream;
 pub mod task;
 pub mod vpn;
 pub mod wifi;
+
+pub use guard::{runs_elevated, sddl_secure};

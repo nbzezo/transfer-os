@@ -76,8 +76,8 @@ trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó
 | 10 | Gửi qua mạng: ghim, mã ghép đôi | transport | Không: chỉ trong bộ nhớ | Giữ |
 | 11 | Privilege trên token, `AwakeGuard`, named pipe, UAC | agent, CLI, GUI | Không ghi đĩa | — |
 
-Log: agent không cài subscriber ghi file; GUI chỉ `eprintln`; tos-cli vai gửi chỉ in màn hình. Không có file log trên máy
-nguồn. Giữ như vậy: thêm log file cho vai gửi phải đặt trên ổ đích của gói hoặc qua ADR khác.
+Log: agent ghi nhật ký **mở trễ theo vai** (mục 8): máy nguồn chỉ trong RAM. GUI chỉ `eprintln`; tos-cli vai gửi chỉ in
+màn hình. Không có file log trên máy nguồn. Thêm log file cho vai gửi phải đặt trên ổ đích của gói hoặc qua ADR khác.
 
 ### 4. Điều kiện cho bản chép hive (ngoại lệ tạm, mục 3 dòng 4)
 
@@ -124,6 +124,88 @@ Thư mục OneDrive/Google Drive nằm trên ổ của máy nguồn, nên xuất
 Dòng cấm "Ghi lên máy nguồn. Máy nguồn chỉ được đọc." thêm: "Ngoại lệ và việc mở trễ theo vai: ADR 0018." Ngoại lệ mới
 phải qua ADR sửa đổi ADR 0018.
 
+### 8. Nhật ký agent mở trễ theo vai (CP-6, 2026-12-12)
+
+Bổ sung ADR 0008 (không mật khẩu, không đường dẫn người dùng, không dữ liệu mục trong nhật ký). Trước CP-6 agent không
+dựng subscriber nào, nên mọi dòng `tracing` của agent (kể cả thời gian Argon2) mất. tos-agent **không phải service**:
+GUI mở nó qua UAC mỗi lần chạy, trước khi biết vai, nên không được mở file nhật ký lúc khởi động (như staging, mục 2).
+
+- **Vùng đệm RAM trước.** Subscriber dựng ở đầu `win::run` (sau `take_env_var_at_startup`, `harden_dll_search` và đọc
+  tham số), ghi vào vùng đệm RAM 256 KiB (đầy thì bỏ dòng cũ nhất). Mã: `tos_core::agent_log::AgentLog`.
+- **File mở ở lần đầu agent làm việc của máy đích**, sau khi lệnh đã qua kiểm vai và trạng thái, trước lần ghi đĩa
+  đầu của lệnh đó: `Pair { role: Target }` (trước khi `NetPairing::start` tạo `incoming`), `Unlock` (đã tìm thấy gói
+  nhận qua mạng), `ImportFrom` (mở được gói, máy chưa ở vai nguồn), `Start` máy đích (đã có gói), `Rollback` (có
+  journal của gói). Lệnh bị từ chối trước đó không mở file. Mở xong thì xả vùng đệm vào file theo thứ tự.
+- **Vai nguồn khóa vĩnh viễn trong tiến trình.** `Scan`, `ExportTo` (sau kiểm mật khẩu, trước gói nền), `Pair { role:
+  Source }` (sau kiểm của chúng): file đang mở thì ghi một dòng cố định "agent chuyển sang vai máy nguồn, ngừng ghi nhật
+  ký" rồi đóng; chưa mở thì không mở chỉ để ghi dòng này. Dòng này qua cùng đường kiểm cỡ như mọi dòng. Luồng khác đang
+  mở file thì chờ mở xong rồi mới đóng, nên sau khi chuyển vai không còn đường nào tạo file. Từ đó tới khi agent thoát
+  chỉ RAM, kể cả khi sau đó có lệnh máy đích: dòng của vai nguồn đang trong RAM không bao giờ ra đĩa. Agent hôm nay
+  không chặn đổi vai trong một tiến trình.
+- **Vị trí và quyền.** `%ProgramData%\TransferOS\logs\agent.log` (`--data-dir` của bản debug thì dưới thư mục đó).
+  Gốc và `logs` mở hay tạo bằng `open_data_root` (mục 9); rồi `logs` mở từ gốc ổ theo handle, không đi qua liên kết,
+  không `create_dir_all`; chủ sở hữu Administrators, DACL được bảo vệ Administrators + SYSTEM (như `staging`). File mới tạo với security descriptor
+  gắn lúc tạo, chủ sở hữu Administrators **tường minh**. File có sẵn chỉ dùng khi không phải liên kết, chủ sở hữu là
+  Administrators hoặc SYSTEM, và có đúng một liên kết cứng; không thì chỉ RAM, không xóa, không sửa. Mở ghi nối, chia sẻ
+  chỉ đọc: quản trị viên đọc được khi agent chạy; agent thứ hai (hai GUI) không mở được → chỉ RAM, không tạo file thứ
+  hai. Mã: `tos_win::logfile`.
+- **Cỡ.** Tối đa 3 file × 10 MiB (`agent.log`, `agent.1.log`, `agent.2.log`), xoay vòng lúc mở và trước khi một dòng
+  làm vượt cỡ; mọi lần ghi (cả xả RAM) qua một đường kiểm cỡ. Mỗi dòng tối đa 4 KiB kể cả dấu cắt, cắt không giữa một
+  ký tự UTF-8. Xoay không được (người khác đang mở file cũ không cho xóa) → chỉ RAM, không ghi vượt cỡ. File cũ khi xoay
+  chỉ đổi tên/xóa (không ghi vào), nên không kiểm chủ sở hữu.
+- **Mức cố định, không `RUST_LOG`.** Agent thừa hưởng môi trường của GUI (người dùng kiểm soát) và mức debug/trace của
+  crate bên thứ ba có thể ghi dữ liệu khung hay header. Crate `tos-*` mức `info`, crate khác `warn`. `--log-debug` (chỉ
+  bản debug, như `--no-elevate`) nâng `tos-*` lên `debug`. Không có đường nào từ GUI hay IPC đổi mức. tos-cli dùng cùng
+  bộ lọc (`tos_core::agent_log::log_filter`): file `info`, màn hình `warn`, `--log-debug` (có ở bản phát hành vì
+  tos-cli chạy bằng quyền người gõ lệnh và ghi ra nơi họ chọn) chỉ nâng `tos-*`.
+- **Panic hook** thay hook mặc định: chỉ vị trí (file:dòng) và một câu cố định, không đọc payload (có thể chứa giá trị
+  đã format). Panic ngay trong lúc giữ khóa nhật ký thì bỏ qua (tránh tự khóa).
+- **Nội dung.** Dòng lỗi phía máy đích không ghi câu lỗi có đường dẫn: chỉ mã mục, mã gói, mã OS (rà ở CP-6:
+  `applier` "apply failed", `journal` "undo failed", hoàn tác thư mục, `regkey` áp/hoàn tác khóa, staging, file sao lưu
+  phiên user). Thời gian Argon2 máy đích: `Unlock` ("package unlocked") và `ImportFrom` ổ rời ("drive package
+  unlocked"); máy nguồn vẫn đo bằng bấm giờ.
+- **Ngoài phạm vi.** Lệnh "xuất nhật ký" ở máy nguồn ra thư mục người dùng chọn: nếu cần thì đưa người dùng quyết, như
+  một ngoại lệ sửa ADR này.
+
+### 9. Thư mục dữ liệu chỉ admin từ lần tạo đầu (CP-7, 2026-12-12)
+
+Trước CP-7, `journal`, kho gói, báo cáo, `tos-cli receive` tạo `%ProgramData%\TransferOS` bằng `create_dir_all`: gốc
+mang ACL kế thừa của `ProgramData`, nơi mọi user được tạo thư mục. Một user thường có thể tạo sẵn gốc hay mục con (hoặc
+junction) trước khi agent chạy, hay mở handle trong lúc gốc còn ACL kế thừa và giữ quyền đó sau khi DACL bị đổi.
+
+- **Một hàm mở gốc**: `tos_win::data_root::open_data_root(data_dir)`, qua `FsOps::open_data_root` (tos-core), gọi trước
+  lần ghi đầu của máy đích: agent `enter_target` (`Pair { role: Target }`, `ImportFrom`, `Unlock`, `Start`, `Rollback`),
+  `NetPairing::start`, `StagingRoot::open`, `LogDir::open`; `tos-cli` `Env::enter_data_dir` (`import`, `receive`,
+  `rollback`, `accept`). Mở cha theo handle không đi theo liên kết, so `VolumeSerialNumber` + `FileId` với known folder;
+  tạo gốc rồi sáu mục con (`incoming`, `packages`, `journal`, `logs`, `staging`, `reports`) bằng `NtCreateFile`
+  `FILE_CREATE` với security descriptor gắn **lúc tạo**: `O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`. Bên dưới (journal,
+  `packages\<mã>`, `reports\<mã>`) chỉ tạo từng cấp (`tos_core::create_one`), không bao giờ tạo gốc.
+- **Có sẵn thì so đúng mẫu, lệch thì từ chối, không sửa**: chủ sở hữu BA hay SY; DACL có cờ `P` (chỉ thêm được `AI`,
+  `AR`); đúng hai ACE allow BA và SY, `FA`, `OICI`; không ACE thừa, không deny, không ACE kế thừa. Gốc hay mục con là
+  junction/symlink → từ chối **kể cả khi SD khớp**. Lý do không đặt lại DACL: handle mở từ trước giữ quyền đã cấp, và
+  cháu của cây cũ vẫn mang ACL cũ. Tên lạ trong gốc để yên.
+- **Báo lỗi**: `ModelError::DataDirUntrusted` / `WinError::DataDirUntrusted`, câu cố định
+  `tos_model::DATA_DIR_UNTRUSTED` ("Thư mục dữ liệu của Transfer OS có quyền không đúng. Nhờ IT xóa thư mục bằng quyền
+  quản trị rồi chạy lại."), không đường dẫn người dùng. IPC `ErrorCode::DataDirUntrusted` (`data_dir_untrusted`, không
+  tăng `PROTOCOL_VERSION`, như ADR 0016); GUI hiện nguyên văn. `tos-cli` mã thoát 11 `EXIT_DATA_DIR`, câu có đường cố
+  định `%ProgramData%\TransferOS` và việc IT phải làm (HUONG-DAN-IT mục 7.1).
+- **Không đọc biến môi trường**: `ProgramData`, `PROGRAMDATA`, `ALLUSERSPROFILE` không được đọc ở mã phát hành (test
+  `tos-win/tests/cp7_guard.rs` quét cả workspace); `SHGetKnownFolderPath(FOLDERID_ProgramData)` cờ mặc định, một hàm
+  `tos_win::data_root::program_data_dir` cho cả ba nơi dùng: thư mục dữ liệu, `PathRoot::ProgramData` máy nguồn
+  (`source_path`), `TargetMachine::program_data` máy đích. Hai nơi sau đổi hành vi chỉ khi biến môi trường từng bị
+  sửa khác known folder.
+- **Không chọn thư mục khác ở bản phát hành**: `tos-cli` không có `--data-dir`; `tos-agent --data-dir` chỉ bản debug
+  (`cfg(debug_assertions)`), in cảnh báo stderr, tin thư mục cha như đã cho; bản phát hành gặp tham số này thoát mã 2
+  (`Test-PortablePackage.ps1` kiểm trên gói portable).
+- **Token không admin**: bản phát hành trả `WinError::NotElevated` (tos-cli mã 3), không bao giờ tạo gốc do user sở
+  hữu. Chỉ test và bản debug (`cfg(any(test, debug_assertions))`) dùng mẫu chủ sở hữu = user hiện tại, thêm ACE của
+  user đó (như `WinFs::protect_dir`).
+- **Không dùng đường volume GUID**: rủi ro còn lại là `DosDevices` của phiên (user ánh xạ lại chữ ổ): agent chạy bằng
+  token admin của cùng user nên thấy cùng ánh xạ; ghi nhận, chưa xử lý, vì FileId của cha phải khớp known folder.
+
+Hệ quả: user thường chỉ gây được **từ chối dịch vụ** (tạo sẵn thư mục sai quyền thì Transfer OS dừng, IT xóa rồi chạy
+lại), không nâng quyền được. Máy đã chạy bản thử trước CP-7 phải xóa thư mục một lần.
+
 ## Ảnh hưởng
 
 | Làn | Việc |
@@ -133,7 +215,9 @@ phải qua ADR sửa đổi ADR 0018.
 | W (`tos-win`) | Bản chép hive theo mục 4 (tên ngẫu nhiên, DACL); về lâu dài đọc hive offline từ bản chụp. Dò `BusType` nếu cần. |
 | tos-apps | `winget export` không ghi `%TEMP%` máy nguồn khi nối (mục 3 dòng 8). |
 
-Không đổi hợp đồng `tos-model`, `tos-ipc`, schema.
+Mục 1–8 không đổi hợp đồng `tos-model`, `tos-ipc`, schema. Mục 9 (CP-7, làn C) thêm `ModelError::DataDirUntrusted` và
+hằng `DATA_DIR_UNTRUSTED` (`tos-model`), `ErrorCode::DataDirUntrusted` (`tos-ipc`, schema, `types.ts` sinh lại), phương
+thức `FsOps::open_data_root` (`tos-core`).
 
 ## Kiểm tra
 
@@ -147,6 +231,20 @@ Không đổi hợp đồng `tos-model`, `tos-ipc`, schema.
 - GUI (làn U): không còn `%LOCALAPPDATA%\com.transferos.gui\EBWebView` sau khi chạy từ máy sạch; thư mục dữ liệu nằm
   trong `%TEMP%\tos-wv-*` và bị xóa sau khi đóng app; giết tiến trình thì lần mở sau dọn; mở hai GUI cùng lúc không xóa
   thư mục của nhau (kiểm bằng tay trên máy thật, ghi trong PR); không còn `sessionStorage` trong mã.
+- CP-6 (mục 8): `tos-core` `agent_log` (vùng đệm trước khi mở, xoay vòng ≤ 3 file, dòng dài bị cắt, agent thứ hai chỉ
+  RAM, vai nguồn trước/sau vai đích, panic không ghi payload, `RUST_LOG=trace` không có tác dụng, `--log-debug` không
+  nâng crate ngoài; panic và `RUST_LOG` chạy trong tiến trình con); `tos-win` `logfile` (junction ở `logs`, file có sẵn
+  chủ khác, hardlink, agent thứ hai, xoay tên); `tos-agent` `log_tests` (máy đích: `ImportFrom` sai mật khẩu gói và gói
+  nền rồi đúng, gói dưới thư mục đánh dấu → có dòng Argon2, không mật khẩu, không đường dẫn; máy nguồn: `Hello`, `Scan`,
+  `ExportTo` có mật khẩu → không có `logs`, thư mục xuất không có `*.log`; đổi vai hai chiều; lệnh máy đích bị từ chối
+  không mở file; hàm kiểm "không lộ" có test bắt lộ).
+
+- CP-7 (mục 9): `tos-win` `data_root` (mẫu SD từng kiểu lệch; tạo mới đúng SD, không ACE kế thừa, gọi lại không đổi;
+  gốc có sẵn kế thừa, thêm ACE, mục con kế thừa → từ chối, không sửa; gốc hay mục con là junction → từ chối, không tạo
+  gì ở đích; cha không phải thư mục tin cậy; known folder); `tos-core` `win_fs_data_root_*` (admin: chủ sở hữu BA và
+  đúng SDDL, gốc cũ/chủ lạ/ACE Users bị từ chối, junction ở gốc và từng mục con, staging và nhật ký cũng dừng);
+  `tos-ipc` `cp7`; `tos-cli` mã 11; `cp7_guard` (biến môi trường, `create_dir_all`); gói portable: `tos-agent
+  --data-dir` thoát 2.
 
 ## Hệ quả
 
@@ -178,6 +276,11 @@ Codex (`codex exec -s read-only`, 2026-12-10) nêu 11 điểm, sửa cả 11:
 10. File hive không nhận DACL của thư mục → ACE kế thừa OI|CI.
 11. Mục 6 trái ADR 0015 (bắt buộc mã hóa) và tin nhánh so chuỗi → theo ADR 0015; đường ghi phải giải được; loại thư mục
     gói khỏi phần quét trước khi chụp; không có xác nhận "đã nhận" cho máy nguồn.
+
+Mục 9 (CP-7): Codex phản biện ba vòng (2026-12-12). Vòng 1 chặn đặt lại DACL (handle mở trước, cháu của cây cũ), cha
+`--data-dir` không tin được, biến môi trường `ProgramData` → từ chối thay vì sửa, known folder + FileId, `--data-dir` chỉ
+debug. Vòng 2 chặn mẫu SD chưa chặt và so chuỗi đường dẫn → so đúng mẫu, so FileId. Vòng 3: `--data-dir` bản debug chạy
+bằng admin vẫn hở → lead chính chấp nhận là ngoài mô hình đe dọa, kèm cảnh báo stderr và kiểm mã 2 ở bản phát hành.
 
 Lead chính duyệt (2026-12-10): xác nhận hai chỗ lệch so với lời người dùng (ACL WebView2 chỉ thêm đúng ACE tài liệu yêu
 cầu, không cấp quyền ghi cho `Users`/`Everyone`/`Authenticated Users`; staging mở ở lần `stage_user_item` đầu tiên, khóa

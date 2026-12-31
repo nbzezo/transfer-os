@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use tos_model::{
     AppChoice, AppRecord, AppStrategy, ApplyContext, Arch, Check, CheckCode, CheckSeverity,
     ConflictPolicy, Item, ItemId, ItemKind, MachineInfo, Manifest, PathRoot, Plan, Preflight,
-    RunContext, Sid, Tier, UserProfile,
+    RunContext, SettingItem, Sid, Tier, UserProfile,
 };
+
+use crate::tier_b::{AppInputs, AppPlan, PackageOrigin, plan_apps};
 
 /// Bản dựng thấp nhất được hỗ trợ: Windows 10 22H2.
 pub const MIN_BUILD: u32 = 19045;
@@ -102,11 +104,55 @@ pub trait DestProbe {
     fn size(&self, path: &Path) -> Result<Option<u64>, String>;
     /// Tên các tiến trình đang giữ một trong `paths` (Restart Manager), gộp trùng.
     fn locked_by(&self, paths: &[PathBuf]) -> Result<Vec<String>, String>;
+
+    // ---- Chặn chép nguyên khối trên máy đích (ADR 0014 mục 7, 2.2a; PR C2) --------------------
+    // Mặc định **từ chối** (fail-closed): bản dò chưa cài phương thức nào thì app `CopyWhole` bị
+    // chặn "không kiểm tra được máy mới", phần chạy quyền cao coi như có và ACL coi như không đạt.
+
+    /// Tên (`DisplayName`) và nhà phát hành của mọi khóa Uninstall trên máy đích: HKLM, WOW6432Node
+    /// và HKCU của từng user trong `users` (đã có hồ sơ). Lỗi đọc → `Err`, không coi là "chưa có".
+    fn uninstall_names(&self, users: &[TargetUser]) -> Result<Vec<UninstallName>, String> {
+        let _ = users;
+        Err(NOT_PROBED.into())
+    }
+    /// Đường dẫn đã có trên máy đích (thư mục, file hay liên kết), không theo liên kết.
+    fn exists(&self, path: &Path) -> Result<bool, String> {
+        let _ = path;
+        Err(NOT_PROBED.into())
+    }
+    /// Máy đích đã có đối tượng **cùng tên** chặn chép (ADR 0014 mục 2.3, 7): service cùng tên, task
+    /// cùng đường dẫn, gốc Classes có giá trị `path` cùng tên (của máy, hoặc của `user` với mục
+    /// user). Lối tắt và gốc Classes không có `path` → `Ok(false)` (không chặn).
+    fn component_exists(&self, item: &SettingItem, user: Option<&Sid>) -> Result<bool, String> {
+        let _ = (item, user);
+        Err(NOT_PROBED.into())
+    }
+    /// Mục là phần chạy quyền cao (`tos_win::settings::guard::runs_elevated`).
+    fn runs_elevated(&self, item: &SettingItem) -> bool {
+        let _ = item;
+        true
+    }
+    /// SDDL (đã đổi SID) đạt luật "cây chương trình" (`tos_win::settings::guard::sddl_secure`).
+    fn sddl_secure(&self, sddl: &str) -> bool {
+        let _ = sddl;
+        false
+    }
 }
 
-#[derive(Clone, Debug)]
+/// Lý do lỗi của các phương thức dò mặc định của [`DestProbe`].
+pub const NOT_PROBED: &str = "bản dò máy đích chưa hỗ trợ";
+
+/// Một khóa Uninstall trên máy đích ([`DestProbe::uninstall_names`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninstallName {
+    pub name: String,
+    pub publisher: Option<String>,
+}
+
+/// Không `Clone`: `origin` có thể mang bằng chứng ghép đôi chỉ dùng một lần (ADR 0014 mục 2.9).
+#[derive(Debug)]
 pub struct Job {
-    /// Thư mục trước (nông → sâu), rồi file, registry, cài đặt.
+    /// Thư mục trước (nông → sâu), rồi file, registry (theo thứ tự manifest), cài đặt.
     pub items: Vec<Item>,
     pub ctx: ApplyContext,
     /// Sắp theo mức rồi theo thứ tự khai báo của `CheckCode` (ADR 0009 mục 1).
@@ -116,6 +162,12 @@ pub struct Job {
     pub create_profiles: Vec<TargetUser>,
     pub total_bytes: u64,
     pub estimate_secs: u64,
+    /// Kế hoạch từng app có trong `Plan.apps` và trong gói (ADR 0014 mục 7, 8; PR C2): cách
+    /// chuyển, thành phần theo `ItemId` (thứ tự `items`), lý do chặn trên máy đích.
+    pub apps: Vec<AppPlan>,
+    /// Nguồn gốc gói (ADR 0014 mục 2.9). Planner luôn đặt `PlainFile`; **bên mở gói** đặt lại khi
+    /// có bằng chứng (PR C3), không suy từ gói hay thư mục.
+    pub origin: PackageOrigin,
 }
 
 impl Job {
@@ -761,12 +813,37 @@ pub fn plan_with(
         );
     }
 
+    // Khóa registry theo vị trí trong manifest, không theo thứ tự chọn: collector xếp khóa cha
+    // trước khóa con (`tos_win::regkey`, ADR 0013), applier áp đúng thứ tự đó.
+    let position: BTreeMap<ItemId, usize> = manifest
+        .items
+        .iter()
+        .enumerate()
+        .map(|(n, i)| (i.id, n))
+        .collect();
     items.sort_by_key(|i| match &i.kind {
         ItemKind::Directory(d) => (0, d.path.rel.split('\\').count()),
         ItemKind::File(_) => (1, 0),
-        ItemKind::RegistryKey(_) => (2, 0),
+        ItemKind::RegistryKey(_) => (2, position.get(&i.id).copied().unwrap_or(usize::MAX)),
         ItemKind::Setting(_) => (3, 0),
     });
+    // Chặn chép nguyên khối trên máy đích (ADR 0014 mục 7, 2.2a): sau khi xếp `items` (thứ tự của
+    // `AppPlan.items`), trước khi xếp kiểm tra.
+    let homes: Vec<TargetUser> = mapped
+        .iter()
+        .filter(|u| u.profile_dir.is_some())
+        .map(|u| (*u).clone())
+        .collect();
+    let app_plans = plan_apps(&AppInputs {
+        manifest,
+        plan,
+        items: &items,
+        ctx: &ctx,
+        target,
+        homes: &homes,
+        probe,
+    });
+    copy_blocked_checks(&app_plans, &mut checks);
     let mut checks = checks.0;
     checks.sort_by_key(|c| (c.severity, c.code));
 
@@ -780,7 +857,59 @@ pub fn plan_with(
         create_profiles,
         total_bytes,
         estimate_secs: estimate_ms.div_ceil(1000),
+        apps: app_plans,
+        origin: PackageOrigin::PlainFile,
     }
+}
+
+/// `CopyBlocked` (ADR 0014 mục 7, 2.2a), `Warning`: một kiểm cho app bị chặn hẳn, một kiểm cho app chỉ
+/// bị chặn phần chạy quyền cao. `detail` liệt kê "tên: lý do".
+fn copy_blocked_checks(apps: &[AppPlan], checks: &mut Checks) {
+    let lines = |pick: &dyn Fn(&AppPlan) -> Option<&String>| {
+        apps.iter()
+            .filter_map(|a| pick(a).map(|why| format!("{}: {why}", a.name)))
+            .collect::<Vec<_>>()
+    };
+    let blocked = lines(&|a| a.blocked.as_ref());
+    if !blocked.is_empty() {
+        checks.warn(
+            CheckCode::CopyBlocked,
+            format!("{} ứng dụng không chép nguyên khối được", blocked.len()),
+            format!(
+                "{}. Chọn cài lại hoặc cài tay các ứng dụng này; dữ liệu đã chọn vẫn được chép.",
+                list_lines(&blocked)
+            ),
+        );
+    }
+    let elevated = lines(&|a| a.elevated_blocked.as_ref());
+    if !elevated.is_empty() {
+        checks.warn(
+            CheckCode::CopyBlocked,
+            format!(
+                "{} ứng dụng chép được nhưng dịch vụ, tác vụ chạy quyền cao phải làm tay",
+                elevated.len()
+            ),
+            format!(
+                "{}. Tệp chương trình vẫn được chép; dịch vụ, tác vụ, đăng ký lớp chạy quyền cao \
+                 thành việc làm tay trong báo cáo.",
+                list_lines(&elevated)
+            ),
+        );
+    }
+}
+
+/// Như [`name_list`], nối bằng "; " (mỗi dòng đã có dấu phẩy bên trong).
+fn list_lines(lines: &[String]) -> String {
+    let mut s = lines
+        .iter()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if lines.len() > 10 {
+        s.push_str(&format!(" và {} ứng dụng khác", lines.len() - 10));
+    }
+    s
 }
 
 /// Tối đa 10 tên, còn lại "và N <unit> khác".
@@ -878,7 +1007,7 @@ fn drive_letter(dir: &str) -> Option<char> {
     }
 }
 
-fn arch_name(a: Arch) -> &'static str {
+pub(crate) fn arch_name(a: Arch) -> &'static str {
     match a {
         Arch::X64 => "x64",
         Arch::Arm64 => "ARM64",
@@ -903,7 +1032,7 @@ pub fn fmt_bytes(n: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tos_model::{
         AppId, ConflictPolicy, DirItem, FileItem, ItemId, LogicalPath, RunContext, SCHEMA_VERSION,
         UserMapping,
@@ -911,8 +1040,8 @@ mod tests {
 
     use super::*;
 
-    const OLD: &str = "S-1-5-21-1-2-3-1001";
-    const NEW: &str = "S-1-5-21-9-8-7-1002";
+    pub(crate) const OLD: &str = "S-1-5-21-1-2-3-1001";
+    pub(crate) const NEW: &str = "S-1-5-21-9-8-7-1002";
 
     fn machine(build: u32, arch: Arch) -> MachineInfo {
         MachineInfo {
@@ -956,7 +1085,7 @@ mod tests {
         })
     }
 
-    fn fixture() -> (Manifest, Plan, TargetMachine) {
+    pub(crate) fn fixture() -> (Manifest, Plan, TargetMachine) {
         let p = || PathRoot::Profile(Sid(OLD.into()));
         let manifest = Manifest {
             schema_version: SCHEMA_VERSION,

@@ -10,7 +10,10 @@
   "registry": [
     "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
   ],
-  "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "sensitive": true,
+  "notes": [
+    "Lối tắt và lệnh tự chạy mỗi khi đăng nhập: mọi chương trình trong danh sách sẽ tự chạy trên máy mới, kể cả phần mềm lạ hay không còn dùng.",
+    "Mặc định không tích; xem lại danh sách trên máy cũ trước khi chọn. Lệnh trỏ tới chương trình chưa cài trên máy mới sẽ báo lỗi khi đăng nhập."
+  ],
+  "source": "tos"
 }

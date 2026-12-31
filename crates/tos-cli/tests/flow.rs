@@ -1,6 +1,8 @@
 //! Test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm (`TestMachine`), cùng SID của
 //! user chạy test. Kiểm export → import, send → receive qua loopback, rồi rollback về như cũ.
 
+#![cfg(windows)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -8,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use tos_cli::secret::Secrets;
 use tos_cli::target::{ApplyOpts, test_target};
 use tos_cli::{
-    EXIT_BLOCKED, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env, PACKAGE_UNENCRYPTED_WARNING,
-    TestMachine, exit_code, source, target,
+    EXIT_BLOCKED, EXIT_DATA_DIR, EXIT_DECLINED, EXIT_ERROR, EXIT_PARTIAL, Env,
+    PACKAGE_UNENCRYPTED_WARNING, TestMachine, exit_code, source, target,
 };
 use tos_core::TargetUser;
 use tos_model::{Sid, UserProfile};
@@ -91,6 +94,8 @@ fn lab(dst_name: &str) -> Lab {
         collectors: vec![],
         appliers: vec![],
         cloud: vec![],
+        signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,
@@ -131,6 +136,11 @@ fn env_warned(
             }
             logs.lock().unwrap().push(file.map(Path::to_path_buf));
         }),
+        // Các test ở đây dùng gói không mã hóa (gói mã hóa: `tests/encrypted.rs`); nhập gói rõ được hỏi, `ask` trả lời có.
+        secrets: Secrets {
+            no_encrypt: true,
+            ..Secrets::default()
+        },
     }
 }
 
@@ -300,6 +310,39 @@ fn export_import_rollback_with_user_rename() {
     );
 }
 
+/// CP-7 qua `tos_win::data_root` thật: gốc mới thì tạo đủ sáu mục con và nhập được; gốc có sẵn mang ACL kế thừa
+/// (bản thử trước CP-7) thì `import`, `rollback`, `accept` dừng mã 11 với câu cố định, không ghi gì, kể cả nhật ký.
+#[test]
+fn data_dir_is_checked_by_real_data_root() {
+    let mut lab = lab("newuser");
+    lab.machine.real_data_root = true;
+    let usb = lab.root.join("usb");
+    let opts = ApplyOpts {
+        maps: vec![("olduser".into(), "newuser".into())],
+        ..Default::default()
+    };
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::export(&mut e, &usb, &[]).unwrap();
+    target::import(&mut e, &usb, None, &opts).unwrap();
+    for c in tos_core::DATA_CHILDREN {
+        assert!(lab.root.join("data").join(c).is_dir(), "{c}");
+    }
+
+    let old = lab.root.join("data-cu");
+    fs::create_dir(&old).unwrap();
+    let mut e = env(&lab, "data-cu", Arc::new(Mutex::new(vec![])));
+    let errs = [
+        target::import(&mut e, &usb, None, &opts).unwrap_err(),
+        target::rollback(&mut e, true).unwrap_err(),
+        target::accept(&mut e).unwrap_err(),
+    ];
+    for err in errs {
+        assert_eq!(exit_code(&err), EXIT_DATA_DIR, "{err:#}");
+        assert_eq!(err.to_string(), tos_cli::DATA_DIR_UNTRUSTED_MSG);
+    }
+    assert!(fs::read_dir(&old).unwrap().next().is_none(), "không ghi gì");
+}
+
 /// ADR 0008 mục 5: `export` luôn in cảnh báo gói chưa mã hóa trước khi ghi; không chặn chuyển,
 /// không đổi mã thoát. `import` chỉ đọc gói nên không in.
 #[test]
@@ -389,9 +432,9 @@ fn send_receive_loopback_then_rollback() {
     assert_eq!(a.len(), 6);
     assert_eq!(a, b, "hai máy phải hiện cùng mã");
 
-    // ADR 0008 mục 5: máy nhận ghi gói xuống đĩa nên cảnh báo; máy gửi không ghi gói nên không.
+    // ADR 0008 mục 5: gửi `--no-encrypt` → cả máy gửi (người chọn tắt mã hóa) và máy nhận (gói nằm trên đĩa) cảnh báo.
     assert_eq!(warnings(&dst_warned), [PACKAGE_UNENCRYPTED_WARNING]);
-    assert!(warnings(&src_warned).is_empty());
+    assert_eq!(warnings(&src_warned), [PACKAGE_UNENCRYPTED_WARNING]);
 
     // Bị chặn trước khi ghi gói (lần chuyển trước chưa xong): không cảnh báo, giữ mã thoát.
     let err = target::receive(
@@ -657,6 +700,96 @@ fn interrupted_apply_resumes_same_package() {
     assert_eq!(tree(&lab.dst), before);
 }
 
+/// ADR 0016 mục 5, CLI: gói có `state.json` (nhận qua mạng) chỉ thành `applying` sau khi người dùng đồng ý, ngay trước
+/// khi đụng máy; từ chối thì vẫn `none`. Áp dở → `applying`; áp tiếp bằng `import` → `applied`; hoàn tác →
+/// `rolled_back`. P6-3 (a1): chỉ gói nằm trong `incoming` (như agent); áp xong thì dọn gói qua `remove_received`. Gói ở
+/// ổ rời không bao giờ bị dọn; trùng mã với một gói đã nhận qua mạng thì bị từ chối (mã 2, P6-3 (a2) phương án A),
+/// không đụng `state.json`.
+#[test]
+fn received_state_follows_cli_apply() {
+    use tos_core::received::{Apply, PackageState, ReceivedStore, Via};
+    let mut lab = lab("olduser");
+    let usb = lab.root.join("usb");
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::export(&mut e, &usb, &[]).unwrap();
+    let id = fs::read_dir(&usb)
+        .unwrap()
+        .flatten()
+        .find(|d| d.path().is_dir())
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let store = ReceivedStore::new(&e.data_dir);
+    let apply_of = || store.read(&id).found().expect("state.json").apply;
+    // Bản giống hệt trên ổ rời, cùng mã.
+    let copy = lab.root.join("usb-copy");
+    copy_dir(&usb.join(&id), &copy.join(&id));
+    let incoming = e.incoming_dir();
+    fs::create_dir_all(&incoming).unwrap();
+    fs::rename(usb.join(&id), incoming.join(&id)).unwrap();
+    let from = incoming.join(&id);
+    store
+        .write(
+            &id,
+            &PackageState {
+                via: Via::Network,
+                received_unix: 1,
+                encrypted: false,
+                base: None,
+                apply: Apply::None,
+                opened: None,
+                removed_unix: None,
+            },
+            &tos_core::win::WinFs,
+        )
+        .unwrap();
+
+    e.ask = Box::new(|_| false);
+    let err = target::import(&mut e, &from, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_DECLINED, "{err:#}");
+    assert_eq!(apply_of(), Apply::None, "từ chối: chưa áp gì");
+
+    // Ổ rời trùng mã: từ chối trước khi hỏi (mã 2), `state.json` vẫn `none`, gói trên ổ rời còn nguyên, chưa áp gì.
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    e.ask = Box::new(|q| {
+        assert_eq!(
+            q,
+            target::ASK_PLAIN_PACKAGE,
+            "không hỏi chép khi đã biết sẽ từ chối"
+        );
+        true
+    });
+    let err = target::import(&mut e, &copy, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_USAGE, "{err:#}");
+    assert!(format!("{err:#}").contains("đã nhận qua mạng"), "{err:#}");
+    assert_eq!(
+        apply_of(),
+        Apply::None,
+        "gói ở ổ rời không đụng state.json mạng"
+    );
+    assert_eq!(store.read(&id).found().unwrap().via, Via::Network);
+    assert!(
+        copy.join(&id).join("manifest.json").is_file(),
+        "giữ gói trên ổ rời"
+    );
+    assert_eq!(tree(&lab.dst), before);
+
+    lab.machine.stop_after = Some(4);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    assert!(target::import(&mut e, &from, None, &ApplyOpts::default()).is_err());
+    assert_eq!(apply_of(), Apply::Applying);
+    lab.machine.stop_after = None;
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    target::import(&mut e, &from, None, &ApplyOpts::default()).unwrap();
+    assert_eq!(apply_of(), Apply::Applied);
+    assert!(!from.exists(), "áp xong không lỗi: dọn gói đã nhận");
+    assert!(store.read(&id).found().unwrap().removed_unix.is_some());
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(apply_of(), Apply::RolledBack);
+}
+
 /// ACE `(…;;;sid)` trong DACL của SDDL.
 fn aces_of(sddl: &str, sid: &str) -> Vec<String> {
     let dacl = sddl.split("D:").nth(1).unwrap_or_default();
@@ -770,7 +903,8 @@ fn declined_pairing_code_changes_nothing() {
             "{data}: đã nhận khối"
         );
     }
-    assert!(!lab.root.join(r"dst-data\journal").exists());
+    // Gốc dữ liệu (CP-7) tạo `journal` rỗng; journal chưa mở.
+    assert!(empty_dir(&lab.root.join(r"dst-data\journal")));
     assert_eq!(tree(&lab.dst), before);
 }
 
@@ -957,6 +1091,314 @@ fn user_settings_become_manual_tasks() {
 
     target::rollback(&mut e, true).unwrap();
     assert_eq!(*fake.undone.lock().unwrap(), ["MAY_VAR"]);
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// Collector khóa registry giả (thay `tos_win::regkey::collect_key_tree`): `owner = None` thu
+/// khóa HKLM (khóa cha trước khóa con), có `owner` thì thu khóa HKCU của user đó.
+struct FakeRegCollector {
+    owner: Option<Sid>,
+}
+
+impl tos_model::Collector for FakeRegCollector {
+    fn name(&self) -> &'static str {
+        "registry"
+    }
+
+    fn context(&self) -> tos_model::RunContext {
+        match self.owner {
+            Some(_) => tos_model::RunContext::User,
+            None => tos_model::RunContext::Admin,
+        }
+    }
+
+    fn collect(
+        &self,
+        _users: &[UserProfile],
+    ) -> Result<Vec<tos_model::Collected>, tos_model::ModelError> {
+        use tos_model::{RegHive, RegView, RegistryItem};
+        let key = |hive: RegHive, key: &str| tos_model::Collected {
+            owner: match &hive {
+                RegHive::User(sid) => Some(sid.clone()),
+                RegHive::LocalMachine => None,
+            },
+            kind: tos_model::ItemKind::RegistryKey(RegistryItem {
+                hive,
+                key: key.into(),
+                view: RegView::Native,
+                sddl: None,
+                values: vec![],
+            }),
+        };
+        Ok(match &self.owner {
+            Some(sid) => vec![key(RegHive::User(sid.clone()), r"Software\Acme")],
+            None => vec![
+                key(RegHive::LocalMachine, r"Software\Acme"),
+                key(RegHive::LocalMachine, r"Software\Acme\Sub"),
+            ],
+        })
+    }
+}
+
+/// Applier khóa registry giả, giữ trạng thái như applier thật: SID đích = `ctx.sid_map[nguồn]` (không có thì chính SID
+/// nguồn, như tài khoản domain); khóa đã có thì journal mang bản cũ, chưa có thì `backup: None`; hoàn tác trả bản cũ
+/// hoặc xóa. Khóa `blocked` bị từ chối như khóa trong danh sách chặn: `Failed`, không journal.
+#[derive(Default)]
+struct FakeRegApplier {
+    blocked: Option<&'static str>,
+    applied: Mutex<Vec<String>>,
+    undone: Mutex<Vec<String>>,
+    /// (SID user đích hoặc `None` = HKLM, khóa) → số lần đã ghi (giá trị "V").
+    tree: Mutex<std::collections::BTreeMap<(Option<Sid>, String), u32>>,
+}
+
+impl tos_model::Applier for FakeRegApplier {
+    fn name(&self) -> &'static str {
+        "registry"
+    }
+
+    fn can_apply(&self, kind: &tos_model::ItemKind) -> bool {
+        matches!(kind, tos_model::ItemKind::RegistryKey(_))
+    }
+
+    fn apply(
+        &self,
+        item: &tos_model::Item,
+        _data: Option<&mut dyn tos_model::ItemData>,
+        ctx: &tos_model::ApplyContext,
+        journal: &mut dyn tos_model::Journal,
+    ) -> tos_model::ItemResult {
+        use tos_model::RegHive;
+        let tos_model::ItemKind::RegistryKey(r) = &item.kind else {
+            unreachable!()
+        };
+        if self.blocked == Some(r.key.as_str()) {
+            return tos_model::ItemResult {
+                id: item.id,
+                status: tos_model::ItemStatus::Failed,
+                message: Some("khóa nằm trong danh sách chặn".into()),
+            };
+        }
+        let user = match &r.hive {
+            RegHive::User(src) => Some(ctx.sid_map.get(src).unwrap_or(src).clone()),
+            RegHive::LocalMachine => None,
+        };
+        let slot = (user.clone(), r.key.clone());
+        let old = self.tree.lock().unwrap().get(&slot).copied();
+        journal
+            .record(tos_model::JournalEntry {
+                owner: "registry".into(),
+                user: user.clone(),
+                action: tos_model::JournalAction::RegistryKey {
+                    hive: match &user {
+                        Some(sid) => RegHive::User(sid.clone()),
+                        None => RegHive::LocalMachine,
+                    },
+                    key: r.key.clone(),
+                    view: r.view,
+                    backup: old.map(|v| v.to_string()),
+                },
+            })
+            .unwrap();
+        self.tree
+            .lock()
+            .unwrap()
+            .insert(slot, old.map_or(1, |v| v + 1));
+        self.applied.lock().unwrap().push(r.key.clone());
+        tos_model::ItemResult {
+            id: item.id,
+            status: tos_model::ItemStatus::Done,
+            message: None,
+        }
+    }
+
+    fn undo(&self, entry: &tos_model::JournalEntry) -> Result<(), tos_model::ModelError> {
+        let tos_model::JournalAction::RegistryKey { key, backup, .. } = &entry.action else {
+            unreachable!()
+        };
+        let slot = (entry.user.clone(), key.clone());
+        let mut tree = self.tree.lock().unwrap();
+        match backup {
+            Some(v) => tree.insert(slot, v.parse().unwrap()),
+            None => tree.remove(&slot),
+        };
+        self.undone.lock().unwrap().push(key.clone());
+        Ok(())
+    }
+}
+
+/// P4-3: mục `RegistryKey` đi qua applier khóa registry (không qua `FileApplier`), theo thứ tự manifest, ghi
+/// journal; hoàn tác ngược. Khóa của user (P4-3b) cũng áp bằng quyền admin, vào hive của user đích (ở đây cùng SID).
+#[test]
+fn registry_keys_apply_and_roll_back() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let sid = lab.machine.source_users[0].sid.clone();
+    let fake = Arc::new(FakeRegApplier::default());
+    lab.machine.collectors = vec![
+        Arc::new(FakeRegCollector { owner: None }),
+        Arc::new(FakeRegCollector { owner: Some(sid) }),
+    ];
+    lab.machine.appliers = vec![fake.clone()];
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    check_transferred(&lab);
+    assert_eq!(
+        *fake.applied.lock().unwrap(),
+        [r"Software\Acme", r"Software\Acme\Sub", r"Software\Acme"],
+        "khóa của máy cha trước con, rồi khóa của user"
+    );
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.status != ItemStatus::Failed),
+        "{json}"
+    );
+    assert!(report.manual_tasks.is_empty(), "{json}");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(
+        *fake.undone.lock().unwrap(),
+        [r"Software\Acme", r"Software\Acme\Sub", r"Software\Acme"]
+    );
+    assert!(fake.tree.lock().unwrap().is_empty());
+    assert_eq!(tree(&lab.dst), before);
+}
+
+/// P4-3b (điều kiện 4, 5 của lead chính): khóa registry của user áp bằng quyền admin vào **SID đích theo ánh xạ** (SID
+/// nguồn khác SID đích), cây đã có của user đích được giữ bản cũ; user đích đang đăng nhập → cảnh báo trước câu hỏi,
+/// vẫn áp; hoàn tác trả đúng cây trước khi áp; khóa của user khác (SID nguồn, admin) không bị đụng.
+#[test]
+fn user_registry_key_applies_to_mapped_sid_and_rolls_back() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let target_sid = lab.machine.target.users[0].sid.clone();
+    let source_sid = Sid("S-1-5-21-111-222-333-1001".into());
+    assert_ne!(source_sid, target_sid);
+    lab.machine.source_users[0].sid = source_sid.clone();
+    lab.machine.collectors = vec![Arc::new(FakeRegCollector {
+        owner: Some(source_sid.clone()),
+    })];
+    let fake = Arc::new(FakeRegApplier::default());
+    // Máy mới: user đích đã có `Software\Acme` (bản cũ = 7); SID nguồn và HKLM có khóa cùng tên.
+    let before = std::collections::BTreeMap::from([
+        ((Some(target_sid.clone()), r"Software\Acme".to_string()), 7),
+        ((Some(source_sid.clone()), r"Software\Acme".to_string()), 3),
+        ((None, r"Software\Acme".to_string()), 5),
+    ]);
+    *fake.tree.lock().unwrap() = before.clone();
+    lab.machine.appliers = vec![fake.clone()];
+    lab.machine.signed_in = vec![target_sid.clone()];
+    let warned = Arc::new(Mutex::new(vec![]));
+    let mut e = env_warned(&lab, "data", Arc::new(Mutex::new(vec![])), warned.clone());
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap();
+    let mut after = before.clone();
+    after.insert((Some(target_sid.clone()), r"Software\Acme".into()), 8);
+    assert_eq!(
+        *fake.tree.lock().unwrap(),
+        after,
+        "chỉ hive của SID đích đổi"
+    );
+    let warned = warned.lock().unwrap().clone();
+    // Tài khoản đích theo ánh xạ của kế hoạch (`--map`/mặc định tên user máy cũ).
+    let expected = format!("Cảnh báo: {}", tos_core::signed_in_warning("olduser"));
+    assert_eq!(
+        warned.iter().filter(|w| **w == expected).count(),
+        1,
+        "{warned:?}"
+    );
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.status == ItemStatus::Done || r.status == ItemStatus::Skipped),
+        "{json}"
+    );
+    assert!(report.manual_tasks.is_empty(), "{json}");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(
+        *fake.tree.lock().unwrap(),
+        before,
+        "hoàn tác về đúng cây trước khi áp"
+    );
+}
+
+/// Một khóa bị applier từ chối (`Failed`) không dừng lượt áp: khóa sau vẫn áp, báo cáo ghi
+/// đúng mục lỗi, lệnh trả `EXIT_PARTIAL`; hoàn tác chỉ chạy các bước đã ghi.
+#[test]
+fn blocked_registry_key_fails_but_run_continues() {
+    use tos_model::{ItemStatus, Report};
+    let mut lab = lab("olduser");
+    let fake = Arc::new(FakeRegApplier {
+        blocked: Some(r"Software\Acme"),
+        ..Default::default()
+    });
+    lab.machine.collectors = vec![Arc::new(FakeRegCollector { owner: None })];
+    lab.machine.appliers = vec![fake.clone()];
+    let before = tree(&lab.dst);
+    let mut e = env(&lab, "data", Arc::new(Mutex::new(vec![])));
+    source::scan(&mut e, &[]).unwrap();
+    let usb = lab.root.join("usb");
+    source::export(&mut e, &usb, &[]).unwrap();
+    let pkg = fs::read_dir(&usb).unwrap().next().unwrap().unwrap().path();
+
+    let err = target::import(&mut e, &usb, None, &ApplyOpts::default()).unwrap_err();
+    assert_eq!(exit_code(&err), EXIT_PARTIAL, "{err:#}");
+    check_transferred(&lab);
+    assert_eq!(*fake.applied.lock().unwrap(), [r"Software\Acme\Sub"]);
+    let id = pkg.file_name().unwrap().to_str().unwrap();
+    let json = fs::read_to_string(
+        lab.root
+            .join("data")
+            .join("reports")
+            .join(id)
+            .join("report.json"),
+    )
+    .unwrap();
+    let report: Report = serde_json::from_str(&json).unwrap();
+    let failed: Vec<_> = report
+        .results
+        .iter()
+        .filter(|r| r.status == ItemStatus::Failed)
+        .map(|r| r.message.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(failed, ["khóa nằm trong danh sách chặn"], "{json}");
+
+    target::rollback(&mut e, true).unwrap();
+    assert_eq!(*fake.undone.lock().unwrap(), [r"Software\Acme\Sub"]);
     assert_eq!(tree(&lab.dst), before);
 }
 
@@ -1229,4 +1671,21 @@ fn setting_streams_are_packed_and_read_back() {
     let v = tos_model::SCHEMA_VERSION;
     assert_eq!(got[0], ("co-du-lieu".to_string(), v, Some(font.clone())));
     assert_eq!(got[1], ("mat-file".to_string(), v, None));
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &to.join(e.file_name()));
+        } else {
+            fs::copy(&p, to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Thư mục chưa có, hoặc có mà rỗng.
+fn empty_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }

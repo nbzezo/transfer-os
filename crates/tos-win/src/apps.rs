@@ -83,6 +83,28 @@ pub fn machine_subkeys(path: &str) -> Result<Vec<SubkeyValues>> {
     }
 }
 
+/// Như [`machine_subkeys`] nhưng **nghiêm**, cho planner máy đích dò "đã cài" (ADR 0014 mục 7, PR C2):
+/// lỗi mở, liệt kê hay đọc khóa con nào cũng trả `Err` (máy đích không đọc được thì chặn, không coi là
+/// "chưa có"). Khóa gốc không có → rỗng; khóa con biến mất giữa lúc liệt kê và lúc đọc → bỏ qua.
+pub fn machine_subkeys_strict(path: &str) -> Result<Vec<SubkeyValues>> {
+    let what = || format!(r"đọc HKLM\{path}");
+    match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
+    {
+        Ok(key) => read_children_strict(&KeyTree(&key), "").ctx(what()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).ctx(what()),
+    }
+}
+
+/// Như [`user_uninstall`] nhưng nghiêm như [`machine_subkeys_strict`]. Hive: [`UserHive::open_strict`]
+/// (đã nạp: `HKEY_USERS\<SID>` chỉ đọc; chưa nạp: bản chép của `NTUSER.DAT`; lỗi mở khác → `Err`).
+pub fn user_uninstall_strict(user: &UserProfile) -> Result<Vec<SubkeyValues>> {
+    check_user(user)?;
+    let hive = UserHive::open_strict(user)?;
+    read_children_strict(&HiveTree(&hive), UNINSTALL).ctx(format!(r"đọc HKCU\{UNINSTALL}"))
+}
+
 /// Khóa con của `Software\Microsoft\Windows\CurrentVersion\Uninstall` trong HKCU của `user`.
 /// Hive chưa nạp: đọc bản chép của `NTUSER.DAT` (cần admin).
 pub fn user_uninstall(user: &UserProfile) -> Result<Vec<SubkeyValues>> {
@@ -119,6 +141,8 @@ fn check_user(user: &UserProfile) -> Result<()> {
 /// Cây registry đọc được: khóa mở sẵn hoặc [`UserHive`].
 trait Tree {
     fn subkeys(&self, path: &str) -> Vec<String>;
+    /// Như `subkeys` nhưng báo lỗi: khóa không có → rỗng; lỗi mở hay liệt kê → `Err`.
+    fn try_subkeys(&self, path: &str) -> io::Result<Vec<String>>;
     fn values(&self, path: &str) -> io::Result<Vec<(String, RegValue<'static>)>>;
 }
 
@@ -136,6 +160,14 @@ impl Tree for KeyTree<'_> {
         self.open(path)
             .map(|k| k.enum_keys().filter_map(|r| r.ok()).collect())
             .unwrap_or_default()
+    }
+
+    fn try_subkeys(&self, path: &str) -> io::Result<Vec<String>> {
+        match self.open(path) {
+            Ok(k) => k.enum_keys().collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     fn values(&self, path: &str) -> io::Result<Vec<(String, RegValue<'static>)>> {
@@ -163,6 +195,10 @@ impl Tree for HiveTree<'_> {
         self.0.subkeys(path)
     }
 
+    fn try_subkeys(&self, path: &str) -> io::Result<Vec<String>> {
+        self.0.try_subkeys(path)
+    }
+
     fn values(&self, path: &str) -> io::Result<Vec<(String, RegValue<'static>)>> {
         self.0.values(path)
     }
@@ -184,6 +220,28 @@ fn read_children(tree: &dyn Tree, path: &str) -> Vec<SubkeyValues> {
         }
     }
     out
+}
+
+/// Như `read_children` nhưng mọi lỗi liệt kê/đọc khóa con trả `Err`; khóa con biến mất giữa lúc
+/// liệt kê và lúc đọc (`NotFound`) → bỏ qua.
+fn read_children_strict(tree: &dyn Tree, path: &str) -> io::Result<Vec<SubkeyValues>> {
+    let mut out = Vec::new();
+    for name in tree.try_subkeys(path)? {
+        let sub = if path.is_empty() {
+            name.clone()
+        } else {
+            format!(r"{path}\{name}")
+        };
+        match tree.values(&sub) {
+            Ok(values) => out.push(SubkeyValues {
+                name,
+                values: values.iter().map(|(n, v)| (n.clone(), data(v))).collect(),
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 fn data(v: &RegValue) -> RegData {
@@ -411,6 +469,82 @@ mod tests {
                 ("WindowsInstaller".into(), RegData::Num(1)),
             ]
         );
+    }
+
+    /// Cây giả: khóa con `{A}` đọc được, `{Gone}` biến mất sau khi liệt kê, `{Denied}` lỗi đọc
+    /// (tùy `denied`); `fail_list`: liệt kê lỗi.
+    struct FakeTree {
+        denied: bool,
+        fail_list: bool,
+    }
+
+    impl Tree for FakeTree {
+        fn subkeys(&self, path: &str) -> Vec<String> {
+            self.try_subkeys(path).unwrap_or_default()
+        }
+
+        fn try_subkeys(&self, _: &str) -> io::Result<Vec<String>> {
+            if self.fail_list {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let mut v = vec!["{A}".to_string(), "{Gone}".to_string()];
+            if self.denied {
+                v.push("{Denied}".into());
+            }
+            Ok(v)
+        }
+
+        fn values(&self, path: &str) -> io::Result<Vec<(String, RegValue<'static>)>> {
+            match path {
+                r"U\{A}" => Ok(vec![(
+                    "DisplayName".into(),
+                    RegValue {
+                        bytes: b"A\0\0\0".to_vec().into(),
+                        vtype: REG_SZ,
+                    },
+                )]),
+                r"U\{Gone}" => Err(io::ErrorKind::NotFound.into()),
+                _ => Err(io::ErrorKind::PermissionDenied.into()),
+            }
+        }
+    }
+
+    /// Đường nghiêm (PR C2): lỗi đọc khóa con hay lỗi liệt kê → `Err`; khóa con biến mất → bỏ qua.
+    /// Đường cũ (phía nguồn) vẫn bỏ qua khóa con lỗi.
+    #[test]
+    fn strict_read_reports_subkey_errors() {
+        let names = |v: Vec<SubkeyValues>| v.into_iter().map(|k| k.name).collect::<Vec<_>>();
+        let ok = FakeTree {
+            denied: false,
+            fail_list: false,
+        };
+        let got = read_children_strict(&ok, "U").unwrap();
+        assert_eq!(
+            got[0].values,
+            [("DisplayName".into(), RegData::Str("A".into()))]
+        );
+        assert_eq!(names(got), ["{A}"]);
+        let denied = FakeTree {
+            denied: true,
+            fail_list: false,
+        };
+        assert_eq!(
+            read_children_strict(&denied, "U").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(names(read_children(&denied, "U")), ["{A}"]);
+        let list = FakeTree {
+            denied: false,
+            fail_list: true,
+        };
+        assert!(read_children_strict(&list, "U").is_err());
+    }
+
+    #[test]
+    fn machine_uninstall_strict_matches_lenient_without_errors() {
+        let strict = machine_subkeys_strict(UNINSTALL).unwrap();
+        assert!(!strict.is_empty());
+        assert!(strict.len() <= machine_subkeys(UNINSTALL).unwrap().len());
     }
 
     #[test]

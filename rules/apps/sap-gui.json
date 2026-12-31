@@ -9,12 +9,14 @@
   "always": false,
   "winget_id": "SAP.SAPGui",
   "files": [
-    "%APPDATA%\\SAP\\"
+    "%APPDATA%\\SAP\\Common\\"
   ],
   "registry": [
     "HKCU\\SOFTWARE\\SAP"
   ],
   "sensitive": false,
-  "notes": [],
-  "source": "win11migrator@0b749eef0a7c"
+  "notes": [
+    "Chỉ chép danh sách hệ thống SAP Logon (thư mục SAP\\Common); không chép dữ liệu SAP Secure Login hay SNC."
+  ],
+  "source": "tos"
 }

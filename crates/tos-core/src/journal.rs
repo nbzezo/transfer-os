@@ -23,6 +23,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 
+use tos_model::name::eq_name_loose;
 use tos_model::{Applier, Journal, JournalAction, JournalEntry, ModelError};
 
 use crate::applier::FsOps;
@@ -224,16 +225,18 @@ impl FileJournal {
     }
 
     fn open(dir: &Path, ops: Option<&dyn FsOps>) -> Result<Self, ModelError> {
-        fs::create_dir_all(dir).map_err(io_at(dir))?;
+        // Một cấp (CP-7): `journal` của thư mục dữ liệu thật do `FsOps::open_data_root` tạo trước; quên thì cha thiếu →
+        // lỗi, không tạo gốc `%ProgramData%\TransferOS` với ACL kế thừa.
+        crate::create_one(dir)?;
         let backup = dir.join(BACKUP_DIR);
         if let Some(ops) = ops {
             ops.protect_dir(dir)?;
-            fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+            crate::create_one(&backup)?;
             // Thường đã kế thừa từ `dir`; khóa lại phòng `backup/` có sẵn với DACL riêng.
             ops.protect_dir(&backup)?;
             check_entries(dir, ops)?;
         } else {
-            fs::create_dir_all(&backup).map_err(io_at(&backup))?;
+            crate::create_one(&backup)?;
         }
         let path = dir.join(JOURNAL_FILE);
         let mut opts = OpenOptions::new();
@@ -301,6 +304,17 @@ impl FileJournal {
             #[cfg(test)]
             fail_write_at: None,
         })
+    }
+
+    /// Journal trong `dir` có ít nhất một byte trên đĩa (đã ghi bước, hay dòng ghi dở). Không mở file (tiến trình
+    /// khác có thể đang giữ nó độc quyền, ADR 0018), chỉ đọc cỡ. Thiếu file → `false`; lỗi đọc khác → `true` (coi như
+    /// còn lần chuyển dở). Dùng để biết marker gói của bên gọi có còn nghĩa: journal trống thì marker có thể là của
+    /// một lần `start` bị từ chối trước bước ghi đầu (P6-3 (a2)).
+    pub fn has_steps_on_disk(dir: &Path) -> bool {
+        match fs::metadata(dir.join(JOURNAL_FILE)) {
+            Ok(m) => m.len() > 0,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
     pub fn entries(&self) -> &[JournalEntry] {
@@ -429,7 +443,8 @@ fn file_path(action: &JournalAction) -> Option<&str> {
     }
 }
 
-/// Một thành phần đường dẫn để so: không phân biệt hoa thường; `\\?\C:` và `C:` như nhau.
+/// Một thành phần đường dẫn để so (giữ nguyên chữ; so bằng [`is_within`]); `\\?\C:` và `C:` như
+/// nhau, `\\?\UNC\m\s` và `\\m\s` như nhau.
 fn component_key(c: Component) -> Option<String> {
     match c {
         Component::Prefix(p) => Some(match p.kind() {
@@ -438,20 +453,21 @@ fn component_key(c: Component) -> Option<String> {
             }
             Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
                 r"\\{}\{}",
-                server.to_string_lossy().to_lowercase(),
-                share.to_string_lossy().to_lowercase()
+                server.to_string_lossy(),
+                share.to_string_lossy()
             ),
-            _ => p.as_os_str().to_string_lossy().to_lowercase(),
+            _ => p.as_os_str().to_string_lossy().into_owned(),
         }),
         Component::RootDir | Component::CurDir => None,
         Component::ParentDir => Some("..".into()),
-        Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
     }
 }
 
 /// `path` nằm dưới hoặc bằng `keep`, so theo **thành phần** (`C:\App` không chứa `C:\App2`).
 /// Không so chắc được (có `..`, `keep` không tuyệt đối) thì coi là nằm dưới: giữ file thừa an toàn
-/// hơn xóa file thứ khác đang dùng.
+/// hơn xóa file thứ khác đang dùng. Khớp là giữ lại (chặn hoàn tác), nên so từng thành phần theo
+/// bậc **lỏng** của `tos_model::name` (P6-3): không bỏ sót tên NTFS coi là một (`ΑΣ`/`ασ`).
 fn is_within(path: &Path, keep: &Path) -> bool {
     let keys = |p: &Path| p.components().filter_map(component_key).collect::<Vec<_>>();
     let (p, k) = (keys(path), keys(keep));
@@ -459,7 +475,7 @@ fn is_within(path: &Path, keep: &Path) -> bool {
     if dotdot(&p) || dotdot(&k) || !keep.is_absolute() {
         return true;
     }
-    p.starts_with(&k)
+    p.len() >= k.len() && p.iter().zip(&k).all(|(a, b)| eq_name_loose(a, b))
 }
 
 /// Hoàn tác một bước; lỗi thì thêm vào `failures`. Bước bị chặn (`UndoBlocked`) thì trả lý do và
@@ -486,7 +502,7 @@ fn undo_step(
             Some((reason, keep))
         }
         Err(e) => {
-            tracing::error!(step = i, owner = %entry.owner, error = %e, "undo failed");
+            tracing::error!(step = i, owner = %entry.owner, os_code = ?crate::received::os_code(&e), "undo failed");
             failures.push(format!("bước {i}: {e}"));
             None
         }
@@ -903,11 +919,13 @@ mod tests {
     }
 
     /// Applier cài đặt giả: `undo` của tên trong `blocked` trả `UndoBlocked { keep }`.
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     struct Blocker {
         undone: RefCell<Vec<String>>,
         blocked: RefCell<Vec<(&'static str, &'static str)>>,
     }
 
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     impl Applier for Blocker {
         fn name(&self) -> &'static str {
             "svc"
@@ -939,6 +957,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     fn setting(name: &str) -> JournalEntry {
         JournalEntry {
             owner: "svc".into(),
@@ -951,6 +970,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // chỉ test chỉ-Windows dùng
     fn dir(path: &str) -> JournalEntry {
         JournalEntry {
             owner: "rec".into(),
@@ -962,6 +982,8 @@ mod tests {
     /// ADR 0007 mục 7 ý 3, ADR 0014 mục 2.4: `UndoBlocked { keep }` giữ bản ghi file **cũ hơn**
     /// dưới `keep` (so theo thành phần, không phân biệt hoa thường, kể cả `\\?\`); bản ghi file
     /// ngoài `keep`, bản ghi mới hơn và `Setting` khác vẫn hoàn tác. Journal giữ; hết kẹt thì xong.
+    /// Chỉ Windows: đường dẫn kiểu `C:\`, `\\?\` chỉ tách thành phần và là tuyệt đối trên Windows.
+    #[cfg(windows)]
     #[test]
     fn undo_blocked_keeps_older_files_under_keep() {
         let d = tempfile::tempdir().unwrap();
@@ -1025,6 +1047,8 @@ mod tests {
     }
 
     /// `UndoBlocked` không có bản ghi file nào dưới `keep`: chỉ lỗi của bước đó, không dòng giữ.
+    /// Chỉ Windows: đường dẫn kiểu `C:\`, `\\?\` chỉ tách thành phần và là tuyệt đối trên Windows.
+    #[cfg(windows)]
     #[test]
     fn undo_blocked_without_files_reports_only_reason() {
         let d = tempfile::tempdir().unwrap();
@@ -1044,6 +1068,8 @@ mod tests {
         assert_eq!(*rec.undone.borrow(), [r"C:\Other\x"]);
     }
 
+    /// Chỉ Windows: đường dẫn kiểu `C:\`, `\\?\` chỉ tách thành phần và là tuyệt đối trên Windows.
+    #[cfg(windows)]
     #[test]
     fn is_within_compares_components() {
         let w = |p: &str, k: &str| is_within(Path::new(p), Path::new(k));
@@ -1058,6 +1084,11 @@ mod tests {
         // Không so chắc được: coi là nằm dưới (giữ).
         assert!(w(r"C:\Other\..\App\x", r"C:\App"));
         assert!(w(r"C:\Other\x", r"App"));
+        // Bậc lỏng (khớp = giữ lại; P6-3): tên NTFS coi là một (`ΑΣ`/`ασ`, mà `to_lowercase` cũ tách vì Σ
+        // cuối) và tên `to_lowercase` cũ gộp (Kelvin) đều giữ.
+        assert!(w(r"C:\ασ\x", r"C:\ΑΣ"));
+        assert!(w("C:\\\u{212A}app\\x", r"C:\kapp"));
+        assert!(w(r"\\?\UNC\Srv\Share\App\x", r"\\srv\share\app"));
     }
 
     /// ADR 0009 mục 4: `ProfileCreated` hoàn tác sau cùng, và chỉ khi các bước khác không lỗi.

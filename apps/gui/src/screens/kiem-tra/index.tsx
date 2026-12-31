@@ -5,7 +5,9 @@ import { call, expect, IpcFailure, type CheckSeverity, type Preflight as Result 
 import { go, step } from "../../nav";
 import { PackageWarning, PACKAGE_WARNING } from "../../ui/PackageWarning";
 import { Panel } from "../../ui/Panel";
-import { machineLink, machineRole, writesPackage } from "../chao-mung/role";
+import { machineLink, machineRole, requestReopen, writesPackage } from "../chao-mung/role";
+import { forgetPackage, packageId, packageManifest, packageReady } from "../dang-nhan/package";
+import { startFailure } from "./startError";
 import "./style.css";
 
 const ICON = { error: CircleX, warning: TriangleAlert, info: Info, ok: CircleCheck };
@@ -17,9 +19,30 @@ export function Preflight() {
   const [checking, setChecking] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
-  // ADR 0008 §5: always shown when this machine stores the package on disk; never closable, never blocks start.
+  // `start` found the package (or its pre-sync) on the drive changed since it was opened: open it again from
+  // Chào mừng (a new `import_from`, the password typed again). Never retried by itself: `state.json` busy is
+  // retried by hand too, with "Bắt đầu chuyển".
+  const [reopen, setReopen] = useState(false);
+  // ADR 0008 §5: shown when this machine stores the package on disk in the clear; never closable, never blocks
+  // start. A package received encrypted (ADR 0015 mục 7) needs none; unknown (after a reload) asks the agent's list.
   const [link] = useState(machineLink);
-  const [warnPackage] = useState(() => writesPackage(machineRole(), link));
+  const [warnPackage, setWarnPackage] = useState(
+    () => writesPackage(machineRole(), link) && packageReady()?.encrypted !== true,
+  );
+  useEffect(() => {
+    const id = packageId();
+    if (!warnPackage || packageReady() || !id) return;
+    let live = true;
+    call({ method: "list_received" }).then(
+      (r) => {
+        if (live && expect(r, "received").some((p) => p.package_id === id && p.encrypted)) setWarnPackage(false);
+      },
+      () => {}, // keep the warning when unsure
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
 
   async function check() {
     setChecking(true);
@@ -42,11 +65,17 @@ export function Preflight() {
   async function start() {
     setStarting(true);
     setError(undefined);
+    setReopen(false);
     try {
       await call({ method: "start", params: null });
       go("dang-chuyen");
     } catch (e) {
-      setError(message(e));
+      // Hand-over or not, from the announcement or (after a reload) the manifest the agent still has.
+      const handover =
+        packageReady()?.base != null || (await packageManifest().then((m) => m.base != null, () => false));
+      const f = startFailure(e, handover, link);
+      setError(f.key ? t(f.key) : message(e));
+      setReopen(f.reopen);
       setStarting(false);
     }
   }
@@ -77,6 +106,18 @@ export function Preflight() {
           <button className="btn" onClick={() => step("kiem-tra", -1)}>
             {t("common.back")}
           </button>
+          {reopen && (
+            <button
+              className="btn"
+              onClick={() => {
+                forgetPackage();
+                requestReopen();
+                go("chao-mung");
+              }}
+            >
+              {t("preflight.startError.reopen")}
+            </button>
+          )}
           <button className="btn" disabled={checking || starting} onClick={check}>
             <RefreshCw size={16} aria-hidden="true" />
             {t("preflight.recheck")}

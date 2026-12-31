@@ -16,12 +16,19 @@ phím và có mã thoát 0–6, 130.
 
 ```
 tos-cli run --config <file.toml> [--role source|target] [--non-interactive] [--dry-run] [--summary-json <file>]
+            [--presync | --base <mã gói>]
 ```
 
 - Đọc file cấu hình rồi chạy đúng một việc: `export` | `send` (máy cũ) hoặc `import` | `receive` (máy mới), qua đúng
   hàm của lệnh con tương ứng (không có đường chạy thứ hai). Lệnh con cũ giữ nguyên.
 - `--role` ghi đè `role` trong file, để một mẫu phòng ban có cả `[source]` lẫn `[target]` dùng cho cả hai máy.
 - `--non-interactive` ghi đè `unattended = false` trong file (chỉ bật, không tắt được bằng cờ).
+- `--presync` / `--base <mã gói>` (sửa 2026-12-12, P6-3 (b)): ghi đè **cả** bảng `[transfer]` (mục 5); cặp này là một
+  lựa chọn, nên `--base` trên dòng lệnh bỏ cả `presync = true` của file (kể cả `base_dir`). Chỉ với máy cũ;
+  `--base` (mã gói trên máy mới) chỉ với `mode = "send"`, `--presync` với cả `send` lẫn `export` (sửa 2026-12-12,
+  P6-3 (a2)). Quy tắc "cờ
+  thắng cấu hình" chỉ có nghĩa với `run` **khi có cờ**: không cờ thì dùng bảng `[transfer]`; lệnh con `send` không đọc
+  file cấu hình nên chỉ có cờ.
 - `--dry-run` (chạy thử, không ghi gì):
   - máy cũ, `export`: kiểm ổ ghi gói như `export` (không ổ hệ thống, không ổ chứa dữ liệu chuyển) rồi quét như
     `scan`; `send`: như `scan`;
@@ -56,6 +63,11 @@ an = "an.nguyen"
 [package]
 encrypt = false            # true: chưa hỗ trợ (mục 5)
 
+# [transfer]               # máy cũ (mục 5); máy mới bỏ qua
+# presync = true           # gửi trước (send: phải mã hóa; export: không bắt buộc)
+# base = "<mã gói>"        # chỉ send: gửi tăng dần trên bản gửi trước đang nằm trên máy mới
+# base_dir = 'E:\<mã gói>' # chỉ export: gói tăng dần trên gói nền nằm ngay trong `source.to`
+
 # [cloud]                  # chưa hỗ trợ ở máy mới (mục 5); máy cũ bỏ qua
 [report]
 dir = 'C:\IT\bao-cao'      # máy mới: chép report.json/report.html vào <dir>\<mã gói>\
@@ -87,15 +99,97 @@ khóa, mạng khi không người...) không có dòng/cột. Mã thoát 2.
 - `send`/`receive` + không người → lỗi cấu hình mã 2: ghép đôi mạng cần người so mã 6 số (ADR 0004). Không thêm cách
   bỏ qua mã.
 
-### 5. Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua)
+### 5. Mật khẩu gói (P6-2c) và lựa chọn chưa hỗ trợ
 
-- `[package] encrypt = true` và mọi khóa mật khẩu: tới P6-2c (ADR 0015 mục 7). Khóa `password` ở bất kỳ đâu bị từ
-  chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong `[cloud]`, `[report]` và khi là tên
-  user trong `user_map`). P6-5 **không** đọc `TOS_PACKAGE_PASSWORD`; P6-2c
-  đọc qua hàm bọc `take_env_var_at_startup` của `tos-win` và thêm `password_file`.
-- **Điều kiện cho P6-2c (lead chính nhắc, theo ADR 0015 mục 7):** mật khẩu gói không bao giờ lấy từ tham số dòng lệnh;
-  biến môi trường `TOS_PACKAGE_PASSWORD` được lấy ra rồi xóa ngay lúc khởi động bằng hàm bọc của `tos-win` (làn W),
-  không `unsafe` ngoài `tos-win`; file cấu hình vẫn từ chối mọi khóa `password`, chỉ được trỏ tới file mật khẩu.
+Mật khẩu gói (sửa 2026-12-11, P6-2c; ADR 0015 mục 7):
+
+- Bảng `[package]`, dùng chung cho hai vai: `encrypt` (máy cũ, mặc định `true`), `password_file` (đường dẫn tới file
+  mật khẩu; tương đối thì tính từ thư mục của file cấu hình ghi khóa đó), `require_encrypted` (máy mới, mặc định
+  `false`: gói không mã hóa → mã 9, không hỏi). Mỗi khóa lấy giá trị cuối (file chính thắng file nền).
+  `encrypt = false` đi cùng `password_file` → mã 2.
+- Khóa `password` ở bất kỳ đâu vẫn bị từ chối với thông báo riêng "không ghi mật khẩu trong file cấu hình" (cả trong
+  `[cloud]`, `[report]` và khi là tên user trong `user_map`).
+- Nguồn mật khẩu theo thứ tự: `--password-file` (hoặc `password_file`) → biến `TOS_PACKAGE_PASSWORD` → hỏi bàn phím
+  không hiện chữ (`tos_win::read_console_password`: đọc `CONIN$` vào bộ đệm xóa được; không có cửa sổ lệnh hoặc chạy
+  không người thì không hỏi: thiếu mật khẩu → mã 7). Có cả file lẫn biến → mã 2.
+  File: UTF-8, bỏ BOM và **đúng một** `\n`/`\r\n` cuối, không cắt gì khác. File hay biến rỗng → mã 2. Không bao giờ
+  nhận mật khẩu từ đối số: `--password` (có giá trị hay không) → mã 2 với lý do cố định, không in giá trị.
+- `tos-cli` và `tos-agent` gọi `take_env_var_at_startup` của `tos-win` đầu tiên trong `main`, trước mọi luồng. Agent
+  không dùng biến này nhưng vẫn xóa: khi GUI mở agent bằng `ShellExecuteExW` "runas", agent thừa hưởng môi trường
+  của GUI.
+- Giới hạn đã biết: người (hay script) đặt biến bằng `SetEnvironmentVariable` trong tiến trình cha có thể để lại bản
+  cũ trong vùng heap của khối môi trường tiến trình đó; `tos-cli` chỉ xóa được bản trong tiến trình của mình. Ưu tiên
+  `password_file` có DACL chỉ cho người chạy (tài liệu IT, P6-7).
+- `export`/`send` mã hóa mặc định; `--no-encrypt` (hoặc `encrypt = false`) để tắt, in cảnh báo ADR 0008 mục 5, và
+  đi cùng file hay biến mật khẩu → mã 2. `import` gói mã hóa: mật khẩu từ file/biến sai → mã 7 ngay; hỏi bàn phím thì
+  tối đa 3 lần sai rồi mã 7. `import` gói không mã hóa: có người thì hỏi "Gói này KHÔNG mã hóa, vẫn nhập?"; chạy
+  không người hoặc `require_encrypted` → mã 9, không hỏi. `receive` gói mã hóa cần mật khẩu như `import`; thiếu hay
+  sai thì gói vẫn nằm trong `incoming\` để `import` sau.
+
+Gửi trước và gửi tăng dần qua mạng (P6-2c mục 6, ADR 0016 mục 5–7), bám đúng trình tự của agent nguồn (b2):
+
+- `send --presync`: gói đầy đủ có `presync = true`; máy mới (agent) giữ, chưa áp. `send --base <mã gói>`: gói tăng
+  dần trên bản gửi trước đó, chỉ gửi phần đã đổi. Cả hai bắt buộc mã hóa: đi cùng `--no-encrypt`/`encrypt = false`
+  → mã 2. `--presync` cùng `--base` → mã 2 (clap, và kiểm lại trong `send_with`). `--base` không phải mã gói, hoặc
+  trùng mã của chính lần gửi (`--resume`) → mã 2. Mọi kiểm này chạy trước khi nối mạng.
+- Argon2 cho gói mới chạy trước khi nối. `--base`: ghép bằng mã; gói nền không có trong danh sách máy mới cho dùng ở
+  lần ghép bằng mã → mã 9 câu cố định, hủy ghép, không gửi gì (như `start` của agent trả `BASE_NOT_LISTED`). Có thì
+  `fetch` `index.json` + `manifest.json`, **bỏ kết nối**, mở gói nền bằng chính mật khẩu lần này (Argon2 theo mã gói
+  nền) khi không giữ kết nối, rồi nối lại máy đã ghim và `open` gói tăng dần. Mật khẩu chỉ giữ tới lúc đó rồi xóa.
+- Gói nền không dùng được (khác mật khẩu, không phải bản gửi trước, mã khác), hoặc máy mới từ chối gói nền về sau
+  (không còn trong danh sách khi nối lại, `BaseRefused` khác `Applied`) → một câu cảnh báo cố định, gửi bản đầy đủ,
+  mã 0 (như agent). Máy mới báo gói nền **đã áp** (`BaseRefused(Applied)`, lúc `fetch` hay `open`) → dừng mã 2 với lý
+  do cố định của làn T (ADR 0016 mục 7), không gửi bản đầy đủ thay; agent thì gửi bản đầy đủ vì GUI có người xem.
+- Cấu hình (sửa 2026-12-12, P6-3 (b); ADR 0016 mục 5): bảng `[transfer]` với `presync` (bool) và `base` (mã gói).
+  Bảng dùng chung, máy mới bỏ qua. Bảng là **một lựa chọn** (sửa 2026-12-12, lead chính sau #172), không trộn từng
+  khóa như `[package]`: file chính có bất kỳ khóa nào của `[transfer]` thì thay cả bảng của file nền (file nền
+  `presync = true`, file chính `base = "X"` → gửi tăng dần trên X, không thành "cả hai cùng bật"); file chính không
+  có khóa nào thì dùng bảng của file nền.
+  Máy cũ, `mode = "send"`: `presync`, `base` (`base_dir` → mã 2). Cùng các kiểm
+  như cờ `send`, khi **đọc cấu hình**, trước khi nối mạng, mã 2, không trích giá trị: cả hai cùng bật; đi cùng
+  `encrypt = false`; `base` không phải mã gói (kể cả chuỗi rỗng hay toàn khoảng trắng: không lặng lẽ gửi bản đầy
+  đủ); `base` trùng `source.resume`. Cờ `run --presync`/`--base` thắng cả bảng khi có cờ (mục 1); cờ đó ở máy mới
+  → mã 2, `--base` với `export` → mã 2.
+- Xuất tăng dần ra ổ rời (sửa 2026-12-12, P6-3 (a2), hợp đồng mục 2; ADR 0016 mục 4, 6): `export --presync` ghi gói
+  đầy đủ có `presync = true` (không bắt buộc mã hóa ở ổ rời). `export --base <thư mục>` ghi gói tăng dần trên gói nền
+  ở thư mục đó: file không đổi (cùng cỡ, cùng ngày sửa) mượn khối của gói nền, chỉ ghi phần đổi; màn hình in số byte
+  phải ghi và số byte mượn; dòng tiến độ (cả `send`) tính theo byte phải ghi, tính lại sau khi bỏ mục đọc lỗi. Cấu hình: `[transfer] presync` và `base_dir` (chỉ với `mode = "export"`; `base` chỉ với
+  `send`, không đổi nghĩa theo mode; chuỗi rỗng = không có). Kiểm, theo thứ tự, trước khi quét hay ghi gì:
+  - `--presync` cùng `--base` (hay `presync` cùng `base_dir`) → mã 2;
+  - tên thư mục gói nền không phải mã gói, hay thư mục không nằm **ngay trong** `--to` (`import --from` tìm gói nền
+    cạnh gói tăng dần theo mã, không có `--base`) → mã 2, câu lỗi bảo chép gói nền vào cùng thư mục đích;
+  - thư mục gói nền hay thư mục cha là liên kết → mã 2 (chỉ kiểm lúc mở; toàn vẹn dựa vào băm `BaseRef` trong gói
+    mới và lần băm lại khi nhập);
+  - chưa có `manifest.json` (gói dở hay không có gói) → mã 9; `index.json` mang mã khác tên thư mục → mã 9, trước
+    Argon2;
+  - mã hóa của gói mới theo **gói nền thật** (`BaseInput::open_encrypted` bằng mật khẩu lần này, hay `BaseInput::open`):
+    gói nền rõ mà lần này mã hóa → mã 2; gói nền mã hóa mà lần này `--no-encrypt` → mã 7 (thiếu mật khẩu); sai mật
+    khẩu → mã 7; gói nền hỏng hay là gói tăng dần → mã 9;
+  - khối nền chỉ kiểm **có mặt và đúng cỡ** theo index nền (không phải kiểm toàn vẹn; máy mới băm lại) → thiếu mã 9.
+  Thư mục gói nền không bao giờ bị ghi hay dọn. Kiểm chung với agent `ExportTo { base_dir }`
+  (`tos_core::export_base`). `run --dry-run` với `base_dir`: chỉ kiểm tên và vị trí, không mở gói nền.
+- `tos-cli receive` cho gói nền như agent (sửa 2026-12-12, P6-3 (a1), #164): danh sách gói nền, `Fetch`, giữ gói nền
+  bằng khóa dùng `held.lock`; áp gói tăng dần đã nhận cùng gói nền (`receive` và `import --from "<incoming>\<mã>"`),
+  rồi dọn cả hai qua `ReceivedStore::remove_received`. `tos-cli receive` nhận bản gửi trước (`presync` trong manifest
+  đã xác thực): giữ gói trong `incoming\`, không áp, không xóa, mã 0 (ADR 0016 mục 5); `import --from` gói đó vẫn áp
+  như gói thường (máy cũ hỏng).
+- Nhập gói tăng dần từ ổ rời (sửa 2026-12-12, P6-3 (a2) PR 3b, hợp đồng mục 3; ADR 0016 mục 5, 7): `import --from
+  <thư mục gói>` tìm gói nền cạnh gói tăng dần, `<cha>\<mã gói nền>` (không có cờ chọn chỗ khác; chép gói nền vào cùng
+  thư mục). Kiểm, trước khi hỏi hay đụng máy: thiếu gói nền → mã 9 ("không thấy gói nền <P> cùng thư mục với gói tăng
+  dần"); gói nền khác (băm không khớp), là liên kết, hay mã gói nền ghi trong gói không hợp lệ → mã 9; mật khẩu đúng
+  với gói tăng dần mà sai với gói nền → mã 9 ("mật khẩu khác hoặc gói nền hỏng"), không đếm (như `export --base`);
+  mọi khối của gói tăng dần và mọi khối nền được mượn được băm lại theo dấu của lần mở khóa → thiếu/hỏng mã 9. Gói
+  trên ổ rời không bao giờ bị ghi hay dọn (cả gói nền). Mỗi lần áp từ ổ rời ghi `state.json` `via = drive` của gói đó
+  (ADR 0016 mục 5), sau khi đã cầm journal. `import --from` một gói ổ rời đã áp (hay đã hoàn tác) **vẫn áp lại được**,
+  có chủ ý (người chạy lệnh chọn áp lại); khác đường mạng, nơi gói đã áp không được nhận đè hay mở lại. Từ chối mã 2, chưa đổi gì trên máy:
+  - gói cùng mã đã nhận qua mạng trên máy này → câu chỉ lệnh `import --from "<incoming>\<mã>"`; gói nằm trong
+    `incoming\` mà không có `state.json` nhận qua mạng đọc được → mã 9;
+  - gói tăng dần trên gói nền đang áp / đã áp trên máy này (theo `state.json`, hay theo marker journal khi journal còn
+    bước, với gói ổ rời áp trước (a2)), hoặc gói nền đã làm nền cho gói tăng dần khác;
+  - gói đầy đủ đã làm nền cho một gói tăng dần đã áp ("áp chồng sẽ trộn lẫn"), cả `import` lẫn `receive`.
+
+Chưa hỗ trợ (từ chối rõ, mã 2, không lặng lẽ bỏ qua):
+
 - `[cloud]` trên máy mới: tới khi P6-3 (`tos_transport::cloud`) gộp. Máy cũ: bỏ qua (Lead-P6, quyết định 5).
 - `[apps]`: tới khi ADR 0013 gộp; sau đó theo ghi chú Lead-P4 (`default = "suggested"`, `[apps.choose]`).
 
@@ -125,10 +219,10 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 | 1 | lỗi khác |
 | 2 | sai tham số hoặc file cấu hình, hoặc lựa chọn chưa hỗ trợ |
 | 3 | thiếu quyền admin |
-| 4 | kiểm tra trước không đạt / còn lần chuyển dở (chưa đổi gì) |
+| 4 | kiểm tra trước không đạt / còn lần chuyển dở (chưa đổi gì) / máy mới từ chối nhận gói (`send`) |
 | 5 | người dùng từ chối |
 | 6 | xong nhưng có mục lỗi |
-| 7 | cần mật khẩu / sai mật khẩu (dành cho P6-2c) |
+| 7 | cần mật khẩu (không có ai nhập) / sai mật khẩu / không đọc được file mật khẩu |
 | 8 | hết thời gian chờ (mạng; đồng bộ đám mây sau P6-3) |
 | 9 | gói hỏng hoặc không hợp lệ |
 | 10 | cần người trả lời nhưng đang chạy không người |
@@ -136,8 +230,14 @@ File JSON nhỏ, ghi cả khi lệnh lỗi (trừ lỗi tham số/cấu hình m�
 
 Ánh xạ: lỗi mang mã riêng (`Fail`) giữ mã đó; nếu không, dò chuỗi nguyên nhân: `tos_transport::Error::Timeout` hoặc
 `io::ErrorKind::TimedOut` → 8; `ModelError::InvalidPackage` hoặc `tos_transport::Error::HashMismatch` → 9; còn lại 1.
-Mã 7 do P6-2c gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu: `tos-package` (#88) trả sai mật khẩu dưới dạng
+Mã 7 gắn bằng `Fail(7)` ở chỗ hỏi/đọc mật khẩu (P6-2c): `tos-package` (#88) trả sai mật khẩu dưới dạng
 `ModelError::InvalidPackage`, nên nếu không bọc sẽ thành 9. Mã gói trong manifest khác tên thư mục (`target.rs`) → 9.
+`send`: máy mới từ chối theo trạng thái gói trên máy đó (`OpenRefused`: đang áp, đã áp, đang làm nền; `PruneRefused`;
+ADR 0015 mục 7, ADR 0016 mục 5) → `Fail(4)` với lý do cố định của làn T, dừng ngay, không thử nối lại tới hết
+`--retry-minutes`. `send --base` mà gói nền không có trên máy mới (lần ghép bằng mã) → `Fail(9)`; máy mới báo gói nền
+đã áp → `Fail(2)` (ADR 0016 mục 7). `import --from` gói tăng dần (mục 5): thiếu, sai hay hỏng gói nền (kể cả mật khẩu
+không mở được gói nền) → `Fail(9)`; áp chồng lên gói nền đã áp, gói đầy đủ đã làm nền, hay trùng mã với gói nhận qua
+mạng → `Fail(2)`.
 
 ### 8. Mã gói
 

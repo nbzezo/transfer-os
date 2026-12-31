@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use tos_model::{
-    Item, ItemId, ItemKind, JournalAction, JournalEntry, RegData, RegHive, RegValue, RegView,
-    RegistryItem, RunContext, SettingItem, SettingKind,
+    AppId, Item, ItemId, ItemKind, JournalAction, JournalEntry, ManualTask, RegData, RegHive,
+    RegValue, RegView, RegistryItem, RunContext, SettingItem, SettingKind,
 };
 
 const SECRET: &str = "test-password";
@@ -132,5 +132,33 @@ fn journal_setting_undo_is_hidden() {
     assert_eq!(
         format!("{other:?}"),
         r#"FileReplaced { path: "C:/a.txt", backup: "C:/b" }"#
+    );
+}
+
+#[test]
+fn manual_task_title_detail_are_hidden() {
+    // Dữ liệu giả, cùng dạng việc làm tay của Outlook (P4-9): email, máy chủ, đường dẫn.
+    let email = "user@example.com";
+    let server = "mail.example.com";
+    let path = r"C:\Users\nguoidung\Documents\Outlook Files\thu.pst";
+    let task = ManualTask {
+        title: format!("Thêm lại tài khoản {email}"),
+        detail: format!("Máy chủ {server}, tệp {path}"),
+        app: Some(AppId(4242)),
+    };
+    for d in [format!("{task:?}"), format!("{task:#?}")] {
+        for leak in [email, server, path, "nguoidung", "thu.pst"] {
+            assert!(!d.contains(leak), "lộ {leak:?} trong Debug: {d}");
+        }
+        assert!(d.contains("AppId(") && d.contains("4242"), "{d}");
+    }
+    let d = format!("{task:?}");
+    let title_len = task.title.chars().count();
+    let detail_len = task.detail.chars().count();
+    assert_eq!(
+        d,
+        format!(
+            "ManualTask {{ title: <ẩn, {title_len} ký tự>, detail: <ẩn, {detail_len} ký tự>, app: Some(AppId(4242)) }}"
+        )
     );
 }

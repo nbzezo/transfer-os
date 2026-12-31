@@ -1,0 +1,25 @@
+{
+  "name": "Outlook (new)",
+  "category": "Email",
+  "display_match": [
+    "Microsoft.OutlookForWindows",
+    "Outlook (new)",
+    "Outlook (mới)"
+  ],
+  "always": false,
+  "winget_id": null,
+  "files": [],
+  "registry": [],
+  "sensitive": false,
+  "stop_processes": [
+    "olk.exe"
+  ],
+  "notes": [
+    "Không chép dữ liệu Outlook mới: thư, lịch và danh bạ nằm trên máy chủ; thư mục ứng dụng chỉ có bộ đệm và token đăng nhập gắn với máy cũ."
+  ],
+  "post": [
+    "Mở Outlook mới trên máy mới và đăng nhập lại từng tài khoản; thư, lịch và danh bạ tự đồng bộ.",
+    "Chữ ký của Outlook mới lưu trên máy chủ với tài khoản Microsoft 365 hoặc Outlook.com; tài khoản khác cần tạo lại chữ ký."
+  ],
+  "source": "tos"
+}

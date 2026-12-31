@@ -60,8 +60,102 @@ impl ProfileOps for FakeProfiles {
 struct FakeMachine {
     target: Mutex<TargetMachine>,
     profiles: FakeProfiles,
-    /// Các lần gọi applier cài đặt giả: "apply <tên>", "undo <tên>".
+    /// Các lần gọi applier cài đặt giả: "apply <tên>", "undo <tên>"; applier registry giả: "apply registry <SID>".
     settings: Arc<Mutex<Vec<String>>>,
+    /// User đích đang đăng nhập (`Machine::user_signed_in`).
+    signed_in: Mutex<Vec<Sid>>,
+    /// `FsOps` thật, trừ gốc dữ liệu (xem [`TestFs`]).
+    fs: TestFs,
+}
+
+/// `WinFs`, nhưng `open_data_root` là bản giả (`plain_data_root`): test dựng sẵn từng phần thư mục dữ liệu bằng std fs
+/// (ACL kế thừa), bản thật sẽ từ chối. `real_root` bật bản thật (`WinFs`) cho test của CP-7.
+#[derive(Default)]
+struct TestFs {
+    real_root: std::sync::atomic::AtomicBool,
+}
+
+impl FsOps for TestFs {
+    fn copy_full(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+        WinFs.copy_full(from, to)
+    }
+    fn read_meta(&self, path: &Path) -> Result<tos_core::Meta, ModelError> {
+        WinFs.read_meta(path)
+    }
+    fn write_meta(
+        &self,
+        path: &Path,
+        owner: Option<&str>,
+        attributes: u32,
+    ) -> Result<(), ModelError> {
+        WinFs.write_meta(path, owner, attributes)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), ModelError> {
+        WinFs.rename_no_replace(from, to)
+    }
+    fn protect_dir(&self, dir: &Path) -> Result<(), ModelError> {
+        WinFs.protect_dir(dir)
+    }
+    fn open_data_root(&self, data_dir: &Path) -> Result<(), ModelError> {
+        if self.real_root.load(std::sync::atomic::Ordering::SeqCst) {
+            WinFs.open_data_root(data_dir)
+        } else {
+            tos_core::plain_data_root(data_dir)
+        }
+    }
+}
+
+/// Applier khóa registry giả (thay `tos_win::regkey::RegistryApplier`): SID đích theo ánh xạ, ghi journal trước.
+struct FakeReg(Arc<Mutex<Vec<String>>>);
+
+impl Applier for FakeReg {
+    fn name(&self) -> &'static str {
+        "registry"
+    }
+    fn can_apply(&self, kind: &ItemKind) -> bool {
+        matches!(kind, ItemKind::RegistryKey(_))
+    }
+    fn apply(
+        &self,
+        item: &Item,
+        _: Option<&mut dyn ItemData>,
+        ctx: &tos_model::ApplyContext,
+        journal: &mut dyn Journal,
+    ) -> ItemResult {
+        let ItemKind::RegistryKey(r) = &item.kind else {
+            unreachable!()
+        };
+        let user = match &r.hive {
+            tos_model::RegHive::User(src) => Some(ctx.sid_map.get(src).unwrap_or(src).clone()),
+            tos_model::RegHive::LocalMachine => None,
+        };
+        journal
+            .record(JournalEntry {
+                owner: "registry".into(),
+                user: user.clone(),
+                action: JournalAction::RegistryKey {
+                    hive: user
+                        .clone()
+                        .map_or(tos_model::RegHive::LocalMachine, tos_model::RegHive::User),
+                    key: r.key.clone(),
+                    view: r.view,
+                    backup: None,
+                },
+            })
+            .unwrap();
+        let who = user.map_or("HKLM".to_string(), |u| u.0);
+        self.0.lock().unwrap().push(format!("apply registry {who}"));
+        ItemResult {
+            id: item.id,
+            status: ItemStatus::Done,
+            message: None,
+        }
+    }
+    fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        let who = entry.user.as_ref().map_or("HKLM", |u| u.0.as_str());
+        self.0.lock().unwrap().push(format!("undo registry {who}"));
+        Ok(())
+    }
 }
 
 /// Applier cài đặt giả cho file hosts: ghi journal trước như applier thật, không sửa máy.
@@ -152,7 +246,7 @@ impl Machine for FakeMachine {
         &self.profiles
     }
     fn fs(&self) -> &dyn FsOps {
-        &WinFs
+        &self.fs
     }
     fn probe(&self) -> &dyn DestProbe {
         &tos_core::win::WinProbe
@@ -160,13 +254,27 @@ impl Machine for FakeMachine {
     fn settings(&self) -> Vec<Box<dyn Applier>> {
         vec![Box::new(FakeHosts(self.settings.clone()))]
     }
+    fn apps(&self) -> Vec<Box<dyn Applier>> {
+        vec![Box::new(FakeReg(self.settings.clone()))]
+    }
+    fn user_signed_in(&self, sid: &Sid) -> bool {
+        self.signed_in.lock().unwrap().contains(sid)
+    }
 }
 
 /// Ghi lại các lần gọi ghép đôi; giữ việc gửi của máy nguồn như luồng mạng (hủy thì bỏ).
 #[derive(Clone, Default)]
-struct FakePairing(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<SendOrder>>>);
+struct FakePairing(
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Option<SendOrder>>>,
+    /// Gói nền đang giữ (`Pairing::held_base`).
+    Arc<Mutex<Option<String>>>,
+);
 
 impl Pairing for FakePairing {
+    fn held_base(&self) -> Option<String> {
+        self.2.lock().unwrap().clone()
+    }
     fn send(&mut self, g: u64, order: SendOrder) -> Result<(), String> {
         self.0.lock().unwrap().push(format!("send {g}"));
         *self.1.lock().unwrap() = Some(order);
@@ -249,6 +357,8 @@ fn lab_with(profile_exists: bool) -> Lab {
         target: Mutex::new(target),
         profiles,
         settings: Arc::default(),
+        signed_in: Mutex::default(),
+        fs: TestFs::default(),
     });
     let pairing = FakePairing::default();
     let (tx, events) = mpsc::channel();
@@ -341,6 +451,11 @@ fn write_package_keyed(
     extra: Vec<Item>,
     key: Option<&PackageKey>,
 ) -> PathBuf {
+    write_manifest(&root.join("usb"), &test_manifest(id, extra), key, None)
+}
+
+/// Manifest gói thử mang mã `id`: thư mục `Documents`, file `Documents\a.txt` (nội dung `CONTENT`), thêm `extra`.
+fn test_manifest(id: &str, extra: Vec<Item>) -> Manifest {
     let p = || PathRoot::Profile(Sid(OLD.into()));
     let item = |id, kind| Item {
         id: ItemId(id),
@@ -349,7 +464,7 @@ fn write_package_keyed(
         owner: Some(Sid(OLD.into())),
         kind,
     };
-    let manifest = Manifest {
+    Manifest {
         schema_version: SCHEMA_VERSION,
         base: None,
         presync: false,
@@ -389,16 +504,30 @@ fn write_package_keyed(
         .chain(extra)
         .collect(),
         apps: vec![],
-    };
-    let usb = root.join("usb");
-    let mut sink = FileSink::create(&usb, id).unwrap();
+    }
+}
+
+/// Ghi gói của `manifest` vào `<parent>\<mã>`: mọi file mang `CONTENT`; `key` → mã hóa; `base` → gói tăng dần
+/// (`manifest.base` bên gọi đặt).
+fn write_manifest(
+    parent: &Path,
+    manifest: &Manifest,
+    key: Option<&PackageKey>,
+    base: Option<&tos_package::BaseInput>,
+) -> PathBuf {
+    let id = &manifest.package_id;
+    let mut sink = FileSink::create(parent, id).unwrap();
     let data = |_: &Item| Ok(Mem(CONTENT.to_vec()));
-    match key {
-        Some(key) => write_package_encrypted(&manifest, data, &mut sink, key),
-        None => write_package(&manifest, data, &mut sink),
+    match (key, base) {
+        (Some(key), Some(b)) => {
+            tos_package::write_package_incremental_encrypted(manifest, data, &mut sink, b, key)
+        }
+        (None, Some(b)) => tos_package::write_package_incremental(manifest, data, &mut sink, b),
+        (Some(key), None) => write_package_encrypted(manifest, data, &mut sink, key),
+        (None, None) => write_package(manifest, data, &mut sink),
     }
     .unwrap();
-    usb.join(id)
+    parent.join(id)
 }
 
 fn test_plan(account: &str) -> Plan {
@@ -935,7 +1064,12 @@ fn start_refused_by_errors_changes_nothing() {
     let e = fails(&mut l.agent, Call::Start(None));
     assert_eq!(e.code, ErrorCode::InvalidState);
     assert_eq!(e.message, "Máy mới chưa có tài khoản khach");
-    assert!(!l.root.join(r"data\journal").exists(), "chưa mở journal");
+    // Gốc dữ liệu (cả `journal` rỗng) đã tạo ở lần đầu agent làm việc của máy đích (CP-7); journal chưa mở.
+    let journal = l.root.join(r"data\journal");
+    assert!(
+        fs::read_dir(&journal).is_ok_and(|mut d| d.next().is_none()),
+        "chưa mở journal"
+    );
     assert!(!l.agent.is_busy());
 }
 
@@ -952,6 +1086,8 @@ fn start_stops_on_profile_read_error() {
             ..Default::default()
         },
         settings: Arc::default(),
+        signed_in: Mutex::default(),
+        fs: TestFs::default(),
     });
     let mut a = Agent::new(
         Config {
@@ -1028,28 +1164,13 @@ fn pause_resume_cancel_control_running_job() {
     assert_eq!(seen.recv().unwrap(), (false, true));
 }
 
-/// ADR 0016: tùy chọn gửi trước / tăng dần chưa cài (P6-1b) bị từ chối rõ, không lặng lẽ thành gói đầy đủ.
+/// ADR 0016: gửi trước / tăng dần là tùy chọn `Start` của máy nguồn; máy đích nhận chúng thì từ chối rõ, không lặng lẽ
+/// bỏ qua. Máy đích nhập gói tăng dần ổ rời bằng `ImportFrom { base_dir }` (P6-3 (a2) PR 3b): xem
+/// `drive_tests`.
 #[test]
-fn incremental_options_are_refused_until_implemented() {
+fn target_start_options_are_refused() {
     let mut l = lab();
     for call in [
-        Call::ExportTo {
-            dir: "x".into(),
-            base_dir: Some("y".into()),
-            presync: false,
-            password: None,
-        },
-        Call::ExportTo {
-            dir: "x".into(),
-            base_dir: None,
-            presync: true,
-            password: None,
-        },
-        Call::ImportFrom {
-            dir: "x".into(),
-            base_dir: Some("y".into()),
-            password: None,
-        },
         Call::Start(Some(tos_ipc::StartOptions {
             base: Some("goi-nen".into()),
             presync: false,
@@ -1380,6 +1501,106 @@ fn settings_go_through_applier_table_and_roll_back() {
         *l.machine.settings.lock().unwrap(),
         [applied, "undo hosts".to_string()]
     );
+}
+
+/// Khóa registry của user (P4-3b): agent (admin) áp qua applier registry vào hive của SID đích theo ánh xạ, không qua
+/// phiên GUI; mục lệch chủ thành việc làm tay; user đích đang đăng nhập → đúng một cảnh báo, vẫn áp; hoàn tác gọi applier
+/// registry với SID đích.
+#[test]
+fn user_registry_keys_apply_as_admin_into_mapped_sid() {
+    let mut l = lab();
+    // Mục 4 lệch chủ: chủ là user đã ánh xạ nhưng khóa nằm trong hive của SID khác (gói tự dựng).
+    let key = |id, hive: &str| Item {
+        id: ItemId(id),
+        group: "Ứng dụng".into(),
+        context: RunContext::User,
+        owner: Some(Sid(OLD.into())),
+        kind: ItemKind::RegistryKey(tos_model::RegistryItem {
+            hive: tos_model::RegHive::User(Sid(hive.into())),
+            key: r"Software\Acme".into(),
+            view: tos_model::RegView::Native,
+            sddl: None,
+            values: vec![],
+        }),
+    };
+    let dir = write_test_package_with(&l.root, vec![key(3, OLD), key(4, NEW)]);
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected.extend([ItemId(3), ItemId(4)]);
+    ok(&mut l.agent, Call::SetPlan { plan });
+    l.machine.signed_in.lock().unwrap().push(Sid(NEW.into()));
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    let warnings: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings, [tos_core::signed_in_warning("an")], "{evs:?}");
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
+        "không qua phiên GUI: {evs:?}"
+    );
+    let Reply::Report(r) = ok(
+        &mut l.agent,
+        Call::GetReport {
+            package_id: PKG.into(),
+        },
+    ) else {
+        unreachable!()
+    };
+    let status = |id| r.results.iter().find(|x| x.id == ItemId(id)).unwrap();
+    assert_eq!(status(3).status, ItemStatus::Done, "{r:?}");
+    assert_eq!(status(4).status, ItemStatus::Manual, "{r:?}");
+    assert_eq!(status(4).message.as_deref(), Some(MANUAL_REGISTRY_KEY));
+    let applied = format!("apply registry {NEW}");
+    assert_eq!(
+        *l.machine.settings.lock().unwrap(),
+        std::slice::from_ref(&applied)
+    );
+
+    ok(
+        &mut l.agent,
+        Call::Rollback {
+            package_id: PKG.into(),
+        },
+    );
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::Warning { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        *l.machine.settings.lock().unwrap(),
+        [applied, format!("undo registry {NEW}")]
+    );
+}
+
+/// Applier thành phần app (registry) chạy bằng quyền admin: không có trong bảng phiên user, không trùng tên applier
+/// cài đặt (hoàn tác tra theo tên).
+#[test]
+fn app_appliers_stay_out_of_session_table() {
+    let settings: Vec<_> = tos_core::win::setting_appliers()
+        .iter()
+        .map(|a| a.name())
+        .collect();
+    for a in tos_core::win::app_appliers() {
+        assert!(
+            !SESSION_OWNERS.iter().any(|&(o, _)| o == a.name()),
+            "{}",
+            a.name()
+        );
+        assert!(!settings.contains(&a.name()), "{}", a.name());
+    }
 }
 
 // ---- Máy đích theo vai (ADR 0011 mục 1–2) ----------------------------------------------------
@@ -2384,7 +2605,10 @@ fn run_send(l: &Lab, puts: Arc<AtomicUsize>) -> mpsc::Receiver<Result<(), SendEr
         .expect("đã giao việc gửi");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let r = (order.pack)(&mut CountSink(puts));
+        let r = order
+            .job
+            .prepare(order.password.take())
+            .and_then(|_| order.job.pack(&mut CountSink(puts)));
         drop(order);
         let _ = tx.send(r);
     });
@@ -2688,18 +2912,170 @@ fn rollback_user_steps_need_that_user_and_keep_journal() {
     assert!(w.is_empty(), "{w:?}");
 }
 
-/// Bảng phiên user phủ mọi applier cài đặt thật (applier mới phải thêm vào bảng).
+/// Mỗi applier cài đặt thật nằm ở **đúng một** trong hai bảng: [`SESSION_OWNERS`] (có mục áp trong phiên user, owner
+/// `session:<tên>`) hoặc [`ADMIN_ONLY_SETTINGS`] (service, scheduled task: luôn `context = Admin`, ADR 0014 mục 3, 4).
+/// Applier mới phải vào một trong hai. Trước PR C (ADR 0014) bảng phiên phủ mọi applier; service và task là applier đầu
+/// tiên không có mục user nên kỳ vọng đổi.
 #[test]
 fn session_owners_cover_setting_appliers() {
-    for a in tos_core::win::setting_appliers() {
-        assert!(
-            SESSION_OWNERS
-                .iter()
-                .any(|&(o, n)| o == a.name() && n == format!("session:{o}")),
-            "{}",
-            a.name()
-        );
+    use tos_win::settings::{service, task};
+    assert_eq!(ADMIN_ONLY_SETTINGS, [service::NAME, task::NAME]);
+    let names: Vec<_> = tos_core::win::setting_appliers()
+        .iter()
+        .map(|a| a.name())
+        .collect();
+    for name in &names {
+        let session = SESSION_OWNERS.iter().filter(|&&(o, _)| o == *name).count();
+        let admin = ADMIN_ONLY_SETTINGS.iter().filter(|&&o| o == *name).count();
+        assert_eq!(session + admin, 1, "{name}");
     }
+    for &(o, n) in SESSION_OWNERS {
+        assert_eq!(n, format!("session:{o}"));
+        assert!(names.contains(&o), "{o}");
+    }
+    for o in ADMIN_ONLY_SETTINGS {
+        assert!(names.contains(o), "{o}");
+    }
+}
+
+/// Định tuyến mục tầng B trong `apply_job` (ADR 0014; PR C), theo đúng thứ tự ở đó: `tier_b::precheck` trước, rồi
+/// `is_user_setting`. Khi đã có ngữ cảnh app: lối tắt và đăng ký lớp của user đi phiên user (bảng phiên có dòng),
+/// của máy thì agent áp; service và task mang `context = User` (gói lạ) bị chặn `Failed`, không đi phiên; mang
+/// `context = Admin` thì agent áp. Thiếu ngữ cảnh app → `Manual`, không đi đâu.
+#[test]
+fn tier_b_items_route_by_context() {
+    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED, precheck};
+    let app = tos_model::ApplyContext {
+        run_id: "0123456789abcdef0123456789abcdef".into(),
+        install_dir: Some(r"c:\program files\acme".into()),
+        ..Default::default()
+    };
+    let none = tos_model::ApplyContext::default();
+    for (kind, name) in [
+        (SettingKind::Shortcut, "shortcut"),
+        (SettingKind::ClassRegistration, "class_registration"),
+    ] {
+        let user = setting(1, RunContext::User, kind, "x");
+        assert!(precheck(&user, &app).is_none(), "{kind:?}");
+        assert!(is_user_setting(&user), "{kind:?}");
+        assert!(SESSION_OWNERS.iter().any(|&(o, _)| o == name), "{name}");
+        let machine = setting(2, RunContext::Admin, kind, "x");
+        assert!(precheck(&machine, &app).is_none(), "{kind:?}");
+        assert!(!is_user_setting(&machine), "{kind:?}");
+        for item in [&user, &machine] {
+            let r = precheck(item, &none).unwrap();
+            assert_eq!(
+                (r.status, r.message.as_deref()),
+                (ItemStatus::Manual, Some(NOT_SUPPORTED))
+            );
+        }
+    }
+    for kind in [SettingKind::Service, SettingKind::ScheduledTask] {
+        let user = setting(3, RunContext::User, kind, "x");
+        for ctx in [&app, &none] {
+            let r = precheck(&user, ctx).expect("chặn trước khi đi phiên");
+            assert_eq!(
+                (r.id, r.status, r.message.as_deref()),
+                (ItemId(3), ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER))
+            );
+        }
+        let admin = setting(4, RunContext::Admin, kind, "x");
+        assert!(precheck(&admin, &app).is_none(), "{kind:?}");
+        assert!(!is_user_setting(&admin), "{kind:?}");
+    }
+}
+
+/// Mục tầng B qua vòng áp thật (`apply_job`, ADR 0014; PR C): khi lõi chưa dựng ngữ cảnh app, mọi mục 4 loại thành
+/// `Manual`, service mang `context = User` (gói tự dựng) thành `Failed`; không mục nào tới applier (mục không có applier
+/// sẽ ra `Failed` "chưa áp được"), không phát `UserTask` dù GUI của đúng user đang nối, không ghi bước journal cài đặt.
+/// Bỏ `tier_b::precheck` hay đặt nó sau `is_user_setting` thì test đỏ.
+#[test]
+fn tier_b_items_are_blocked_in_apply_job() {
+    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED};
+    let mut l = lab();
+    let stage = FakeStage {
+        dir: l.root.join("staging"),
+        ..Default::default()
+    };
+    l.agent.set_session(Some(Sid(NEW.into())), stage.lazy(None));
+    let tier_b = [
+        (3, RunContext::Admin, SettingKind::Service),
+        (4, RunContext::Admin, SettingKind::ScheduledTask),
+        (5, RunContext::User, SettingKind::Shortcut),
+        (6, RunContext::User, SettingKind::ClassRegistration),
+        (7, RunContext::User, SettingKind::Service),
+        (8, RunContext::Admin, SettingKind::Shortcut),
+        (9, RunContext::Admin, SettingKind::ClassRegistration),
+    ];
+    let mut m = test_manifest(
+        PKG,
+        tier_b
+            .iter()
+            .map(|&(id, ctx, kind)| setting(id, ctx, kind, "Acme"))
+            .collect(),
+    );
+    // Kiểm gói: mục tầng B phải thuộc đúng một ứng dụng (ADR 0014 mục 10).
+    m.apps.push(tos_model::AppRecord {
+        runtimes: Default::default(),
+        main_exe: Default::default(),
+        install_tree: Default::default(),
+        id: tos_model::AppId(1),
+        name: "Acme".into(),
+        version: None,
+        publisher: None,
+        install_dir: None,
+        sources: vec![],
+        winget_id: None,
+        tier: tos_model::Tier::Yellow,
+        reasons: vec![],
+        strategy: tos_model::AppStrategy::Reinstall,
+        components: tier_b.iter().map(|&(id, ..)| ItemId(id)).collect(),
+        scope: None,
+        arch: None,
+        winget_match: None,
+        rule: None,
+        guessed: vec![],
+        sensitive: vec![],
+        blocks: vec![],
+        notes: vec![],
+    });
+    let dir = write_manifest(&l.root.join("usb"), &m, None, None);
+    ok(
+        &mut l.agent,
+        Call::ImportFrom {
+            dir: dir.to_string_lossy().into_owned(),
+            base_dir: None,
+            password: None,
+        },
+    );
+    let mut plan = test_plan("an");
+    plan.selected
+        .extend(tier_b.iter().map(|&(id, ..)| ItemId(id)));
+    ok(&mut l.agent, Call::SetPlan { plan });
+    ok(&mut l.agent, Call::Start(None));
+    let evs = until_finished(&mut l);
+    assert!(
+        !evs.iter().any(|e| matches!(e, Event::UserTask { .. })),
+        "{evs:?}"
+    );
+    for &(id, ..) in &tier_b {
+        let expected = if id == 7 {
+            (ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER.to_string()))
+        } else {
+            (ItemStatus::Manual, Some(NOT_SUPPORTED.to_string()))
+        };
+        assert_eq!(report_status(&mut l, id), expected, "mục {id}");
+    }
+    assert!(l.machine.settings.lock().unwrap().is_empty());
+    assert_eq!(stage.opened(), 0);
+    let journal = l.agent.journal.lock().unwrap();
+    let entries = journal.as_ref().unwrap().entries();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.action, JournalAction::Setting { .. })),
+        "{entries:?}"
+    );
 }
 
 /// Nơi giữ chỗ sao lưu giả (thay `tos_win::user_backup::UserBackups`): ghi lại các lần gọi.
@@ -3246,7 +3622,79 @@ fn staging_reopens_for_each_apply() {
 
 // ---- Mật khẩu gói qua IPC (ADR 0015 mục 7, P6-2b) --------------------------------------------
 
+thread_local! {
+    static BUF: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Nhật ký agent (CP-6) của test đang chạy trong `log_tests`: mọi sự kiện, từ mọi luồng, cũng ghi vào đó.
+static ROUTE: Mutex<Option<tos_core::agent_log::AgentLog>> = Mutex::new(None);
+
+/// Subscriber toàn cục duy nhất của tệp test: ghi vào bộ đệm theo luồng (`capture_logs`) và vào `ROUTE`.
+fn global_log() {
+    struct ThreadBuf;
+    impl std::io::Write for ThreadBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            BUF.with(|buf| {
+                if let Some(v) = buf.borrow_mut().as_mut() {
+                    v.extend_from_slice(b);
+                }
+            });
+            if let Some(log) = ROUTE.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                use tracing_subscriber::fmt::MakeWriter;
+                let _ = log.make_writer().write_all(b);
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let sub = tracing_subscriber::fmt()
+            .with_writer(|| ThreadBuf)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::set_global_default(sub).expect("chưa có subscriber toàn cục");
+    });
+}
+
 /// Mật khẩu thử sinh lúc chạy: không có mật khẩu hằng số trong mã (ADR 0015).
+/// Chạy `f` và trả kết quả cùng chữ `tracing` đã log trên luồng hiện tại trong lúc chạy. Subscriber toàn cục, đặt một
+/// lần cho cả tệp test, ghi vào bộ đệm theo luồng: `with_default` theo luồng đua với bộ nhớ đệm interest của callsite
+/// khi test chạy song song (callsite gặp lần đầu ở luồng không có subscriber bị nhớ là tắt).
+fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+    global_log();
+    BUF.with(|b| *b.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let bytes = BUF.with(|b| b.borrow_mut().take()).unwrap_or_default();
+    (r, String::from_utf8(bytes).unwrap())
+}
+
+/// Dòng log thời gian Argon2 (`source::argon2_timed`) của `package`: có mã gói, mã gói nền (nếu có), số ms; không
+/// chứa mật khẩu.
+fn assert_argon2_line(logs: &str, what: &str, package: &str, base: Option<&str>, pw: &str) {
+    let line = logs
+        .lines()
+        .find(|l| l.contains(&format!("argon2: {what}")))
+        .unwrap_or_else(|| panic!("thiếu dòng argon2 {what}: {logs}"));
+    assert!(line.contains(&format!("package={package}")), "{line}");
+    if let Some(b) = base {
+        assert!(line.contains(&format!("base={b}")), "{line}");
+    }
+    let ms = line
+        .split("ms=")
+        .nth(1)
+        .expect("có ms")
+        .split_whitespace()
+        .next()
+        .unwrap();
+    ms.parse::<u64>()
+        .unwrap_or_else(|_| panic!("ms không phải số: {line}"));
+    assert!(!logs.contains(pw), "lộ mật khẩu: {logs}");
+}
+
 fn test_password() -> String {
     use std::hash::{BuildHasher, RandomState};
     let a = RandomState::new().hash_one(std::time::SystemTime::now());
@@ -3399,8 +3847,8 @@ fn plain_import_with_password_reports_not_encrypted() {
     ));
 }
 
-/// Gói bị tráo sau `import_from` (thành gói rõ cùng mã, hoặc bản mã hóa khác cùng khóa): `start` không áp mục
-/// nào, báo nhập lại.
+/// Gói bị tráo sau `import_from` (thành gói rõ cùng mã, hoặc bản mã hóa khác cùng khóa): `start` đọc lại gói theo
+/// dấu của bản đã mở (`Pin`, P6-3 (a2)) và từ chối trước khi mở journal hay tạo hồ sơ, báo nhập lại.
 #[test]
 fn swapped_package_after_import_is_not_applied() {
     let pw = test_password();
@@ -3423,37 +3871,21 @@ fn swapped_package_after_import_is_not_applied() {
             "rõ" => write_package_as(&l.root, PKG, vec![]),
             _ => write_package_keyed(&l.root, PKG, vec![wallpaper(3)], Some(&key)),
         };
-        ok(&mut l.agent, Call::Start(None));
-        let evs = until_finished(&mut l);
+        let e = fails(&mut l.agent, Call::Start(None));
         assert!(
-            evs.iter()
-                .any(|e| matches!(e, Event::Warning { message } if message.contains("Không đọc được gói"))),
-            "{swap}: {evs:?}"
+            matches!(e.code, ErrorCode::Failed | ErrorCode::BaseMismatch),
+            "{swap}: {e:?}"
+        );
+        assert!(
+            e.message.contains("nhập lại gói") || e.message.contains("đã đổi"),
+            "{swap}: {e:?}"
         );
         assert!(!l.profile.join("Documents").exists(), "{swap}: đã áp");
+        assert!(
+            !l.root.join(r"data\journal").join("package.txt").exists(),
+            "{swap}: chưa mở journal"
+        );
     }
-}
-
-/// Gói mã hóa nhận qua mạng: P6-2 không hỏi mật khẩu (ADR 0015 mục 1) → cảnh báo, không `PackageReady`.
-#[test]
-fn encrypted_package_received_over_network_is_not_opened() {
-    let mut l = lab();
-    let pw = test_password();
-    let dir = write_package_keyed(&l.root, PKG, vec![], Some(&key_for(&pw, PKG)));
-    ok(
-        &mut l.agent,
-        Call::Pair {
-            role: Role::Target,
-            peer: None,
-        },
-    );
-    let g = l.agent.generation;
-    assert!(l.agent.pairing_event(g, PairingEvent::Received { dir }));
-    match l.events.try_recv().unwrap() {
-        Event::Warning { message } => assert!(message.contains("đã mã hóa"), "{message}"),
-        e => panic!("{e:?}"),
-    }
-    assert!(manifest_of(&mut l, PKG).is_err());
 }
 
 /// Máy nguồn: mã gói 32 hex ngẫu nhiên; `export_to` mật khẩu ngắn → `BadRequest`, lần quét còn nguyên; có mật
@@ -3533,6 +3965,224 @@ fn source_export_with_password_writes_encrypted_package() {
     assert_eq!(ids, [a]);
 }
 
+/// Chọn mọi file của bản quét `m`.
+fn plan_all_files(l: &mut Lab, m: &Manifest) {
+    let selected = m
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind, ItemKind::File(_)))
+        .map(|i| i.id)
+        .collect();
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected,
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+}
+
+/// Xuất xong (`PackageSent`); trả tổng byte của sự kiện tiến độ cuối.
+fn export_done(l: &mut Lab, id: &str) -> u64 {
+    let evs = until_within(l, Duration::from_secs(300), |e| {
+        matches!(e, Event::PackageSent { .. } | Event::Warning { .. })
+    });
+    assert!(
+        matches!(evs.last(), Some(Event::PackageSent { package_id }) if package_id == id),
+        "{evs:?}"
+    );
+    idle(l);
+    evs.iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Progress(p) => Some(p.total_bytes),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Hợp đồng P6-3 (a2) mục 2, ADR 0016 mục 4–7: `ExportTo { presync }` ghi bản gửi trước (manifest `presync`); sau đó
+/// quét lại, đổi một file, `ExportTo { base_dir }` ghi gói tăng dần mượn khối của gói nền: tiến độ chỉ tính byte phải
+/// ghi, thư mục gói nền không đổi. Lỗi gói nền (cả hai tùy chọn, thiếu/sai mật khẩu, tên thư mục không phải mã gói,
+/// thiếu khối) trả mã riêng **trước** khi tiêu lần quét, không chứa mật khẩu.
+#[test]
+fn source_export_presync_then_incremental() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let pw = test_password();
+    let out = l.root.join("usb-nguon");
+    let export = |base: Option<&Path>, presync: bool, password: Option<&str>| Call::ExportTo {
+        dir: out.to_string_lossy().into_owned(),
+        base_dir: base.map(|b| b.to_string_lossy().into_owned()),
+        presync,
+        password: password.map(|p| Secret::new(p.to_owned())),
+    };
+
+    let m1 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m1);
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(None, true, Some(&pw)));
+    let full = export_done(&mut l, &m1.package_id);
+    let base_dir = out.join(&m1.package_id);
+    let unlock = |id: &str| {
+        let mut src = FileSource::open(&out, id).unwrap();
+        tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap()
+    };
+    let (got, _) = PackageReader::open_encrypted(
+        FileSource::open(&out, &m1.package_id).unwrap(),
+        &unlock(&m1.package_id),
+    )
+    .unwrap();
+    assert!(got.presync && got.base.is_none());
+    let base_manifest = fs::read(base_dir.join(tos_package::MANIFEST)).unwrap();
+
+    let home = l.root.join("nguon").join("Documents");
+    fs::write(home.join("b.txt"), b"khac, ban moi hon").unwrap();
+    let m2 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m2);
+
+    // Lỗi trước khi lấy bản quét: lần gọi đúng sau đó vẫn chạy.
+    let wrong = format!("{pw}-khac");
+    let renamed = out.join("goi nen cu");
+    fs::create_dir_all(&renamed).unwrap();
+    for (call, code) in [
+        (
+            export(Some(&base_dir), true, Some(&pw)),
+            ErrorCode::BadRequest,
+        ),
+        (
+            export(Some(&base_dir), false, Some(&wrong)),
+            ErrorCode::WrongPassword,
+        ),
+        (
+            export(Some(&base_dir), false, None),
+            ErrorCode::PasswordRequired,
+        ),
+        (
+            export(Some(&renamed), false, Some(&pw)),
+            ErrorCode::BadRequest,
+        ),
+        (
+            export(
+                Some(&out.join("0123456789abcdef0123456789abcdef")),
+                false,
+                Some(&pw),
+            ),
+            ErrorCode::BaseMissing,
+        ),
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, code, "{e:?}");
+        assert_hidden(&[format!("{e:?}")], &[&pw, &wrong]);
+    }
+    let first = tos_package::chunk_name(0);
+    let saved = fs::read(base_dir.join(&first)).unwrap();
+    fs::write(base_dir.join(&first), b"ngan").unwrap();
+    let e = fails(&mut l.agent, export(Some(&base_dir), false, Some(&pw)));
+    assert_eq!(e.code, ErrorCode::BaseMissing, "{e:?}");
+    fs::write(base_dir.join(&first), saved).unwrap();
+
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(Some(&base_dir), false, Some(&pw)));
+    let inc = export_done(&mut l, &m2.package_id);
+    assert_eq!(inc, b"khac, ban moi hon".len() as u64, "chỉ byte phải ghi");
+    assert!(inc < full, "{inc} so với {full}");
+    assert_eq!(
+        fs::read(base_dir.join(tos_package::MANIFEST)).unwrap(),
+        base_manifest
+    );
+    let ix: tos_package::PackageIndex = serde_json::from_slice(
+        &fs::read(out.join(&m2.package_id).join(tos_package::INDEX)).unwrap(),
+    )
+    .unwrap();
+    assert!(ix.segments.iter().any(|s| s.base), "có đoạn mượn");
+    let found = tos_package::unlock_find_base(
+        &mut FileSource::open(&out, &m2.package_id).unwrap(),
+        &Password::for_unlock(pw.clone()),
+        |r| FileSource::open(&out, &r.package_id).map_err(UnlockError::Io),
+    )
+    .unwrap();
+    assert!(matches!(found, tos_package::Unlocked::Incremental { .. }));
+}
+
+/// Lead chính chốt ở #180: `ExportTo { base_dir }` đếm lần sai mật khẩu gói nền theo mã P, chung `unlock_failures`
+/// với `Unlock`/`ImportFrom`. Thiếu mật khẩu không tính; mở được thì xóa bộ đếm; sai đủ `MAX_UNLOCK_FAILURES` →
+/// `TOO_MANY_WRONG` trước Argon2, kể cả với mật khẩu đúng; lần quét còn nguyên. Nhật ký chỉ mã P và loại lỗi, không
+/// đường dẫn (Lead-P6).
+#[test]
+fn source_export_base_counts_wrong_passwords() {
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let pw = test_password();
+    let wrong = format!("{pw}-khac");
+    let out = l.root.join("usb-nguon");
+    let export = |base: Option<&Path>, password: Option<&str>| Call::ExportTo {
+        dir: out.to_string_lossy().into_owned(),
+        base_dir: base.map(|b| b.to_string_lossy().into_owned()),
+        presync: base.is_none(),
+        password: password.map(|p| Secret::new(p.to_owned())),
+    };
+    let m1 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m1);
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(None, Some(&pw)));
+    export_done(&mut l, &m1.package_id);
+    let base_dir = out.join(&m1.package_id);
+    let code = |l: &mut Lab, password: Option<&str>| {
+        fails(&mut l.agent, export(Some(&base_dir), password))
+    };
+
+    // Hai lần sai rồi mở đúng: xóa bộ đếm.
+    let m2 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m2);
+    for _ in 0..2 {
+        assert_eq!(code(&mut l, Some(&wrong)).code, ErrorCode::WrongPassword);
+    }
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(Some(&base_dir), Some(&pw)));
+    export_done(&mut l, &m2.package_id);
+
+    let m3 = scan_done(&mut l, &replies);
+    plan_all_files(&mut l, &m3);
+    let (blocked, logs) = capture_logs(|| {
+        assert_eq!(
+            code(&mut l, None).code,
+            ErrorCode::PasswordRequired,
+            "không tính"
+        );
+        for i in 0..MAX_UNLOCK_FAILURES {
+            assert_eq!(
+                code(&mut l, Some(&wrong)).code,
+                ErrorCode::WrongPassword,
+                "lần {i}"
+            );
+        }
+        code(&mut l, Some(&pw))
+    });
+    assert_eq!(blocked.code, ErrorCode::InvalidState, "{blocked:?}");
+    assert_eq!(blocked.message, TOO_MANY_WRONG);
+    assert!(
+        logs.contains(&m1.package_id) && logs.contains("wrong_password"),
+        "{logs}"
+    );
+    let root = l.root.to_string_lossy().into_owned();
+    assert!(
+        !logs.contains(&root) && !logs.contains("usb-nguon"),
+        "lộ đường dẫn: {logs}"
+    );
+    assert_hidden(&[logs, format!("{blocked:?}")], &[&pw, &wrong]);
+
+    // Lần quét chưa bị tiêu: xuất đầy đủ vẫn được.
+    while l.events.try_recv().is_ok() {}
+    ok(&mut l.agent, export(None, Some(&pw)));
+    export_done(&mut l, &m3.package_id);
+}
+
 /// ADR 0015 mục 7: máy đích nhận `start` có mật khẩu → `BadRequest` (mở khóa ở `import_from`), lời báo không chứa
 /// mật khẩu, không áp gì.
 #[test]
@@ -3555,29 +4205,8 @@ fn target_start_with_password_is_refused() {
     assert!(!l.profile.join("Documents").exists());
 }
 
-/// P6-1b: `Unlock`/`ListReceived` có trong hợp đồng trước khi agent cài → `BadRequest`, gói đang mở giữ nguyên, lời
-/// báo không lộ mật khẩu.
-#[test]
-fn unlock_and_list_received_are_refused_until_implemented() {
-    let pw = test_password();
-    let mut l = lab();
-    load(&mut l, "an");
-    for call in [
-        Call::Unlock {
-            package_id: "0123456789abcdef0123456789abcdef".into(),
-            password: Some(Secret::new(pw.clone())),
-        },
-        Call::ListReceived,
-    ] {
-        let e = fails(&mut l.agent, call);
-        assert_eq!(e.code, ErrorCode::BadRequest);
-        assert!(!e.message.contains(&pw), "{e:?}");
-    }
-    assert!(l.agent.manifest.is_some());
-}
-
-/// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi chưa có `prune`
-/// (như `NetSink` tới P6-1c) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
+/// ADR 0015 mục 1, 7: máy nguồn gửi qua mạng có mật khẩu → chỉ khối mã hóa vào nơi ghi mạng. Nơi ghi không có `prune`
+/// (`NetSink` chưa bật `enable_prune`) → dừng hẳn với lời báo rõ, không thử lại; lần nối lại dùng lại khóa (mật khẩu đã xóa)
 /// và ghi được gói chỉ mở bằng mật khẩu đó. Mật khẩu ngắn → `BadRequest`, lần quét còn nguyên.
 #[test]
 fn source_network_send_with_password_encrypts() {
@@ -3632,7 +4261,17 @@ fn source_network_send_with_password_encrypts() {
         .take()
         .expect("đã giao việc gửi");
     let puts = Arc::new(AtomicUsize::new(0));
-    match (order.pack)(&mut CountSink(puts.clone())) {
+    // Gói mã hóa chưa `prepare` (chưa có khóa): không bao giờ lặng lẽ gửi gói rõ.
+    match order.job.pack(&mut CountSink(puts.clone())) {
+        Err(SendError::Fatal(m)) => assert!(m.contains("Chưa có khóa"), "{m}"),
+        r => panic!("{:?}", r.is_ok()),
+    }
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    // Không có gói nền: mật khẩu bị drop trong `prepare`, không trả lại. Thời gian suy khóa được log, chỉ kèm mã gói.
+    let (unlock, logs) = capture_logs(|| order.job.prepare(order.password.take()).unwrap());
+    assert!(unlock.is_none());
+    assert_argon2_line(&logs, "package key derived", &m.package_id, None, &pw);
+    match order.job.pack(&mut CountSink(puts.clone())) {
         Err(SendError::Fatal(m)) => {
             assert!(m.contains("mã hóa qua mạng") && !m.contains(&pw), "{m}")
         }
@@ -3643,11 +4282,200 @@ fn source_network_send_with_password_encrypts() {
 
     let out = l.root.join("nhan");
     let mut sink = FileSink::create(&out, &m.package_id).unwrap();
-    assert!((order.pack)(&mut sink).is_ok());
+    assert!(order.job.pack(&mut sink).is_ok());
     let blob = fs::read(out.join(&m.package_id).join("manifest.json")).unwrap();
     assert!(is_encrypted_blob(&blob));
     let mut src = FileSource::open(&out, &m.package_id).unwrap();
     let key = tos_package::unlock(&mut src, &Password::for_unlock(pw.clone())).unwrap();
     let (got, _) = PackageReader::open_encrypted(src, &key).unwrap();
     assert_eq!(got.items.len(), m.items.len());
+}
+
+/// ADR 0016 mục 6 (P6-1b): `start` máy nguồn kiểm gửi trước/bàn giao trước khi lấy bản quét. Danh sách gói nền lấy từ
+/// transport (`PairingEvent::TargetInfo::bases`), không từ JSON `info` của máy kia. Sai → `BadRequest`, bản quét còn
+/// nguyên; đúng → giao việc gửi với gói nền chờ `fetch`.
+#[test]
+fn source_start_checks_presync_and_base() {
+    let pw = test_password();
+    let mut l = lab();
+    let replies = source_lab(&mut l);
+    let m = scan_done(&mut l, &replies);
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some("may-moi".into()),
+        },
+    );
+    let g = l.agent.generation;
+    assert!(l.agent.pairing_event(
+        g,
+        PairingEvent::Paired {
+            peer: "may-moi".into()
+        }
+    ));
+    let candidate = |id: &str| tos_ipc::BaseCandidate {
+        package_id: id.into(),
+        created_unix: 1_700_000_000,
+        source_hostname: String::new(),
+    };
+    // JSON của máy kia tự khai một gói nền: không tính.
+    let info = TargetInfo {
+        drives: vec![],
+        program_files_drive: 'C',
+        program_files_x86_drive: 'C',
+        program_data_drive: 'C',
+        profiles_drive: 'C',
+        journal_drive: 'C',
+        base_candidates: vec![candidate("goi-gia")],
+    };
+    l.agent.pairing_event(
+        g,
+        PairingEvent::TargetInfo {
+            info: serde_json::to_vec(&info).unwrap(),
+            bases: vec![candidate("goi-truoc")],
+        },
+    );
+    match ok(&mut l.agent, Call::TargetInfo) {
+        Reply::TargetInfo(t) => assert_eq!(t.base_candidates, [candidate("goi-truoc")]),
+        r => panic!("{r:?}"),
+    }
+    ok(
+        &mut l.agent,
+        Call::SetPlan {
+            plan: Plan {
+                package_id: m.package_id.clone(),
+                selected: m.items.iter().map(|i| i.id).collect(),
+                user_map: vec![],
+                apps: vec![],
+                on_conflict: ConflictPolicy::default(),
+            },
+        },
+    );
+    let start = |base: Option<&str>, presync: bool, password: Option<&str>| {
+        Call::Start(Some(StartOptions {
+            base: base.map(Into::into),
+            presync,
+            password: password.map(|p| Secret::new(p.to_owned())),
+        }))
+    };
+    for (call, want) in [
+        (
+            start(Some("goi-truoc"), true, Some(&pw)),
+            "Không gửi trước và bàn giao",
+        ),
+        (start(None, true, None), "phải mã hóa"),
+        (start(Some("goi-truoc"), false, None), "cần đúng mật khẩu"),
+        (start(Some("goi-gia"), false, Some(&pw)), "không cho dùng"),
+        (start(Some("goi-khac"), false, Some(&pw)), "không cho dùng"),
+    ] {
+        let e = fails(&mut l.agent, call);
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains(want), "{want}: {}", e.message);
+        assert!(!e.message.contains(&pw));
+        assert!(!l.agent.source_sending(), "bản quét còn nguyên");
+    }
+    // Không phân biệt hoa thường; mật khẩu chưa dùng tới lúc này (Argon2 chạy ở phía mạng).
+    ok(&mut l.agent, start(Some("GOI-TRUOC"), false, Some(&pw)));
+    assert!(l.agent.source_sending());
+    let order = l
+        .pairing
+        .1
+        .lock()
+        .unwrap()
+        .take()
+        .expect("đã giao việc gửi");
+    assert_eq!(order.package_id, m.package_id);
+    assert_eq!(order.job.pending_base(), Some("GOI-TRUOC"));
+    assert_eq!(order.job.incremental(), None);
+    let mut order = order;
+    while l.events.try_recv().is_ok() {}
+    // Còn gói nền chờ mở: mật khẩu trả lại dưới dạng `BaseUnlock` (dùng một lần).
+    let unlock = order.job.prepare(order.password.take()).unwrap();
+    assert!(unlock.is_some());
+    // Blob vượt trần `MAX_METADATA_BLOB`: không dùng được, không giải mã (không chạy Argon2), một câu cố định.
+    let big = vec![b' '; tos_package::MAX_METADATA_BLOB + 1];
+    assert!(!order.job.take_base(big, b"{}".to_vec(), unlock));
+    assert_eq!(order.job.pending_base(), None);
+    assert_eq!(order.job.incremental(), None);
+    let warnings: Vec<_> = l.events.try_iter().collect();
+    assert_eq!(
+        warnings,
+        [Event::Warning {
+            message: source::BASE_UNUSABLE.into()
+        }]
+    );
+    let (send, apply) = order.job.bytes();
+    assert_eq!(send, apply, "gói đầy đủ: byte truyền = byte áp");
+}
+
+/// Điều kiện bảo mật P6-1b (lead chính): việc gửi không có trường mật khẩu. Liệt kê đủ trường theo kiểu: thêm một
+/// trường (ví dụ `Password`, `String` chứa mật khẩu) là lỗi biên dịch ở đây.
+#[test]
+fn outgoing_holds_no_password() {
+    fn fields(o: source::Outgoing) {
+        let source::Outgoing {
+            prep: _,
+            emit: _,
+            ctrl: _,
+            encrypted: _,
+            key,
+            chosen,
+            base,
+        } = o;
+        let _: Option<tos_package::PackageKey> = key;
+        let _: Option<String> = chosen; // mã gói nền người dùng chọn, không phải mật khẩu
+        let _: Option<(String, tos_package::BaseInput)> = base;
+    }
+    let _ = fields;
+}
+
+mod drive_tests;
+mod log_tests;
+mod received_tests;
+
+/// CP-7 (ADR 0018 mục 9): gốc dữ liệu có sẵn với ACL kế thừa (bản thử trước CP-7, hay user tạo sẵn) → lệnh máy đích
+/// đầu tiên trả `DataDirUntrusted` với đúng câu cố định, không đường dẫn; không tạo mục con, không mở nhật ký.
+#[test]
+fn untrusted_data_dir_is_refused_with_its_own_code() {
+    let mut l = lab();
+    l.machine
+        .fs
+        .real_root
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let data = l.root.join("data");
+    fs::create_dir(&data).unwrap();
+    let e = fails(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    assert_eq!(e.code, ErrorCode::DataDirUntrusted, "{e:?}");
+    assert_eq!(e.message, tos_model::DATA_DIR_UNTRUSTED);
+    assert!(
+        fs::read_dir(&data).unwrap().next().is_none(),
+        "không tạo gì"
+    );
+}
+
+/// Gốc mới qua `WinFs` thật: tạo đủ sáu mục con, lệnh máy đích chạy tiếp.
+#[test]
+fn new_data_dir_is_created_by_real_fs() {
+    let mut l = lab();
+    l.machine
+        .fs
+        .real_root
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    ok(
+        &mut l.agent,
+        Call::Pair {
+            role: Role::Target,
+            peer: None,
+        },
+    );
+    for c in tos_core::DATA_CHILDREN {
+        assert!(l.root.join("data").join(c).is_dir(), "{c}");
+    }
 }

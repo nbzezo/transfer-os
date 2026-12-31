@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { CircleCheck, FileText, LoaderCircle, Undo2 } from "lucide-react";
-import { formatNumber, t } from "../../i18n";
+import { CircleAlert, CircleCheck, FileText, LoaderCircle, Undo2 } from "lucide-react";
+import { formatNumber, t, type Key } from "../../i18n";
 import { call, expect, IpcFailure, useIpcEvent, type ItemStatus, type Progress, type Report } from "../../ipc";
 import { go } from "../../nav";
 import { Panel } from "../../ui/Panel";
 import { Sheet } from "../../ui/Sheet";
 import { setUiState, uiState } from "../../uiState.ts";
+import { launchRows } from "./launch.ts";
 import "./style.css";
 
 const STATUSES: ItemStatus[] = ["done", "skipped", "failed", "manual"];
@@ -51,6 +52,7 @@ export function Done() {
   const toggle = (i: number, on: boolean) => setDoneTodos((d) => (on ? [...d, i] : d.filter((x) => x !== i)));
   const count = (s: ItemStatus) => report?.results.filter((r) => r.status === s).length ?? 0;
   const notes = report?.results.filter((r) => r.status !== "done" && r.message) ?? [];
+  const launches = launchRows(report);
   const minutes = report ? Math.max(1, Math.round((report.finished_unix - report.started_unix) / 60)) : 0;
   const undoPercent = undoProgress?.total_items
     ? Math.floor((undoProgress.done_items / undoProgress.total_items) * 100)
@@ -149,35 +151,64 @@ export function Done() {
         <div className="done">
           <div className="done__hero">{hero}</div>
 
-          {undo !== "done" && report && report.manual_tasks.length > 0 && (
-            <section className="card done__todo" aria-labelledby="todo-title">
-              <div className="done__todo-head">
-                <h2 id="todo-title" className="card__title">
-                  {t("done.todoTitle")}
-                </h2>
-                <span className="faint" aria-live="polite">
-                  {t("done.todoProgress", { done: doneTodos.length, total: report.manual_tasks.length })}
-                </span>
-              </div>
-              <p className="muted done__todo-hint">{t("done.todoHint")}</p>
-              <ul className="done__list">
-                {report.manual_tasks.map((task, i) => (
-                  <li key={i}>
-                    <label className="done__check">
-                      <input
-                        type="checkbox"
-                        checked={doneTodos.includes(i)}
-                        onChange={(e) => toggle(i, e.target.checked)}
-                      />
-                      <span>
-                        <span className="done__task-title">{task.title}</span>
-                        <span className="muted done__task-detail">{task.detail}</span>
-                      </span>
-                    </label>
-                  </li>
-                ))}
-              </ul>
-            </section>
+          {undo !== "done" && report && (report.manual_tasks.length > 0 || launches.length > 0) && (
+            <div className="done__side">
+              {report.manual_tasks.length > 0 && (
+                <section className="card done__todo" aria-labelledby="todo-title">
+                  <div className="done__todo-head">
+                    <h2 id="todo-title" className="card__title">
+                      {t("done.todoTitle")}
+                    </h2>
+                    <span className="faint" aria-live="polite">
+                      {t("done.todoProgress", { done: doneTodos.length, total: report.manual_tasks.length })}
+                    </span>
+                  </div>
+                  <p className="muted done__todo-hint">{t("done.todoHint")}</p>
+                  <ul className="done__list">
+                    {report.manual_tasks.map((task, i) => (
+                      <li key={i}>
+                        <label className="done__check">
+                          <input
+                            type="checkbox"
+                            checked={doneTodos.includes(i)}
+                            onChange={(e) => toggle(i, e.target.checked)}
+                          />
+                          <span>
+                            <span className="done__task-title">{task.title}</span>
+                            <span className="muted done__task-detail">{task.detail}</span>
+                          </span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {launches.length > 0 && (
+                <section className="card done__launch" aria-labelledby="launch-title">
+                  <h2 id="launch-title" className="card__title">
+                    {t("done.launch.title")}
+                  </h2>
+                  <p className="muted done__todo-hint">{t("done.launch.hintText")}</p>
+                  <ul className="done__list">
+                    {launches.map((row) => (
+                      <li key={row.app} className="done__launch-row" data-passed={row.passed}>
+                        {row.passed ? (
+                          <CircleCheck size={16} className="done__launch-icon" aria-hidden="true" />
+                        ) : (
+                          <CircleAlert size={16} className="done__launch-icon" aria-hidden="true" />
+                        )}
+                        <span>
+                          <span className="done__task-title">
+                            {row.name}: {t(row.passed ? "done.launch.passed" : "done.launch.failed")}
+                          </span>
+                          <span className="muted done__task-detail">{t(row.hint.key as Key, row.hint.vars)}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </div>
           )}
         </div>
       </Panel>

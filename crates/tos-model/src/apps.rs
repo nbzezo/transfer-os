@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::name::{path_strictly_under_loose, path_under, path_under_loose};
 use crate::{
-    AppBlock, AppStrategy, InstallScope, InstallTree, ItemId, ItemKind, LogicalPath,
-    MAX_APP_NOTE_CHARS, MAX_APP_NOTES, MAX_APP_RULE_CHARS, MAX_APP_RUNTIMES, Manifest, ModelError,
-    Tier, WINGET_CONFIDENT, WingetHow,
+    AppBlock, AppStrategy, InstallScope, InstallTree, ItemId, ItemKind, MAX_APP_NOTE_CHARS,
+    MAX_APP_NOTES, MAX_APP_RULE_CHARS, MAX_APP_RUNTIMES, Manifest, ModelError, Tier,
+    WINGET_CONFIDENT, WingetHow,
 };
 
 /// Bản đầu tiên của manifest được mang 4 `SettingKind` tầng B và trường tầng B của `AppRecord` (ADR 0014 mục 10).
@@ -146,18 +147,21 @@ impl Manifest {
                     .components
                     .iter()
                     .any(|id| matches!(items.get(id), Some(ItemKind::File(f)) if f.path == *exe));
-                if exe.validate().is_err() || !dir.is_some_and(|d| is_under(exe, d)) || !in_comps {
+                // Cấp lòng tin (exe chính được chạy thử): bậc chặt.
+                if exe.validate().is_err() || !dir.is_some_and(|d| path_under(exe, d)) || !in_comps
+                {
                     return bad(format!(
                         "ứng dụng số {n}: exe chính không phải tệp của ứng dụng trong thư mục cài"
                     ));
                 }
             }
             if let Some(d) = dir {
+                // Chặn (đếm nhiều hơn thì dễ vượt `install_tree`): bậc lỏng.
                 let (mut files, mut dirs) = (0u64, 0u64);
                 for kind in items.values() {
                     match kind {
-                        ItemKind::File(f) if is_under(&f.path, d) => files += 1,
-                        ItemKind::Directory(x) if is_under(&x.path, d) => dirs += 1,
+                        ItemKind::File(f) if path_under_loose(&f.path, d) => files += 1,
+                        ItemKind::Directory(x) if path_under_loose(&x.path, d) => dirs += 1,
                         _ => {}
                     }
                 }
@@ -177,7 +181,8 @@ impl Manifest {
                     Some(ItemKind::Directory(x)) => &x.path,
                     _ => continue,
                 };
-                if path.rel.is_empty() || dir.is_some_and(|d| is_strict_ancestor(path, d)) {
+                // Chặn: bậc lỏng, "hẳn" theo số thành phần (`Ứng` không là cha của `ứng`).
+                if path.rel.is_empty() || dir.is_some_and(|d| path_strictly_under_loose(d, path)) {
                     return bad(format!(
                         "ứng dụng số {n}: thành phần là thư mục gốc hoặc thư mục cha của thư mục cài"
                     ));
@@ -185,8 +190,9 @@ impl Manifest {
             }
             if let Some(d) = dir {
                 for item in &self.items {
+                    // Chặn (khớp thì phải thuộc đúng một app): bậc lỏng.
                     if let ItemKind::File(f) = &item.kind
-                        && is_under(&f.path, d)
+                        && path_under_loose(&f.path, d)
                         && !owned_once(&item.id)
                     {
                         return bad(format!(
@@ -209,26 +215,4 @@ fn is_winget_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
-}
-
-/// `p` nằm dưới hoặc bằng `dir` (cùng gốc, so từng thành phần, không phân biệt hoa thường).
-fn is_under(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    p.root == dir.root && rel_prefix(&dir.rel, &p.rel)
-}
-
-/// `p` là thư mục cha (không bằng) của `dir`.
-fn is_strict_ancestor(p: &LogicalPath, dir: &LogicalPath) -> bool {
-    p.root == dir.root && !p.rel.eq_ignore_ascii_case(&dir.rel) && rel_prefix(&p.rel, &dir.rel)
-}
-
-/// `prefix` là tiền tố theo thành phần của `rel` (hoặc bằng nó).
-fn rel_prefix(prefix: &str, rel: &str) -> bool {
-    if prefix.is_empty() {
-        return true;
-    }
-    let (prefix, rel) = (prefix.to_lowercase(), rel.to_lowercase());
-    rel == prefix
-        || rel
-            .strip_prefix(&prefix)
-            .is_some_and(|r| r.starts_with('\\'))
 }

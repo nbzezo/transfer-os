@@ -332,6 +332,28 @@ pub struct UserHive {
     source: HiveSource,
 }
 
+/// Dữ liệu một value đọc bằng [`UserHive::value`]. Chuỗi không mở rộng biến môi trường.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HiveValue {
+    /// `REG_SZ`, `REG_EXPAND_SZ`.
+    Str(String),
+    /// `REG_BINARY` (Outlook lưu chuỗi UTF-16LE dạng nhị phân).
+    Binary(Vec<u8>),
+    /// Kiểu khác.
+    Other,
+}
+
+/// Không in nội dung: value có thể là địa chỉ email, tên máy chủ hay đường dẫn của user.
+impl std::fmt::Debug for HiveValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Str(_) => "Str(..)",
+            Self::Binary(_) => "Binary(..)",
+            Self::Other => "Other",
+        })
+    }
+}
+
 /// Hive đã mở từ đâu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiveSource {
@@ -362,6 +384,33 @@ impl UserHive {
         Self::load_copy_from(&Path::new(&user.profile_dir).join("NTUSER.DAT"), snapshot)
     }
 
+    /// Như [`UserHive::open`] nhưng **nghiêm** (planner máy đích, PR C2): chỉ chuyển sang bản chép
+    /// khi `HKEY_USERS\<SID>` **không có** (hive chưa nạp); lỗi mở khác (ví dụ từ chối truy cập) →
+    /// `Err`, không đoán là chưa nạp.
+    pub fn open_strict(user: &UserProfile) -> Result<Self> {
+        Self::loaded_or_copy(
+            &user.sid.0,
+            RegKey::predef(HKEY_USERS).open_subkey_with_flags(&user.sid.0, KEY_READ),
+            || Self::load_copy(&Path::new(&user.profile_dir).join("NTUSER.DAT")),
+        )
+    }
+
+    fn loaded_or_copy(
+        sid: &str,
+        loaded: io::Result<RegKey>,
+        copy: impl FnOnce() -> Result<Self>,
+    ) -> Result<Self> {
+        match loaded {
+            Ok(key) => Ok(Self {
+                key,
+                _temp: None,
+                source: HiveSource::Loaded,
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => copy(),
+            Err(e) => Err(e).ctx(format!(r"mở HKEY_USERS\{sid}")),
+        }
+    }
+
     /// [`UserHive::load_copy`] từ file thật; file bị giữ (lỗi chia sẻ/khóa) và có `snapshot`
     /// chứa ổ đó thì chép từ bản chụp. Cùng bảo đảm như `load_copy`.
     pub fn load_copy_from(ntuser: &Path, snapshot: Option<&Snapshot>) -> Result<Self> {
@@ -369,6 +418,11 @@ impl UserHive {
         let (mut hive, source) = copy_or_snapshot(ntuser, map, Self::load_copy)?;
         hive.source = source;
         Ok(hive)
+    }
+
+    /// Gốc hive (chỉ đọc). Handle mở từ đây phải đóng trước khi `UserHive` drop (giữ hive/thư mục tạm).
+    pub(crate) fn root(&self) -> &RegKey {
+        &self.key
     }
 
     /// Hive đã mở từ đâu.
@@ -423,6 +477,37 @@ impl UserHive {
                     })
                 })
                 .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Đúng một value `name` dưới khóa con `subkey`, không liệt kê value nào khác của khóa (P4-9: đọc hồ sơ Outlook
+    /// mà không chạm value mật khẩu). Khóa hoặc value không có → `None`.
+    pub fn value(&self, subkey: &str, name: &str) -> io::Result<Option<HiveValue>> {
+        let key = match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match key.get_raw_value(name) {
+            Ok(v) => Ok(Some(match v.vtype {
+                winreg::enums::REG_SZ | winreg::enums::REG_EXPAND_SZ => {
+                    use winreg::types::FromRegValue;
+                    String::from_reg_value(&v).map_or(HiveValue::Other, HiveValue::Str)
+                }
+                winreg::enums::REG_BINARY => HiveValue::Binary(v.bytes.into_owned()),
+                _ => HiveValue::Other,
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Như [`UserHive::subkeys`] nhưng báo lỗi: khóa không có → rỗng; không mở được hay lỗi khi liệt kê → `Err`.
+    pub fn try_subkeys(&self, subkey: &str) -> io::Result<Vec<String>> {
+        match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(k) => k.enum_keys().collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
@@ -944,6 +1029,28 @@ mod tests {
         assert_eq!(get("Music").logical, None);
         assert_eq!(get("Pictures").path, r"C:\Users\olduser\Pictures");
         assert_eq!(get("LocalAppData").path, r"C:\Users\olduser\AppData\Local");
+    }
+
+    /// `open_strict`: hive đã nạp → dùng luôn; chưa nạp (`NotFound`) → bản chép; lỗi mở khác → `Err`,
+    /// không thử bản chép.
+    #[test]
+    fn open_strict_copies_only_when_hive_is_not_loaded() {
+        let hkcu = || {
+            RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey_with_flags("", KEY_READ)
+        };
+        let h = UserHive::loaded_or_copy("S-1-5-21-1", hkcu(), || panic!("không chép")).unwrap();
+        assert_eq!(h.source(), HiveSource::Loaded);
+        let copied =
+            UserHive::loaded_or_copy("S-1-5-21-1", Err(io::ErrorKind::NotFound.into()), || {
+                Err(WinError::Invalid("đã thử chép".into()))
+            });
+        assert!(matches!(copied, Err(WinError::Invalid(m)) if m == "đã thử chép"));
+        let denied = UserHive::loaded_or_copy(
+            "S-1-5-21-1",
+            Err(io::ErrorKind::PermissionDenied.into()),
+            || panic!("không chép"),
+        );
+        assert!(denied.is_err());
     }
 
     #[test]

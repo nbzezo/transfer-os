@@ -15,6 +15,7 @@ use toml::Spanned;
 use tos_model::ConflictPolicy;
 use tos_transport::net::DEFAULT_PORT;
 
+use crate::source::{ExportMode, SendMode};
 use crate::target::ApplyOpts;
 
 /// Phiên bản định dạng file cấu hình duy nhất hiện đọc được.
@@ -76,6 +77,7 @@ struct RawFile {
     source: Option<RawSource>,
     target: Option<RawTarget>,
     package: Option<RawPackage>,
+    transfer: Option<RawTransfer>,
     cloud: Option<Spanned<RawCloud>>,
     report: Option<RawReport>,
     apps: Option<Spanned<IgnoredAny>>,
@@ -104,11 +106,25 @@ struct RawTarget {
     password: Option<Spanned<IgnoredAny>>,
 }
 
+/// Dùng chung cho cả hai vai: `encrypt` cho máy cũ, `require_encrypted` cho máy mới, `password_file` cho cả hai.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPackage {
-    encrypt: Option<Spanned<bool>>,
-    password_file: Option<Spanned<IgnoredAny>>,
+    encrypt: Option<bool>,
+    password_file: Option<Spanned<String>>,
+    require_encrypted: Option<bool>,
+    password: Option<Spanned<IgnoredAny>>,
+}
+
+/// Gửi trước / tăng dần (ADR 0016 mục 5, ADR 0017 mục 5), máy cũ. `presync` cho cả `send` và `export`; `base` (mã
+/// gói nền trên máy mới) chỉ `send`; `base_dir` (thư mục gói nền nằm ngay trong `source.to`) chỉ `export`. Bảng dùng
+/// chung như `[package]`: máy mới bỏ qua.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTransfer {
+    presync: Option<bool>,
+    base: Option<String>,
+    base_dir: Option<String>,
     password: Option<Spanned<IgnoredAny>>,
 }
 
@@ -134,12 +150,16 @@ pub enum Job {
     Export {
         to: PathBuf,
         users: Vec<String>,
+        /// `[transfer] presync`/`base_dir` hoặc cờ `run --presync` (cờ thắng).
+        mode: ExportMode,
     },
     Send {
         to: String,
         users: Vec<String>,
         retry: Duration,
         resume: Option<String>,
+        /// `[transfer]` hoặc cờ `run --presync`/`--base` (cờ thắng).
+        mode: SendMode,
     },
     Import {
         from: PathBuf,
@@ -163,6 +183,17 @@ impl Job {
     }
 }
 
+/// Bảng `[package]` (P6-2c, ADR 0017 mục 5). Không có mật khẩu: chỉ đường dẫn tới file mật khẩu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageOpts {
+    /// Máy cũ: mã hóa gói (mặc định có).
+    pub encrypt: bool,
+    /// File mật khẩu; đường dẫn tương đối tính từ thư mục của file cấu hình ghi khóa này.
+    pub password_file: Option<PathBuf>,
+    /// Máy mới: gói không mã hóa → mã 9, không hỏi.
+    pub require_encrypted: bool,
+}
+
 /// Cấu hình cuối cùng (file nền + file chính + cờ dòng lệnh).
 #[derive(Clone, Debug)]
 pub struct RunConfig {
@@ -172,6 +203,7 @@ pub struct RunConfig {
     pub job: Job,
     /// Máy mới: chép báo cáo vào `<dir>\<mã gói>\`.
     pub report_dir: Option<PathBuf>,
+    pub package: PackageOpts,
 }
 
 /// Lỗi cấu hình: thông báo tiếng Việt không chứa giá trị người dùng ghi.
@@ -200,6 +232,17 @@ pub fn load(
     path: &Path,
     cli_role: Option<Role>,
     cli_unattended: bool,
+) -> Result<RunConfig, ConfigError> {
+    load_with(path, cli_role, cli_unattended, &SendMode::default())
+}
+
+/// Như [`load`], thêm cờ `run --presync`/`--base` (`cli_send`): có một trong hai thì thay cả bảng `[transfer]` (cờ dòng
+/// lệnh thắng, cặp `presync`/`base` là một lựa chọn).
+pub fn load_with(
+    path: &Path,
+    cli_role: Option<Role>,
+    cli_unattended: bool,
+    cli_send: &SendMode,
 ) -> Result<RunConfig, ConfigError> {
     let top_src = read(path)?;
     let top = parse(path, &top_src)?;
@@ -239,32 +282,67 @@ pub fn load(
         check_unsupported(p, src, raw, role)?;
     }
     check_unsupported(path, &top_src, &top, role)?;
-    // `encrypt` theo giá trị cuối: file chính ghi `false` thắng `true` của file nền.
-    let encrypt = |r: &RawFile| {
-        r.package
-            .as_ref()
-            .and_then(|p| p.encrypt.as_ref())
-            .map(|e| (*e.get_ref(), e.span().start))
-    };
-    let effective = match encrypt(&top) {
-        Some(e) => Some((path, top_src.as_str(), e)),
-        None => base
-            .as_ref()
-            .and_then(|(p, src, raw)| encrypt(raw).map(|e| (p.as_path(), src.as_str(), e))),
-    };
-    if let Some((p, src, (true, off))) = effective {
-        return Err(at(
-            p,
-            src,
-            off,
-            "CLI chưa hỗ trợ mã hóa gói; đặt `encrypt = false` hoặc bỏ khóa này",
-        ));
-    }
+    let package = package_opts(
+        (path, &top_src, &top),
+        base.as_ref()
+            .map(|(p, src, raw)| (p.as_path(), src.as_str(), raw)),
+    )?;
     let merged = match base {
         Some((_, _, b)) => merge(b, top),
         None => top,
     };
-    resolve(path, merged, role, cli_unattended)
+    resolve(path, merged, role, cli_unattended, package, cli_send)
+}
+
+/// `[package]` theo giá trị cuối từng khóa (file chính thắng file nền); `password_file` tương đối tính từ thư mục
+/// của file ghi nó.
+fn package_opts(
+    top: (&Path, &str, &RawFile),
+    base: Option<(&Path, &str, &RawFile)>,
+) -> Result<PackageOpts, ConfigError> {
+    let layers: Vec<(&Path, &str, &RawPackage)> = std::iter::once(top)
+        .chain(base)
+        .filter_map(|(p, src, raw)| raw.package.as_ref().map(|k| (p, src, k)))
+        .collect();
+    let encrypt = layers
+        .iter()
+        .find_map(|(_, _, k)| k.encrypt)
+        .unwrap_or(true);
+    let require_encrypted = layers
+        .iter()
+        .find_map(|(_, _, k)| k.require_encrypted)
+        .unwrap_or(false);
+    let file = layers
+        .iter()
+        .find_map(|(p, src, k)| k.password_file.as_ref().map(|f| (*p, *src, f)));
+    let password_file = match file {
+        None => None,
+        Some((p, src, f)) => {
+            let name = f.get_ref().trim();
+            if name.is_empty() {
+                return Err(at(
+                    p,
+                    src,
+                    f.span().start,
+                    "`package.password_file` để trống",
+                ));
+            }
+            if !encrypt {
+                return Err(at(
+                    p,
+                    src,
+                    f.span().start,
+                    "`encrypt = false` không đi cùng `password_file`: bỏ một bên",
+                ));
+            }
+            Some(p.parent().unwrap_or(Path::new("")).join(name))
+        }
+    };
+    Ok(PackageOpts {
+        encrypt,
+        password_file,
+        require_encrypted,
+    })
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -325,6 +403,7 @@ fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Resul
         raw.target.as_ref().and_then(|t| t.password.as_ref()),
         raw.package.as_ref().and_then(|p| p.password.as_ref()),
         raw.report.as_ref().and_then(|r| r.password.as_ref()),
+        raw.transfer.as_ref().and_then(|t| t.password.as_ref()),
         raw.cloud
             .as_ref()
             .and_then(|c| c.get_ref().password.as_ref()),
@@ -348,14 +427,6 @@ fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Resul
             "không ghi mật khẩu trong file cấu hình; xóa khóa `password` trong `[target.user_map]`",
         ));
     }
-    if let Some(f) = raw.package.as_ref().and_then(|p| p.password_file.as_ref()) {
-        return Err(at(
-            path,
-            src,
-            f.span().start,
-            "chưa hỗ trợ `password_file` (dùng được khi CLI hỗ trợ mã hóa gói)",
-        ));
-    }
     if let Some(a) = &raw.apps {
         return Err(at(
             path,
@@ -377,7 +448,9 @@ fn check_unsupported(path: &Path, src: &str, raw: &RawFile, role: Role) -> Resul
     Ok(())
 }
 
-/// Trộn file chính lên file nền: giá trị của file chính thắng, bảng trộn từng khóa.
+/// Trộn file chính lên file nền: giá trị của file chính thắng, bảng trộn từng khóa. Riêng `[transfer]` là **một lựa
+/// chọn** (như cờ `--presync`/`--base`): file chính có bất kỳ khóa nào của bảng thì thay cả bảng của file nền.
+/// Trộn từng khóa sẽ cho `presync = true` (nền) + `base = "X"` (chính) thành cả hai cùng bật (ADR 0017 mục 5).
 fn merge(base: RawFile, top: RawFile) -> RawFile {
     RawFile {
         version: top.version.or(base.version),
@@ -415,6 +488,20 @@ fn merge(base: RawFile, top: RawFile) -> RawFile {
             (b, t) => t.or(b),
         },
         package: None,
+        transfer: match (base.transfer, top.transfer) {
+            (Some(b), Some(t))
+                if t.presync.is_none() && t.base.is_none() && t.base_dir.is_none() =>
+            {
+                Some(RawTransfer {
+                    password: None,
+                    ..b
+                })
+            }
+            (b, t) => t.or(b).map(|t| RawTransfer {
+                password: None,
+                ..t
+            }),
+        },
         cloud: top.cloud.or(base.cloud),
         report: match (base.report, top.report) {
             (Some(b), Some(t)) => Some(RawReport {
@@ -432,8 +519,28 @@ fn resolve(
     m: RawFile,
     role: Role,
     cli_unattended: bool,
+    package: PackageOpts,
+    cli_send: &SendMode,
 ) -> Result<RunConfig, ConfigError> {
     let unattended = cli_unattended || m.unattended.unwrap_or(false);
+    let from_cli = cli_send.presync || cli_send.base.is_some();
+    // `(presync, base, base_dir, tên hiển thị của hai khóa)`: cờ dòng lệnh thắng cả bảng `[transfer]`.
+    let (presync, base, base_dir, keys) = if from_cli {
+        (
+            cli_send.presync,
+            cli_send.base.clone(),
+            None,
+            ["--presync", "--base"],
+        )
+    } else {
+        let t = m.transfer.unwrap_or_default();
+        (
+            t.presync.unwrap_or(false),
+            t.base,
+            t.base_dir.filter(|d| !d.trim().is_empty()),
+            ["transfer.presync", "transfer.base"],
+        )
+    };
     let network = |what: &str, instead: &str| {
         plain(
             path,
@@ -462,6 +569,19 @@ fn resolve(
             let to = required(path, s.to, "source.to")?;
             match mode {
                 SourceMode::Export => {
+                    if base.is_some() {
+                        return Err(unused(keys[1], "send"));
+                    }
+                    if presync && base_dir.is_some() {
+                        return Err(plain(
+                            path,
+                            format!(
+                                "`{}` và `transfer.base_dir` không dùng cùng nhau: bản gửi trước luôn là bản đầy \
+                                 đủ. Bỏ một trong hai",
+                                keys[0]
+                            ),
+                        ));
+                    }
                     if s.retry_minutes.is_some() {
                         return Err(unused("source.retry_minutes", "send"));
                     }
@@ -471,9 +591,16 @@ fn resolve(
                     Job::Export {
                         to: PathBuf::from(to),
                         users,
+                        mode: ExportMode {
+                            base_dir: base_dir.map(|d| PathBuf::from(d.trim())),
+                            presync,
+                        },
                     }
                 }
                 SourceMode::Send => {
+                    if base_dir.is_some() {
+                        return Err(unused("transfer.base_dir", "export"));
+                    }
                     if unattended {
                         return Err(network("send", "export"));
                     }
@@ -484,16 +611,26 @@ fn resolve(
                             format!("`source.retry_minutes` tối đa {MAX_RETRY_MINUTES}"),
                         ));
                     }
+                    let resume = package_id(path, s.resume, "source.resume")?;
+                    let mode = send_mode(path, presync, base, keys, &package, resume.as_deref())?;
                     Job::Send {
                         to,
                         users,
                         retry: Duration::from_secs(minutes * 60),
-                        resume: package_id(path, s.resume, "source.resume")?,
+                        resume,
+                        mode,
                     }
                 }
             }
         }
         Role::Target => {
+            // `[transfer]` dùng chung như `[package]`: máy mới bỏ qua. Cờ dòng lệnh thì không: người gõ nhầm máy.
+            if from_cli {
+                return Err(plain(
+                    path,
+                    "--presync và --base chỉ dùng ở máy cũ (`role = \"source\"`)",
+                ));
+            }
             let t = m
                 .target
                 .ok_or_else(|| plain(path, "thiếu bảng `[target]` cho máy mới"))?;
@@ -566,7 +703,51 @@ fn resolve(
         unattended,
         job,
         report_dir,
+        package,
     })
+}
+
+/// Gửi trước / gửi tăng dần của `send` (ADR 0017 mục 5): kiểm như cờ `send --presync`/`--base`, khi đọc cấu hình,
+/// trước khi nối mạng. Mọi lỗi mã 2, không trích giá trị.
+fn send_mode(
+    path: &Path,
+    presync: bool,
+    base: Option<String>,
+    keys: [&str; 2],
+    package: &PackageOpts,
+    resume: Option<&str>,
+) -> Result<SendMode, ConfigError> {
+    let [p, b] = keys;
+    if presync && base.is_some() {
+        return Err(plain(
+            path,
+            format!(
+                "`{p}` và `{b}` không dùng cùng nhau: bản gửi trước luôn là bản đầy đủ. Bỏ một trong hai"
+            ),
+        ));
+    }
+    if (presync || base.is_some()) && !package.encrypt {
+        return Err(plain(
+            path,
+            format!("`{p}` và `{b}` chỉ dùng được với gói mã hóa; bỏ `package.encrypt = false`"),
+        ));
+    }
+    let base = match base {
+        None => None,
+        Some(id) => {
+            let id = id.trim().to_string();
+            tos_transport::file::check_package_id(&id)
+                .map_err(|_| plain(path, format!("`{b}` không phải mã gói hợp lệ")))?;
+            if resume.is_some_and(|r| r.eq_ignore_ascii_case(&id)) {
+                return Err(plain(
+                    path,
+                    format!("`{b}` phải là mã của bản gửi trước, không được trùng `source.resume`"),
+                ));
+            }
+            Some(id)
+        }
+    };
+    Ok(SendMode { base, presync })
 }
 
 fn required(path: &Path, v: Option<String>, key: &str) -> Result<String, ConfigError> {

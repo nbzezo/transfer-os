@@ -84,7 +84,8 @@ pub struct ApplyContext {
     pub package_id: String,
     /// Ngẫu nhiên (32 hex) cho mỗi lần chạy `start`; dấu sở hữu của thứ applier tầng B tạo (ADR 0014 mục 2.4).
     pub run_id: String,
-    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, chữ thường, `\`) của các file thuộc `components` của **app đang áp**
+    /// Đường dẫn thật (đã chuẩn hóa: tuyệt đối, `\`, **giữ nguyên chữ**; so bằng [`crate::name::eq_name`], ADR 0014 mục 2.2b)
+    /// của các file thuộc `components` của **app đang áp**
     /// mà lần chạy này đã ghi xong (`ItemResult` `Done`). Lõi điền trước khi áp các mục `Setting` tầng B của app; rỗng
     /// với mọi mục khác (ADR 0014 mục 2.2).
     pub app_files: BTreeSet<String>,

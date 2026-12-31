@@ -57,6 +57,24 @@ pub(crate) fn read_base_meta(source: &mut impl PackageSource) -> Result<BaseMeta
     })
 }
 
+impl BaseMeta {
+    /// Gói nền này đúng là gói `r` tham chiếu: mã gói, băm byte `index.json` và `manifest.json` vừa đọc (trước khi
+    /// giải mã). Sai → `BaseMismatch`.
+    pub(crate) fn matches(&self, r: &BaseRef) -> Result<(), ModelError> {
+        let mismatch = |why: &str| Err(ModelError::BaseMismatch(why.into()));
+        if !self.index.package_id.eq_ignore_ascii_case(&r.package_id) {
+            return mismatch("mã gói nền khác");
+        }
+        if hex(&self.index_bytes) != r.index_blake3 {
+            return mismatch("index.json của gói nền đã đổi");
+        }
+        if hex(&self.manifest_blob) != r.manifest_blake3 {
+            return mismatch("manifest.json của gói nền đã đổi");
+        }
+        Ok(())
+    }
+}
+
 fn get_base_blob(source: &mut impl PackageSource, name: &str) -> Result<Vec<u8>, ModelError> {
     match get_meta(source, name) {
         Err(ModelError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err(
@@ -115,10 +133,51 @@ impl BaseInput {
         )?)
     }
 
+    /// Gói nền **đã mã hóa** mà gói tăng dần tham chiếu bằng `r`, mở bằng mật khẩu của gói tăng dần (ADR 0016 mục 4,
+    /// hợp đồng P6-3 (a2)). Thứ tự: đọc hai blob (giới hạn cỡ) → trộn mã hóa (`Corrupt`) → mã gói và băm byte đúng như
+    /// lưu so với `r` (`BaseMismatch`) **trước** Argon2 → header (tham số trong giới hạn) → Argon2 → `check`.
+    /// `check` sai → `BaseWrongPassword(mã gói nền)`, không phải `WrongPassword`: bên gọi đếm lần sai theo mã gói
+    /// nền (chống dò mật khẩu gói nền bằng một gói tăng dần tự tạo).
+    pub(crate) fn open_encrypted_for(
+        source: &mut impl PackageSource,
+        password: &Password,
+        r: &BaseRef,
+    ) -> Result<Self, UnlockError> {
+        let mut meta = read_base_meta(source)?;
+        if !is_encrypted_blob(&meta.manifest_blob) {
+            return Err(UnlockError::Corrupt(
+                "gói tăng dần mã hóa nhưng gói nền không mã hóa".into(),
+            ));
+        }
+        meta.matches(r)?;
+        let index_blake3 = hex(&meta.index_bytes);
+        let manifest_blake3 = hex(&meta.manifest_blob);
+        let (key, manifest) = match crypt::unlock_core(
+            &meta.index_bytes,
+            &meta.index,
+            &mut meta.manifest_blob,
+            password,
+        ) {
+            Err(UnlockError::WrongPassword) => {
+                return Err(UnlockError::BaseWrongPassword(meta.index.package_id));
+            }
+            r => r?,
+        };
+        Ok(Self::checked(
+            manifest,
+            meta.index,
+            index_blake3,
+            manifest_blake3,
+            true,
+            Some(key),
+        )?)
+    }
+
     /// Gói nền mã hóa mở bằng khóa đã có (không chạy Argon2 lại), cho `open_encrypted_with_base`.
     pub(crate) fn open_with_key(
         source: &mut impl PackageSource,
         key: &PackageKey,
+        r: &BaseRef,
     ) -> Result<Self, ModelError> {
         let mut meta = read_base_meta(source)?;
         if !is_encrypted_blob(&meta.manifest_blob) {
@@ -126,6 +185,8 @@ impl BaseInput {
                 "gói tăng dần mã hóa nhưng gói nền không mã hóa".into(),
             ));
         }
+        // So byte vừa đọc với `r` trước khi giải mã: gói nền bị tráo → `BaseMismatch`, không phải lỗi giải mã.
+        meta.matches(r)?;
         let manifest_blake3 = hex(&meta.manifest_blob);
         let manifest =
             crypt::open_core(&meta.index_bytes, &meta.index, &mut meta.manifest_blob, key)?;

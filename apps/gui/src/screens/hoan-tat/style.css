@@ -88,3 +88,23 @@
     background: #c42b1c;
   }
 }
+.done__side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.done__launch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  line-height: 1.4;
+}
+.done__launch-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--green);
+}
+.done__launch-row[data-passed="false"] .done__launch-icon {
+  color: var(--yellow);
+}

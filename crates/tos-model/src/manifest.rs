@@ -493,6 +493,9 @@ pub enum AppBlock {
     /// Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,
     /// vẫn cài lại được (ADR 0014 mục 7).
     InstallDirUnmapped,
+    /// Không đọc được dịch vụ/tác vụ/lối tắt/đăng ký lớp của app nên không biết đủ thành phần để chép nguyên khối:
+    /// không chép nguyên khối được, vẫn cài lại được (ADR 0014 mục 7).
+    ComponentsUnreadable,
 }
 
 /// Một khóa Uninstall, dùng làm danh tính bản cài (ADR 0013 mục 4.5). Không có bí mật, nhưng là dữ liệu riêng

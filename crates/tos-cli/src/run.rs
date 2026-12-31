@@ -31,6 +31,8 @@ pub struct RunArgs {
     pub dry_run: bool,
     /// File JSON tóm tắt kết quả (ADR 0017).
     pub summary_json: Option<PathBuf>,
+    /// `--presync`/`--base`: ghi đè cả bảng `[transfer]` của file (ADR 0017 mục 5).
+    pub send: source::SendMode,
 }
 
 /// Tên file của gói (máy cũ không được ghi đè chúng bằng file tóm tắt).
@@ -59,15 +61,35 @@ struct Outcome {
 
 /// `ready(địa chỉ đang nghe)`: như [`target::receive`].
 pub fn run(env: &mut Env, args: &RunArgs, ready: &mut dyn FnMut(SocketAddr)) -> Result<()> {
-    let cfg = config::load(&args.config, args.role, args.non_interactive)
+    let cfg = config::load_with(&args.config, args.role, args.non_interactive, &args.send)
         .map_err(|e| fail(EXIT_USAGE, e.to_string()))?;
     let summary = summary_out(&cfg, args)?;
+    // CP-7: không ghi tóm tắt hay chép báo cáo vào cây dữ liệu (`%ProgramData%\TransferOS`): cây đó chỉ do
+    // `open_data_root` tạo; nếu nó sai quyền hay là liên kết thì tos-cli dừng mã 11 nhưng vẫn ghi tóm tắt.
+    let in_data = |p: &Path| inside_data_dir(&env.data_dir, p);
+    if matches!(&summary, Some(SummaryOut::Path(p)) if in_data(p))
+        || cfg.report_dir.as_deref().is_some_and(in_data)
+    {
+        return Err(fail(
+            EXIT_USAGE,
+            "--summary-json và [report] dir không được nằm trong thư mục dữ liệu %ProgramData%\\TransferOS; \
+             chọn thư mục khác",
+        ));
+    }
     if args.dry_run && matches!(cfg.job, Job::Receive { .. }) {
         return Err(fail(
             EXIT_USAGE,
             "chạy thử (--dry-run) trên máy mới chỉ dùng với `mode = \"import\"`: nhận gói qua mạng là \
              ghi lên máy này",
         ));
+    }
+    // `[package]` (P6-2c): file mật khẩu, mã hóa, đòi gói mã hóa. Chạy không người: không hỏi mật khẩu bàn phím.
+    env.secrets.file = cfg.package.password_file.clone();
+    env.secrets.no_encrypt = !cfg.package.encrypt;
+    env.secrets.require_encrypted = cfg.package.require_encrypted;
+    env.secrets.unattended = cfg.unattended;
+    if cfg.unattended {
+        env.secrets.prompt = None;
     }
     let asked = Arc::new(AtomicBool::new(false));
     if cfg.unattended {
@@ -152,15 +174,16 @@ fn dispatch(
     ready: &mut dyn FnMut(SocketAddr),
 ) -> Result<()> {
     match &cfg.job {
-        Job::Export { to, users } if dry_run => source::export_check(env, to, users),
+        Job::Export { to, users, mode } if dry_run => source::export_check(env, to, users, mode),
         Job::Send { users, .. } if dry_run => source::scan(env, users),
-        Job::Export { to, users } => source::export(env, to, users),
+        Job::Export { to, users, mode } => source::export_with(env, to, users, mode),
         Job::Send {
             to,
             users,
             retry,
             resume,
-        } => source::send(env, to, users, *retry, resume.as_deref()),
+            mode,
+        } => source::send_with(env, to, users, *retry, resume.as_deref(), mode),
         Job::Import {
             from,
             package,
@@ -221,6 +244,22 @@ fn summary_out(cfg: &RunConfig, args: &RunArgs) -> Result<Option<SummaryOut>> {
             }
         }
         Job::Import { .. } | Job::Receive { .. } => Ok(Some(SummaryOut::Path(p.clone()))),
+    }
+}
+
+/// `p` nằm trong `data_dir` (hay là chính nó), so theo chữ sau khi thành đường tuyệt đối, không phân biệt hoa
+/// thường. Không giải được thì coi như nằm trong (từ chối).
+fn inside_data_dir(data_dir: &Path, p: &Path) -> bool {
+    let parts = |p: &Path| {
+        std::path::absolute(p).ok().map(|a| {
+            a.components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+        })
+    };
+    match (parts(p), parts(data_dir)) {
+        (Some(p), Some(d)) => p.starts_with(&d),
+        _ => true,
     }
 }
 

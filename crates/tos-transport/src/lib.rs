@@ -5,6 +5,9 @@
 //! NetTransport tự chạy tokio bên trong. Mọi tên blob phải qua `check_blob_name`.
 //! Mỗi sink/source gắn với **một** `package_id` khi tạo; blob của gói khác không bao giờ được tính.
 
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::io;
 
 pub mod cloud;

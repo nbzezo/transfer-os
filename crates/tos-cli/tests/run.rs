@@ -1,15 +1,26 @@
 //! Test `tos-cli run` (P6-5, ADR 0017) không cần admin: máy cũ/máy mới là thư mục tạm.
 
+#![cfg(windows)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use tos_cli::config::Role;
 use tos_cli::run::{RunArgs, run};
+use tos_cli::secret::Secrets;
 use tos_cli::target::test_target;
 use tos_cli::{EXIT_ERROR, EXIT_USAGE, Env, TestMachine, exit_code};
 use tos_core::TargetUser;
 use tos_model::{Sid, UserProfile};
+use zeroize::Zeroizing;
+
+/// Mật khẩu thử ngẫu nhiên, sinh lúc chạy (không có mật khẩu cố định trong mã).
+fn random_password() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).unwrap();
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 struct Lab {
     _tmp: tempfile::TempDir,
@@ -17,6 +28,8 @@ struct Lab {
     /// Thư mục gói (ổ rời).
     usb: PathBuf,
     machine: TestMachine,
+    /// Mật khẩu gói thử, sinh lúc chạy; `env` đưa vào như biến `TOS_PACKAGE_PASSWORD` đã lấy ở đầu `main`.
+    password: String,
 }
 
 fn lab() -> Lab {
@@ -59,12 +72,15 @@ fn lab() -> Lab {
         collectors: vec![],
         appliers: vec![],
         cloud: vec![],
+        signed_in: vec![],
+        real_data_root: false,
     };
     Lab {
         _tmp: tmp,
         root,
         usb,
         machine,
+        password: random_password(),
     }
 }
 
@@ -76,7 +92,19 @@ fn env(lab: &Lab, data: &str) -> Env {
         ask: Box::new(|q| panic!("không được hỏi bàn phím: {q}")),
         warn: Box::new(|_| {}),
         log: Box::new(|_| {}),
+        secrets: Secrets {
+            from_env: Some(Zeroizing::new(lab.password.clone())),
+            prompt: Some(Box::new(|q| panic!("không được hỏi mật khẩu: {q}"))),
+            ..Secrets::default()
+        },
     }
+}
+
+/// Như [`env`] nhưng không có biến mật khẩu (dùng `password_file` hoặc gói không mã hóa).
+fn env_without_password(lab: &Lab, data: &str) -> Env {
+    let mut e = env(lab, data);
+    e.secrets.from_env = None;
+    e
 }
 
 /// File cấu hình cho cả hai máy, `extra` nối vào cuối.
@@ -359,11 +387,45 @@ fn bad_summary_json_combinations_are_usage_errors() {
     assert_eq!(after, before, "không ghi gì");
 }
 
+/// CP-7: tóm tắt và báo cáo không được ghi vào thư mục dữ liệu (kể cả khác hoa thường): mã 2, không ghi gì.
+#[test]
+fn summary_and_report_inside_data_dir_are_usage_errors() {
+    let lab = lab();
+    let before = all_paths(&lab.root);
+    let cfg = config(&lab, "");
+    let mut a = args(&cfg, Role::Target);
+    a.summary_json = Some(lab.root.join("DATA").join("logs").join("x.json"));
+    let e = run(&mut env(&lab, "data"), &a, &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE, "{e:#}");
+    let inside = lab.root.join("bao-cao.toml");
+    let rep = lab.root.join("data").join("reports");
+    fs::write(
+        &inside,
+        format!(
+            "version = 1\nunattended = true\n[target]\nmode = \"import\"\nfrom = '{}'\n[report]\ndir = '{}'\n",
+            lab.usb.display(),
+            rep.display()
+        ),
+    )
+    .unwrap();
+    let e = run(
+        &mut env(&lab, "data"),
+        &args(&inside, Role::Target),
+        &mut no_ready(),
+    )
+    .unwrap_err();
+    assert_eq!(exit_code(&e), EXIT_USAGE, "{e:#}");
+    let mut after = all_paths(&lab.root);
+    after.remove(&cfg);
+    after.remove(&inside);
+    assert_eq!(after, before, "không ghi gì");
+}
+
 /// Lỗi cấu hình: mã 2, thông báo tiếng Việt có tên file và dòng; không làm gì.
 #[test]
 fn config_errors_exit_2() {
     let lab = lab();
-    let cfg = config(&lab, "[package]\nencrypt = true\n");
+    let cfg = config(&lab, "[apps]\ndefault = \"suggested\"\n");
     let e = run(
         &mut env(&lab, "data"),
         &args(&cfg, Role::Source),
@@ -372,8 +434,8 @@ fn config_errors_exit_2() {
     .unwrap_err();
     assert_eq!(exit_code(&e), EXIT_USAGE);
     let msg = format!("{e:#}");
-    assert!(msg.contains("ke-toan.toml, dòng 14"), "{msg}");
-    assert!(msg.contains("chưa hỗ trợ mã hóa gói"), "{msg}");
+    assert!(msg.contains("ke-toan.toml, dòng 13"), "{msg}");
+    assert!(msg.contains("chưa hỗ trợ bảng `[apps]`"), "{msg}");
     assert_eq!(fs::read_dir(&lab.usb).unwrap().count(), 0);
 }
 
@@ -389,4 +451,180 @@ fn unattended_never_reads_keyboard() {
         !(e.ask)("Bắt đầu chép vào máy này?"),
         "câu hỏi khi không người = không"
     );
+}
+
+/// Mọi file dưới `dir` (trừ `skip`) không chứa `secret` (UTF-8 hay UTF-16LE).
+fn assert_nowhere(dir: &Path, secret: &str, skip: &Path) {
+    let utf16: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0;
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p != skip {
+                let data = fs::read(&p).unwrap();
+                for needle in [secret.as_bytes(), &utf16[..]] {
+                    assert!(
+                        !data.windows(needle.len()).any(|w| w == needle),
+                        "lộ mật khẩu trong {}",
+                        p.display()
+                    );
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 5, "phải đã quét gói, báo cáo, nhật ký, tóm tắt");
+}
+
+/// ADR 0015 tiêu chí P6-2c: chạy không người với `password_file` (bỏ đúng một xuống dòng); gói mã hóa; tóm tắt,
+/// nhật ký, báo cáo, gói không chứa mật khẩu.
+#[test]
+fn summary_and_logs_never_contain_password() {
+    let lab = lab();
+    let pw_file = lab.root.join("mk.txt");
+    fs::write(&pw_file, format!("{}\r\n", lab.password)).unwrap();
+    let cfg = config(&lab, "[package]\npassword_file = 'mk.txt'\n");
+    // Nhật ký thật (`tracing` ra file); chỉ test này của file mở log toàn cục.
+    let real_log = || -> tos_cli::OpenLog {
+        Box::new(|f| {
+            if let Some(f) = f {
+                let _ = tos_core::init_file_log(f, false);
+            }
+            tracing::info!("tos-cli start");
+        })
+    };
+    let mut src = env_without_password(&lab, "src-data");
+    src.log = real_log();
+    let mut a = args(&cfg, Role::Source);
+    a.summary_json = Some("tom-tat.json".into());
+    run(&mut src, &a, &mut no_ready()).unwrap();
+    let pkg = fs::read_dir(&lab.usb)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest = fs::read(pkg.join("manifest.json")).unwrap();
+    assert!(tos_package::is_encrypted_blob(&manifest), "gói phải mã hóa");
+
+    let mut dst = env_without_password(&lab, "dst-data");
+    dst.log = real_log();
+    let mut a = args(&cfg, Role::Target);
+    a.summary_json = Some(lab.root.join("ket-qua.json"));
+    run(&mut dst, &a, &mut no_ready()).unwrap();
+    assert_eq!(read_summary(&lab.root.join("ket-qua.json"))["exit_code"], 0);
+    assert_eq!(
+        fs::read_to_string(lab.root.join(r"dst\newuser\Documents\a.txt")).unwrap(),
+        "tài liệu"
+    );
+    assert_nowhere(&lab.root, &lab.password, &pw_file);
+}
+
+/// ADR 0015 tiêu chí P6-2c: `require_encrypted` + gói rõ → mã 9, không hỏi (`env` hỏng nếu bị hỏi); chạy không
+/// người không có `require_encrypted` cũng vậy. Không chép gì.
+#[test]
+fn plain_package_is_refused_unattended_with_exit_9() {
+    let lab = lab();
+    let plain = config(&lab, "[package]\nencrypt = false\n");
+    run(
+        &mut env_without_password(&lab, "src-data"),
+        &args(&plain, Role::Source),
+        &mut no_ready(),
+    )
+    .unwrap();
+    let pkg = fs::read_dir(&lab.usb)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!tos_package::is_encrypted_blob(
+        &fs::read(pkg.join("manifest.json")).unwrap()
+    ));
+    for extra in ["[package]\nrequire_encrypted = true\n", ""] {
+        let cfg = config(&lab, extra);
+        let e = run(
+            &mut env(&lab, "dst-data"),
+            &args(&cfg, Role::Target),
+            &mut no_ready(),
+        )
+        .unwrap_err();
+        assert_eq!(exit_code(&e), tos_cli::EXIT_BAD_PACKAGE, "{extra}: {e:#}");
+        assert!(format!("{e:#}").contains("KHÔNG mã hóa"), "{e:#}");
+        assert!(!lab.root.join(r"dst\newuser\Documents\a.txt").exists());
+    }
+}
+
+/// Chạy không người: sai mật khẩu dừng ở lần đầu, mã 7 (không phải 9), không chép gì.
+#[test]
+fn unattended_wrong_password_is_exit_7() {
+    let lab = lab();
+    let cfg = config(&lab, "");
+    export_package(&lab, &cfg);
+    let mut e = env(&lab, "dst-data");
+    e.secrets.from_env = Some(Zeroizing::new(random_password()));
+    let err = run(&mut e, &args(&cfg, Role::Target), &mut no_ready()).unwrap_err();
+    assert_eq!(exit_code(&err), tos_cli::EXIT_PASSWORD, "{err:#}");
+    assert!(!lab.root.join(r"dst\newuser\Documents\a.txt").exists());
+    // Gốc dữ liệu (CP-7) tạo `journal` rỗng; journal chưa mở.
+    assert!(empty_dir(&lab.root.join(r"dst-data\journal")));
+}
+
+/// File mật khẩu và biến môi trường cùng lúc → mã 2 trước khi ghi gì; `encrypt = false` + biến → mã 2.
+#[test]
+fn password_file_and_env_together_is_exit_2() {
+    let lab = lab();
+    fs::write(lab.root.join("mk.txt"), &lab.password).unwrap();
+    for extra in [
+        "[package]\npassword_file = 'mk.txt'\n",
+        "[package]\nencrypt = false\n",
+    ] {
+        let cfg = config(&lab, extra);
+        let e = run(
+            &mut env(&lab, "src-data"),
+            &args(&cfg, Role::Source),
+            &mut no_ready(),
+        )
+        .unwrap_err();
+        assert_eq!(exit_code(&e), EXIT_USAGE, "{extra}: {e:#}");
+        assert!(!format!("{e:#}").contains(&lab.password));
+        assert_eq!(fs::read_dir(&lab.usb).unwrap().count(), 0, "không ghi gì");
+    }
+}
+
+/// Chạy thử có người với gói rõ: không hỏi câu "KHÔNG mã hóa" (`env` hỏng nếu bị hỏi), không ghi gì.
+#[test]
+fn dry_run_plain_package_does_not_ask() {
+    let lab = lab();
+    let plain = config(&lab, "[package]\nencrypt = false\n");
+    run(
+        &mut env_without_password(&lab, "src-data"),
+        &args(&plain, Role::Source),
+        &mut no_ready(),
+    )
+    .unwrap();
+    let cfg = lab.root.join("co-nguoi.toml");
+    fs::write(
+        &cfg,
+        "version = 1\nbase = \"ke-toan.toml\"\nunattended = false\n",
+    )
+    .unwrap();
+    let before = all_paths(&lab.root);
+    let mut a = args(&cfg, Role::Target);
+    a.dry_run = true;
+    run(
+        &mut env_without_password(&lab, "dst-data"),
+        &a,
+        &mut no_ready(),
+    )
+    .unwrap();
+    assert_eq!(all_paths(&lab.root), before, "không ghi gì");
+}
+
+/// Thư mục chưa có, hoặc có mà rỗng.
+fn empty_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }

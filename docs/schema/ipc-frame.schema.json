@@ -102,7 +102,7 @@
       "type": "object",
       "properties": {
         "app_files": {
-          "description": "Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.",
+          "description": "Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa (giữ nguyên chữ, ADR 0014 mục 2.2b) của file của app\nđã chép xong. Bên nhận từ tiến trình khác bản không dùng để quyết định lòng tin.",
           "type": "array",
           "items": {
             "type": "string"
@@ -158,6 +158,11 @@
           "description": "Thư mục cài không nằm dưới gốc `ProgramFiles`/`ProgramFilesX86`/`Profile(SID)`: không chép nguyên khối được,\nvẫn cài lại được (ADR 0014 mục 7).",
           "type": "string",
           "const": "install_dir_unmapped"
+        },
+        {
+          "description": "Không đọc được dịch vụ/tác vụ/lối tắt/đăng ký lớp của app nên không biết đủ thành phần để chép nguyên khối:\nkhông chép nguyên khối được, vẫn cài lại được (ADR 0014 mục 7).",
+          "type": "string",
+          "const": "components_unreadable"
         }
       ]
     },
@@ -877,6 +882,11 @@
           "description": "Mật khẩu sai **hoặc** thông tin khóa trong gói hỏng; không phân biệt được (ADR 0015 mục 2, 7).",
           "type": "string",
           "const": "wrong_password"
+        },
+        {
+          "description": "Thư mục dữ liệu `%ProgramData%\\TransferOS` (hay một mục con có sẵn) không đạt mẫu chỉ admin: agent không ghi gì\n(CP-7, ADR 0018 mục 9). `message` là câu cố định `tos_model::DATA_DIR_UNTRUSTED`; GUI hiện nguyên văn.",
+          "type": "string",
+          "const": "data_dir_untrusted"
         }
       ]
     },
@@ -2919,7 +2929,7 @@
               "type": "object",
               "properties": {
                 "base_dir": {
-                  "description": "Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.",
+                  "description": "Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ. Tên thư mục phải\nlà mã gói nền; thư mục cha tùy ý (khác `dir` thì máy mới cần `ImportFrom.base_dir`). Gói nền mở bằng chính\n`password` trước khi lấy bản quét: trộn mã hóa hay tên sai → `BadRequest`; gói nền mã hóa mà `None` →\n`PasswordRequired`; sai → `WrongPassword`, đếm theo mã gói nền chung với `Unlock`/`ImportFrom` (đủ số lần →\n`InvalidState`, chặn trước khi suy khóa); thiếu gói hay khối nền (chỉ kiểm có mặt, đúng cỡ) →\n`BaseMissing`; gói nền hỏng hay khác mã → `BaseMismatch`.",
                   "type": [
                     "string",
                     "null"
@@ -2962,7 +2972,7 @@
               "type": "object",
               "properties": {
                 "base_dir": {
-                  "description": "Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong\n`manifest.base` cạnh `dir` (cùng thư mục cha).",
+                  "description": "Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong\n`manifest.base` cạnh `dir` (cùng thư mục cha). Tên thư mục phải là mã gói nền (không phân biệt hoa thường),\nkhác → `BaseMismatch`; không có → `BaseMissing`. Mật khẩu đúng với gói tăng dần mà không mở được gói nền →\n`BaseMismatch`, đếm theo mã gói nền (chung với `Unlock`/`ExportTo`). Gói đầy đủ: bỏ qua.",
                   "type": [
                     "string",
                     "null"

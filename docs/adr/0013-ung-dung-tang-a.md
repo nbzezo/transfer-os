@@ -283,11 +283,27 @@ pub enum AppState {
        128 bit, không theo reparse point (cả khi đọc file bên trong), dọn ngay sau khi đọc xong, dọn sót lúc khởi động lần
        chạy sau.
      - **Đọc có giới hạn**: chỉ đọc file manifest `.yaml` ≤ 1 MiB, ≤ 64 mục installer; vượt, nhiều file manifest, hay YAML
-       lỗi ⇒ `reversible = false` (như trên). Không log nội dung YAML, tên file hay mã đọc được (mục 9).
+       lỗi ⇒ `reversible = false` (như trên). Không log nội dung YAML, tên file hay mã đọc được (mục 9). Bộ đọc
+       (`tos-apps/src/install.rs::read_manifest_codes`, `serde_norway`, #142) quét thô trước khi parse, từ chối anchor/
+       alias và > 1 024 ngoặc `[`/`{`; văn bản có đúng mẫu token anchor/alias (ví dụ `*Added support`) bị **từ chối thừa**
+       — đã chấp nhận: chỉ mất bằng chứng (f), không bao giờ tạo bằng chứng sai. Cần nhận dạng đúng theo ngữ cảnh YAML
+       (luồng sự kiện của parser) thì làm ADR mới để thay parser.
      - **Không dùng file installer tải về**: không chạy, không chép, không truyền cho lệnh nào; lệnh cài vẫn là `winget
        install` như mục 4.3. Có cờ chỉ lấy manifest thì dùng cờ đó (P4-6 kiểm phiên bản winget); không có thì `download`
        tải cả installer — tốn băng thông thêm một lần tải mỗi app `Machine` cần tự hoàn tác — và installer bị xóa cùng thư
        mục ngay sau khi đọc manifest. Lỗi tải ⇒ `reversible = false`, không chặn việc cài.
+     - **Bản làm rõ (P6-3, lead chính duyệt 2026-12-12): "installer khớp scope và kiến trúc đã cài".** Không có bằng chứng
+       độc lập về installer mà winget đã chọn: view registry của khóa mới không chứng minh kiến trúc (installer ghi được
+       view khác; trên ARM64 bản native không phân biệt x64/ARM64). Vì vậy (f) xét **mọi** installer winget có thể chọn
+       cho `install --scope machine` trên máy đích: installer không khai scope `user` và có kiến trúc **chạy được** trên
+       máy đích (x64: x64, x86; ARM64: arm64, x64, x86; x86: x86). Đạt khi ít nhất một installer đó khai scope `machine`
+       và **mọi** installer đó khai **cùng một** tập mã khác rỗng chứa đúng tên khóa mới. Không đạt khi: có installer
+       `neutral`, `arm` hay kiến trúc không biết mà không khai scope `user` (mã không gắn với kiến trúc nào ⇒ mơ hồ); các
+       installer đó khai mã khác nhau (thường gặp: MSI x64 và x86 khác `ProductCode`); một installer không khai mã; hay
+       manifest chỉ có installer scope `user`. Chặt hơn chữ "khớp kiến trúc đã cài" (chỉ mất `reversible`, không bao giờ
+       gỡ nhầm). `V` chỉ được công nhận khi `download` thoát mã nhóm thành công và thư mục có **đúng một** manifest `.yaml`
+       đọc được, khớp `PackageIdentifier` và `PackageVersion` = `V`; không công nhận ⇒ `install` không có `--version`,
+       `reversible = false`. Hàm: `tos_apps::install::{machine_codes, runnable_arches, prepare_request}`.
    - **Chỉ app `InstallScope::Machine` được tự hoàn tác.** App `User` luôn `reversible = false`, không ghi `AppInstalled`
      (chỉ `AppInstallStarted`), hoàn tác là việc làm tay "gỡ <app> trong tài khoản <user> nếu không cần". Lý do: gỡ trong
      phiên user phải chạy ở GUI, GUI không có bằng chứng độc lập gắn bản cài với đúng lần chuyển (Codex vòng 5–6); tự gỡ
@@ -422,7 +438,7 @@ khung/payload (ADR 0008).
   search --id Microsoft.DesktopAppInstaller --exact --source winget` trả 0 (có mạng tới nguồn).
 - **Cưỡng chế khi nhận Plan** (máy nguồn `set_plan` và máy đích), lỗi `CheckCode::PlanInvalid`:
   `Reinstall` đòi `winget_id`; `CopyWhole` bị cấm khi `blocks` có `Driver`, `System`, `Packaged` (ADR 0014 thêm
-  `InstallDirUnmapped`); app `Tier::Red` chỉ nhận `ManualOnly`/`Skip`. Máy đích tự cưỡng chế cả ba (cùng với
+  `InstallDirUnmapped`, `ComponentsUnreadable`); app `Tier::Red` chỉ nhận `ManualOnly`/`Skip`. Máy đích tự cưỡng chế cả ba (cùng với
   `blocks`↔`tier` trong `check_apps`), không dựa vào việc máy nguồn hay GUI đã lọc. `check_apps` chỉ kiểm **nhất quán**,
   không xác thực phân loại: gói bỏ `blocks` rồi khai `Green` vẫn qua. Vì vậy mọi kiểm an toàn phía đích (mã đã xác minh,
   danh sách khóa cấm, danh sách tiến trình được đóng, điều kiện hoàn tác) dùng dữ liệu của chính máy đích, không tin
@@ -511,7 +527,7 @@ và số mục), để log `{:?}` một kiểu bao ngoài không lộ danh sách
 |---|---|---|
 | M (Lead-P4) | Kiểu mục 1–5, `Manifest::check_apps` + lời gọi trong `tos_package::validate`, `narrowed` lọc `guessed`/`sensitive`, schema `docs/schema/*`, test | ADR 0013 |
 | A | `scope`, `arch` (P4-1); `winget_match` (P4-2); `rule`, `notes`, `sensitive`, `stop_processes` trong `AppRule` (P4-3); `guessed` (P4-4); `blocks`, `tier`, `strategy` đề xuất (P4-5); `install.rs`: bảng mã từng lệnh, dựng đối số, chính sách thử lại/hậu kiểm, runner tiêm được (P4-6) | P4-1..P4-6 |
-| A | Quy tắc 30 app (P4-7); trình duyệt: bookmark/lịch sử/cài đặt là file theo quy tắc, danh sách tiện ích thành `ManualTask` có link, không chép file mã hóa gắn máy (P4-8); Outlook: PST qua bản chụp VSS, chữ ký, hồ sơ qua khóa registry, **không** chép OST (đồng bộ lại) (P4-9). Không đổi hợp đồng | P4-7..P4-9 |
+| A | Quy tắc 30 app (P4-7); trình duyệt: bookmark/lịch sử/cài đặt là file theo quy tắc, danh sách tiện ích thành `ManualTask` có link, không chép file mã hóa gắn máy (P4-8); Outlook: PST qua bản chụp VSS, chữ ký, **không** chép OST (đồng bộ lại); hồ sơ Outlook **không** chép (có mật khẩu mã hóa DPAPI), chỉ `ManualTask` hướng dẫn thêm lại tài khoản (sửa 2026-12-11 theo lead chính, #125) (P4-9). Không đổi hợp đồng | P4-7..P4-9 |
 | W | Collector cây khóa + applier `RegistryKey` (`tos-win/src/regkey.rs`, sao lưu `RegSaveKeyEx`, hoàn tác `RegRestoreKey`, theo hive SID đích). Một cây khóa của quy tắc = **nhiều `RegistryItem`** (mỗi khóa con một mục); áp theo thứ tự cha trước con, hoàn tác theo thứ tự ngược (con trước cha). Đọc tập khóa Uninstall theo scope; P4-12 theo mục 7 (WMI tắt mặc định) | P4-3 (phần W), P4-6, P4-12 |
 | C | Planner: pha `Installing`, ghép mục với app (mục 2), `AppResult`, `Event::App`, `CheckCode::Winget`, cưỡng chế Plan (mục 5), ánh xạ user của app; applier gọi `tos-apps::install`; journal hai bước; nối applier `RegistryKey` | P4-6 (sau C-4) |
 | U | Sheet app (P4-10): nhãn màu, lý do, `guessed`/`sensitive` không tích, `notes`; hàng app theo `Event::App`; xử lý `UserOp::Winget` theo mục 4.7 | P4-10 (sau C-4) |
@@ -535,6 +551,12 @@ Hai danh sách tách riêng, đều là hằng công khai trong `regkey.rs`:
 - **Cấm đọc** (collector, kiểm ở chính collector **bất kể quy tắc**): `HKLM\SAM`, `HKLM\SECURITY` và mọi khóa con (so theo
   cấu trúc, không phân biệt hoa thường, cả đường qua `HKEY_LOCAL_MACHINE`); không mở, không `RegSaveKeyEx`. Mục bị từ chối
   không vào manifest, ghi một cảnh báo không kèm đường dẫn.
+
+**Hive của user đích khi áp `RegistryKey`** (P4-3b, lead chính chốt 2026-12-11): user đang đăng nhập thì ghi `HKEY_USERS\<SID>`;
+không thì `NTUSER.DAT` nạp bằng `RegLoadKeyW` tại `HKEY_USERS\TransferOS-<SID>` (không dùng `RegLoadAppKeyW`: từ chối hive có
+nhiều bộ mô tả bảo mật và không cho đặt quyền khóa) và gỡ ngay sau mục đó (lỗi gỡ → `Failed`). Tiến trình chết giữa chừng thì
+hive còn nạp, user đó đăng nhập sẽ bị hồ sơ tạm: agent (lúc khởi tạo) và `tos-cli` (đầu lần áp, hoàn tác) gỡ mọi tên đúng mẫu
+`TransferOS-<SID>` còn sót (`tos_win::regkey::unload_stale_hives`).
 
 Test bắt buộc ở làn M: JSON `InstallScope` đúng hai dạng tag kề; `check_apps` từ chối từng ràng buộc mục 1; gói schema 2
 cũ (thiếu mọi trường mới, có `winget_id`) đọc được và qua `tos_package::validate`; `narrowed` bỏ chọn một mục `guessed`

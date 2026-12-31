@@ -75,7 +75,12 @@ pub enum Call {
     /// Máy nguồn: ghi gói ra thư mục (ổ rời) thay vì gửi qua mạng.
     ExportTo {
         dir: String,
-        /// Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ.
+        /// Thư mục gói nền (ADR 0016 mục 6): ghi gói tăng dần trên gói nền đó. `None` = gói đầy đủ. Tên thư mục phải
+        /// là mã gói nền; thư mục cha tùy ý (khác `dir` thì máy mới cần `ImportFrom.base_dir`). Gói nền mở bằng chính
+        /// `password` trước khi lấy bản quét: trộn mã hóa hay tên sai → `BadRequest`; gói nền mã hóa mà `None` →
+        /// `PasswordRequired`; sai → `WrongPassword`, đếm theo mã gói nền chung với `Unlock`/`ImportFrom` (đủ số lần →
+        /// `InvalidState`, chặn trước khi suy khóa); thiếu gói hay khối nền (chỉ kiểm có mặt, đúng cỡ) →
+        /// `BaseMissing`; gói nền hỏng hay khác mã → `BaseMismatch`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_dir: Option<String>,
         /// Gửi trước (ADR 0016 mục 5): máy đích nhận và giữ, không đề xuất áp. Không cùng `base_dir`.
@@ -90,7 +95,9 @@ pub enum Call {
     ImportFrom {
         dir: String,
         /// Thư mục gói nền khi `dir` là gói tăng dần (ADR 0016 mục 7). `None` = agent tìm gói nền theo mã trong
-        /// `manifest.base` cạnh `dir` (cùng thư mục cha).
+        /// `manifest.base` cạnh `dir` (cùng thư mục cha). Tên thư mục phải là mã gói nền (không phân biệt hoa thường),
+        /// khác → `BaseMismatch`; không có → `BaseMissing`. Mật khẩu đúng với gói tăng dần mà không mở được gói nền →
+        /// `BaseMismatch`, đếm theo mã gói nền (chung với `Unlock`/`ExportTo`). Gói đầy đủ: bỏ qua.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_dir: Option<String>,
         /// Mật khẩu mở gói mã hóa (ADR 0015 mục 7). Gói mã hóa mà `None` → `PasswordRequired`; sai →
@@ -208,7 +215,8 @@ pub enum UserOp {
 pub struct AppApplyContext {
     pub package_id: String,
     pub run_id: String,
-    /// Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa của file của app đã chép xong.
+    /// Như `ApplyContext::app_files`: đường dẫn thật đã chuẩn hóa (giữ nguyên chữ, ADR 0014 mục 2.2b) của file của app
+    /// đã chép xong. Bên nhận từ tiến trình khác bản không dùng để quyết định lòng tin.
     pub app_files: Vec<String>,
     /// Như `ApplyContext::install_dir`.
     pub install_dir: String,
@@ -475,6 +483,9 @@ pub enum ErrorCode {
     PasswordRequired,
     /// Mật khẩu sai **hoặc** thông tin khóa trong gói hỏng; không phân biệt được (ADR 0015 mục 2, 7).
     WrongPassword,
+    /// Thư mục dữ liệu `%ProgramData%\TransferOS` (hay một mục con có sẵn) không đạt mẫu chỉ admin: agent không ghi gì
+    /// (CP-7, ADR 0018 mục 9). `message` là câu cố định `tos_model::DATA_DIR_UNTRUSTED`; GUI hiện nguyên văn.
+    DataDirUntrusted,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]

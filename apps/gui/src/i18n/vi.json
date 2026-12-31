@@ -162,7 +162,15 @@
     "sheet": {
       "method": "Cách chuyển",
       "components": "Thư mục, khóa registry và cài đặt",
-      "noComponents": "Ứng dụng này không có thư mục hay cài đặt riêng để chọn."
+      "noComponents": "Ứng dụng này không có thư mục hay cài đặt riêng để chọn.",
+      "wingetId": "Mã winget:",
+      "unverified": "chưa xác minh",
+      "unverifiedHint": "Mã này được tìm theo tên, có thể không đúng ứng dụng. Chỉ chọn cài lại nếu bạn chắc chắn.",
+      "reasons": "Lý do",
+      "notes": "Ghi chú",
+      "guessed": "đoán",
+      "guessedHint": "Mục này được đoán là thuộc ứng dụng, không có trong quy tắc. Chỉ tích nếu bạn biết nó cần chuyển.",
+      "sensitive": "Có thể chứa bí mật như khóa hay token. Chỉ tích nếu bạn tin máy mới."
     },
     "method": {
       "reinstall": "Cài lại bằng winget ({id}), rồi chép cài đặt bên dưới.",
@@ -218,7 +226,8 @@
     "packageWarning": {
       "title": "Gói chuyển chưa được mã hóa",
       "drive": "Gói lưu ra ổ rời có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói khỏi ổ sau khi chuyển xong.",
-      "network": "Gói nhận qua mạng được lưu xuống ổ máy này và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói sau khi chuyển xong."
+      "network": "Gói nhận qua mạng được lưu xuống ổ máy này và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói sau khi chuyển xong.",
+      "send": "Gói gửi đi được lưu xuống ổ máy mới ở dạng không mã hóa và có thể chứa mật khẩu Wi-Fi và token đăng nhập. Giữ ổ cẩn thận và xóa gói trên máy mới sau khi chuyển xong."
     },
     "checking": "Đang kiểm tra máy mới…",
     "recheck": "Kiểm tra lại",
@@ -228,6 +237,12 @@
       "warning": "Cảnh báo",
       "info": "Thông tin",
       "ok": "Đạt"
+    },
+    "startError": {
+      "baseApplied": "Bản gửi trước của gói này đã được áp vào máy này, áp thêm sẽ trộn lẫn. Hoàn tác lần áp đó rồi áp lại, hoặc ghi gói đầy đủ trên máy cũ.",
+      "consumedAsBase": "Gói này đã làm bản gửi trước cho một gói bàn giao đã áp trên máy này, áp thêm sẽ trộn lẫn. Hoàn tác gói bàn giao đó trước.",
+      "changed": "Gói hoặc bản gửi trước trên ổ đã thay đổi sau khi mở. Mở lại gói rồi chọn lại.",
+      "reopen": "Mở lại gói"
     }
   },
   "transfer": {
@@ -253,7 +268,25 @@
       "verifying": "Đang kiểm tra dữ liệu đã chuyển",
       "rolling_back": "Đang hoàn tác"
     },
-    "from": "Từ {name}"
+    "from": "Từ {name}",
+    "apps": "Ứng dụng",
+    "appState": {
+      "installing": "Đang cài",
+      "retrying": "Đang cài lại (lần {n})",
+      "applying": "Đang chép cài đặt",
+      "checking": "Đang chạy thử",
+      "done": {
+        "installed": "Đã cài",
+        "installed_reboot_required": "Đã cài, cần khởi động lại",
+        "already_installed": "Đã có sẵn trên máy này",
+        "failed": "Cài không được",
+        "uncertain": "Chưa rõ đã cài hay chưa",
+        "manual": "Cần cài bằng tay",
+        "skipped": "Không chuyển",
+        "copied": "Đã chép",
+        "copied_partly": "Chép chưa trọn"
+      }
+    }
   },
   "done": {
     "title": "Đã chuyển xong",
@@ -271,7 +304,27 @@
     "undoCount": "{done}/{total} mục",
     "undone": "Đã hoàn tác xong",
     "undoneBody": "Máy mới đã về như trước lúc chuyển. Máy cũ không bị ảnh hưởng.",
-    "undoProfile": "Nếu Transfer OS đã tạo tài khoản mới trên máy này, hồ sơ của tài khoản đó sẽ bị xóa cùng mọi thứ trong đó."
+    "undoProfile": "Nếu Transfer OS đã tạo tài khoản mới trên máy này, hồ sơ của tài khoản đó sẽ bị xóa cùng mọi thứ trong đó.",
+    "launch": {
+      "title": "Chạy thử ứng dụng chép nguyên khối",
+      "hintText": "Transfer OS đã mở thử từng ứng dụng rồi đóng lại.",
+      "passed": "Mở được",
+      "failed": "Không mở được",
+      "hint": {
+        "running": "Ứng dụng đã mở và chạy được.",
+        "exited": "Ứng dụng đã mở rồi tự đóng bình thường.",
+        "missingDll": "Máy mới thiếu thư viện (DLL) hoặc bộ chạy (runtime) mà ứng dụng cần. Cài bộ chạy theo hướng dẫn của hãng rồi mở lại ứng dụng.",
+        "badImage": "Một thư viện (DLL) hoặc bộ chạy (runtime) không đúng loại 32/64-bit hoặc bị hỏng. Cài lại bộ chạy theo hướng dẫn của hãng rồi mở lại ứng dụng.",
+        "elevation": "Ứng dụng đòi quyền quản trị khi mở, nên Transfer OS không chạy thử. Đây không phải lỗi chép: nếu tin ứng dụng này, hãy tự mở để kiểm tra.",
+        "exitedCode": "Ứng dụng tự đóng với mã {code}. Hãy mở ứng dụng để kiểm tra.",
+        "notFound": "Không tìm thấy tệp chương trình của ứng dụng trên máy này.",
+        "denied": "Transfer OS không được phép chạy thử ứng dụng này. Hãy tự mở để kiểm tra.",
+        "badPath": "Đường dẫn tệp chương trình không hợp lệ nên Transfer OS không chạy thử. Hãy tự mở để kiểm tra.",
+        "badFormat": "Tệp chương trình không chạy được trên máy này.",
+        "notClosed": "Chưa xác nhận được lần chạy thử đã đóng hẳn. Kiểm tra ứng dụng trước khi mở lại hay hoàn tác.",
+        "startFailed": "Không mở được ứng dụng (mã lỗi {code}). Hãy mở ứng dụng để kiểm tra."
+      }
+    }
   },
   "settings": {
     "title": "Cài đặt",
@@ -301,7 +354,10 @@
       "title": "Đang gửi sang máy mới",
       "subtitle": "Đừng tắt máy hoặc cho máy ngủ cho tới khi gửi xong.",
       "done": "Đã gửi xong",
-      "next": "Máy mới đã nhận đủ dữ liệu. Tiếp tục trên máy mới: chọn tài khoản nhận dữ liệu, bỏ bớt mục nếu cần, rồi bắt đầu chuyển."
+      "next": "Máy mới đã nhận đủ dữ liệu. Tiếp tục trên máy mới: chọn tài khoản nhận dữ liệu, bỏ bớt mục nếu cần, rồi bắt đầu chuyển.",
+      "failed": "Đã dừng gửi",
+      "failedNext": "Ghép đôi lại với máy mới rồi quét và gửi lại.",
+      "repair": "Ghép đôi lại"
     },
     "drive": {
       "title": "Đang ghi gói ra ổ rời",
@@ -350,7 +406,7 @@
       "handover": "Chỉ ghi phần thay đổi so với bản gửi trước đã có trên ổ."
     },
     "baseDir": "Thư mục bản gửi trước",
-    "baseDirHint": "Thư mục chứa bản gửi trước, nằm trong thư mục ghi gói trên ổ rời.",
+    "baseDirHint": "Thư mục chứa bản gửi trước đã ghi trên ổ. Bản gửi trước phải được ghi bằng đúng mật khẩu bạn nhập dưới đây, và nên nằm ngay trong thư mục ghi gói: máy mới tìm nó cạnh gói bàn giao (ở chỗ khác thì phải chọn tay).",
     "handoverPassword": "Dùng đúng mật khẩu đã đặt cho bản gửi trước.",
     "handoverLimit": "Tệp đã sửa mà vẫn giữ nguyên dung lượng và ngày sửa sẽ bị coi là chưa đổi, nên máy mới nhận bản cũ của tệp đó.",
     "password": "Mật khẩu gói",
@@ -362,12 +418,27 @@
       "baseRequired": "Chọn thư mục bản gửi trước.",
       "passwordShort": "Mật khẩu cần ít nhất 8 ký tự.",
       "passwordMismatch": "Hai mật khẩu không giống nhau."
+    },
+    "baseError": {
+      "password_required": "Bản gửi trước đã mã hóa, nên gói bàn giao phải mã hóa bằng đúng mật khẩu đó. Bỏ chọn «Không mã hóa gói» rồi nhập mật khẩu của bản gửi trước.",
+      "wrong_password": "Mật khẩu không mở được bản gửi trước. Nhập đúng mật khẩu đã đặt khi ghi bản gửi trước.",
+      "base_missing": "Thư mục bản gửi trước thiếu tệp hoặc chưa ghi xong. Chọn đúng thư mục bản gửi trước, hoặc ghi gói đầy đủ.",
+      "base_mismatch": "Thư mục đã chọn không phải bản gửi trước dùng được (bị sửa, hoặc là gói bàn giao). Chọn đúng thư mục bản gửi trước, hoặc ghi gói đầy đủ."
     }
   },
   "import": {
     "password": "Mật khẩu gói",
     "passwordPrompt": "Gói này đã mã hóa. Nhập mật khẩu đã đặt khi ghi gói trên máy cũ.",
-    "open": "Mở gói"
+    "open": "Mở gói",
+    "base": {
+      "missingTitle": "Chưa thấy bản gửi trước",
+      "mismatchTitle": "Bản gửi trước không khớp",
+      "missing": "Gói này là bản bàn giao, cần bản gửi trước đi cùng. Chép thư mục bản gửi trước vào cùng thư mục với gói này, hoặc chọn thư mục bản gửi trước.",
+      "mismatch": "Bản gửi trước không dùng được cho gói này: có thể đã đặt mật khẩu khác cho bản gửi trước, hoặc bản gửi trước đã bị sửa hay thay. Dùng đúng bản gửi trước đi cùng gói (chọn thư mục khác), hoặc ghi lại gói đầy đủ trên máy cũ.",
+      "dir": "Thư mục bản gửi trước",
+      "dirRequired": "Chọn thư mục bản gửi trước.",
+      "passwordAgain": "Nhập lại mật khẩu gói. Mật khẩu không được giữ lại giữa hai lần mở, nên ô này đã được xóa."
+    }
   },
   "presync": {
     "title": "Đã nhận bản gửi trước",
@@ -376,5 +447,41 @@
     "apply": "Áp bản này",
     "applyTitle": "Áp bản gửi trước ngay?",
     "applyBody": "Chỉ nên áp khi không còn ngày bàn giao, ví dụ máy cũ đã hỏng. Sau khi áp, bản này không dùng để bàn giao được nữa."
+  },
+  "sendSheet": {
+    "title": "Gửi sang máy mới",
+    "kindHint": {
+      "full": "Máy mới nhận rồi áp ngay.",
+      "presync": "Máy mới nhận gói rồi giữ lại, chưa áp. Hôm bàn giao chỉ cần gửi phần thay đổi.",
+      "handover": "Chỉ gửi phần thay đổi so với một bản gửi trước đã gửi sang máy mới."
+    },
+    "base": "Bản gửi trước dùng làm nền",
+    "baseFrom": "Bản gửi trước từ {name}, ngày {date}",
+    "baseDate": "Bản gửi trước ngày {date}",
+    "noBase": "Máy mới không có bản gửi trước nào dùng được cho lần bàn giao này. Gửi gói đầy đủ, hoặc gửi trước lại.",
+    "mustEncrypt": "Bản gửi trước và bản bàn giao qua mạng luôn được mã hóa, nên không bỏ mã hóa được.",
+    "problem": {
+      "baseRequired": "Chọn bản gửi trước để bàn giao."
+    }
+  },
+  "locked": {
+    "title": "Đã nhận gói (đã mã hóa)",
+    "body": "Gói đã nằm trên máy này nhưng còn khóa, nên chưa biết gói từ máy nào hay có phải bản gửi trước không.",
+    "later": "Không cần mở ngay. Khi muốn xem hoặc áp, mở gói bằng mật khẩu đã đặt trên máy cũ.",
+    "earlier": "Gói đã nhận trên máy này",
+    "earlierHint": "Gói nhận qua mạng, còn giữ trên máy này và chưa áp. Mở một gói để xem hoặc áp.",
+    "received": "Gói nhận ngày {date}",
+    "from": "Gói từ {name}, tạo ngày {date}",
+    "presync": "Bản gửi trước",
+    "handover": "Bản bàn giao",
+    "open": "Mở gói",
+    "password": "Mật khẩu gói",
+    "passwordPrompt": "Nhập mật khẩu đã đặt khi gửi gói trên máy cũ.",
+    "unlock": "Mở khóa",
+    "unlocking": "Đang mở gói…",
+    "listError": "Không đọc được danh sách gói đã nhận.",
+    "connectHint": "Máy này đang giữ gói đã nhận qua mạng.",
+    "connectOpen": "Xem gói đã nhận",
+    "justNow": "Gói vừa nhận"
   }
 }

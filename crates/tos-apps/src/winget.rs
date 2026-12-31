@@ -304,6 +304,16 @@ impl WingetMap {
             .map(String::as_str)
     }
 
+    /// Các khóa (tên đã làm sạch) trỏ tới đúng mã `id` (so không phân biệt hoa thường ASCII, như winget), theo thứ tự
+    /// khóa. Máy đích dùng làm tiêu chí khớp app khi xác minh mã bằng bảng (ADR 0013 mục 4.3 (a), 4.4).
+    pub fn names_for(&self, id: &str) -> Vec<String> {
+        self.exact
+            .iter()
+            .filter(|(_, v)| v.eq_ignore_ascii_case(id))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Tìm mờ trên khóa của bảng: trả (mã, điểm) với điểm trong [`FUZZY_MIN`]..=[`FUZZY_MAX`].
     ///
     /// Điểm = độ giống Jaccard có trọng số trên token (token thường nặng 4, từ phụ như "pro", "edition", số trơn nặng

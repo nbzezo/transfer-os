@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tos_agent::real::{NetPairing, WinMachine};
 use tos_agent::{Agent, Config, deliver_to, pairing_channel};
+use tos_core::received::{Apply, PackageState, ReceivedStore, Via};
 use tos_ipc::{
     Call, ErrorCode, Event, PROTOCOL_VERSION, Phase, Request, Response, Role, UnpairReason,
 };
@@ -18,7 +19,7 @@ use tos_model::{
     ModelError, PathRoot, RunContext, SCHEMA_VERSION, Sid, UserProfile,
 };
 use tos_transport::NetSender;
-use tos_transport::net::EventKind;
+use tos_transport::net::{EventKind, OpenRefusal};
 
 const PKG: &str = "goi-mang-1";
 const OLD: &str = "S-1-5-21-1-2-3-1001";
@@ -31,15 +32,21 @@ struct Lab {
 }
 
 fn lab() -> Lab {
-    let tmp = tempfile::tempdir().unwrap();
+    lab_in(tempfile::tempdir().unwrap(), None)
+}
+
+/// Agent trên thư mục dữ liệu `tmp` (dùng lại được: như agent khởi động lại); `timeouts`: thời hạn máy nhận.
+fn lab_in(tmp: tempfile::TempDir, timeouts: Option<tos_transport::net::Timeouts>) -> Lab {
     let cfg = Config {
         data_dir: tmp.path().join("data"),
         elevated: false,
     };
     let (deliver, inbox) = pairing_channel();
     let mut pairing = NetPairing::new(deliver, cfg.incoming_dir());
+    pairing.set_store(tos_core::received::ReceivedStore::new(&cfg.data_dir));
     pairing.addr = "127.0.0.1:0".parse().unwrap();
     pairing.expose = false;
+    pairing.receiver_timeouts = timeouts;
     // Như `main.rs`: `info` = chỗ trống máy này (ADR 0011 mục 3).
     let machine = Arc::new(WinMachine::new());
     let (m, journal) = (machine.clone(), cfg.journal_dir());
@@ -161,15 +168,299 @@ fn send(
     total: u64,
     agree: bool,
 ) -> std::thread::JoinHandle<Result<Vec<u8>, io::Error>> {
+    send_with(addr, total, move |_| agree)
+}
+
+/// Như [`send`] nhưng câu trả lời của máy cũ khi so mã do `decide` quyết định (test chọn được lúc
+/// máy cũ trả lời so với `ConfirmCode` của máy này).
+fn send_with(
+    addr: SocketAddr,
+    total: u64,
+    mut decide: impl FnMut(&str) -> bool + Send + 'static,
+) -> std::thread::JoinHandle<Result<Vec<u8>, io::Error>> {
     std::thread::spawn(move || {
         let mut s = NetSender::new()?;
-        let link = s.pair(addr, &mut |_| agree)?;
+        let link = s.pair(addr, &mut decide)?;
         let info = link.target_info().to_vec();
         let mut sink = link.open(PKG, total)?;
+        // Như agent/CLI nguồn từ P6-1b: máy này (agent) kiểm `state.json` rồi cho dọn khối thừa.
+        sink.enable_prune();
         tos_package::write_package(&manifest(), |_| Ok(NoData), &mut sink)
             .map_err(io::Error::other)?;
         Ok(info)
     })
+}
+
+/// Mật khẩu thử sinh lúc chạy (không cố định trong mã).
+fn test_password() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let a = RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("thu-{a:016x}")
+}
+
+/// `prune` thật qua agent với gói **mã hóa** (P6-1b b1): máy gửi bật `enable_prune`, agent đích trả lời bằng
+/// `set_prune_check` theo `state.json` (gói mới → cho dọn) nên gửi xong không lỗi; agent ghi `state.json` rồi phát
+/// `PackageLocked`; `Unlock` thật bằng IPC mở được gói (`PackageReady`), sai mật khẩu thì không. `state.json` không
+/// chứa mật khẩu.
+#[test]
+fn encrypted_send_with_prune_then_unlock() {
+    let pw = test_password();
+    let l = lab();
+    let addr = pair(&l);
+    let key_pw = pw.clone();
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let key = tos_package::PackageKey::derive(
+            &tos_package::Password::new(key_pw).map_err(io::Error::other)?,
+            PKG,
+        )
+        .map_err(io::Error::other)?;
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        let mut sink = link.open(PKG, 1)?;
+        sink.enable_prune();
+        tos_package::write_package_encrypted(&manifest(), |_| Ok(NoData), &mut sink, &key)
+            .map(|_| ())
+            .map_err(io::Error::other)
+    });
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    assert!(matches!(next(&l), Event::Paired { .. }));
+    sender
+        .join()
+        .unwrap()
+        .expect("gửi xong, prune được máy đích cho phép");
+    let locked = until(&l, |e| matches!(e, Event::PackageLocked { .. }));
+    assert!(
+        !locked
+            .iter()
+            .any(|e| matches!(e, Event::PackageReady { .. })),
+        "{locked:?}"
+    );
+    assert!(
+        matches!(locked.last(), Some(Event::PackageLocked { package_id }) if package_id == PKG)
+    );
+    let st = ReceivedStore::new(&data_dir(&l))
+        .read(PKG)
+        .found()
+        .expect("state.json");
+    assert_eq!(
+        (st.via, st.encrypted, st.apply),
+        (Via::Network, true, Apply::None)
+    );
+
+    let unlock = |p: &str| {
+        reply(
+            &l,
+            Call::Unlock {
+                package_id: PKG.into(),
+                password: Some(tos_ipc::Secret::new(p.to_owned())),
+            },
+        )
+    };
+    let e = unlock(&format!("{pw}-sai")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::WrongPassword, "{e:?}");
+    unlock(&pw).expect("Unlock đúng mật khẩu");
+    match next(&l) {
+        Event::PackageReady {
+            package_id,
+            encrypted,
+            ..
+        } => assert_eq!((package_id.as_str(), encrypted), (PKG, true)),
+        ev => panic!("{ev:?}"),
+    }
+    let st = ReceivedStore::new(&data_dir(&l)).read(PKG).found().unwrap();
+    assert!(st.opened.is_some(), "Unlock ghi opened");
+    let raw = std::fs::read(data_dir(&l).join("packages").join(PKG).join("state.json")).unwrap();
+    let utf16: Vec<u8> = pw.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for needle in [pw.as_bytes(), utf16.as_slice()] {
+        assert!(
+            !raw.windows(needle.len()).any(|w| w == needle),
+            "state.json chứa mật khẩu"
+        );
+    }
+}
+
+fn data_dir(l: &Lab) -> std::path::PathBuf {
+    l._tmp.path().join("data")
+}
+
+/// Thư mục dữ liệu như sau lần chạy trước của agent: gốc và mục con tạo bằng `open_data_root` thật (CP-7), để test
+/// ghi sẵn `state.json`, gói trong `incoming`.
+fn seeded_data_dir(l: &Lab) -> std::path::PathBuf {
+    let d = data_dir(l);
+    tos_win::data_root::open_data_root(&d).unwrap();
+    d
+}
+
+fn state(apply: Apply, base: Option<&str>) -> PackageState {
+    PackageState {
+        via: Via::Network,
+        received_unix: 1,
+        encrypted: true,
+        base: base.map(str::to_owned),
+        apply,
+        opened: None,
+        removed_unix: None,
+    }
+}
+
+/// Mọi file dưới `dir` cùng nội dung (thư mục gói trên ổ).
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Nhận đè bị chặn ngay ở `open` qua agent thật (ADR 0016 mục 5, P6-1b c): gói đang áp → `Applying`; đã áp hay
+/// `state.json` hỏng → `Applied`; gói là nền của gói tăng dần chưa áp → `InUseAsBase`. Máy gửi nhận lý do cố định,
+/// thư mục gói trên ổ không đổi một byte, `state.json` giữ nguyên, không `PackageReady`/`PackageLocked`.
+/// (`prune` theo `state.json` vẫn là lớp sau `open`; test hàm kiểm ở `received_tests`.)
+#[test]
+fn agent_refuses_open_by_package_state() {
+    for (states, corrupt, want) in [
+        (
+            vec![(PKG, state(Apply::Applying, None))],
+            false,
+            OpenRefusal::Applying,
+        ),
+        (
+            vec![(PKG, state(Apply::Applied, None))],
+            false,
+            OpenRefusal::Applied,
+        ),
+        (
+            vec![(PKG, state(Apply::None, None))],
+            true,
+            OpenRefusal::Applied,
+        ),
+        (
+            vec![
+                (PKG, state(Apply::None, None)),
+                ("goi-tang-1", state(Apply::None, Some(PKG))),
+            ],
+            false,
+            OpenRefusal::InUseAsBase,
+        ),
+    ] {
+        let l = lab();
+        let store = ReceivedStore::new(&seeded_data_dir(&l));
+        for (id, s) in &states {
+            store.write(id, s, &tos_core::win::WinFs).unwrap();
+        }
+        let state_file = data_dir(&l).join("packages").join(PKG).join("state.json");
+        if corrupt {
+            std::fs::write(&state_file, b"{").unwrap();
+        }
+        let state_bytes = std::fs::read(&state_file).unwrap();
+        // Bản nhận dở trước đó trên ổ (chưa có `index.json`). Gói đủ, mã hóa, chưa áp thì agent liệt kê làm gói nền,
+        // và transport chặn `open` gói đã liệt kê sớm hơn nữa (lỗi giao thức "trùng một gói gửi trước"), không tới
+        // `open_check`; ca `InUseAsBase` ở đây là gói không trong danh sách.
+        let pkg_dir = data_dir(&l).join("incoming").join(PKG);
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(pkg_dir.join("manifest.json"), b"ban-cu-manifest").unwrap();
+        std::fs::write(pkg_dir.join("0001.blk"), b"ban-cu-khoi").unwrap();
+        let before = snapshot(&pkg_dir);
+
+        let sender = send(pair(&l), 1, true);
+        assert!(matches!(next(&l), Event::PairingCode { .. }));
+        call(&l, Call::ConfirmCode { matches: true }).unwrap();
+        assert!(matches!(next(&l), Event::Paired { .. }));
+        let e = sender.join().unwrap().unwrap_err();
+        assert_eq!(EventKind::of(&e), EventKind::OpenRefused(want), "{e}");
+        assert!(
+            !until_quiet(&l)
+                .iter()
+                .any(|e| matches!(e, Event::PackageReady { .. } | Event::PackageLocked { .. })),
+            "{want:?}"
+        );
+        assert_eq!(
+            snapshot(&pkg_dir),
+            before,
+            "{want:?}: thư mục gói không đổi"
+        );
+        assert_eq!(std::fs::read(&state_file).unwrap(), state_bytes, "{want:?}");
+        for (id, s) in states.iter().skip(usize::from(corrupt)) {
+            assert_eq!(store.read(id).found().as_ref(), Some(s));
+        }
+    }
+}
+
+/// Sự kiện tới khi im 500 ms.
+fn until_quiet(l: &Lab) -> Vec<Event> {
+    let mut got = Vec::new();
+    while let Ok(e) = l.events.recv_timeout(Duration::from_millis(500)) {
+        got.push(e);
+    }
+    got
+}
+
+/// Máy nguồn ghép bằng mã nhận danh sách gói nền theo `state.json` của agent đích (ADR 0016 mục 6): chỉ gói nhận
+/// qua mạng, mã hóa, không tăng dần, chưa áp, còn thư mục; gói chưa mở có tên máy rỗng.
+#[test]
+fn agent_lists_base_candidates_to_paired_source() {
+    let l = lab();
+    let store = ReceivedStore::new(&seeded_data_dir(&l));
+    let incoming = data_dir(&l).join("incoming");
+    let ops = tos_core::win::WinFs;
+    for (id, s) in [
+        ("nen-1", state(Apply::None, None)),
+        ("nen-2", state(Apply::RolledBack, None)),
+        ("da-ap", state(Apply::Applied, None)),
+        ("tang", state(Apply::None, Some("nen-1"))),
+        (
+            "ro",
+            PackageState {
+                encrypted: false,
+                ..state(Apply::None, None)
+            },
+        ),
+    ] {
+        std::fs::create_dir_all(incoming.join(id)).unwrap();
+        for name in [tos_package::MANIFEST, tos_package::INDEX] {
+            std::fs::write(incoming.join(id).join(name), b"{}").unwrap();
+        }
+        store.write(id, &s, &ops).unwrap();
+    }
+    let addr = pair(&l);
+    let h = std::thread::spawn(move || {
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        let mut ids: Vec<(String, String, i64)> = link
+            .base_candidates()
+            .iter()
+            .map(|b| {
+                (
+                    b.package_id.clone(),
+                    b.source_hostname.clone(),
+                    b.created_unix,
+                )
+            })
+            .collect();
+        ids.sort();
+        link.cancel()?;
+        Ok::<_, io::Error>(ids)
+    });
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    let ids = h.join().unwrap().unwrap();
+    assert_eq!(
+        ids,
+        vec![
+            ("nen-1".to_string(), String::new(), 1),
+            ("nen-2".to_string(), String::new(), 1)
+        ]
+    );
 }
 
 /// ADR 0011 mục 2–3: máy nguồn nhận `info` (chỗ trống máy này) khi ghép đôi; máy này phát tiến độ
@@ -243,13 +534,23 @@ fn code_mismatch_sends_cancel_without_unpaired() {
     call(&l, Call::CancelPair).unwrap();
 }
 
-/// Máy cũ không đồng ý mã → máy này nhận `Unpaired { peer_cancelled }`.
+/// Máy cũ không đồng ý mã **sau khi** máy này đã xác nhận → máy này nhận `Unpaired { peer_cancelled }`.
+///
+/// Câu trả lời của máy cũ chờ tới khi `ConfirmCode` đã trả lời: nếu máy cũ từ chối trước thì agent đã
+/// về `Idle` và `ConfirmCode` đúng là `InvalidState` (ca đó ở
+/// [`peer_declining_before_confirm_ends_pairing`]). Trước đây test để hai bên chạy đua nên chập chờn
+/// khi máy bận.
 #[test]
 fn peer_declining_is_peer_cancelled() {
     let l = lab();
-    let sender = send(pair(&l), 1, false);
+    let (go, wait) = mpsc::channel::<()>();
+    let sender = send_with(pair(&l), 1, move |_| {
+        let _ = wait.recv();
+        false
+    });
     assert!(matches!(next(&l), Event::PairingCode { .. }));
     call(&l, Call::ConfirmCode { matches: true }).unwrap();
+    go.send(()).unwrap();
     let mut got = vec![next(&l)];
     while !matches!(got.last(), Some(Event::Unpaired { .. })) {
         got.push(next(&l));
@@ -259,6 +560,33 @@ fn peer_declining_is_peer_cancelled() {
         Some(&Event::Unpaired {
             reason: UnpairReason::PeerCancelled
         }),
+        "{got:?}"
+    );
+    assert!(sender.join().unwrap().is_err());
+}
+
+/// Máy cũ từ chối mã ngay, trước khi người dùng máy này xác nhận → `Unpaired { peer_cancelled }` mà
+/// không cần `ConfirmCode`; xác nhận muộn sau đó → `InvalidState` (không còn mã nào chờ), không ghép.
+#[test]
+fn peer_declining_before_confirm_ends_pairing() {
+    let l = lab();
+    let sender = send(pair(&l), 1, false);
+    assert!(matches!(next(&l), Event::PairingCode { .. }));
+    let mut got = vec![next(&l)];
+    while !matches!(got.last(), Some(Event::Unpaired { .. })) {
+        got.push(next(&l));
+    }
+    assert_eq!(
+        got.last(),
+        Some(&Event::Unpaired {
+            reason: UnpairReason::PeerCancelled
+        }),
+        "{got:?}"
+    );
+    let e = call(&l, Call::ConfirmCode { matches: true }).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidState, "{e:?}");
+    assert!(
+        !got.iter().any(|e| matches!(e, Event::Paired { .. })),
         "{got:?}"
     );
     assert!(sender.join().unwrap().is_err());
@@ -500,4 +828,391 @@ fn source_agent_sends_narrowed_package_to_target_agent() {
         t.events.recv_timeout(Duration::from_millis(300)).is_err(),
         "chỉ một PackageReady"
     );
+}
+
+// ---- P6-1b b2: agent nguồn gửi trước, bàn giao tăng dần qua mạng (ADR 0016 mục 6) -------------
+
+/// Chờ lâu hơn `next`: Argon2 (bản debug) chạy giữa hai sự kiện.
+fn until_slow(l: &Lab, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let e = l
+            .events
+            .recv_timeout(Duration::from_secs(300))
+            .unwrap_or_else(|_| panic!("chờ sự kiện quá lâu; đã thấy {seen:?}"));
+        let end = stop(&e);
+        seen.push(e);
+        if end {
+            return seen;
+        }
+    }
+}
+
+/// Máy nguồn: agent có `FakeSource` trên thư mục hồ sơ tạm; trả thư mục `Documents` và kênh trả lời trễ (`scan`).
+fn source_lab() -> (Lab, std::path::PathBuf, mpsc::Receiver<Response>) {
+    let s = lab();
+    let home = s._tmp.path().join("nguon");
+    let docs = home.join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let (tx, replies) = mpsc::channel();
+    {
+        let mut a = s.agent.lock().unwrap();
+        a.set_responder(Arc::new(move |r| {
+            let _ = tx.send(r);
+        }));
+        a.set_source(Arc::new(FakeSource {
+            user: UserProfile {
+                sid: Sid(OLD.into()),
+                account: r"MAY-CU\an".into(),
+                profile_dir: home.to_string_lossy().into_owned(),
+                is_domain: false,
+            },
+        }));
+    }
+    (s, docs, replies)
+}
+
+/// Quét và chọn mọi mục, **trước** khi ghép đôi (máy đích không phải chờ lúc quét).
+fn scan_all(s: &Lab, replies: &mpsc::Receiver<Response>) -> Manifest {
+    let r = s.agent.lock().unwrap().handle(Request {
+        id: 5,
+        call: Call::Scan { users: None },
+    });
+    assert!(r.is_none());
+    let m = match replies.recv_timeout(Duration::from_secs(30)).unwrap() {
+        Response::Ok {
+            result: tos_ipc::Reply::Manifest(m),
+            ..
+        } => *m,
+        r => panic!("{r:?}"),
+    };
+    let plan = tos_model::Plan {
+        package_id: m.package_id.clone(),
+        selected: m.items.iter().map(|i| i.id).collect(),
+        user_map: vec![],
+        apps: vec![],
+        on_conflict: tos_model::ConflictPolicy::default(),
+    };
+    call(s, Call::SetPlan { plan }).unwrap();
+    m
+}
+
+/// Ghép đôi bằng mã 6 số; trả danh sách gói nền máy nguồn thấy (`target_info`). Trả cả sự kiện máy đích đã thấy.
+fn pair_agents(t: &Lab, s: &Lab) -> (Vec<tos_ipc::BaseCandidate>, Vec<Event>) {
+    let addr = pair(t);
+    call(
+        s,
+        Call::Pair {
+            role: Role::Source,
+            peer: Some(addr.to_string()),
+        },
+    )
+    .unwrap();
+    let code = |l: &Lab| match until(l, |e| matches!(e, Event::PairingCode { .. })).pop() {
+        Some(Event::PairingCode { code }) => code,
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(code(t), code(s), "hai máy hiện cùng mã");
+    call(t, Call::ConfirmCode { matches: true }).unwrap();
+    call(s, Call::ConfirmCode { matches: true }).unwrap();
+    let seen = until(t, |e| matches!(e, Event::Paired { .. }));
+    until(s, |e| matches!(e, Event::Paired { .. }));
+    let info = (0..50)
+        .find_map(|_| match reply(s, Call::TargetInfo) {
+            Ok(tos_ipc::Reply::TargetInfo(i)) => Some(i),
+            _ => {
+                std::thread::sleep(Duration::from_millis(100));
+                None
+            }
+        })
+        .expect("máy nguồn có info của máy đích");
+    (info.base_candidates, seen)
+}
+
+fn start(s: &Lab, base: Option<&str>, presync: bool, pw: &str) {
+    call(
+        s,
+        Call::Start(Some(tos_ipc::StartOptions {
+            base: base.map(Into::into),
+            presync,
+            password: Some(tos_ipc::Secret::new(pw.to_owned())),
+        })),
+    )
+    .unwrap();
+}
+
+/// Máy nguồn gửi xong gói `id` (dừng ở `PackageSent` hoặc `Unpaired`); trả mọi sự kiện máy nguồn.
+fn sent(s: &Lab, id: &str) -> Vec<Event> {
+    let seen = until_slow(s, |e| {
+        matches!(e, Event::PackageSent { .. } | Event::Unpaired { .. })
+    });
+    assert!(
+        matches!(seen.last(), Some(Event::PackageSent { package_id }) if package_id == id),
+        "{seen:?}"
+    );
+    seen
+}
+
+/// Máy đích nhận đủ gói mã hóa `id` (`PackageLocked`); trả mọi sự kiện máy đích.
+fn locked(t: &Lab, id: &str) -> Vec<Event> {
+    let seen = until_slow(t, |e| matches!(e, Event::PackageLocked { .. }));
+    assert!(
+        matches!(seen.last(), Some(Event::PackageLocked { package_id }) if package_id == id),
+        "{seen:?}"
+    );
+    seen
+}
+
+/// Agent máy đích khởi động lại trên cùng thư mục dữ liệu (danh tính mạng mới, danh sách gói nền theo `state.json`).
+fn restart(t: Lab, timeouts: Option<tos_transport::net::Timeouts>) -> Lab {
+    let Lab { _tmp: tmp, .. } = t;
+    lab_in(tmp, timeouts)
+}
+
+fn received(t: &Lab, id: &str) -> PackageState {
+    ReceivedStore::new(&data_dir(t))
+        .read(id)
+        .found()
+        .expect("state.json")
+}
+
+fn unlock_ok(t: &Lab, id: &str, pw: &str) {
+    reply(
+        t,
+        Call::Unlock {
+            package_id: id.into(),
+            password: Some(tos_ipc::Secret::new(pw.to_owned())),
+        },
+    )
+    .expect("Unlock đúng mật khẩu");
+    match until_slow(t, |e| matches!(e, Event::PackageReady { .. })).pop() {
+        Some(Event::PackageReady {
+            package_id,
+            encrypted,
+            ..
+        }) => assert_eq!((package_id.as_str(), encrypted), (id, true)),
+        ev => panic!("{ev:?}"),
+    }
+}
+
+fn no_password_in_states(t: &Lab, pw: &str) {
+    let utf16: Vec<u8> = pw.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for e in std::fs::read_dir(data_dir(t).join("packages")).unwrap() {
+        let raw = std::fs::read(e.unwrap().path().join("state.json")).unwrap();
+        for needle in [pw.as_bytes(), utf16.as_slice()] {
+            assert!(
+                !raw.windows(needle.len()).any(|w| w == needle),
+                "state.json chứa mật khẩu"
+            );
+        }
+    }
+}
+
+/// Không sự kiện nào của máy đích cho thấy nó đã chờ quá `idle` (máy nguồn chạy Argon2 khi đang giữ kết nối).
+fn no_idle_timeout(events: &[Event]) {
+    for e in events {
+        if let Event::Warning { message } = e {
+            assert!(!message.contains("hết thời gian chờ"), "{message}");
+        }
+    }
+}
+
+/// ADR 0016, Kiểm tra (P6-1b, phương án B và "không Argon2 khi giữ kết nối"), qua hai agent thật: gửi trước mã hóa,
+/// máy đích **không mở**, khởi động lại; ngày bàn giao ghép đôi bằng mã → máy nguồn thấy gói gửi trước trong danh sách
+/// (`source_hostname` rỗng), `Fetch`, giải mã bằng mật khẩu của `start`, gửi tăng dần (chỉ byte đổi: tiến độ tính
+/// theo byte phải truyền) → máy đích `Unlock` một lần mở được gói tăng dần. Máy nhận chờ `idle` 2 giây, ngắn hơn
+/// Argon2 bản debug: không lần nào quá `idle`. `state.json` không chứa mật khẩu.
+#[test]
+fn presync_then_handover_sends_incremental_without_argon2_while_connected() {
+    let pw = test_password();
+    let short = Some(tos_transport::net::Timeouts {
+        idle: Duration::from_secs(2),
+        ..Default::default()
+    });
+    let (s, docs, replies) = source_lab();
+    let same = vec![7u8; 200_000];
+    std::fs::write(docs.join("a.bin"), &same).unwrap();
+    std::fs::write(docs.join("b.txt"), b"ban dau").unwrap();
+    let m1 = scan_all(&s, &replies);
+    let t = lab_in(tempfile::tempdir().unwrap(), short);
+    let (bases, mut t_seen) = pair_agents(&t, &s);
+    assert!(bases.is_empty(), "máy mới chưa có gói nào: {bases:?}");
+    start(&s, None, true, &pw);
+    sent(&s, &m1.package_id);
+    t_seen.extend(locked(&t, &m1.package_id));
+    assert_eq!(received(&t, &m1.package_id).base, None);
+
+    // Ngày bàn giao: máy mới đã khởi động lại, gói gửi trước chưa mở.
+    let t = restart(t, short);
+    std::fs::write(docs.join("b.txt"), b"da sua sau ban gui truoc").unwrap();
+    std::fs::write(docs.join("c.txt"), b"file moi").unwrap();
+    let m2 = scan_all(&s, &replies);
+    let (bases, seen) = pair_agents(&t, &s);
+    t_seen.extend(seen);
+    assert_eq!(bases.len(), 1, "{bases:?}");
+    assert_eq!(bases[0].package_id, m1.package_id);
+    assert_eq!(bases[0].source_hostname, "", "máy đích chưa mở gói");
+    start(&s, Some(&m1.package_id), false, &pw);
+    let s_seen = sent(&s, &m2.package_id);
+    assert!(
+        !s_seen
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("gửi bản đầy đủ"))),
+        "{s_seen:?}"
+    );
+    // a.bin không đổi: mượn của gói nền, không tính vào byte phải truyền.
+    let changed = (b"da sua sau ban gui truoc".len() + b"file moi".len()) as u64;
+    let last = s_seen.iter().rev().find_map(|e| match e {
+        Event::Progress(p) if p.phase == Phase::Transferring && p.total_bytes > 0 => {
+            Some(p.total_bytes)
+        }
+        _ => None,
+    });
+    assert_eq!(last, Some(changed), "{s_seen:?}");
+    t_seen.extend(locked(&t, &m2.package_id));
+    assert_eq!(
+        received(&t, &m2.package_id).base.as_deref(),
+        Some(m1.package_id.as_str())
+    );
+    unlock_ok(&t, &m2.package_id, &pw);
+    match reply(
+        &t,
+        Call::GetManifest {
+            package_id: m2.package_id.clone(),
+        },
+    )
+    .unwrap()
+    {
+        tos_ipc::Reply::Manifest(got) => {
+            let b = got.base.as_ref().expect("gói tăng dần");
+            assert_eq!(b.package_id, m1.package_id);
+            assert!(!got.presync);
+            assert_eq!(got.items.len(), m2.items.len());
+        }
+        r => panic!("{r:?}"),
+    }
+    no_idle_timeout(&t_seen);
+    no_password_in_states(&t, &pw);
+}
+
+/// ADR 0016 mục 6: gói nền không dùng được ở máy nguồn (khác mật khẩu; gói mã hóa nhưng không phải bản gửi trước) →
+/// `Warning` đúng câu cố định rồi gửi bản đầy đủ (`state.json.base` rỗng), mở được bằng mật khẩu của lần gửi này.
+/// Máy đích không biết lần thử: không sự kiện nào ngoài nhận gói.
+#[test]
+fn unusable_base_sends_full_package() {
+    for presync_first in [true, false] {
+        let pw = test_password();
+        let other = format!("{}-khac", test_password());
+        let (s, docs, replies) = source_lab();
+        std::fs::write(docs.join("a.txt"), b"du lieu a").unwrap();
+        let m1 = scan_all(&s, &replies);
+        let t = lab();
+        pair_agents(&t, &s);
+        start(&s, None, presync_first, &pw);
+        sent(&s, &m1.package_id);
+        locked(&t, &m1.package_id);
+
+        let t = restart(t, None);
+        let m2 = scan_all(&s, &replies);
+        let (bases, _) = pair_agents(&t, &s);
+        assert_eq!(
+            bases.len(),
+            1,
+            "gói mã hóa đầy đủ cũng được liệt kê: {bases:?}"
+        );
+        // Gửi trước: sai mật khẩu. Không phải gửi trước: đúng mật khẩu, vẫn không dùng được.
+        let pw2 = if presync_first { &other } else { &pw };
+        start(&s, Some(&m1.package_id), false, pw2);
+        let s_seen = sent(&s, &m2.package_id);
+        let warnings: Vec<&str> = s_seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Warning { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            [tos_agent::source::BASE_UNUSABLE],
+            "presync_first={presync_first}"
+        );
+        // Chỉ có lời "gián đoạn" khi máy nguồn bỏ kết nối để chạy Argon2; không lời nào về gói nền hay mật khẩu.
+        let t_seen = locked(&t, &m2.package_id);
+        assert!(
+            t_seen.iter().all(|e| match e {
+                Event::Warning { message } =>
+                    message.starts_with("Kết nối với máy cũ bị gián đoạn"),
+                _ => true,
+            }),
+            "{t_seen:?}"
+        );
+        assert_eq!(received(&t, &m2.package_id).base, None);
+        unlock_ok(&t, &m2.package_id, pw2);
+        no_password_in_states(&t, &pw);
+        no_password_in_states(&t, &other);
+    }
+}
+
+/// Gói mã hóa `id` qua `link` đã mở: ghi đủ blob, bật `prune` như agent nguồn.
+fn write_encrypted(
+    mut sink: tos_transport::net::NetSink,
+    id: &str,
+    presync: bool,
+    key: &tos_package::PackageKey,
+) -> io::Result<()> {
+    let mut m = manifest();
+    m.package_id = id.into();
+    m.presync = presync;
+    sink.enable_prune();
+    tos_package::write_package_encrypted(&m, |_| Ok(NoData), &mut sink, key)
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+/// ADR 0016 mục 6, bước (f) của b2: máy nguồn đã `open { base }` rồi rơi về gửi **bản đầy đủ cùng mã** (gói nền vắng
+/// khỏi danh sách khi nối lại, hoặc bị từ chối) → máy đích ghi `state.json.base = None` theo lần `open` đã nhận xong,
+/// và `Unlock` mở gói mà không đòi gói nền cũ.
+#[test]
+fn full_resend_after_incremental_open_records_no_base() {
+    const BASE: &str = "goi-nen-b2";
+    const NEW: &str = "goi-moi-b2";
+    let pw = test_password();
+    let key = |id: &str| {
+        tos_package::PackageKey::derive(&tos_package::Password::new(pw.clone()).unwrap(), id)
+            .unwrap()
+    };
+    let (base_key, new_key) = (key(BASE), key(NEW));
+
+    // Gói gửi trước mã hóa, máy đích không mở.
+    let t = lab();
+    let addr = pair(&t);
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        write_encrypted(link.open(BASE, 1)?, BASE, true, &base_key)
+    });
+    assert!(matches!(next(&t), Event::PairingCode { .. }));
+    call(&t, Call::ConfirmCode { matches: true }).unwrap();
+    sender.join().unwrap().expect("gửi trước xong");
+    locked(&t, BASE);
+
+    // Ngày bàn giao: `open { base }` được nhận, kết nối đứt; nối lại (máy đã ghim) và gửi bản đầy đủ cùng mã.
+    let t = restart(t, None);
+    let addr = pair(&t);
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let mut s = NetSender::new()?;
+        let link = s.pair(addr, &mut |_| true)?;
+        assert_eq!(link.base_candidates().len(), 1);
+        drop(link.open_incremental(NEW, BASE, 1, 1)?);
+        let link = s.pair(addr, &mut |_| false)?;
+        write_encrypted(link.open(NEW, 1)?, NEW, false, &new_key)
+    });
+    assert!(matches!(next(&t), Event::PairingCode { .. }));
+    call(&t, Call::ConfirmCode { matches: true }).unwrap();
+    sender.join().unwrap().expect("gửi bản đầy đủ xong");
+    locked(&t, NEW);
+    assert_eq!(received(&t, NEW).base, None);
+    assert_eq!(received(&t, BASE).apply, Apply::None);
+    unlock_ok(&t, NEW, &pw);
+    no_password_in_states(&t, &pw);
 }

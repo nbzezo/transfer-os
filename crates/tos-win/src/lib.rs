@@ -9,11 +9,21 @@
 //! - [`pipe`]: named pipe GUI ↔ agent, khởi động agent qua UAC (ADR 0003, R-P3-3).
 //! - [`nofollow`]: mở file/thư mục từng cấp từ một gốc, không đi qua liên kết (R-P1-14).
 //! - [`locks`]: tiến trình đang giữ file (Restart Manager, ADR 0009).
+//! - [`launch`]: chạy thử exe chính của app chép nguyên khối trong Job Object (P5-6, ADR 0014 mục 9).
 //! - [`settings`]: cài đặt hệ thống, mỗi loại một cặp Collector/Applier (Phase 2).
 //! - [`access`]: token user ở đầu kia pipe, kiểm quyền đọc thay user (ADR 0010 mục 4).
 //! - [`regkey`]: thu/áp/hoàn tác khóa registry của ứng dụng (P4-3 phần W).
 //! - [`staging`]: file tạm cho mục cài đặt phiên user, tạo/xóa bằng handle (ADR 0010 mục 6).
 //! - [`onedrive`]: file OneDrive chưa tải lên, để cảnh báo trước khi chuyển (P4-12).
+//! - [`take_env_var_at_startup`], [`child_command`]: mật khẩu gói qua biến môi trường, lấy rồi xóa lúc
+//!   khởi động, không truyền sang tiến trình con (ADR 0015 mục 7).
+//! - [`read_console_password`]: hỏi mật khẩu gói trên cửa sổ lệnh, không hiện chữ (ADR 0017 mục 5).
+
+// Chỉ có trên Windows: mọi module và các item ở gốc (`WinError::Api`, `Ctx`, `LocalMem`, ...) dùng crate `windows`, mà
+// `windows` chỉ khai cho đích Windows (Cargo.toml). Ngoài Windows crate rỗng, để workspace kiểm được trên Linux.
+#![cfg(windows)]
+// Test được gọi `Command::new` (clippy.toml `disallowed-methods`); bản lib không cfg(test) vẫn bị `clippy --all-targets` kiểm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 // VSS từ chối requester WOW64 (ADR 0002, gotcha 5).
 #[cfg(target_pointer_width = "32")]
@@ -22,10 +32,15 @@ compile_error!("tos-win chỉ build 64-bit (x86_64/aarch64): VSS từ chối ti�
 pub mod access;
 pub mod apps;
 pub mod backup;
+mod console;
+pub mod data_root;
 pub mod disk;
 pub mod firewall;
 mod hive_copy;
+pub mod known_folder;
+pub mod launch;
 pub mod locks;
+pub mod logfile;
 pub mod net;
 pub mod nofollow;
 pub mod onedrive;
@@ -33,6 +48,7 @@ pub mod pipe;
 pub mod privilege;
 pub mod profile;
 pub mod regkey;
+mod secret_env;
 pub mod settings;
 pub mod staging;
 pub mod system;
@@ -44,7 +60,13 @@ pub mod webview2;
 pub mod webview_data;
 mod wlan;
 
+#[cfg(test)]
+mod name_tests;
+
 use std::path::{Component, Path, PathBuf, Prefix};
+
+pub use console::read_console_password;
+pub use secret_env::{PACKAGE_PASSWORD_ENV, child_command, take_env_var_at_startup};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WinError {
@@ -70,6 +92,15 @@ pub enum WinError {
         "Bạn đã chọn \"Không\" ở hộp thoại UAC. Transfer OS cần quyền quản trị để chạy phần xử lý nền; hãy chạy lại và chọn \"Có\"."
     )]
     UacCancelled,
+    /// Gốc dữ liệu `%ProgramData%\TransferOS` hay một mục con có sẵn không đạt mẫu chỉ admin (CP-7,
+    /// [`data_root`]): không dùng, không sửa, không xóa. Câu cố định, không đường dẫn.
+    #[error("{}", tos_model::DATA_DIR_UNTRUSTED)]
+    DataDirUntrusted,
+    /// Tạo/mở gốc dữ liệu mà token không phải admin (bản phát hành, CP-7): không dựng mẫu do user sở hữu.
+    #[error(
+        "cần chạy quyền Administrator: thư mục dữ liệu của Transfer OS chỉ được tạo bằng quyền quản trị"
+    )]
+    NotElevated,
 }
 
 pub type Result<T> = std::result::Result<T, WinError>;
@@ -81,6 +112,7 @@ impl From<WinError> for tos_model::ModelError {
                 source.kind(),
                 format!("{what}: {source}"),
             )),
+            WinError::DataDirUntrusted => Self::DataDirUntrusted,
             other => Self::Other(other.to_string()),
         }
     }

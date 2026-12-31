@@ -316,7 +316,7 @@ fn pid_of(name: &str) -> Option<u32> {
 }
 
 /// SID chủ sở hữu (dạng chuỗi) của mục mở với `READ_CONTROL`.
-fn owner_of(f: &File) -> Option<String> {
+pub(crate) fn owner_of(f: &File) -> Option<String> {
     let mut owner = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: handle is open with READ_CONTROL; `owner` points into `sd`, a LocalAlloc'd

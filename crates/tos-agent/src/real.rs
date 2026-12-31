@@ -1,6 +1,5 @@
 //! Máy thật (Windows): `Machine` bằng `tos_core::win` và `tos_win::disk`.
 
-use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +12,12 @@ use tos_core::{DestProbe, FsOps, ProfileOps, TargetMachine};
 use tos_ipc::DriveSpace;
 use tos_model::ModelError;
 
+use tos_core::received::{BaseLock, ReceivedStore};
 use tos_ipc::{LinkKind, Role, UnpairReason};
+use tos_package::{INDEX, MANIFEST};
 use tos_transport::net::{
-    CancelHandle, DEFAULT_PORT, EventKind, advertise, discover_with, space_check,
+    BaseCandidate, CancelHandle, DEFAULT_PORT, EventKind, FetchRefusal, PairedLink, PruneRefusal,
+    Timeouts, advertise, discover_with, space_check,
 };
 use tos_transport::{NetReceiver, NetSender};
 use tos_win::WinError;
@@ -23,8 +25,8 @@ use tos_win::firewall::InboundRule;
 use tos_win::user_backup::{UserBackups, is_in_use};
 
 use crate::{
-    BackupError, Deliver, Machine, Pairing, PairingEvent, SendError, SendOrder, StageArea,
-    StagedFiles, UserBackupArea,
+    BackupError, BaseUnlock, Deliver, HeldLock, Machine, Pairing, PairingEvent, SendError, SendJob,
+    SendOrder, StageArea, StagedFiles, UserBackupArea,
 };
 
 pub struct WinMachine {
@@ -79,6 +81,18 @@ impl Machine for WinMachine {
 
     fn settings(&self) -> Vec<Box<dyn tos_model::Applier>> {
         tos_core::win::setting_appliers()
+    }
+
+    fn apps(&self) -> Vec<Box<dyn tos_model::Applier>> {
+        tos_core::win::app_appliers()
+    }
+
+    fn user_signed_in(&self, sid: &tos_model::Sid) -> bool {
+        tos_core::win::user_signed_in(sid)
+    }
+
+    fn unload_stale_hives(&self) {
+        tos_core::win::unload_stale_hives();
     }
 
     fn fill_setting_space(
@@ -181,6 +195,16 @@ pub struct NetPairing {
     listening: Arc<Mutex<Option<SocketAddr>>>,
     run: Option<Run>,
     info: Option<Info>,
+    /// `state.json` của gói đã nhận (ADR 0016 mục 5): danh sách gói nền, `Fetch`, `Open { base }`, `prune`. Không
+    /// đặt: không gói nền nào, mọi `prune` bị transport từ chối.
+    store: Option<ReceivedStore>,
+    /// Gói nền của lần nhận đang chạy ([`Pairing::held_base`]).
+    held: Arc<Mutex<Option<String>>>,
+    /// Khóa dùng gói nền đó (`held.lock`, giữa các tiến trình); đi theo `Received` tới khi `state.json` đã ghi.
+    held_lock: Arc<Mutex<Option<BaseLock>>>,
+    /// Thời hạn của máy nhận (`NetReceiver::timeouts`); `None` = mặc định của transport. Test đặt `idle` ngắn để
+    /// kiểm máy nguồn không chạy Argon2 khi đang giữ kết nối (ADR 0016 mục 6).
+    pub receiver_timeouts: Option<Timeouts>,
 }
 
 /// Dựng `info` (JSON `TargetInfo`) cho máy nguồn mỗi lần ghép đôi/nối lại.
@@ -196,6 +220,26 @@ struct Run {
     /// Máy nguồn: việc gửi gói giao cho luồng giữ kết nối.
     orders: Option<mpsc::Sender<SendOrder>>,
     thread: JoinHandle<()>,
+}
+
+/// `serve` dừng vì chính agent máy này đưa transport thông tin sai (`InvalidInput`, ví dụ danh sách gói nền vượt
+/// `MAX_BASE_CANDIDATES`; `received::base_candidates` đã cắt ở 16 nên chỉ là lưới an toàn): câu cố định cho người dùng,
+/// chi tiết chỉ vào log.
+pub const BAD_TARGET_INFO: &str = "Ghép đôi dừng vì máy này gửi thông tin không hợp lệ cho máy cũ (lỗi của Transfer OS, đã ghi vào log). Ghép đôi lại; nếu vẫn lỗi, chuyển bằng ổ rời.";
+
+/// Sự kiện ghép đôi khi `serve` của máy đích lỗi (không phải chính máy này hủy).
+fn serve_failed(e: &std::io::Error) -> PairingEvent {
+    match EventKind::of(e) {
+        EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
+            PairingEvent::Lost(UnpairReason::PeerCancelled)
+        }
+        EventKind::ConnectionLost => PairingEvent::Lost(UnpairReason::ConnectionLost),
+        _ if e.kind() == std::io::ErrorKind::InvalidInput => {
+            tracing::error!(error = %e, "transport từ chối thông tin máy đích");
+            PairingEvent::Failed(BAD_TARGET_INFO.into())
+        }
+        _ => PairingEvent::Failed(format!("Ghép đôi dừng: {e}")),
+    }
 }
 
 /// Máy nguồn: thời gian tối đa cố nối lại sau khi đứt trong lúc gửi (như `tos-cli send --retry`).
@@ -215,7 +259,16 @@ impl NetPairing {
             listening: Arc::default(),
             run: None,
             info: None,
+            store: None,
+            held: Arc::default(),
+            held_lock: Arc::default(),
+            receiver_timeouts: None,
         }
+    }
+
+    /// Kho `state.json` (`<data>\packages`) cho máy đích; cùng thư mục dữ liệu với agent.
+    pub fn set_store(&mut self, store: ReceivedStore) {
+        self.store = Some(store);
     }
 
     /// `info` gửi máy nguồn (ADR 0011 mục 3). Không đặt thì gửi `{}`.
@@ -333,11 +386,8 @@ impl NetPairing {
                     peer: addr.to_string(),
                 },
             );
-            deliver(
-                generation,
-                PairingEvent::TargetInfo(link.target_info().to_vec()),
-            );
-            let Ok(mut order) = ordered.recv() else {
+            deliver(generation, target_info(&link));
+            let Ok(order) = ordered.recv() else {
                 // Hủy ghép đôi trước khi gửi: báo máy nhận.
                 let _ = link.cancel();
                 return;
@@ -346,7 +396,7 @@ impl NetPairing {
                 &mut sender,
                 addr,
                 link,
-                &mut order,
+                order,
                 &deliver,
                 generation,
                 &stopped,
@@ -370,6 +420,10 @@ impl Drop for NetPairing {
 }
 
 impl Pairing for NetPairing {
+    fn held_base(&self) -> Option<String> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     fn start(&mut self, generation: u64, role: Role, peer: Option<&str>) -> Result<(), String> {
         self.stop();
         if role == Role::Source {
@@ -381,8 +435,19 @@ impl Pairing for NetPairing {
                 }
             }
         }
-        fs::create_dir_all(&self.incoming).map_err(|e| format!("Tạo thư mục nhận: {e}"))?;
+        // Gốc dữ liệu và `incoming` chỉ admin từ lần tạo đầu (CP-7): không `create_dir_all`. Lệch mẫu → câu cố định.
+        let data_dir = self
+            .incoming
+            .parent()
+            .ok_or_else(|| "Thư mục nhận không hợp lệ".to_string())?;
+        tos_win::data_root::open_data_root(data_dir).map_err(|e| match e {
+            tos_win::WinError::DataDirUntrusted => e.to_string(),
+            other => format!("Tạo thư mục nhận: {other}"),
+        })?;
         let mut rx = NetReceiver::bind(self.addr).map_err(|e| format!("Mở cổng nhận: {e}"))?;
+        if let Some(t) = self.receiver_timeouts {
+            rx.timeouts = t;
+        }
         let local = rx.local_addr().map_err(|e| e.to_string())?;
         *self.listening.lock().unwrap_or_else(|p| p.into_inner()) = Some(local);
         let (rule, advert) = if self.expose {
@@ -403,7 +468,17 @@ impl Pairing for NetPairing {
             let free = tos_win::disk::free_bytes_of(&space_dir).map_err(|e| e.to_string())?;
             space_check(total, free)
         });
-        if let Some(info) = self.info.clone() {
+        if let Some(store) = self.store.clone() {
+            tos_core::received::net::wire(
+                &mut rx,
+                store,
+                &self.incoming,
+                self.info.clone(),
+                &self.held,
+                &self.held_lock,
+                |_, _| {},
+            );
+        } else if let Some(info) = self.info.clone() {
             rx.set_info(move || info());
         }
         // Tiến độ nhận theo byte gốc, giãn nhịp; lần cuối (đủ byte) luôn phát.
@@ -441,8 +516,13 @@ impl Pairing for NetPairing {
         });
         let cancel = rx.cancel_handle();
         let (decide, decided) = mpsc::channel();
-        let (deliver, incoming, stopped) =
-            (self.deliver.clone(), self.incoming.clone(), cancel.clone());
+        let (deliver, incoming, stopped, held, held_lock) = (
+            self.deliver.clone(),
+            self.incoming.clone(),
+            cancel.clone(),
+            self.held.clone(),
+            self.held_lock.clone(),
+        );
         let thread = std::thread::spawn(move || {
             let mut confirm = |code: &str| {
                 deliver(generation, PairingEvent::Code(code.into()));
@@ -460,16 +540,18 @@ impl Pairing for NetPairing {
             };
             let r = rx.serve(&incoming, &mut confirm);
             drop((advert, rule)); // dừng mDNS, gỡ luật tường lửa
+            let base = rx.received_base().map(str::to_owned);
+            *held.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            // Khóa dùng gói nền: nhận xong thì đi theo `Received` (agent nhả sau khi ghi `state.json`), lỗi thì nhả.
+            let lock = held_lock.lock().unwrap_or_else(|p| p.into_inner()).take();
             let ev = match r {
-                Ok(dir) => PairingEvent::Received { dir },
-                Err(_) if stopped.is_cancelled() => return, // chính máy này hủy
-                Err(e) => match EventKind::of(&e) {
-                    EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
-                        PairingEvent::Lost(UnpairReason::PeerCancelled)
-                    }
-                    EventKind::ConnectionLost => PairingEvent::Lost(UnpairReason::ConnectionLost),
-                    _ => PairingEvent::Failed(format!("Ghép đôi dừng: {e}")),
+                Ok(dir) => PairingEvent::Received {
+                    dir,
+                    base,
+                    hold: HeldLock::new(lock),
                 },
+                Err(_) if stopped.is_cancelled() => return, // chính máy này hủy
+                Err(e) => serve_failed(&e),
             };
             deliver(generation, ev);
         });
@@ -512,30 +594,153 @@ impl Pairing for NetPairing {
     }
 }
 
+/// `info` của máy đích kèm danh sách gói nền transport cho dùng trên kết nối này (đã lọc theo lần ghép bằng mã).
+fn target_info(link: &PairedLink) -> PairingEvent {
+    PairingEvent::TargetInfo {
+        info: link.target_info().to_vec(),
+        bases: link
+            .base_candidates()
+            .iter()
+            .map(|b| tos_ipc::BaseCandidate {
+                package_id: b.package_id.clone(),
+                created_unix: b.created_unix,
+                source_hostname: b.source_hostname.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Máy mới đang giữ một gói cùng mã làm bản gửi trước: transport máy nhận cắt `open` đó bằng lỗi giao thức, nên máy
+/// này dừng hẳn trước khi gửi (không thử lại tới hết hạn). Mã gói ngẫu nhiên 128 bit: ca này chỉ có khi có lỗi.
+pub const LISTED_AS_BASE: &str = "Máy mới đang giữ một gói cùng mã làm bản gửi trước nên không nhận đè; quét lại để tạo gói mới.";
+
+fn listed(bases: &[BaseCandidate], id: &str) -> bool {
+    bases.iter().any(|b| b.package_id.eq_ignore_ascii_case(id))
+}
+
+/// Kết quả một lần dùng kết nối đã ghép.
+enum Opened {
+    /// Gói đã mở, sẵn sàng đóng gói.
+    Sink(Box<tos_transport::net::NetSink>),
+    /// Đã lấy xong gói nền và bỏ kết nối (hoặc máy mới từ chối gói nền và cắt kết nối): nối lại ngay.
+    Again,
+}
+
+/// Một lần dùng kết nối `l` theo ADR 0016 mục 6: gói tăng dần chưa có gói nền thì `fetch` hai blob, **bỏ kết nối**
+/// rồi mới mở gói nền (Argon2 khi không giữ kết nối); có rồi thì `open` gói tăng dần, không thì `open` gói đầy đủ.
+/// Gói nền không còn trong danh sách của kết nối này (máy mới khởi động lại, ghép lại) hoặc bị từ chối → gói đầy đủ.
+///
+/// `unlock`: mật khẩu chỉ còn để mở gói nền (từ `SendJob::prepare`); bị drop khi gói nền được mở hoặc bị bỏ.
+fn use_link(
+    id: &str,
+    job: &mut dyn SendJob,
+    unlock: &mut Option<BaseUnlock>,
+    mut l: PairedLink,
+) -> Result<Opened, SendError> {
+    if listed(l.base_candidates(), id) {
+        return Err(SendError::Fatal(LISTED_AS_BASE.into()));
+    }
+    if let Some(chosen) = job.pending_base().map(str::to_owned) {
+        if !listed(l.base_candidates(), &chosen) {
+            *unlock = None;
+            job.drop_base(FetchRefusal::NotListed.to_string());
+        } else {
+            let fetched = l
+                .fetch(&chosen, INDEX)
+                .and_then(|index| Ok((index, l.fetch(&chosen, MANIFEST)?)));
+            match fetched {
+                Ok((index, manifest)) => {
+                    drop(l); // không giữ kết nối trong lúc chạy Argon2 của gói nền
+                    job.take_base(index, manifest, unlock.take());
+                    return Ok(Opened::Again);
+                }
+                // Máy mới từ chối (kết nối vẫn dùng được): gửi bản đầy đủ trên chính kết nối này.
+                Err(e) => match EventKind::of(&e) {
+                    EventKind::BaseRefused(r) => {
+                        *unlock = None;
+                        job.drop_base(r.to_string());
+                    }
+                    _ => return Err(SendError::Sink(e)),
+                },
+            }
+        }
+    }
+    let (total, apply) = job.bytes();
+    let opened = match job.incremental().map(str::to_owned) {
+        Some(base) if !listed(l.base_candidates(), &base) => {
+            job.drop_base(FetchRefusal::NotListed.to_string());
+            let (_, apply) = job.bytes();
+            l.open(id, apply)
+        }
+        Some(base) => match l.open_incremental(id, &base, total, apply) {
+            Err(e) => match EventKind::of(&e) {
+                EventKind::BaseRefused(r) => {
+                    job.drop_base(r.to_string());
+                    return Ok(Opened::Again);
+                }
+                _ => Err(e),
+            },
+            ok => ok,
+        },
+        None => l.open(id, apply),
+    };
+    opened
+        .map(|s| Opened::Sink(Box::new(s)))
+        .map_err(SendError::Sink)
+}
+
 /// Gửi gói trên kết nối đã ghép; đứt thì nối lại máy đã ghim tới [`SEND_RETRY`]. Kết cục:
 /// `Sent` (máy nhận đã kiểm, `done`) hoặc `SendFailed`; bị hủy từ máy này thì im lặng.
+///
+/// Gói mã hóa: bỏ kết nối đang giữ (không gửi hủy; máy nhận chờ nối lại, giữ ghim và danh sách gói nền) rồi mới dẫn
+/// xuất khóa gói mới, để máy nhận không bao giờ chờ `open` trong lúc máy này chạy Argon2 (ADR 0016 mục 6).
 fn send_loop(
     sender: &mut NetSender,
     addr: SocketAddr,
-    link: tos_transport::net::PairedLink,
-    order: &mut SendOrder,
+    link: PairedLink,
+    order: SendOrder,
     deliver: &Deliver,
     generation: u64,
     stopped: &CancelHandle,
 ) {
+    // Mật khẩu tách khỏi việc gửi ngay: chỉ còn trong `prepare` (và `unlock` nếu có gói nền chờ mở).
+    let SendOrder {
+        package_id: id,
+        mut job,
+        password,
+    } = order;
     let mut link = Some(link);
+    if password.is_some() {
+        drop(link.take());
+    }
+    let mut unlock = match job.prepare(password) {
+        Ok(u) => u,
+        Err(e) => {
+            let m = match e {
+                SendError::Fatal(m) => m,
+                SendError::Sink(e) => e.to_string(),
+                SendError::Retry => "Không chuẩn bị được gói.".into(),
+            };
+            return deliver(generation, PairingEvent::SendFailed(m));
+        }
+    };
     let mut deadline: Option<Instant> = None;
     loop {
+        if stopped.is_cancelled() {
+            return;
+        }
         let opened = match link.take() {
             Some(l) => Ok(l),
             // Máy đã ghim: không hỏi mã lại.
             None => sender.pair(addr, &mut |_| false),
         }
-        .and_then(|l| l.open(&order.package_id, order.total_bytes));
+        .map_err(SendError::Sink)
+        .and_then(|l| use_link(&id, job.as_mut(), &mut unlock, l));
         // Lần nối này có gửi thêm được không: có thì hạn nối lại tính lại từ lần đứt sau.
         let moved = Arc::new(AtomicBool::new(false));
         let r = match opened {
-            Ok(mut sink) => {
+            Ok(Opened::Again) => continue,
+            Ok(Opened::Sink(mut sink)) => {
                 let (d, mut last) = (deliver.clone(), None::<Instant>);
                 let (mv, mut first) = (moved.clone(), None::<u64>);
                 sink.on_progress(move |done, total| {
@@ -555,16 +760,18 @@ fn send_loop(
                         },
                     );
                 });
-                (order.pack)(&mut sink)
+                // P6-1b: máy nhận (agent, CLI) kiểm trạng thái gói trước khi dọn khối thừa (ADR 0015 mục 7).
+                sink.enable_prune();
+                job.pack(&mut *sink)
             }
-            Err(e) => Err(SendError::Sink(e)),
+            Err(e) => Err(e),
         };
         let e = match r {
             Ok(()) => {
                 return deliver(
                     generation,
                     PairingEvent::Sent {
-                        package_id: order.package_id.clone(),
+                        package_id: id.clone(),
                     },
                 );
             }
@@ -573,11 +780,8 @@ fn send_loop(
             Err(SendError::Fatal(m)) => return deliver(generation, PairingEvent::SendFailed(m)),
             Err(SendError::Sink(e)) => e,
         };
-        if let EventKind::PeerCancelled(_) | EventKind::Declined(_) = EventKind::of(&e) {
-            return deliver(
-                generation,
-                PairingEvent::SendFailed(format!("Máy mới dừng nhận gói: {e}")),
-            );
+        if let Some(why) = send_stopped(&e) {
+            return deliver(generation, PairingEvent::SendFailed(why));
         }
         if moved.load(Ordering::Acquire) {
             deadline = None;
@@ -599,6 +803,36 @@ fn send_loop(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// Lỗi gửi mà nối lại cũng không qua: máy mới hủy, hoặc từ chối dọn khối cũ (`prune`, ADR 0015 mục 7: từ chối theo
+/// trạng thái gói trên máy mới, lần sau vẫn vậy). `None`: lỗi mạng, thử nối lại.
+fn send_stopped(e: &std::io::Error) -> Option<String> {
+    match EventKind::of(e) {
+        EventKind::PeerCancelled(_) | EventKind::Declined(_) => {
+            Some(format!("Máy mới dừng nhận gói: {e}"))
+        }
+        EventKind::PruneRefused(r) => Some(prune_refused(r)),
+        // Máy mới từ chối nhận đè ngay ở `open` (ADR 0016 mục 5): lý do cố định của làn T, lần sau vẫn vậy.
+        EventKind::OpenRefused(r) => Some(r.to_string()),
+        _ => None,
+    }
+}
+
+/// Câu cố định khi máy mới từ chối `prune` (chỉ theo lý do, không kèm gì khác).
+pub fn prune_refused(r: PruneRefusal) -> String {
+    match r {
+        PruneRefusal::Applied => {
+            "Gói này đang được áp hoặc đã áp trên máy mới nên không gửi đè được; quét lại để tạo gói mới.".into()
+        }
+        PruneRefusal::InUseAsBase => {
+            "Gói này đang là gói nền của một lần nhận khác trên máy mới; chờ lần nhận đó xong rồi gửi lại.".into()
+        }
+        PruneRefusal::NotReady => {
+            "Máy mới chưa nhận được gói mã hóa qua mạng; cập nhật Transfer OS ở máy mới, hoặc xuất gói ra ổ rời.".into()
+        }
+        other => format!("Máy mới từ chối dọn khối cũ ({other}); quét lại để gửi lại."),
     }
 }
 
@@ -645,6 +879,190 @@ mod resolve_tests {
     }
 }
 
+/// Lớp kiểm của transport vẫn giữ: đưa thẳng 17 gói nền vào `set_target_info` → transport từ chối, `serve` dừng; agent
+/// đổi lỗi đó thành câu cố định (không để người dùng thấy ghép đôi dừng mà không rõ lý do).
+#[cfg(test)]
+mod serve_failure_tests {
+    use super::*;
+    use tos_transport::net::TargetReply;
+    use tos_transport::net::{BaseCandidate, MAX_BASE_CANDIDATES};
+
+    /// Máy mới từ chối `prune` → dừng hẳn với câu cố định (không thử nối lại tới hết hạn); mất kết nối → thử lại.
+    #[test]
+    fn prune_refusal_stops_sending() {
+        for (r, want) in [
+            (PruneRefusal::Applied, "đã áp"),
+            (PruneRefusal::InUseAsBase, "gói nền"),
+            (PruneRefusal::NotReady, "ổ rời"),
+            (PruneRefusal::BadIndex, "dọn khối cũ"),
+        ] {
+            let e: std::io::Error = tos_transport::Error::PruneRefused(r).into();
+            let got = send_stopped(&e).expect("dừng hẳn");
+            assert_eq!(got, prune_refused(r));
+            assert!(got.contains(want), "{r:?}: {got}");
+        }
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(send_stopped(&lost), None);
+    }
+
+    /// Máy mới từ chối `open` (nhận đè gói đang/đã áp, gói đang làm nền) → dừng hẳn với lý do cố định của làn T.
+    #[test]
+    fn open_refusal_stops_sending() {
+        use tos_transport::net::OpenRefusal;
+        for r in [
+            OpenRefusal::Applying,
+            OpenRefusal::Applied,
+            OpenRefusal::InUseAsBase,
+        ] {
+            let e: std::io::Error = tos_transport::Error::OpenRefused(r).into();
+            assert_eq!(send_stopped(&e), Some(r.to_string()), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn too_many_bases_from_agent_is_reported_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rx = NetReceiver::bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let bases: Vec<BaseCandidate> = (0..=MAX_BASE_CANDIDATES)
+            .map(|i| BaseCandidate {
+                package_id: format!("goi-nen-{i:02}"),
+                created_unix: 1_700_000_000,
+                source_hostname: "MAY".into(),
+            })
+            .collect();
+        assert_eq!(bases.len(), 17);
+        rx.set_target_info(move |_| TargetReply {
+            target: b"{}".to_vec(),
+            bases: bases.clone(),
+        });
+        let addr = rx.local_addr().unwrap();
+        let root = dir.path().to_path_buf();
+        let h = std::thread::spawn(move || rx.serve(&root, &mut |_| true));
+        let mut tx = NetSender::new().unwrap();
+        assert!(tx.pair(addr, &mut |_| true).is_err(), "máy gửi không ghép");
+        let e = h.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+        match serve_failed(&e) {
+            PairingEvent::Failed(m) => assert_eq!(m, BAD_TARGET_INFO),
+            ev => panic!("{ev:?}"),
+        }
+    }
+}
+
+/// `use_link` qua loopback thật (ADR 0016 mục 6): không gửi đè mã có trong danh sách gói nền; gói nền vắng khỏi danh
+/// sách của kết nối (máy mới khởi động lại, mất grants) → gửi bản đầy đủ; bỏ kết nối (không hủy) rồi nối lại thì máy
+/// nhận vẫn giữ ghim và danh sách gói nền của lần ghép bằng mã.
+#[cfg(test)]
+mod use_link_tests {
+    use super::*;
+    use crate::SendSink;
+    use tos_transport::net::TargetReply;
+
+    #[derive(Default)]
+    struct Job {
+        pending: Option<String>,
+        inc: Option<String>,
+        dropped: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SendJob for Job {
+        fn prepare(
+            &mut self,
+            _: Option<tos_package::Password>,
+        ) -> Result<Option<BaseUnlock>, SendError> {
+            Ok(None)
+        }
+        fn pending_base(&self) -> Option<&str> {
+            self.pending.as_deref()
+        }
+        fn take_base(&mut self, _: Vec<u8>, _: Vec<u8>, _: Option<BaseUnlock>) -> bool {
+            panic!("không fetch gói nền vắng khỏi danh sách")
+        }
+        fn drop_base(&mut self, why: String) {
+            (self.pending, self.inc) = (None, None);
+            self.dropped.lock().unwrap().push(why);
+        }
+        fn incremental(&self) -> Option<&str> {
+            self.inc.as_deref()
+        }
+        fn bytes(&self) -> (u64, u64) {
+            (10, 10)
+        }
+        fn pack(&mut self, _: &mut dyn SendSink) -> Result<(), SendError> {
+            unreachable!()
+        }
+    }
+
+    fn candidate(id: &str) -> BaseCandidate {
+        BaseCandidate {
+            package_id: id.into(),
+            created_unix: 1_700_000_000,
+            source_hostname: String::new(),
+        }
+    }
+
+    #[test]
+    fn listed_id_stops_and_missing_base_sends_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rx = NetReceiver::bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        rx.set_target_info(|_| TargetReply {
+            target: b"{}".to_vec(),
+            bases: vec![candidate("goi-truoc")],
+        });
+        let addr = rx.local_addr().unwrap();
+        let stop = rx.cancel_handle();
+        let root = dir.path().to_path_buf();
+        let h = std::thread::spawn(move || rx.serve(&root, &mut |_| true));
+        let mut tx = NetSender::new().unwrap();
+
+        // Ghép bằng mã, bỏ kết nối như trước Argon2 (không gửi hủy), nối lại: máy đã ghim (không hỏi mã), cùng danh
+        // sách gói nền (grants).
+        let first = tx.pair(addr, &mut |_| true).unwrap();
+        assert!(first.paired_by_code());
+        assert_eq!(first.base_candidates(), [candidate("goi-truoc")]);
+        drop(first);
+        let again = tx
+            .pair(addr, &mut |_| panic!("máy đã ghim: không hỏi mã lại"))
+            .unwrap();
+        assert!(!again.paired_by_code());
+        assert_eq!(again.base_candidates(), [candidate("goi-truoc")]);
+        let mut links = Some(again);
+        let mut link = || {
+            links
+                .take()
+                .unwrap_or_else(|| tx.pair(addr, &mut |_| panic!("không hỏi mã lại")).unwrap())
+        };
+
+        // Mã gói đang gửi trùng một gói gửi trước (khác hoa thường): dừng hẳn trước khi gửi gì.
+        let mut job = Job::default();
+        match use_link("GOI-TRUOC", &mut job, &mut None, link()) {
+            Err(SendError::Fatal(m)) => assert_eq!(m, LISTED_AS_BASE),
+            _ => panic!("phải dừng hẳn"),
+        }
+
+        // Gói nền đã chọn (chưa fetch) hoặc đang dùng (đã kiểm) không còn trong danh sách → bản đầy đủ.
+        for (pending, inc) in [(Some("goi-khac"), None), (None, Some("goi-khac"))] {
+            let dropped = Arc::new(Mutex::new(Vec::new()));
+            let mut job = Job {
+                pending: pending.map(Into::into),
+                inc: inc.map(Into::into),
+                dropped: dropped.clone(),
+            };
+            match use_link("goi-moi", &mut job, &mut None, link()) {
+                Ok(Opened::Sink(_)) => {}
+                Ok(Opened::Again) => panic!("phải mở gói đầy đủ ngay trên kết nối này"),
+                Err(_) => panic!("phải mở được gói đầy đủ"),
+            }
+            assert_eq!(
+                *dropped.lock().unwrap(),
+                [FetchRefusal::NotListed.to_string()]
+            );
+        }
+        stop.cancel();
+        assert!(h.join().unwrap().is_err());
+    }
+}
+
 #[cfg(test)]
 mod backup_tests {
     use super::*;
@@ -679,7 +1097,7 @@ mod backup_tests {
         let a = b.reserve(7, &user()).unwrap();
         assert_eq!(a.parent(), Some(b.dir.as_path()));
         assert!(a.is_file());
-        let held = fs::File::open(&a).unwrap();
+        let held = std::fs::File::open(&a).unwrap();
         assert!(matches!(b.seal(&a, &user()), Err(BackupError::InUse)));
         drop(held);
         b.seal(&a, &user()).unwrap();

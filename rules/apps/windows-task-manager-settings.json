@@ -1,5 +1,5 @@
 {
-  "name": "Windows Task Scheduler Custom Tasks",
+  "name": "Windows Task Manager Settings",
   "category": "System",
   "display_match": [],
   "always": true,
@@ -10,7 +10,7 @@
   ],
   "sensitive": false,
   "notes": [
-    "User-created scheduled tasks only"
+    "Cài đặt của Trình quản lý tác vụ (Task Manager): cột, kiểu xem, tùy chọn hiển thị. Không chép tác vụ đã lên lịch."
   ],
-  "source": "win11migrator@0b749eef0a7c"
+  "source": "tos"
 }

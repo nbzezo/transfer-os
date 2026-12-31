@@ -9,10 +9,15 @@
 //! - IT ([`run`]): `tos-cli run --config <file.toml>` đọc [`config`] rồi gọi đúng một lệnh trên,
 //!   chạy được không người (ADR 0017).
 //!
-//! `main.rs` chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
+//! Tệp chạy (`main.rs`, lệnh ở `cli.rs`) chỉ đọc tham số, kiểm quyền admin và đổi lỗi thành mã thoát.
+
+// Chỉ có trên Windows: mọi lệnh dùng tos-win, mà tos-win chỉ khai cho đích Windows (Cargo.toml). Ngoài Windows crate
+// rỗng, để workspace kiểm được trên Linux.
+#![cfg(windows)]
 
 pub mod config;
 pub mod run;
+pub mod secret;
 pub mod settings;
 pub mod source;
 pub mod target;
@@ -24,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tos_core::TargetMachine;
-use tos_model::UserProfile;
+use tos_model::{Sid, UserProfile};
 
 /// Mã thoát (ADR 0017 mục 7; 0 = xong).
 pub const EXIT_ERROR: i32 = 1;
@@ -45,14 +50,34 @@ pub const EXIT_TIMEOUT: i32 = 8;
 pub const EXIT_BAD_PACKAGE: i32 = 9;
 /// Cần người trả lời nhưng đang chạy không người (`run --non-interactive`, `unattended = true`).
 pub const EXIT_NEEDS_HUMAN: i32 = 10;
+/// Thư mục dữ liệu `%ProgramData%\TransferOS` (hay một mục con có sẵn) không đạt mẫu chỉ admin hoặc là liên kết:
+/// không ghi gì. IT xóa thư mục bằng quyền quản trị rồi chạy lại (CP-7, ADR 0018 mục 9).
+pub const EXIT_DATA_DIR: i32 = 11;
 /// Người dùng bấm Ctrl+C (quy ước 128 + SIGINT).
 pub const EXIT_CANCELLED: i32 = 130;
+
+/// Câu của [`EXIT_DATA_DIR`]: đường dẫn cố định, không đường dẫn của người dùng; nói đúng việc IT phải làm.
+pub const DATA_DIR_UNTRUSTED_MSG: &str = "thư mục dữ liệu %ProgramData%\\TransferOS có quyền không đúng (không chỉ \
+     quản trị viên, hoặc là liên kết). Nhờ IT xóa thư mục này bằng quyền quản trị (xem HUONG-DAN-IT mục 7, mã 11) \
+     rồi chạy lại lệnh.";
 
 /// Lỗi kèm mã thoát riêng; thông báo tiếng Việt cho người dùng.
 #[derive(Debug)]
 pub struct Fail {
     pub code: i32,
     pub msg: String,
+    /// Dòng ghi nhật ký thay cho `msg` khi `msg` có đường dẫn hay giá trị không được vào log (vd. lỗi gói nền: chỉ mã
+    /// gói và loại lỗi). `None` → nhật ký ghi `msg`.
+    pub log: Option<String>,
+}
+
+impl Fail {
+    /// Dòng nhật ký của lỗi `e`: `Fail::log` nếu có, không thì cả chuỗi lỗi.
+    pub fn log_line(e: &anyhow::Error) -> String {
+        e.downcast_ref::<Fail>()
+            .and_then(|f| f.log.clone())
+            .unwrap_or_else(|| format!("{e:#}"))
+    }
 }
 
 impl fmt::Display for Fail {
@@ -67,12 +92,23 @@ pub fn fail(code: i32, msg: impl Into<String>) -> anyhow::Error {
     Fail {
         code,
         msg: msg.into(),
+        log: None,
+    }
+    .into()
+}
+
+/// Như [`fail`], nhật ký chỉ ghi `log` (xem [`Fail::log`]).
+pub fn fail_logged(code: i32, msg: impl Into<String>, log: impl Into<String>) -> anyhow::Error {
+    Fail {
+        code,
+        msg: msg.into(),
+        log: Some(log.into()),
     }
     .into()
 }
 
 /// Mã thoát của một lỗi: `Fail` mang mã riêng; không có thì theo nguyên nhân trong chuỗi lỗi
-/// (hết giờ → 8, gói hỏng → 9); còn lại 1.
+/// (thư mục dữ liệu lệch mẫu chỉ admin → 11, hết giờ → 8, gói hỏng → 9); còn lại 1.
 pub fn exit_code(e: &anyhow::Error) -> i32 {
     if let Some(f) = e.downcast_ref::<Fail>() {
         return f.code;
@@ -85,10 +121,15 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
                 _ => {}
             }
         }
-        if let Some(tos_model::ModelError::InvalidPackage(_)) =
-            cause.downcast_ref::<tos_model::ModelError>()
-        {
-            return EXIT_BAD_PACKAGE;
+        match cause.downcast_ref::<tos_model::ModelError>() {
+            Some(tos_model::ModelError::InvalidPackage(_)) => return EXIT_BAD_PACKAGE,
+            Some(tos_model::ModelError::DataDirUntrusted) => return EXIT_DATA_DIR,
+            _ => {}
+        }
+        match cause.downcast_ref::<tos_win::WinError>() {
+            Some(tos_win::WinError::DataDirUntrusted) => return EXIT_DATA_DIR,
+            Some(tos_win::WinError::NotElevated) => return EXIT_NOT_ADMIN,
+            _ => {}
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::TimedOut
@@ -108,8 +149,8 @@ pub type Warn = Box<dyn FnMut(&str) + Send>;
 /// Mở nhật ký: `Some(file)` = ghi vào file, `None` = chỉ ra màn hình (máy cũ chỉ được đọc).
 pub type OpenLog = Box<dyn FnMut(Option<&Path>) + Send>;
 
-/// Cảnh báo khi ghi gói xuống đĩa (`export` ra ổ rời, `receive` vào `incoming\`), cho tới khi gói
-/// được mã hóa (P6-2). ADR 0008 mục 5: luôn hiện, không dò nội dung gói, không chặn chuyển.
+/// Cảnh báo khi gói **không mã hóa** (`export`/`send --no-encrypt`, gói rõ nhận qua mạng; ADR 0008 mục 5, ADR 0015
+/// mục 7 (b)): luôn hiện, không dò nội dung gói, không chặn chuyển.
 pub const PACKAGE_UNENCRYPTED_WARNING: &str = "Cảnh báo: gói chuyển máy CHƯA được mã hóa và có thể \
      chứa mật khẩu Wi-Fi, token đăng nhập. Hãy giữ ổ đĩa và thư mục chứa gói cẩn thận, và xóa gói \
      sau khi chuyển xong.";
@@ -124,6 +165,8 @@ pub struct Env {
     pub warn: Warn,
     /// Mỗi lệnh gọi đúng một lần. Máy thật: `tracing` ra file hoặc stderr.
     pub log: OpenLog,
+    /// Nguồn mật khẩu gói và lựa chọn mã hóa (P6-2c).
+    pub secrets: secret::Secrets,
 }
 
 /// Cấu hình thử cho test tích hợp không cần admin: hồ sơ nguồn/đích là thư mục tạm; bỏ VSS (trừ khi
@@ -142,34 +185,55 @@ pub struct TestMachine {
     pub appliers: Vec<settings::SharedApplier>,
     /// Thư mục đồng bộ đám mây của user máy cũ (máy thật: dò từ registry và file cấu hình).
     pub cloud: Vec<tos_win::settings::cloud::CloudFolder>,
+    /// User đích đang đăng nhập (máy thật: hive đã nạp ở `HKEY_USERS\<SID>`).
+    pub signed_in: Vec<Sid>,
+    /// Mở gốc dữ liệu bằng `tos_win::data_root` thật (CP-7). `false`: bản giả `plain_data_root`, vì test dựng sẵn
+    /// từng phần thư mục dữ liệu bằng std fs (ACL kế thừa), bản thật sẽ từ chối.
+    pub real_data_root: bool,
 }
 
 impl Env {
-    /// Máy thật: dữ liệu của tos-cli trong `%ProgramData%\TransferOS`.
-    pub fn real(ask: Ask) -> Self {
-        let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-        Self {
-            data_dir: PathBuf::from(base).join("TransferOS"),
+    /// Máy thật: dữ liệu của tos-cli trong `<ProgramData>\TransferOS`, `ProgramData` lấy từ known folder, không từ
+    /// biến môi trường (CP-7); không có tham số nào đổi được thư mục này. `log_debug`: `--log-debug` (crate `tos-*`
+    /// mức DEBUG; mức không bao giờ lấy từ `RUST_LOG`).
+    pub fn real(ask: Ask, log_debug: bool) -> anyhow::Result<Self> {
+        Ok(Self {
+            data_dir: tos_win::data_root::default_data_dir()?,
             test: None,
             ask,
             warn: Box::new(|m| eprintln!("{m}")),
-            log: Box::new(|file| {
+            log: Box::new(move |file| {
                 let r = match file {
-                    Some(f) => tos_core::init_file_log(f),
-                    None => tos_core::init_screen_log(),
+                    Some(f) => tos_core::init_file_log(f, log_debug),
+                    None => tos_core::init_screen_log(log_debug),
                 };
                 if let Err(e) = r {
                     eprintln!("Cảnh báo: {e}");
                 }
                 tracing::info!(version = env!("CARGO_PKG_VERSION"), "tos-cli start");
             }),
-        }
+            secrets: secret::Secrets::keyboard(),
+        })
     }
 
-    /// Nhật ký của máy mới: `logs\tos.log` trong thư mục dữ liệu.
-    fn log_to_data_dir(&mut self) {
+    /// Lần ghi đầu của máy mới: mở/tạo gốc dữ liệu và sáu mục con chỉ admin (CP-7, ADR 0018 mục 9; test chạy không
+    /// admin thì theo chính sách của `WinFs::protect_dir`), rồi mở nhật ký `logs\tos.log`. Gốc lệch mẫu hay là liên
+    /// kết → [`EXIT_DATA_DIR`], không ghi gì, kể cả nhật ký.
+    fn enter_data_dir(&mut self) -> anyhow::Result<()> {
+        if self.test.as_ref().is_some_and(|t| !t.real_data_root) {
+            tos_core::plain_data_root(&self.data_dir)?;
+        } else {
+            match tos_win::data_root::open_data_root(&self.data_dir) {
+                Ok(()) => {}
+                Err(tos_win::WinError::DataDirUntrusted) => {
+                    return Err(fail(EXIT_DATA_DIR, DATA_DIR_UNTRUSTED_MSG));
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context("mở thư mục dữ liệu")),
+            }
+        }
         let f = self.data_dir.join("logs").join("tos.log");
         (self.log)(Some(&f));
+        Ok(())
     }
 
     pub fn journal_dir(&self) -> PathBuf {
@@ -354,9 +418,24 @@ mod tests {
                 EXIT_PASSWORD,
                 EXIT_TIMEOUT,
                 EXIT_BAD_PACKAGE,
-                EXIT_NEEDS_HUMAN
+                EXIT_NEEDS_HUMAN,
+                EXIT_DATA_DIR
             ],
-            [2, 7, 8, 9, 10]
+            [2, 7, 8, 9, 10, 11]
+        );
+        for e in [
+            anyhow::Error::new(tos_model::ModelError::DataDirUntrusted).context("mở journal"),
+            anyhow::Error::new(tos_win::WinError::DataDirUntrusted).context("mở nhật ký"),
+        ] {
+            assert_eq!(exit_code(&e), EXIT_DATA_DIR, "{e:#}");
+        }
+        let e = anyhow::Error::new(tos_win::WinError::NotElevated).context("mở thư mục dữ liệu");
+        assert_eq!(exit_code(&e), EXIT_NOT_ADMIN, "{e:#}");
+        assert!(DATA_DIR_UNTRUSTED_MSG.contains(r"%ProgramData%\TransferOS"));
+        assert!(DATA_DIR_UNTRUSTED_MSG.contains("Nhờ IT xóa thư mục này bằng quyền quản trị"));
+        assert!(
+            !DATA_DIR_UNTRUSTED_MSG.contains("  "),
+            "một dấu cách giữa các từ"
         );
     }
 

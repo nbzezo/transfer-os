@@ -11,6 +11,7 @@ import {
   oldMachineChoosing,
   pick,
   screen,
+  sendEncrypted,
   vi,
 } from "./walk";
 
@@ -157,6 +158,7 @@ test("old machine: no user mapping, sends with set_plan alone, then says to go o
   // Free space of the new machine, sent by it once paired (ADR 0011 mục 3).
   await expect(page.getByText(vi.select.free.replace("{drive}", "C").replace("{free}", "64 GB"))).toBeVisible();
   await button(page, vi.select.send).click();
+  await sendEncrypted(page); // encrypted by default (ADR 0015 mục 7)
 
   await expect(page).toHaveURL(/#\/dang-gui$/);
   const plan = (await mock(page, "plan()")) as Plan;
@@ -169,6 +171,7 @@ test("old machine not paired yet: no free space shown, and the agent's refusal t
   await oldMachineChoosing(page);
   await expect(page.getByText(/trên máy mới còn trống/)).toHaveCount(0);
   await button(page, vi.select.send).click();
+  await sendEncrypted(page);
   await expect(page.getByRole("alert")).toHaveText("Chưa ghép đôi với máy mới.");
   await expect(page).toHaveURL(/#\/chon$/);
 });

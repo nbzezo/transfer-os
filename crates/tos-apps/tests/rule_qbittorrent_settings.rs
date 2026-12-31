@@ -1,24 +1,16 @@
-//! Quy tắc `rules/apps/qbittorrent-settings.json`: nhạy cảm (mật khẩu proxy/Web UI, tracker kèm passkey).
+//! Quy tắc `qbittorrent-settings` cũ trùng `qbittorrent` (cùng mẫu tên, cùng mã winget; lead chính, #128) nên đã
+//! gộp vào `rules/apps/qbittorrent.json`. Test giữ những gì quy tắc cũ bảo đảm: app qBittorrent vẫn mang
+//! `qBittorrent.ini` và `%LOCALAPPDATA%\qBittorrent`, nhạy cảm (mật khẩu proxy/Web UI, tracker kèm passkey).
 
 use std::path::{Path, PathBuf};
-use tos_apps::rules::{FileTarget, RuleSet};
-use tos_apps::{AppRule, slug};
+
+use tos_apps::rules::RuleSet;
 use tos_model::{LogicalPath, PathRoot, Sid, UserProfile};
 
-const SLUG: &str = "qbittorrent-settings";
 const USER: &str = "S-1-5-21-1-2-3-1001";
 
 fn rules_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules/apps")
-}
-
-/// Đọc riêng file để xác định đúng quy tắc bị lỗi.
-fn this_rule() -> AppRule {
-    let text = std::fs::read_to_string(rules_dir().join(format!("{SLUG}.json"))).unwrap();
-    let rule: AppRule = serde_json::from_str(&text).unwrap();
-    rule.validate().unwrap();
-    assert_eq!(slug(&rule.name), SLUG);
-    rule
 }
 
 fn user() -> UserProfile {
@@ -31,62 +23,50 @@ fn user() -> UserProfile {
 }
 
 #[test]
-fn file_is_valid() {
-    let rule = this_rule();
-    assert_eq!(rule.winget_id.as_deref(), Some("qBittorrent.qBittorrent"));
-    assert_eq!(rule.source, "tos");
-    assert!(rule.sensitive);
+fn duplicate_rule_is_gone() {
+    assert!(!rules_dir().join("qbittorrent-settings.json").exists());
+    let set = RuleSet::load(&rules_dir()).unwrap();
+    assert!(set.by_name("qBittorrent Settings").is_none());
 }
 
 #[test]
-fn matches_real_display_names_only() {
+fn qbittorrent_is_the_only_match() {
     let set = RuleSet::load(&rules_dir()).unwrap();
     for name in ["qBittorrent", "qBittorrent 5.0.1"] {
-        assert!(
-            set.matching(name)
-                .iter()
-                .any(|r| r.name == "qBittorrent Settings"),
-            "{name}"
-        );
-    }
-    for name in ["Transmission 4.0.6 (bf5b5c2fc0) (x64)", "Deluge 2.1.1"] {
-        assert!(
-            !set.matching(name)
-                .iter()
-                .any(|r| r.name == "qBittorrent Settings"),
-            "{name}"
+        let names: Vec<&str> = set.matching(name).iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["qBittorrent"], "{name}");
+        assert_eq!(
+            set.match_app(name).map(|r| r.name.as_str()),
+            Some("qBittorrent")
         );
     }
 }
 
 #[test]
-fn resolves_for_one_user() {
-    let t = this_rule().resolve(&[user()], None).unwrap();
+fn merged_rule_covers_old_settings_paths() {
+    let set = RuleSet::load(&rules_dir()).unwrap();
+    let rule = set.by_name("qBittorrent").unwrap();
+    assert!(rule.sensitive);
+    assert_eq!(rule.winget_id.as_deref(), Some("qBittorrent.qBittorrent"));
+    let t = rule.resolve(&[user()], None).unwrap();
     let sid = Sid(USER.into());
-    assert_eq!(
-        t.files,
-        [
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    r"AppData\Roaming\qBittorrent\qBittorrent.ini"
-                )
-                .unwrap(),
-                is_dir: false,
-                owner: Some(sid.clone()),
-            },
-            FileTarget {
-                path: LogicalPath::new(
-                    PathRoot::Profile(sid.clone()),
-                    r"AppData\Local\qBittorrent"
-                )
-                .unwrap(),
-                is_dir: true,
-                owner: Some(sid.clone()),
-            }
-        ]
-    );
-    assert!(t.registry.is_empty() && t.excludes.is_empty());
+    let under = |want: &LogicalPath| {
+        t.files.iter().any(|f| {
+            f.is_dir
+                && f.path.root == want.root
+                && want
+                    .rel
+                    .to_lowercase()
+                    .starts_with(&format!("{}\\", f.path.rel.to_lowercase()))
+                || f.path == *want
+        })
+    };
+    for rel in [
+        r"AppData\Roaming\qBittorrent\qBittorrent.ini",
+        r"AppData\Local\qBittorrent",
+    ] {
+        let want = LogicalPath::new(PathRoot::Profile(sid.clone()), rel).unwrap();
+        assert!(under(&want), "{rel}");
+    }
     assert!(t.sensitive);
-    assert!(t.stop_processes.is_empty());
 }

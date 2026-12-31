@@ -1,13 +1,13 @@
-// Text for a failed agent call. The agent's message is Vietnamese and fit to show, except for the ADR 0016
-// base-package errors: those get our own wording (ADR 0016 mục 5, 6), which never names a folder.
+// Text for a failed agent call: our own words where `failureKey` has some, the agent's Vietnamese message otherwise.
 import { t } from "../i18n";
-import { IpcFailure, type ErrorCode } from "../ipc";
+import { IpcFailure } from "../ipc";
+import { failureKey, type FailureWhere } from "./failureKey";
 
-const BASE = ["base_missing", "base_mismatch", "base_already_applied"] as const satisfies readonly ErrorCode[];
-const isBase = (code: ErrorCode): code is (typeof BASE)[number] => (BASE as readonly ErrorCode[]).includes(code);
+export type { FailureWhere };
 
 /** `fallback` for anything that is not the agent's answer (a bug, a lost connection). */
-export function failureText(e: unknown, fallback: string): string {
+export function failureText(e: unknown, fallback: string, where: FailureWhere = "network"): string {
   if (!(e instanceof IpcFailure)) return fallback;
-  return isBase(e.code) ? t(`package.error.${e.code}`) : e.message;
+  const key = failureKey(e.code, where);
+  return key ? t(key) : e.message;
 }

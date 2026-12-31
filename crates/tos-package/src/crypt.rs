@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use aes_gcm_siv::aead::{AeadInPlace, KeyInit};
 use aes_gcm_siv::{Aes256GcmSiv, Key, Nonce, Tag};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
-use tos_model::{Manifest, ModelError};
+use tos_model::{BaseRef, Manifest, ModelError};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -20,7 +20,7 @@ use crate::base::{BaseInput, read_base_meta};
 use crate::read::{get_meta, parse, read_plain};
 use crate::{
     CHUNK_SIZE, ChunkInfo, INDEX, MANIFEST, PackageIndex, PackageSource, chunk_name, validate,
-    validate_index,
+    validate_index, validate_manifest,
 };
 
 /// Magic đầu mỗi blob mã hóa; `01` = phiên bản định dạng.
@@ -485,9 +485,27 @@ fn decrypt_manifest(
 /// Đọc `index.json`: byte đúng như đã lưu + bản đã qua phần index của `validate`.
 fn load_index(source: &mut impl PackageSource) -> Result<(Vec<u8>, PackageIndex), ModelError> {
     let bytes = get_meta(source, INDEX)?;
-    let index: PackageIndex = parse(&bytes, INDEX)?;
-    validate_index(&index)?;
+    let index = parse_index(&bytes)?;
     Ok((bytes, index))
+}
+
+fn parse_index(bytes: &[u8]) -> Result<PackageIndex, ModelError> {
+    let index: PackageIndex = parse(bytes, INDEX)?;
+    validate_index(&index)?;
+    Ok(index)
+}
+
+/// `index.json` + `manifest.json` (byte như lưu) của gói mã hóa sắp đọc lại: so với `pin` (nếu có) **trước** khi
+/// parse hay giải mã, rồi bước 1 của index.
+fn load_meta_pinned(
+    source: &mut impl PackageSource,
+    pin: Option<&Pin>,
+) -> Result<(Vec<u8>, PackageIndex, Vec<u8>), ModelError> {
+    let index_bytes = get_meta(source, INDEX)?;
+    let blob = get_meta(source, MANIFEST)?;
+    Pin::check(pin, &index_bytes, &blob)?;
+    let index = parse_index(&index_bytes)?;
+    Ok((index_bytes, index, blob))
 }
 
 /// Manifest mã hóa `blob` (byte vừa đọc) của gói có `index` (đã qua bước 1), giải mã bằng khóa đã có: header,
@@ -517,9 +535,9 @@ pub(crate) fn open_core(
 pub(crate) fn open_encrypted_parts(
     source: &mut impl PackageSource,
     key: &PackageKey,
+    pin: Option<&Pin>,
 ) -> Result<(Manifest, PackageIndex, ReadKey), ModelError> {
-    let (index_bytes, index) = load_index(source)?;
-    let mut blob = get_meta(source, MANIFEST)?;
+    let (index_bytes, index, mut blob) = load_meta_pinned(source, pin)?;
     let manifest = open_core(&index_bytes, &index, &mut blob, key)?;
     validate(&manifest, &index, None)?;
     Ok((manifest, index, key.read_key()))
@@ -542,17 +560,16 @@ pub(crate) fn open_encrypted_parts_with_base(
     key: &PackageKey,
     base_source: &mut impl PackageSource,
     base_key: &PackageKey,
+    pin: Option<&Pin>,
 ) -> Result<EncryptedWithBase, ModelError> {
-    let (index_bytes, index) = load_index(source)?;
-    let mut blob = get_meta(source, MANIFEST)?;
+    let (index_bytes, index, mut blob) = load_meta_pinned(source, pin)?;
     let manifest = open_core(&index_bytes, &index, &mut blob, key)?;
     let Some(r) = manifest.base.clone() else {
         return Err(ModelError::InvalidPackage(
             "gói không phải gói tăng dần".into(),
         ));
     };
-    let base = BaseInput::open_with_key(base_source, base_key)?;
-    base.matches(&r)?;
+    let base = BaseInput::open_with_key(base_source, base_key, &r)?;
     validate(&manifest, &index, Some(base.index()))?;
     let (base_index, _) = base.into_parts();
     Ok(EncryptedWithBase {
@@ -605,6 +622,55 @@ pub enum UnlockError {
     /// Như `ModelError::BaseMismatch`: ánh xạ sang `ErrorCode::BaseMismatch`.
     #[error("gói nền không khớp với gói tăng dần: {0}")]
     BaseMismatch(String),
+    /// Gói tăng dần mở được bằng mật khẩu này, gói nền (mã trong trường, đúng byte `BaseRef` tham chiếu) thì không:
+    /// mật khẩu khác **hoặc** thông tin khóa của gói nền hỏng (ADR 0015 mục 6: không phân biệt được). Bên gọi đếm lần
+    /// sai theo **mã gói nền**, cùng bộ đếm với `Unlock`/`ImportFrom`, và báo như `BaseMismatch` (ADR 0016 mục 7):
+    /// một gói tăng dần tự tạo trỏ vào gói nền thật không được thành cách dò mật khẩu gói nền.
+    #[error("gói nền {0} không mở được bằng mật khẩu này (mật khẩu khác hoặc gói nền hỏng)")]
+    BaseWrongPassword(String),
+}
+
+/// Dấu của **đúng bản** gói đã mở khóa (hợp đồng P6-3 (a2), ADR 0016 mục 7): blake3 hex của byte `index.json` và
+/// `manifest.json` đúng như lưu (gói mã hóa: bản mã), và `base` của manifest đã xác thực. Các hàm `*_pinned` đối
+/// chiếu dấu này khi đọc lại gói: gói bị tráo trên ổ rời sau khi mở khóa (cùng mã, cùng mật khẩu) → `BaseMismatch`.
+///
+/// Dấu chỉ khóa byte của index và manifest. Từng khối (kể cả khối mượn của gói nền) được kiểm lại khi đọc lúc áp:
+/// cỡ + băm theo index (`stored_matches`), rồi thẻ GCM với gói mã hóa (`load_chunk`). Băm khối nằm trong index đã
+/// khóa, khối nền nằm trong index nền mà `base` (băm index nền) khóa.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub index_blake3: String,
+    pub manifest_blake3: String,
+    /// Gói tăng dần: `manifest.base` đã xác thực; gói đầy đủ: `None`.
+    pub base: Option<BaseRef>,
+}
+
+/// Lỗi khi byte đọc lại khác dấu.
+const CHANGED: &str = "gói đã đổi sau khi mở khóa";
+
+impl Pin {
+    fn of(index_bytes: &[u8], manifest_blob: &[u8]) -> Self {
+        Self {
+            index_blake3: blake3::hash(index_bytes).to_hex().to_string(),
+            manifest_blake3: blake3::hash(manifest_blob).to_hex().to_string(),
+            base: None,
+        }
+    }
+
+    /// `pin` (nếu có) khớp byte vừa đọc (`manifest_blob` **trước** khi giải mã tại chỗ). Hai băm khớp thì manifest,
+    /// kể cả `base`, là đúng bản đã mở.
+    pub(crate) fn check(
+        pin: Option<&Self>,
+        index_bytes: &[u8],
+        manifest_blob: &[u8],
+    ) -> Result<(), ModelError> {
+        let Some(p) = pin else { return Ok(()) };
+        let now = Self::of(index_bytes, manifest_blob);
+        if p.index_blake3 != now.index_blake3 || p.manifest_blake3 != now.manifest_blake3 {
+            return Err(ModelError::BaseMismatch(CHANGED.into()));
+        }
+        Ok(())
+    }
 }
 
 impl From<ModelError> for UnlockError {
@@ -628,11 +694,20 @@ pub fn unlock(
     source: &mut impl PackageSource,
     password: &Password,
 ) -> Result<PackageKey, UnlockError> {
+    unlock_pinned(source, password).map(|(key, _)| key)
+}
+
+/// Như `unlock`, trả kèm dấu của đúng bản gói đã mở (`Pin`) để đọc lại bằng `PackageReader::open_encrypted_pinned`.
+pub fn unlock_pinned(
+    source: &mut impl PackageSource,
+    password: &Password,
+) -> Result<(PackageKey, Pin), UnlockError> {
     let (index_bytes, index) = load_index(source)?;
     let mut blob = get_meta(source, MANIFEST)?;
+    let pin = Pin::of(&index_bytes, &blob);
     let (key, manifest) = unlock_core(&index_bytes, &index, &mut blob, password)?;
     validate(&manifest, &index, None)?;
-    Ok(key)
+    Ok((key, pin))
 }
 
 /// Lõi của `unlock` trên byte đã đọc: header manifest (chưa chạy Argon2) → Argon2 → `check` → giải mã. Chưa
@@ -660,36 +735,102 @@ pub(crate) fn unlock_core(
 pub struct UnlockedWithBase {
     pub key: PackageKey,
     pub base_key: PackageKey,
+    /// Dấu của gói tăng dần đã mở (`base` = `Some`), cho các hàm đọc `*_pinned`.
+    pub pin: Pin,
 }
 
 /// Mở khóa gói tăng dần mã hóa và gói nền của nó bằng **một** mật khẩu (ADR 0016 mục 4: Argon2id hai lần, salt
 /// theo từng mã gói). Thành công = cả hai manifest đã xác thực, gói nền đúng là gói `manifest.base` tham chiếu
-/// (`BaseMismatch` nếu không), mọi đoạn mượn hợp lệ theo index nền. Gói nền không mã hóa → `Corrupt` (trộn).
+/// (`BaseMismatch` nếu không, kiểm **trước** Argon2 lần hai), mọi đoạn mượn hợp lệ theo index nền. Gói nền không mã
+/// hóa → `Corrupt` (trộn). Gói nền đúng byte mà `check` sai → `BaseWrongPassword` (xem lỗi đó).
 pub fn unlock_with_base(
     source: &mut impl PackageSource,
     base_source: &mut impl PackageSource,
     password: &Password,
 ) -> Result<UnlockedWithBase, UnlockError> {
+    match unlock_find_base(source, password, |_| Ok(base_source))? {
+        Unlocked::Incremental { keys, .. } => Ok(keys),
+        Unlocked::Full { .. } => Err(UnlockError::Corrupt("gói không phải gói tăng dần".into())),
+    }
+}
+
+/// Kết quả `unlock_find_base`.
+#[derive(Debug)]
+pub enum Unlocked<B> {
+    /// Gói đầy đủ (manifest không có `base`), như `unlock_pinned`.
+    Full { key: PackageKey, pin: Pin },
+    /// Gói tăng dần: khóa hai gói (`keys.pin.base` = `BaseRef` đã xác thực) và nguồn gói nền `find` đã trả, đã kiểm
+    /// khớp.
+    Incremental {
+        keys: UnlockedWithBase,
+        base_source: B,
+    },
+}
+
+/// Mở khóa gói mã hóa khi **chưa biết** là gói đầy đủ hay gói tăng dần, và chưa biết gói nền (ổ rời: mã gói nền
+/// nằm trong manifest đã mã hóa; hợp đồng P6-3 (a2)). Thứ tự:
+///
+/// 1. `index.json`: giới hạn cỡ (`get_meta`), parse, bước 1 (`validate_index`).
+/// 2. `manifest.json`: giới hạn cỡ, header (tham số Argon2 trong giới hạn, salt theo mã gói). Chưa chạy Argon2.
+/// 3. Argon2 lần một → `check` (sai → `WrongPassword`) → giải mã manifest (AAD như ADR 0015 mục 3).
+/// 4. Không có `base` → `validate` → `Full`; **không gọi `find`**.
+/// 5. Có `base`: kiểm không cần index nền (manifest, mã gói của index) **trước** khi gọi `find(&base)`, nên không
+///    byte nào của gói nền được đọc trước khi có khóa gói này.
+/// 6. Gói nền như `BaseInput::open_encrypted_for`: trộn mã hóa → mã + băm so với `base` **trước** Argon2 lần hai →
+///    Argon2 lần hai (`check` sai → `BaseWrongPassword`) → `validate` với index nền → `Incremental`.
+///
+/// Argon2 chạy tuần tự, nhiều nhất hai lần; bộ nhớ của Argon2 đạt đỉnh ở mức một lần.
+pub fn unlock_find_base<B: PackageSource>(
+    source: &mut impl PackageSource,
+    password: &Password,
+    find: impl FnOnce(&BaseRef) -> Result<B, UnlockError>,
+) -> Result<Unlocked<B>, UnlockError> {
     let (index_bytes, index) = load_index(source)?;
     let mut blob = get_meta(source, MANIFEST)?;
+    let mut pin = Pin::of(&index_bytes, &blob);
     let (key, manifest) = unlock_core(&index_bytes, &index, &mut blob, password)?;
-    let Some(r) = &manifest.base else {
-        return Err(UnlockError::Corrupt("gói không phải gói tăng dần".into()));
+    let Some(r) = manifest.base.clone() else {
+        validate(&manifest, &index, None)?;
+        return Ok(Unlocked::Full { key, pin });
     };
-    let base = match BaseInput::open_encrypted(base_source, password) {
-        Err(UnlockError::NotEncrypted) => {
-            return Err(UnlockError::Corrupt(
-                "gói tăng dần mã hóa nhưng gói nền không mã hóa".into(),
-            ));
-        }
-        r => r?,
-    };
-    base.matches(r)?;
+    validate_manifest(&manifest)?;
+    if index.package_id != manifest.package_id {
+        return Err(UnlockError::Corrupt("index không thuộc gói này".into()));
+    }
+    let mut base_source = find(&r)?;
+    let base = BaseInput::open_encrypted_for(&mut base_source, password, &r)?;
     validate(&manifest, &index, Some(base.index()))?;
     let (_, Some(base_key)) = base.into_parts() else {
-        unreachable!("BaseInput::open_encrypted luôn giữ khóa gói nền");
+        unreachable!("BaseInput::open_encrypted_for luôn giữ khóa gói nền");
     };
-    Ok(UnlockedWithBase { key, base_key })
+    pin.base = Some(r);
+    Ok(Unlocked::Incremental {
+        keys: UnlockedWithBase { key, base_key, pin },
+        base_source,
+    })
+}
+
+/// Gói **không mã hóa**: dấu của gói (`Pin`, `base` lấy từ manifest rõ; `None` = gói đầy đủ), để tìm gói nền rồi
+/// đọc bằng `PackageReader::open[_with_base]_pinned`. Chỉ kiểm bước 1 (manifest, index, mã gói); bước 2 ở lúc mở.
+/// Gói mã hóa → `InvalidPackage` ("cần mật khẩu", dùng `unlock_find_base`).
+pub fn plain_pin(source: &mut impl PackageSource) -> Result<Pin, ModelError> {
+    let blob = get_meta(source, MANIFEST)?;
+    if is_encrypted_blob(&blob) {
+        return Err(ModelError::InvalidPackage(
+            "gói đã mã hóa, cần mật khẩu".into(),
+        ));
+    }
+    let (index_bytes, index) = load_index(source)?;
+    let manifest: Manifest = parse(&blob, MANIFEST)?;
+    validate_manifest(&manifest)?;
+    if index.package_id != manifest.package_id {
+        return Err(ModelError::InvalidPackage(
+            "index không thuộc gói này".into(),
+        ));
+    }
+    let mut pin = Pin::of(&index_bytes, &blob);
+    pin.base = manifest.base;
+    Ok(pin)
 }
 
 /// Kết quả `check_complete`.
@@ -714,7 +855,7 @@ pub fn check_complete(
         r => r?,
     };
     if !is_encrypted_blob(&manifest_blob) {
-        let (manifest, index) = read_plain(source, &manifest_blob)?;
+        let (manifest, index) = read_plain(source, &manifest_blob, None)?;
         if !manifest.package_id.eq_ignore_ascii_case(package_id) {
             return Err(ModelError::InvalidPackage("manifest thuộc gói khác".into()));
         }
@@ -765,6 +906,26 @@ pub fn check_complete_with_base(
     base_source: &mut impl PackageSource,
     package_id: &str,
 ) -> Result<Completeness, ModelError> {
+    check_complete_with_base_core(source, base_source, package_id, None)
+}
+
+/// Như `check_complete_with_base`, và `index.json`/`manifest.json` đọc lại phải đúng bản đã mở khóa (`pin`, hợp
+/// đồng P6-3 (a2)): lệch → `BaseMismatch("gói đã đổi sau khi mở khóa")`.
+pub fn check_complete_with_base_pinned(
+    source: &mut impl PackageSource,
+    base_source: &mut impl PackageSource,
+    package_id: &str,
+    pin: &Pin,
+) -> Result<Completeness, ModelError> {
+    check_complete_with_base_core(source, base_source, package_id, Some(pin))
+}
+
+fn check_complete_with_base_core(
+    source: &mut impl PackageSource,
+    base_source: &mut impl PackageSource,
+    package_id: &str,
+    pin: Option<&Pin>,
+) -> Result<Completeness, ModelError> {
     let manifest_blob = match get_meta(source, MANIFEST) {
         Err(ModelError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
             return Err(ModelError::InvalidPackage("chưa có manifest.json".into()));
@@ -773,8 +934,10 @@ pub fn check_complete_with_base(
     };
     let not_incremental = || ModelError::InvalidPackage("gói không phải gói tăng dần".into());
     if !is_encrypted_blob(&manifest_blob) {
+        let index_bytes = get_meta(source, INDEX)?;
+        Pin::check(pin, &index_bytes, &manifest_blob)?;
         let manifest: Manifest = parse(&manifest_blob, MANIFEST)?;
-        let index: PackageIndex = parse(&get_meta(source, INDEX)?, INDEX)?;
+        let index: PackageIndex = parse(&index_bytes, INDEX)?;
         if !manifest.package_id.eq_ignore_ascii_case(package_id) {
             return Err(ModelError::InvalidPackage("manifest thuộc gói khác".into()));
         }
@@ -799,7 +962,9 @@ pub fn check_complete_with_base(
         return Ok(Completeness::Verified);
     }
 
-    let (_, index) = load_index(source)?;
+    let index_bytes = get_meta(source, INDEX)?;
+    Pin::check(pin, &index_bytes, &manifest_blob)?;
+    let index = parse_index(&index_bytes)?;
     if !index.package_id.eq_ignore_ascii_case(package_id) {
         return Err(ModelError::InvalidPackage("index thuộc gói khác".into()));
     }
@@ -812,6 +977,10 @@ pub fn check_complete_with_base(
         return Err(ModelError::InvalidPackage(
             "gói tăng dần mã hóa nhưng gói nền không mã hóa".into(),
         ));
+    }
+    // Có dấu (gói đã mở khóa): `base` đã xác thực khóa luôn gói nền, nên so được như gói rõ dù không có mật khẩu.
+    if let Some(p) = pin {
+        meta.matches(p.base.as_ref().ok_or_else(not_incremental)?)?;
     }
     if meta
         .index
