@@ -13,6 +13,7 @@ import type {
   Check,
   CheckSeverity,
   ErrorCode,
+  ItemId,
   Event,
   Manifest,
   Phase,
@@ -195,6 +196,9 @@ export interface MockBackend extends Backend {
  */
 export const TREE_SAMPLE = "tos.mock.tree";
 
+/** Stand-in for `INSTALL_TREE_REFUSED` of tos-model, which the real app gets from src-tauri (`install_trees_of`). */
+export const MOCK_TREE_REFUSED = "chưa chọn đủ tệp trong thư mục cài";
+
 /**
  * Stand-in for `install_trees_of` of src-tauri, for the sample data only: a plain case-insensitive prefix test. The
  * real app never runs this (src-tauri compares names the NTFS way); the sample has no name that would differ.
@@ -202,17 +206,22 @@ export const TREE_SAMPLE = "tos.mock.tree";
 export function mockInstallTrees(m: Manifest): AppTree[] {
   const key = (p: { root: { kind: string; value?: string }; rel: string }) =>
     `${p.root.kind}:${p.root.value ?? ""}:${p.rel.toLowerCase()}`;
+  const pathOf = (i: Manifest["items"][number]) =>
+    i.kind.type === "file" || i.kind.type === "directory" ? i.kind.path : null;
   return m.apps.flatMap((a) => {
     if (!a.install_dir) return [];
     const dir = key(a.install_dir);
-    const items = m.items
-      .filter((i) => {
-        if (i.kind.type !== "file" && i.kind.type !== "directory") return false;
-        const k = key(i.kind.path);
-        return k === dir || k.startsWith(`${dir}\\`);
-      })
-      .map((i) => i.id);
-    return [{ app: a.id, items }];
+    const tree = m.items.filter((i) => {
+      const p = pathOf(i);
+      return !!p && (key(p) === dir || key(p).startsWith(`${dir}\\`));
+    });
+    const folders = tree.filter((i) => i.kind.type === "directory");
+    const parents = m.items.flatMap((i): [ItemId, ItemId[]][] => {
+      const p = pathOf(i);
+      const ups = p ? folders.filter((d) => d.id !== i.id && key(p).startsWith(`${key(pathOf(d)!)}\\`)) : [];
+      return ups.length ? [[i.id, ups.map((d) => d.id)]] : [];
+    });
+    return [{ app: a.id, items: tree.map((i) => i.id), parents }];
   });
 }
 
@@ -584,8 +593,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           const named = base_dir?.split(/[\\/]/).filter(Boolean).pop()?.toLowerCase();
           if (named === undefined && !next.drive.beside)
             return fail("base_missing", "Không thấy gói nền cạnh gói ở E:\\TransferOS.");
-          if (named !== undefined && named !== p)
-            return fail("base_mismatch", "Gói nền ở thư mục đã chọn không khớp.");
+          if (named !== undefined && named !== p) return fail("base_mismatch", "Gói nền ở thư mục đã chọn không khớp.");
           if (encrypted && next.drive.basePassword !== undefined && next.drive.basePassword !== password) {
             baseWrong.set(p, Math.min((baseWrong.get(p) ?? 0) + 1, MAX_UNLOCK_FAILURES));
             return fail("base_mismatch", "Gói nền không mở được bằng mật khẩu này.");

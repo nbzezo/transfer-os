@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { TREE_MANIFEST } from "../src/ipc/mock-data.ts";
-import { mockInstallTrees } from "../src/ipc/mock.ts";
+import { MOCK_TREE_REFUSED, mockInstallTrees } from "../src/ipc/mock.ts";
 import type { AppRecord, Manifest } from "../src/ipc/types.ts";
 import {
   buildPlan,
@@ -33,9 +33,13 @@ const choice = (s: ReturnType<typeof initial>) => ({ selected: s.selected, strat
 const plan = (s: ReturnType<typeof initial>) => buildPlan(m, "source", choice(s), trees);
 
 test("the sample: MISA's tree is its folder, exe and a sensitive licence key; Git's install folder holds nothing", () => {
-  assert.deepEqual(trees.get(misa.id), [folder, exe, licence]);
+  assert.deepEqual(trees.get(misa.id)?.items, [folder, exe, licence]);
+  assert.deepEqual(trees.get(misa.id)?.parents, [
+    [exe, [folder]],
+    [licence, [folder]],
+  ]);
   assert.deepEqual(misa.sensitive, [licence]);
-  assert.deepEqual(trees.get(git.id), []);
+  assert.deepEqual(trees.get(git.id)?.items, []);
 });
 
 test("by default the tree is ticked but the sensitive item, so the choice waits for MISA", () => {
@@ -121,6 +125,74 @@ test("a guessed item in the tree is locked like any other; only sensitive ones w
   assert.ok(back.selected.has(exe));
 });
 
+/** `m` where MISA's exe and licence key belong to Zalo instead (still in MISA's install tree). */
+const shared: Manifest = {
+  ...m,
+  apps: m.apps.map((a): AppRecord =>
+    a.id === misa.id
+      ? { ...a, components: [folder] }
+      : a.name === "Zalo"
+        ? { ...a, components: [...a.components, exe, licence], sensitive: [licence] }
+        : a,
+  ),
+};
+const zaloShared = shared.apps.find((a) => a.name === "Zalo")!;
+
+test("another app that stops moving never takes out an item of a tree moved whole, ticked by hand or locked", () => {
+  const s = initial(shared, trees);
+  assert.ok(s.selected.has(exe) && !s.selected.has(licence));
+  const ticked = { ...s, selected: withIdsKept(s.selected, [licence], true, new Set()) };
+  for (const to of ["skip", "manual_only"] as const) {
+    const next = withStrategy(shared, ticked, zaloShared, to, trees);
+    assert.ok(next.selected.has(exe), `${to}: locked exe stays`);
+    assert.ok(next.selected.has(licence), `${to}: hand-ticked licence stays`);
+    assert.deepEqual(incompleteTrees(shared, next, trees), [], to);
+  }
+  // Not ticked by hand: it stays out, and MISA keeps waiting for it.
+  const next = withStrategy(shared, s, zaloShared, "skip", trees);
+  assert.ok(next.selected.has(exe) && !next.selected.has(licence));
+  assert.deepEqual(
+    incompleteTrees(shared, next, trees).map((x) => x.missing),
+    [[licence]],
+  );
+});
+
+test("a sensitive folder of the tree is kept by a ticked item below it, as narrowed keeps it", () => {
+  const folderSensitive: Manifest = {
+    ...m,
+    apps: m.apps.map((a): AppRecord => (a.id === misa.id ? { ...a, sensitive: [folder] } : a)),
+  };
+  const s = initial(folderSensitive, trees);
+  assert.ok(!s.selected.has(folder), "never ticked for the user");
+  assert.ok(s.selected.has(exe) && s.selected.has(licence));
+  assert.deepEqual(incompleteTrees(folderSensitive, s, trees), []);
+  assert.doesNotThrow(() => buildPlan(folderSensitive, "source", choice(s), trees));
+  // With nothing below it ticked, the folder is missing like any other item.
+  const bare = new Set([...s.selected].filter((id) => id !== exe && id !== licence));
+  assert.deepEqual(
+    incompleteTrees(folderSensitive, { ...s, selected: bare }, trees).map((x) => x.missing),
+    [[folder, exe, licence]],
+  );
+});
+
+test("a ticked item out of the tree keeps the tree folders src-tauri lists for it (loose and lower case differ)", () => {
+  // src-tauri: the out-of-tree file `outside` keeps the sensitive folder of MISA's tree, as narrowed does.
+  const outside = Math.max(...m.items.map((i) => i.id)) + 1;
+  const sensitiveFolder: Manifest = {
+    ...m,
+    apps: m.apps.map((a): AppRecord => (a.id === misa.id ? { ...a, sensitive: [folder, licence] } : a)),
+  };
+  const t = treesOf([{ app: misa.id, items: [folder, exe, licence], parents: [[outside, [folder]]] }]);
+  const s = initial(sensitiveFolder, t);
+  const ticked = withIdsKept(s.selected, [licence], true, new Set());
+  assert.deepEqual(
+    incompleteTrees(sensitiveFolder, { ...s, selected: ticked }, t).map((x) => x.missing),
+    [[folder]],
+  );
+  const withOutside = withIdsKept(ticked, [outside], true, new Set());
+  assert.deepEqual(incompleteTrees(sensitiveFolder, { ...s, selected: withOutside }, t), []);
+});
+
 test("buildPlan refuses an unticked tree item even when the screen let one through", () => {
   const s = initial(m, trees);
   const broken = { ...s, selected: new Set([...s.selected].filter((id) => id !== exe)) };
@@ -134,15 +206,17 @@ test("without trees (an old package, an app with no install folder) nothing chan
   assert.doesNotThrow(() => buildPlan(m, "source", choice(s)));
 });
 
-test("the agent's install-tree refusal names the app; other messages are not taken for it", () => {
+test("the agent's install-tree refusal names the app by the words src-tauri gives; other messages are not it", () => {
   const tail = "tích các mục nhạy cảm trong thư mục cài, hoặc đổi ứng dụng sang cài lại";
-  assert.equal(
-    treeRefusal(`Lựa chọn không hợp lệ: MISA SME 2023: chưa chọn đủ tệp trong thư mục cài; ${tail}`),
-    "MISA SME 2023",
-  );
-  assert.equal(treeRefusal(`Lựa chọn không hợp lệ: A: B: chưa chọn đủ tệp trong thư mục cài; ${tail}`), "A: B");
-  assert.equal(treeRefusal("Lựa chọn không hợp lệ: mục số 4 không có trong lần quét"), null);
-  assert.equal(treeRefusal("Đĩa đầy"), null);
+  const R = MOCK_TREE_REFUSED;
+  assert.equal(treeRefusal(`Lựa chọn không hợp lệ: MISA SME 2023: ${R}; ${tail}`, R), "MISA SME 2023");
+  assert.equal(treeRefusal(`Lựa chọn không hợp lệ: A: B: ${R}; ${tail}`, R), "A: B");
+  assert.equal(treeRefusal("Lựa chọn không hợp lệ: mục số 4 không có trong lần quét", R), null);
+  assert.equal(treeRefusal("Đĩa đầy", R), null);
+  // The words come from tos-model, not from here: other words, other match; none, no match.
+  assert.equal(treeRefusal("Lựa chọn không hợp lệ: Zalo: thiếu cây", "thiếu cây"), "Zalo");
+  assert.equal(treeRefusal(`Lựa chọn không hợp lệ: Zalo: ${R}; ${tail}`, "thiếu cây"), null);
+  assert.equal(treeRefusal("Lựa chọn không hợp lệ: Zalo: ", ""), null);
 });
 
 test("the words: every key exists and takes its value", () => {

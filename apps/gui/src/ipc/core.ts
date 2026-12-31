@@ -37,9 +37,12 @@ export interface Backend {
 
 /**
  * Every `File`/`Directory` under (or equal to) one app's `install_dir`, from src-tauri (`install_trees_of`): the same
- * loose NTFS comparison as `Manifest::narrowed` (ADR 0014 mục 8 bước 3), which TypeScript cannot do.
+ * loose NTFS comparison as `Manifest::narrowed` (ADR 0014 mục 8 bước 3), which TypeScript cannot do. `ancestors[n]`:
+ * the tree folders `narrowed` keeps on its own when `items[n]` is chosen (its parent folders).
  */
-export type AppTree = { app: AppId; items: ItemId[] };
+export type AppTree = { app: AppId; items: ItemId[]; parents: [ItemId, ItemId[]][] };
+/** `install_trees_of`: the trees, and `refused`, the words of `narrowed` refusing an incomplete one (tos-model). */
+export type InstallTrees = { trees: AppTree[]; refused: string };
 
 /** The agent answered with an error; `message` is Vietnamese, fit to show the user. */
 export class IpcFailure extends Error {

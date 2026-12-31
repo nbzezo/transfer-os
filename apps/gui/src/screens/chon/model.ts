@@ -131,9 +131,16 @@ export const wingetUnverified = (a: AppRecord) =>
  * (`copy_whole`) must carry all of them: the old machine refuses to export otherwise (`Manifest::narrowed`), and the
  * new one stops before the app's services, tasks and shortcuts.
  */
-export type Trees = Map<AppId, ItemId[]>;
+export type Tree = { items: ItemId[]; parents: [ItemId, ItemId[]][] };
+export type Trees = Map<AppId, Tree>;
 export const NO_TREES: Trees = new Map();
-export const treesOf = (list: { app: AppId; items: ItemId[] }[]): Trees => new Map(list.map((t) => [t.app, t.items]));
+export const treesOf = (list: { app: AppId; items: ItemId[]; parents: [ItemId, ItemId[]][] }[]): Trees =>
+  new Map(list.map((t) => [t.app, { items: t.items, parents: t.parents }]));
+const treeItems = (trees: Trees, a: AppId) => trees.get(a)?.items ?? [];
+
+/** Tree items of the apps moved whole (`strategies`): what no other app's move may take out. */
+const movedTrees = (m: Manifest, strategies: Record<AppId, AppStrategy>, trees: Trees) =>
+  new Set(m.apps.filter((a) => copiedWhole(a, strategies)).flatMap((a) => treeItems(trees, a.id)));
 
 const sensitiveParts = (m: Manifest) => new Set(m.apps.flatMap((a) => a.sensitive ?? []));
 const copiedWhole = (a: AppRecord, strategies: Record<AppId, AppStrategy>) =>
@@ -150,9 +157,13 @@ export function lockedParts(m: Manifest, strategies: Record<AppId, AppStrategy>,
 }
 
 const treeParts = (a: AppRecord, trees: Trees, sensitive: Set<ItemId>) =>
-  (trees.get(a.id) ?? []).filter((id) => !sensitive.has(id));
+  treeItems(trees, a.id).filter((id) => !sensitive.has(id));
 
-/** Apps moved whole with part of their install tree unticked, and those items, in manifest order. */
+/**
+ * Apps moved whole with part of their install tree not kept, and those items, in manifest order. Kept as
+ * `narrowed` keeps: ticked, or a folder above a ticked item of the tree (a sensitive folder is kept by a ticked
+ * child).
+ */
 export function incompleteTrees(
   m: Manifest,
   { selected, strategies }: Pick<Choice, "selected" | "strategies">,
@@ -160,7 +171,12 @@ export function incompleteTrees(
 ) {
   return m.apps
     .filter((a) => copiedWhole(a, strategies))
-    .map((app) => ({ app, missing: (trees.get(app.id) ?? []).filter((id) => !selected.has(id)) }))
+    .map((app) => {
+      const tree = trees.get(app.id) ?? { items: [], parents: [] };
+      const kept = new Set(tree.items.filter((id) => selected.has(id)));
+      for (const [id, ups] of tree.parents) if (selected.has(id)) for (const up of ups) kept.add(up);
+      return { app, missing: tree.items.filter((id) => !kept.has(id)) };
+    })
     .filter((t) => t.missing.length > 0);
 }
 
@@ -230,14 +246,19 @@ export function withStrategy(
     );
   }
   if (!keeps(to)) {
+    // The install tree of an app moved whole stays as it is, sensitive items ticked by hand included, even when
+    // the parts are also this app's (ADR 0014 mục 8 bước 3).
     const behind = leftBehind(m, next);
+    const kept = movedTrees(m, next, trees);
     s = withIds(
       s,
-      a.components.filter((id) => behind.has(id)),
+      a.components.filter((id) => behind.has(id) && !kept.has(id)),
       false,
     );
   }
   if (to === "copy_whole") s = withIds(s, treeParts(a, trees, sensitiveParts(m)), true);
+  // Whatever moved, the locked parts are ticked.
+  s = withIds(s, [...lockedParts(m, next, trees)], true);
   return { selected: s, strategies: next };
 }
 
@@ -293,17 +314,15 @@ export class TreeIncomplete extends Error {
   }
 }
 
-/**
- * Words of `Manifest::narrowed` when an app moved whole lacks part of its install tree (`INSTALL_TREE_INCOMPLETE` of
- * tos-model, ADR 0014 mục 8 bước 3), as `set_plan` wraps them: "Lựa chọn không hợp lệ: <app>: chưa chọn đủ tệp
- * trong thư mục cài; …". Copied by hand: keep equal to narrow.rs.
- */
-const TREE_REFUSED = ": chưa chọn đủ tệp trong thư mục cài";
+/** How `set_plan` wraps a refusal of `Manifest::narrowed` (tos-agent). */
 const PLAN_REFUSED = "Lựa chọn không hợp lệ: ";
 
-/** The app named by the agent's install-tree refusal, or `null` for any other message. */
-export function treeRefusal(message: string) {
-  const end = message.lastIndexOf(TREE_REFUSED);
+/**
+ * The app named by the agent's install-tree refusal (ADR 0014 mục 8 bước 3), or `null` for any other message.
+ * `refused`: `INSTALL_TREE_REFUSED` of tos-model, from `install_trees_of`; `narrowed` writes "<app>: <refused>; …".
+ */
+export function treeRefusal(message: string, refused: string) {
+  const end = refused ? message.lastIndexOf(`: ${refused}`) : -1;
   if (end < 0) return null;
   const start = message.startsWith(PLAN_REFUSED) ? PLAN_REFUSED.length : 0;
   return message.slice(start, end).trim() || null;

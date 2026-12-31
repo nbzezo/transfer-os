@@ -97,13 +97,13 @@ export function Select() {
   const [error, setError] = useState<string | null>(null);
   const [, setApplied] = useState(0);
   // Install trees of this manifest's apps, from src-tauri (ADR 0014 mục 8 bước 3): the choice waits for them.
-  const [trees, setTrees] = useState<{ of: Manifest; trees: Trees } | null>(null);
+  const [trees, setTrees] = useState<{ of: Manifest; trees: Trees; refused: string } | null>(null);
 
   useEffect(() => {
     if (!manifest || trees?.of === manifest) return;
     let live = true;
     installTrees(manifest).then(
-      (list) => live && setTrees({ of: manifest, trees: treesOf(list) }),
+      ({ trees, refused }) => live && setTrees({ of: manifest, trees: treesOf(trees), refused }),
       (e) => live && setError(t("select.tree.unreadable", { detail: String(e) })),
     );
     return () => {
@@ -138,7 +138,8 @@ export function Select() {
         }}
       />
     );
-  if (manifest && trees?.of === manifest) return <Chooser m={manifest} role={role} trees={trees.trees} />;
+  if (manifest && trees?.of === manifest)
+    return <Chooser m={manifest} role={role} trees={trees.trees} refused={trees.refused} />;
   return (
     <Panel title={t("select.title")}>
       <p className={error ? "select__error" : "muted"} role={error ? "alert" : "status"}>
@@ -150,7 +151,7 @@ export function Select() {
 
 type Row = { user: Sid } | { app: AppRecord } | { group: Group; expanded: boolean } | { item: Item };
 
-function Chooser({ m, role, trees }: { m: Manifest; role: Role; trees: Trees }) {
+function Chooser({ m, role, trees, refused }: { m: Manifest; role: Role; trees: Trees; refused: string }) {
   const [start] = useState(() => initial(m, trees));
   const [selected, setSelected] = useState(start.selected);
   const [strategies, setStrategies] = useState(start.strategies);
@@ -431,7 +432,7 @@ function Chooser({ m, role, trees }: { m: Manifest; role: Role; trees: Trees }) 
 
   /** The agent's answer: an install-tree refusal of `narrowed` in our words, naming the app; the rest as before. */
   const refusalText = (e: IpcFailure, where?: Parameters<typeof failureText>[2]) => {
-    const app = treeRefusal(e.message);
+    const app = treeRefusal(e.message, refused);
     return app ? t("select.tree.refused", { app }) : failureText(e, e.message, where);
   };
 
@@ -707,7 +708,7 @@ function Chooser({ m, role, trees }: { m: Manifest; role: Role; trees: Trees }) 
                     const guess = `guess-${openApp.id}-${id}`;
                     const warn = `warn-${openApp.id}-${id}`;
                     const lock = `lock-${openApp.id}-${id}`;
-                    const inTree = strategyOf(openApp) === "copy_whole" && (trees.get(openApp.id) ?? []).includes(id);
+                    const inTree = strategyOf(openApp) === "copy_whole" && !!trees.get(openApp.id)?.items.includes(id);
                     const about = [f.guessed && guess, f.sensitive && warn, inTree && lock].filter(Boolean).join(" ");
                     return (
                       <li key={id} className="row select__part">

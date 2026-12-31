@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::name::path_under_loose;
 use crate::{AppStrategy, ItemId, ItemKind, LogicalPath, Manifest, ModelError, PathRoot, Plan};
 
+/// Phần nhận dạng câu lỗi khi app chép nguyên khối chưa chọn đủ mục trong thư mục cài: GUI dò phần
+/// này trong lỗi của `set_plan` để nêu tên app (ADR 0014 mục 8 bước 3).
+pub const INSTALL_TREE_REFUSED: &str = "chưa chọn đủ tệp trong thư mục cài";
+
 /// Đuôi câu lỗi khi app chọn chép nguyên khối mà chưa chọn đủ mục trong thư mục cài (ADR 0014 mục 8
 /// bước 3, "máy nguồn cũng từ chối xuất"). Câu đầy đủ: "<tên app>: chưa chọn đủ tệp trong thư mục cài;
 /// <hằng này>". GUI hiện nguyên văn.
@@ -94,7 +98,7 @@ impl Manifest {
             });
             if missing {
                 return bad(format!(
-                    "{}: chưa chọn đủ tệp trong thư mục cài; {INSTALL_TREE_INCOMPLETE}",
+                    "{}: {INSTALL_TREE_REFUSED}; {INSTALL_TREE_INCOMPLETE}",
                     a.name
                 ));
             }
