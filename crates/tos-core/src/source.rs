@@ -500,7 +500,8 @@ impl Prepared {
             ItemKind::File(f) => f.path.rel.clone(),
             _ => format!("mục {}", id.0),
         };
-        tracing::warn!(path = %rel, error = %reason, "unreadable, skipped");
+        // ADR 0008: log chỉ có mã mục; đường dẫn (tên app, thư mục) và lỗi thô chỉ ở câu cho người dùng.
+        tracing::warn!(item = id.0, "unreadable, skipped");
         let msg =
             format!("không đọc được {rel} ({reason}); bỏ qua file này, tiếp tục các file khác.");
         self.unreadable.push(rel);
@@ -1338,6 +1339,63 @@ mod tests {
         prep.finish(&mut notes);
     }
 
+    /// Soát #241 lần 4: log nhánh bỏ mục đọc lỗi chỉ có mã mục, không đường dẫn hay lỗi thô (ADR 0008); câu cho người
+    /// dùng giữ nguyên. Subscriber theo luồng, dựng lại bộ nhớ interest của callsite trước khi gọi.
+    #[test]
+    fn unreadable_log_has_item_id_only() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(docs.join("AcmeBiMat")).unwrap();
+        fs::write(docs.join(r"AcmeBiMat\so-luong.txt"), b"abc").unwrap();
+        let u = user(tmp.path());
+        let folders = profile::known_folders(None, &u);
+        let mut notes = Collect::default();
+        let src = find_roots(vec![(u.clone(), folders)], vec![], &mut notes);
+        let mut prep = prepare(src, vec![], false, "goi-log".into(), &mut notes).unwrap();
+        let id = prep
+            .manifest
+            .items
+            .iter()
+            .find(|i| matches!(i.kind, ItemKind::File(_)))
+            .unwrap()
+            .id;
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let reason = r"C:\Users\an\Documents\AcmeBiMat\so-luong.txt: Access is denied";
+        let msg = tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            prep.drop_unreadable(id, reason).unwrap()
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("unreadable, skipped"), "{log}");
+        assert!(log.contains(&format!("item={}", id.0)), "{log}");
+        assert!(
+            !log.contains("AcmeBiMat") && !log.contains("Access"),
+            "{log}"
+        );
+        assert!(
+            msg.contains(r"AcmeBiMat\so-luong.txt") && msg.contains("Access is denied"),
+            "{msg}"
+        );
+    }
+
     /// Soát #241 lần 2 và 3: ổ của **mọi** `InstallLocation` trong bản quét app vào tập ổ cấm ghi gói, đi qua
     /// `prepare` (không gọi thẳng `read_drives`), kể cả thư mục không đổi được sang `LogicalPath` hay không tồn tại
     /// (không chép, không chụp). UNC và chuỗi không phân tích được không thêm ổ.
@@ -1352,6 +1410,8 @@ mod tests {
         let u = user(tmp.path());
         let folders = profile::known_folders(None, &u);
         let base = drive_letter(tmp.path()).unwrap();
+        // Bảng biến giả (không `set_var`, không `unsafe`): `APPROOT` trỏ sang D.
+        let env = |n: &str| (n == "APPROOT").then(|| r"D:\Apps".to_string());
         let run = |locs: &[&str]| {
             let mut notes = Collect::default();
             let src = find_roots(vec![(u.clone(), folders.clone())], vec![], &mut notes);
@@ -1368,6 +1428,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
                 std::slice::from_ref(&u),
+                &env,
             );
             let prep =
                 prepare_scanned(src, vec![], false, "goi-o".into(), Some(pre), &mut notes).unwrap();
@@ -1379,6 +1440,8 @@ mod tests {
         assert_eq!(run(&[r"D:\Apps\Acme-khong-co-that"]), want);
         // Tiền tố thiết bị, chữ thường: guard W0 không nhận, ổ vẫn bị cấm.
         assert_eq!(run(&[r"\\?\d:\Program Files\Acme"]), want);
+        // Soát lần 4: `%VAR%` ở đầu kèm `..` (guard W0 không nhận): giải biến rồi lấy ổ.
+        assert_eq!(run(&[r"%APPROOT%\Acme\..\Beta"]), want);
         // UNC, chuỗi không phân tích được: không có ổ cục bộ nào được đọc.
         let other = [
             r"\\server\share\Acme",

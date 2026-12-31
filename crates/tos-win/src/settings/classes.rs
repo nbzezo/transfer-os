@@ -2399,7 +2399,11 @@ pub fn user_class_sources_from_snapshot(
     }
     let file = Path::new(&user.profile_dir).join(USR_CLASS_DAT);
     let at = match snapshot {
-        Some(s) => s.map(&file)?,
+        Some(s) => {
+            let at = s.map(&file)?;
+            check_snapshot_hive(&at)?;
+            at
+        }
         None => {
             if let Ok(root) = RegKey::predef(winreg::enums::HKEY_USERS)
                 .open_subkey_with_flags(format!("{}_Classes", user.sid.0), KEY_READ)
@@ -2419,6 +2423,44 @@ pub fn user_class_sources_from_snapshot(
         sources: user_class_sources(user.sid.clone(), root),
         _temp: Some(temp),
     })
+}
+
+/// `Snapshot::map` chỉ đổi tiền tố còn `HiveCopy::of` mở theo liên kết: thư mục cha (cả chuỗi cha, như gốc của `walk`)
+/// hay tệp hive (`UsrClass.dat`, và `.LOG1`/`.LOG2` nếu có) là liên kết hay đám mây thì có thể đọc ra ổ sống → `Err`
+/// trước khi chép. Thuộc tính đọc bằng `symlink_metadata` (không đi theo liên kết).
+fn check_snapshot_hive(at: &Path) -> crate::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let parent = at
+        .parent()
+        .ok_or_else(|| crate::WinError::Invalid("hive lớp của user không có thư mục cha".into()))?;
+    crate::walk::check_walk_root(parent)?;
+    let log = |ext: &str| {
+        let mut p = at.as_os_str().to_owned();
+        p.push(ext);
+        PathBuf::from(p)
+    };
+    for (p, required) in [
+        (at.to_path_buf(), true),
+        (log(".LOG1"), false),
+        (log(".LOG2"), false),
+    ] {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if crate::walk::is_link_or_cloud(m.file_attributes()) => {
+                return Err(crate::WinError::Invalid(
+                    "hive lớp của user là liên kết hoặc tệp đám mây, không đọc".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if !required && e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::WinError::Invalid(format!(
+                    "không mở được hive lớp của user ({:?})",
+                    e.kind()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Lý do không thu một gốc (đếm, không kèm nội dung).
@@ -5325,6 +5367,45 @@ mod tests {
             ..user
         };
         assert!(user_class_sources_from_snapshot(&bad, None).is_err());
+    }
+
+    /// Soát #241 lần 4: cổng trước `HiveCopy::of` ở nhánh bản chụp. `AppData\Local` của hồ sơ là junction (về đường
+    /// tuyệt đối khác) → `Err` (đi nhánh "không đọc được lớp của user", không chép gì); `.LOG1` là liên kết → `Err`;
+    /// cây thật, không có `.LOG*` → `Ok`.
+    #[test]
+    fn snapshot_hive_behind_junction_refused() {
+        let dir = TempDir::new("tos-test-usrclass-j").unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "mklink /J lỗi");
+        };
+        // Hồ sơ thật: hive dưới `AppData\Local\Microsoft\Windows`.
+        let real = dir.0.join("real");
+        let hive = real.join(USR_CLASS_DAT);
+        fs::create_dir_all(hive.parent().unwrap()).unwrap();
+        fs::write(&hive, b"x").unwrap();
+        assert!(check_snapshot_hive(&hive).is_ok());
+        // Hồ sơ có `AppData\Local` là junction trỏ sang `Local` của hồ sơ thật.
+        let prof = dir.0.join("prof");
+        fs::create_dir_all(prof.join("AppData")).unwrap();
+        junction(&prof.join(r"AppData\Local"), &real.join(r"AppData\Local"));
+        let via = prof.join(USR_CLASS_DAT);
+        assert!(via.is_file(), "junction phải dẫn tới hive");
+        assert!(check_snapshot_hive(&via).is_err());
+        assert!(check_snapshot_hive(&real.join(r"AppData\khong-co.dat")).is_err());
+        let elsewhere = dir.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let mut log1 = hive.as_os_str().to_owned();
+        log1.push(".LOG1");
+        junction(Path::new(&log1), &elsewhere);
+        assert!(check_snapshot_hive(&hive).is_err());
     }
 
     /// `UsrClass.dat` của user đang chạy test **từ bản chụp VSS** (file thật đang bị giữ): mở được, có gốc Classes.

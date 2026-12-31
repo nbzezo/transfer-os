@@ -68,7 +68,7 @@ use tos_win::settings::classes::{
     user_class_sources_from_snapshot,
 };
 use tos_win::settings::cloud::CloudFolder;
-use tos_win::settings::guard::{normalize_path, points_into_path};
+use tos_win::settings::guard::{normalize_path, normalize_path_with, points_into_path};
 use tos_win::settings::service::{ServicePayload, collect_services, kernel_drivers_in};
 use tos_win::settings::shortcut::{
     LinkShell, ShortcutCollection, ShortcutLocation, ShortcutSkip, Win32Shell, collect_shortcuts,
@@ -268,21 +268,22 @@ pub(crate) fn pre_scan(
     };
     // Cảnh báo của `scan`: câu cố định, chỉ có tên tài khoản hay mã lỗi (không tên app hay đường dẫn).
     scan.warnings.iter().for_each(|w| notes.warn(w));
-    Some(prepared_from(scan, rules, winget_map, users))
+    Some(prepared_from(scan, rules, winget_map, users, &process_env))
 }
 
 /// Phần sau quét của [`pre_scan`] (không chạy gì, không đọc khóa Uninstall): thư mục cài đổi được và tập ổ của mọi
-/// thư mục cài.
+/// thư mục cài. `env`: nguồn biến môi trường để giải `%VAR%` ([`process_env`]; test truyền bảng giả).
 pub(crate) fn prepared_from(
     scan: ScanResult,
     rules: RuleSet,
     winget_map: WingetMap,
     users: &[UserProfile],
+    env: EnvLookup,
 ) -> AppsPrepared {
     let drives = scan
         .apps
         .iter()
-        .filter_map(|a| install_drive(a.install_location.as_deref()?))
+        .filter_map(|a| install_drive(a.install_location.as_deref()?, env))
         .collect();
     let roots = AppRoots::of_machine(users);
     let mut dirs: Vec<(LogicalPath, PathBuf)> = Vec::new();
@@ -317,15 +318,24 @@ pub(crate) fn prepared_from(
     }
 }
 
+/// Nguồn biến môi trường để giải `%VAR%`: biến của tiến trình, cùng nguồn với `normalize_path` của guard W0.
+pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Biến môi trường của tiến trình (như `normalize_path`).
+pub(crate) fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// Chữ ổ (hoa) của một `InstallLocation` thô, cho tập ổ cấm ghi gói; **không** xem thư mục có tồn tại.
-/// - Dạng thường của guard W0 (`normalize_path`: bỏ ngoặc kép, giải `%VAR%`) → ổ của nó.
-/// - Không thì bỏ khoảng trắng, một cặp ngoặc kép, tiền tố thiết bị `\\?\`, `\\.\` hay `\??\`, rồi lấy `X:` ở đầu
-///   (không phân biệt hoa thường): `D:\Apps`, `\\?\d:\Program Files\…`.
+/// - Dạng thường của guard W0 (`normalize_path_with` với `env`: bỏ ngoặc kép, giải `%VAR%`) → ổ của nó.
+/// - Không thì bỏ khoảng trắng, một cặp ngoặc kép, giải **một** `%VAR%` ở đầu bằng `env` (một lượt như guard W0; chỉ
+///   phần đầu quyết định chữ ổ, nên `%APPROOT%\Acme\..\Beta` vẫn ra ổ của `APPROOT`), bỏ tiền tố thiết bị `\\?\`,
+///   `\\.\` hay `\??\`, rồi lấy `X:` ở đầu (không phân biệt hoa thường): `D:\Apps`, `\\?\d:\Program Files\…`.
 /// - UNC (`\\máy\chia-sẻ\…`, `\\?\UNC\…`) không phải ổ cục bộ của máy nguồn: bỏ qua.
 /// - Chuỗi không phân tích được (biến chưa định nghĩa, đường tương đối…): bỏ qua. Đường đó không đổi được sang
 ///   `LogicalPath` nên app không được đọc từ đó, không có ổ nào cần bảo vệ.
-pub(crate) fn install_drive(raw: &str) -> Option<char> {
-    if let Some(c) = normalize_path(raw.trim()) {
+pub(crate) fn install_drive(raw: &str, env: EnvLookup) -> Option<char> {
+    if let Some(c) = normalize_path_with(raw.trim(), env) {
         return c[0].chars().next().map(|l| l.to_ascii_uppercase());
     }
     let s = raw.trim();
@@ -333,6 +343,14 @@ pub(crate) fn install_drive(raw: &str) -> Option<char> {
         .strip_prefix('"')
         .and_then(|t| t.strip_suffix('"'))
         .unwrap_or(s);
+    let expanded;
+    let s = match s.strip_prefix('%').and_then(|t| t.split_once('%')) {
+        Some((var, rest)) => {
+            expanded = env(var)? + rest;
+            expanded.as_str()
+        }
+        None => s,
+    };
     let s = [r"\\?\", r"\\.\", r"\??\"]
         .iter()
         .find_map(|p| s.strip_prefix(p))
@@ -1709,11 +1727,19 @@ pub(crate) mod tests {
             (r"Apps\Acme", None),
             ("", None),
         ] {
-            assert_eq!(install_drive(raw), want, "{raw}");
+            assert_eq!(install_drive(raw, &process_env), want, "{raw}");
         }
         let sys = std::env::var("SystemDrive").unwrap();
         let want = sys.chars().next().map(|c| c.to_ascii_uppercase());
-        assert_eq!(install_drive(r"%SystemDrive%\Apps"), want);
+        assert_eq!(install_drive(r"%SystemDrive%\Apps", &process_env), want);
+        // Biến ở đầu kèm `..` (guard W0 không nhận): vẫn giải biến rồi lấy ổ.
+        let env = |n: &str| (n == "APPROOT").then(|| r"d:\Apps".to_string());
+        assert_eq!(install_drive(r"%APPROOT%\Acme\..\Beta", &env), Some('D'));
+        assert_eq!(
+            install_drive(r#""%APPROOT%\Acme\..\Beta""#, &env),
+            Some('D')
+        );
+        assert_eq!(install_drive(r"%KHAC%\Acme\..\Beta", &env), None);
     }
 
     /// Đổi `InstallLocation`: dạng thường dưới gốc trong bảng (ngoặc kép, `\` cuối được); tên 8.3, gốc, ổ khác, mạng → `None`.
