@@ -42,7 +42,7 @@ Cài trình duyệt một lần sau `npm install`: `npx playwright install chrom
   `docs/screenshots/hc-*.png`.
 - `e2e/keyboard.spec.ts`: mũi tên chọn radio/tab, Enter/Space bấm nút, Esc đóng sheet và trả focus.
 - `e2e/agent.spec.ts`: các lệnh ADR 0009 và 0011 trên backend giả: hủy ghép đôi, sự kiện `unpaired`, Check có mã/mức
-  và lỗi chặn bắt đầu, dung lượng trống máy đích, cảnh báo lúc chuyển; máy đích nhận theo byte gốc rồi
+  và lỗi chặn bắt đầu, dung lượng trống máy đích, cảnh báo lúc chuyển (kể cả tới trước khi `start` trả lời); máy đích nhận theo byte gốc rồi
   `package_ready` → `get_manifest` → Chọn (ánh xạ, xử lý trùng, cách chuyển theo bảng ADR 0011); máy nguồn `set_plan`
   không có `user_map` → `package_sent`; ghi ra ổ rời sau khi chọn; tải lại trang ở Đang chuyển dựng lại bằng
   `get_manifest`; manifest không nằm trong `sessionStorage`/`localStorage`. Test điều khiển backend giả qua

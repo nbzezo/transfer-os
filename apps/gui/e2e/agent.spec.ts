@@ -91,6 +91,24 @@ test("a warning during the transfer shows in the list", async ({ page }) => {
   await expect(page.getByText("Bỏ qua 1 tệp đang bị khóa")).toBeVisible();
 });
 
+test("a warning sent before `start` answers shows too; one from before the start does not", async ({ page }) => {
+  await toPreflight(page);
+  await mock(page, `emit({ event: "warning", data: { message: "Cảnh báo của lần trước" } })`);
+  // The agent's order for "Tài khoản … đang đăng nhập" (`Agent::start`): the warning first, then the reply.
+  await page.evaluate(`{
+    const m = globalThis.__tosMock;
+    const { call } = m;
+    m.call = async (c) => {
+      const reply = await call(c);
+      if (c.method === "start") m.emit({ event: "warning", data: { message: "Tài khoản lan đang đăng nhập" } });
+      return reply;
+    };
+  }`);
+  await button(page, vi.preflight.start).click();
+  await screen(page, vi.transfer.title);
+  await expect(page.locator(".transfer__warnings").getByRole("listitem")).toHaveText(["Tài khoản lan đang đăng nhập"]);
+});
+
 type Plan = { selected: number[]; user_map: { source: string; target_account: string }[]; on_conflict: string };
 type Apps = { apps: { app: number; strategy: string }[] };
 

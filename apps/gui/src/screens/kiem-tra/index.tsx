@@ -6,6 +6,7 @@ import { go, step } from "../../nav";
 import { PackageWarning, PACKAGE_WARNING } from "../../ui/PackageWarning";
 import { Panel } from "../../ui/Panel";
 import { machineLink, machineRole, requestReopen, writesPackage } from "../chao-mung/role";
+import { forgetWarnings } from "../dang-chuyen/app-store";
 import { forgetPackage, packageId, packageManifest, packageReady } from "../dang-nhan/package";
 import { startFailure } from "./startError";
 import "./style.css";
@@ -66,6 +67,7 @@ export function Preflight() {
     setStarting(true);
     setError(undefined);
     setReopen(false);
+    forgetWarnings();
     try {
       await call({ method: "start", params: null });
       go("dang-chuyen");

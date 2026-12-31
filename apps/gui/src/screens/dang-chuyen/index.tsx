@@ -10,7 +10,7 @@ import { lockedPackage, onLocked, onPackage, packageManifest, packageReady } fro
 import { isInterruption, RECONNECT_GRACE_MS } from "../dang-nhan/received";
 import { forgetScan } from "../quet/scan";
 import { setUiState } from "../../uiState.ts";
-import { appStates, onAppStates } from "./app-store";
+import { applyWarnings, appStates, onAppStore } from "./app-store";
 import { appRows, appStateText, type Tone } from "./apps";
 import "./style.css";
 
@@ -45,7 +45,8 @@ function Transfer({ mode }: { mode: Mode }) {
   const [p, setP] = useState<Progress>();
   const [paused, setPaused] = useState(false);
   const [sent, setSent] = useState(false);
-  const [warnings, setWarnings] = useState<string[]>([]);
+  /** Sending and receiving; the new machine's `apply` keeps them in app-store.ts, from before this screen. */
+  const [ownWarnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string>();
   /** Old machine, network: sending stopped for good (`SendFailed`, then `unpaired`); the agent's words. */
   const [stopped, setStopped] = useState<string>();
@@ -57,7 +58,9 @@ function Transfer({ mode }: { mode: Mode }) {
    */
   const held = useRef<Held | null>(null);
   const lastWarning = useRef<string>(undefined);
-  const apps = useSyncExternalStore(onAppStates, appStates);
+  const apps = useSyncExternalStore(onAppStore, appStates);
+  const kept = useSyncExternalStore(onAppStore, applyWarnings);
+  const warnings = mode === "apply" ? kept : ownWarnings;
   const [link] = useState(machineLink);
 
   useEffect(() => {
