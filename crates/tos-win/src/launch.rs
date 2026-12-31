@@ -252,7 +252,7 @@ impl Launched {
 }
 
 /// Mã Win32 của một lỗi `windows`: HRESULT `0x8007xxxx` → `xxxx`, khác → nguyên HRESULT.
-fn win32_of(e: &windows::core::Error) -> u32 {
+pub(crate) fn win32_of(e: &windows::core::Error) -> u32 {
     let hr = e.code().0 as u32;
     if hr & 0xFFFF_0000 == 0x8007_0000 {
         hr & 0xFFFF
@@ -275,14 +275,14 @@ fn open_error_code(e: &WinError) -> u32 {
 }
 
 /// Đường dẫn đã kiểm hình dạng: chuỗi gốc (dùng cho `CreateProcessW`) và các tên dưới gốc ổ.
-struct Checked<'a> {
+pub(crate) struct Checked<'a> {
     text: &'a str,
     root: std::path::PathBuf,
     names: Vec<&'a OsStr>,
 }
 
 /// Bước 2 (không đụng đĩa trừ `GetDriveTypeW`).
-fn check_shape(exe: &Path) -> Result<Checked<'_>, u32> {
+pub(crate) fn check_shape(exe: &Path) -> Result<Checked<'_>, u32> {
     let invalid = ERROR_INVALID_PARAMETER.0;
     let text = exe.to_str().ok_or(invalid)?;
     if text.contains(['%', '"']) || text.ends_with('\\') {
@@ -357,12 +357,12 @@ fn open_held(c: &Checked<'_>) -> Result<Held, u32> {
 
 /// Định danh một file: volume serial + FileId 128 bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     volume: u64,
-    id: [u8; 16],
+    pub(crate) id: [u8; 16],
 }
 
-fn identity(f: &File) -> windows::core::Result<FileIdentity> {
+pub(crate) fn identity(f: &File) -> windows::core::Result<FileIdentity> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: `info` is a writable FILE_ID_INFO of the size passed; the handle is open.
     unsafe {
@@ -381,7 +381,7 @@ fn identity(f: &File) -> windows::core::Result<FileIdentity> {
 
 /// Định danh file ảnh của tiến trình: đường dẫn từ `QueryFullProcessImageNameW`, mở không theo
 /// liên kết ở cấp cuối, chỉ đọc thuộc tính.
-fn image_identity(process: HANDLE) -> Result<FileIdentity, u32> {
+pub(crate) fn image_identity(process: HANDLE) -> Result<FileIdentity, u32> {
     let mut buf = vec![0u16; 32_768];
     let mut len = buf.len() as u32;
     // SAFETY: `buf` is a live, writable buffer of `len` UTF-16 units; the process handle is open.
@@ -405,7 +405,7 @@ fn image_identity(process: HANDLE) -> Result<FileIdentity, u32> {
 }
 
 /// Job Object có `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-fn new_job() -> windows::core::Result<OwnedHandle> {
+pub(crate) fn new_job() -> windows::core::Result<OwnedHandle> {
     // SAFETY: no attributes, no name; on success the handle is owned below.
     let raw = unsafe { CreateJobObjectW(None, None) }?;
     // SAFETY: CreateJobObjectW succeeded, so `raw` is an open handle we now own.
@@ -424,7 +424,7 @@ fn new_job() -> windows::core::Result<OwnedHandle> {
     Ok(job)
 }
 
-fn wide_z(s: &str) -> Vec<u16> {
+pub(crate) fn wide_z(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
@@ -458,7 +458,7 @@ fn kill(process: OwnedHandle, win32: u32) -> Launched {
 }
 
 /// Chờ một handle đồng bộ được báo hiệu trước `deadline`.
-fn wait_until(h: HANDLE, deadline: Instant) -> bool {
+pub(crate) fn wait_until(h: HANDLE, deadline: Instant) -> bool {
     let left = deadline.saturating_duration_since(Instant::now());
     let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: the caller passes an open handle with SYNCHRONIZE.
@@ -495,7 +495,7 @@ fn job_members(job: HANDLE) -> Vec<OwnedHandle> {
 
 /// Bước 8: giết cả Job và chờ chết hẳn — tiến trình chính, mọi tiến trình đang trong Job, rồi bộ
 /// đếm `ActiveProcesses` về 0 — trần chung [`KILL_WAIT`]. Trả `false` khi quá trần còn sống.
-fn end_job(job: HANDLE, main: HANDLE) -> bool {
+pub(crate) fn end_job(job: HANDLE, main: HANDLE) -> bool {
     let deadline = Instant::now() + KILL_WAIT;
     // Mở trước khi giết: sau khi chết, PID có thể bị dùng lại.
     let members = job_members(job);

@@ -325,6 +325,18 @@ impl ExportDir {
         Ok(format!("{}.json", crate::pipe::random_hex(16)?))
     }
 
+    /// Tạo file mới `name` (đã có, kể cả liên kết cùng tên → lỗi) theo handle thư mục, mở để ghi, chỉ chia sẻ đọc.
+    /// DACL kế thừa từ thư mục. Dùng làm stdout của `winget source export` (P6-3 I-2).
+    pub fn create(&self, name: &str) -> Result<File> {
+        open_child(
+            &self.dir,
+            OsStr::new(name),
+            Open::NewFile,
+            windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ.0,
+        )
+    }
+
     /// Đọc file `name` trong thư mục theo handle, không theo liên kết. Không có → `None`; lớn hơn
     /// 16 MiB → lỗi.
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -378,7 +390,7 @@ impl ExportDir {
 
 /// Đặt nguyên văn chủ sở hữu và DACL được bảo vệ của `sddl` lên handle (mở với `WRITE_DAC`,
 /// `WRITE_OWNER`), như `staging.rs`.
-fn set_protected(f: &File, sddl: &str) -> Result<()> {
+pub(crate) fn set_protected(f: &File, sddl: &str) -> Result<()> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: HSTRING is NUL-terminated and alive; `sd` receives a LocalAlloc'd descriptor.
     unsafe {

@@ -50,6 +50,8 @@ windows = { version = "0.62", features = [
     # Trạng thái đồng bộ file OneDrive (P4-12): CfGetPlaceholderInfo, CfGetSyncRootInfoByPath.
     "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
+    # Phân giải winget.exe theo danh tính gói App Installer (P6-3 I-2, ADR 0013 mục 4.3).
+    "Win32_Storage_Packaging_Appx",
     "Win32_Storage_Vss",
     "Win32_System_Com",
     # BSTR từ VARIANT (kết quả WMI).
