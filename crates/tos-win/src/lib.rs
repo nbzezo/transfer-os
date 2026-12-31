@@ -58,6 +58,7 @@ pub mod walk;
 #[cfg(feature = "webview2")]
 pub mod webview2;
 pub mod webview_data;
+pub mod winget;
 mod wlan;
 
 #[cfg(test)]

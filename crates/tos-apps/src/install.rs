@@ -4,9 +4,10 @@
 //! installer chạy được ([`prepare_request`], [`machine_codes`]), trình tự cài qua ngữ cảnh tiêm được ([`WingetOps`]:
 //! agent dùng [`LocalOps`] trên [`WingetRunner`], phiên user dùng `UserOp::Winget`) với kết thúc lệnh [`RunEnd`].
 //!
-//! Chưa có ở đây (việc sau): runner thật — phân giải `winget.exe` theo danh tính gói App Installer, kiểm nguồn, chạy
-//! tiến trình có thời gian chờ và dừng cây tiến trình, ảnh chụp khóa Uninstall, `winget download` (I-2, làn W); vòng
-//! `Installing` và applier hoàn tác (I-3, làn C). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes`]
+//! Runner thật (I-2): `tos_win::winget` (phân giải `winget.exe` theo danh tính gói App Installer, kiểm nguồn, chạy
+//! tiến trình có thời gian chờ và dừng cây tiến trình, ảnh chụp khóa Uninstall, thư mục `download`), nối vào
+//! [`WingetRunner`]/[`ManifestFetch`] ở `crate::install_win`. Chưa có ở đây (việc sau): vòng `Installing` và applier
+//! hoàn tác (I-3, làn C). **Đọc manifest YAML** cho điều kiện (f): [`read_manifest_codes`]
 //! (bộ đọc `serde_norway`, chỉ các trường cần, có giới hạn kích thước và số installer).
 //!
 //! Quyết định chỉ bằng mã thoát và dữ liệu cấu trúc, không đọc chữ in ra của winget. Không log tên app, mã winget,
@@ -753,7 +754,12 @@ pub fn machine_codes(manifest: &ManifestCodes, runnable: &[Arch]) -> Option<Vec<
             None => return None,
             Some(a) if runnable.contains(&a) => {
                 declared_machine |= i.scope == Some(ManifestScope::Machine);
-                let mut c: Vec<String> = i.product_codes.iter().map(|s| s.to_lowercase()).collect();
+                // Hạ chữ ASCII, cùng cách so với tên khóa ở `proof_of_install` (`eq_ignore_ascii_case`).
+                let mut c: Vec<String> = i
+                    .product_codes
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
                 c.sort();
                 c.dedup();
                 sets.push(c);

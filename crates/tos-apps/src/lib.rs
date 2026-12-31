@@ -28,6 +28,8 @@ pub mod build;
 pub mod classify;
 pub mod heuristic;
 pub mod install;
+#[cfg(windows)]
+pub mod install_win;
 pub mod never;
 pub mod outlook;
 pub mod rules;
