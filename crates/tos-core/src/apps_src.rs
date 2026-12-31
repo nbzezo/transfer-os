@@ -10,8 +10,8 @@
 //!
 //! **Đọc trên bản chụp** (`read` ánh xạ đường thật vào bản chụp; không VSS thì chính đường thật): cây thư mục cài
 //! ([`BuildSource::walk_install`]), tệp của quy tắc, `.lnk` (gốc vị trí trên bản chụp), danh sách AppData/ProgramData
-//! cho heuristic, header PE, runtime, tìm tệp `.sys`, đăng ký lớp của user (`UsrClass.dat` chép từ bản chụp rồi nạp
-//! bản chép chỉ đọc, `classes::user_class_sources_from_snapshot`).
+//! cho heuristic, header PE, runtime, tìm tệp `.sys`, đăng ký lớp của user **không đăng nhập** (`UsrClass.dat` chép từ
+//! bản chụp rồi nạp bản chép chỉ đọc, `classes::user_class_sources_from_snapshot`).
 //!
 //! **Không đi ra ngoài bản chụp qua liên kết:** trước **mọi** lần tự liệt kê (đếm cây, tìm `.sys`, danh sách heuristic,
 //! thư mục cha của tệp quy tắc, PE, runtime), gốc và mọi thư mục cha dưới gốc ổ qua đúng kiểm của `walk`
@@ -25,13 +25,16 @@
 //! - `HKLM\SOFTWARE\Classes` (`machine_class_sources`) và khóa Uninstall (`read_inventory` trong `scan`);
 //! - HKCU của user cho `RegistryKey` (`SourceHive::user`: `HKEY_USERS\<SID>` hay bản chép `NTUSER.DAT` thật, C5);
 //! - danh sách `HKCU\Software` cho heuristic (`UserHive::open_with`: hive đã nạp, hay bản chép, bản chụp khi
-//!   `NTUSER.DAT` bị giữ). Chấp nhận vì danh sách chỉ dùng để **đoán** quy tắc, mục đoán mặc định không được chọn.
+//!   `NTUSER.DAT` bị giữ). Chấp nhận vì danh sách chỉ dùng để **đoán** quy tắc, mục đoán mặc định không được chọn;
+//! - đăng ký lớp của user **đang đăng nhập** (`HKEY_USERS\<SID>_Classes`): hive đang nạp bị khóa, bản chép từ bản chụp
+//!   thường bị `RegLoadAppKeyW` từ chối.
 //!
 //! Không bao giờ đọc HKCU của tiến trình này thay cho user khác.
 //!
 //! **Thiếu đăng ký lớp của user** (không mở được `UsrClass.dat`): `components_in` vẫn trả kết quả HKLM và của user mở
 //! được; app cài theo user đó bị hạ khỏi `CopyWhole` ([`WinAppSource::walk_install`] từ chối cây, [`apply_class_gaps`]
 //! đặt lý do [`REASON_USER_CLASSES_UNREADABLE`]); app cài cho cả máy giữ nguyên, thêm [`NOTE_USER_CLASSES_MISSING`].
+//! User không đăng nhập: `RegLoadAppKeyW` có thể từ chối hive (1009) → hạ app user, chờ việc sửa đường nạp hive chung.
 //!
 //! **Chưa làm:** `TaskCollection` chưa trả task bị bỏ vì lý do khác ngoài quá lớn (C8): các task đó chỉ có trong log của
 //! collector.
@@ -2104,23 +2107,38 @@ pub(crate) mod tests {
         assert_eq!(again, before);
     }
 
-    /// `WinAppSource::walk_install`: app cài theo user mà `UsrClass.dat` của user không mở được (không có file, SID giả
-    /// không nạp) → từ chối duyệt, ghi nhận thư mục; app cài cho cả máy duyệt bình thường.
+    /// `WinAppSource::walk_install`: app cài theo user mà `UsrClass.dat` của user không mở được (không có file; tệp có
+    /// mà nạp lỗi, như `RegLoadAppKeyW` 1009 trên máy thật; SID giả không nạp) → từ chối duyệt, ghi nhận thư mục, không
+    /// panic; app cài cho cả máy duyệt bình thường.
     #[test]
     fn walk_install_refuses_user_app_without_classes() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("an");
+        let home2 = tmp.path().join("binh");
         let pf_dir = tmp.path().join("PF");
         fs::create_dir_all(home.join(r"AppData\Local\Programs\Beta")).unwrap();
+        fs::create_dir_all(home2.join(r"AppData\Local\Programs\Gamma")).unwrap();
+        let hive2 = home2.join(tos_win::settings::classes::USR_CLASS_DAT);
+        fs::create_dir_all(hive2.parent().unwrap()).unwrap();
+        fs::write(&hive2, vec![0u8; 8192]).unwrap();
         fs::create_dir_all(pf_dir.join("Acme")).unwrap();
         fs::write(pf_dir.join(r"Acme\a.exe"), b"MZ").unwrap();
-        let u = [user(1001, &home.to_string_lossy())];
+        let u = [
+            user(1001, &home.to_string_lossy()),
+            user(1002, &home2.to_string_lossy()),
+        ];
         let roots =
             AppRoots::from_table(vec![(PathRoot::ProgramFiles, pf_dir.clone())]).with_users(&u);
         let beta =
             LogicalPath::new(PathRoot::Profile(sid(1001)), r"AppData\Local\Programs\Beta").unwrap();
+        let gamma = LogicalPath::new(
+            PathRoot::Profile(sid(1002)),
+            r"AppData\Local\Programs\Gamma",
+        )
+        .unwrap();
         let scopes = vec![
             (beta.clone(), Scope::User(sid(1001))),
+            (gamma.clone(), Scope::User(sid(1002))),
             (pf("Acme"), Scope::Machine),
         ];
         let live = |p: &Path| Some(p.to_path_buf());
@@ -2130,7 +2148,11 @@ pub(crate) mod tests {
             src.walk_install(&beta, 100),
             Err(WalkError::Failed(_))
         ));
-        assert_eq!(src.refused(), [beta]);
+        assert!(matches!(
+            src.walk_install(&gamma, 100),
+            Err(WalkError::Failed(_))
+        ));
+        assert_eq!(src.refused(), [beta, gamma]);
         assert_eq!(src.walk_install(&pf("Acme"), 100).unwrap().items.len(), 2);
         assert!(src.any_user_classes_missing());
     }

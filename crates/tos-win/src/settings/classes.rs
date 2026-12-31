@@ -2385,9 +2385,16 @@ impl UserClasses {
 }
 
 /// Mở đăng ký lớp của `user`, chỉ đọc:
-/// - có `snapshot`: chép `UsrClass.dat` (kèm `.LOG1`/`.LOG2`) **từ bản chụp** ra thư mục tạm riêng (`HiveCopy`, ADR 0018
-///   mục 4, như `NTUSER.DAT` của `profile::UserHive`) rồi nạp bản chép bằng `RegLoadAppKeyW`; không đọc hive thật;
-/// - không có (chạy không VSS, test): `HKEY_USERS\<SID>_Classes` nếu user đang đăng nhập, không thì bản chép của file thật.
+/// - user đang đăng nhập (`HKEY_USERS\<SID>_Classes` đã nạp): đọc thẳng khóa đó, **kể cả khi có `snapshot`** (ngoại lệ
+///   đọc sống, như danh sách `HKCU\Software`: hive đang nạp bị khóa, bản chép từ bản chụp thường bị `RegLoadAppKeyW`
+///   từ chối, xem dưới);
+/// - không thì, có `snapshot`: chép `UsrClass.dat` (kèm `.LOG1`/`.LOG2`) **từ bản chụp** ra thư mục tạm riêng
+///   (`HiveCopy`, ADR 0018 mục 4, như `NTUSER.DAT` của `profile::UserHive`) rồi nạp bản chép bằng `RegLoadAppKeyW`;
+///   thư mục cha hay tệp là liên kết → `Err` ([`check_snapshot_hive`]);
+/// - không có bản chụp (test): bản chép của file thật.
+///
+/// User không đăng nhập: `RegLoadAppKeyW` có thể từ chối hive của tài khoản đã từng đăng nhập (lỗi 1009, hive có nhiều
+/// security descriptor) → `Err`, bên gọi hạ app cài theo user đó (fail-closed); chờ việc sửa đường nạp hive chung (làn W).
 ///
 /// Không ghi gì vào máy nguồn. Đọc file của user khác cần admin (`SeBackupPrivilege`). Lỗi không kèm đường dẫn bản chép.
 pub fn user_class_sources_from_snapshot(
@@ -2397,6 +2404,14 @@ pub fn user_class_sources_from_snapshot(
     if !crate::profile::is_user_sid(&user.sid.0) {
         return Err(crate::WinError::Invalid("SID không phải của user".into()));
     }
+    if let Ok(root) = RegKey::predef(winreg::enums::HKEY_USERS)
+        .open_subkey_with_flags(format!("{}_Classes", user.sid.0), KEY_READ)
+    {
+        return Ok(UserClasses {
+            sources: user_class_sources(user.sid.clone(), root),
+            _temp: None,
+        });
+    }
     let file = Path::new(&user.profile_dir).join(USR_CLASS_DAT);
     let at = match snapshot {
         Some(s) => {
@@ -2404,17 +2419,7 @@ pub fn user_class_sources_from_snapshot(
             check_snapshot_hive(&at)?;
             at
         }
-        None => {
-            if let Ok(root) = RegKey::predef(winreg::enums::HKEY_USERS)
-                .open_subkey_with_flags(format!("{}_Classes", user.sid.0), KEY_READ)
-            {
-                return Ok(UserClasses {
-                    sources: user_class_sources(user.sid.clone(), root),
-                    _temp: None,
-                });
-            }
-            file
-        }
+        None => file,
     };
     let temp = crate::hive_copy::HiveCopy::of(&at)?;
     let root = RegKey::load_app_key_with_flags(temp.hive_path(), KEY_READ, 0)
@@ -5369,6 +5374,26 @@ mod tests {
         assert!(user_class_sources_from_snapshot(&bad, None).is_err());
     }
 
+    /// Hive lớp của user không nạp được (tệp hỏng; trên máy thật: `RegLoadAppKeyW` 1009 với hive của tài khoản đã từng
+    /// đăng nhập): `Err` có lý do cố định, không panic, không để lại bản chép.
+    #[test]
+    fn corrupt_user_hive_is_err() {
+        let dir = TempDir::new("tos-test-usrclass-bad").unwrap();
+        let file = dir.0.join(USR_CLASS_DAT);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![0u8; 8192]).unwrap();
+        let user = tos_model::UserProfile {
+            sid: Sid("S-1-5-21-1-2-3-1002".into()),
+            account: r"MAY\binh".into(),
+            profile_dir: dir.0.to_string_lossy().into_owned(),
+            is_domain: false,
+        };
+        let Err(e) = user_class_sources_from_snapshot(&user, None) else {
+            panic!("hive hỏng phải lỗi");
+        };
+        assert!(e.to_string().contains("nạp hive lớp của user"), "{e}");
+    }
+
     /// Soát #241 lần 4: cổng trước `HiveCopy::of` ở nhánh bản chụp. `AppData\Local` của hồ sơ là junction (về đường
     /// tuyệt đối khác) → `Err` (đi nhánh "không đọc được lớp của user", không chép gì); `.LOG1` là liên kết → `Err`;
     /// cây thật, không có `.LOG*` → `Ok`.
@@ -5408,10 +5433,36 @@ mod tests {
         assert!(check_snapshot_hive(&hive).is_err());
     }
 
-    /// `UsrClass.dat` của user đang chạy test **từ bản chụp VSS** (file thật đang bị giữ): mở được, có gốc Classes.
+    /// Thư mục `HiveCopy` của tiến trình này còn trong `%TEMP%` (test VM chạy một luồng: không đua với test khác).
+    fn hive_copies_left() -> Vec<std::ffi::OsString> {
+        let head = format!("{}{}-", crate::hive_copy::PREFIX, std::process::id());
+        fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .filter(|n| n.to_string_lossy().starts_with(&head))
+            .collect()
+    }
+
+    /// Hồ sơ của tài khoản `account` (phần sau `\`, không phân biệt hoa thường).
+    fn profile_of(account: &str) -> tos_model::UserProfile {
+        crate::profile::list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.user)
+            .find(|u| {
+                u.account
+                    .rsplit('\\')
+                    .next()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(account))
+            })
+            .unwrap_or_else(|| panic!("không có hồ sơ của {account}"))
+    }
+
+    /// (a) User **đang đăng nhập** (user chạy test), có bản chụp VSS: đọc thẳng `HKEY_USERS\<SID>_Classes` (không chép
+    /// hive), có gốc Classes, liệt kê được; không để lại bản chép.
     #[test]
-    #[ignore = "chỉ chạy trên VM: cần admin (VSS) để chụp ổ hệ thống"]
-    fn vm_user_classes_from_snapshot() {
+    #[ignore = "chỉ chạy trên VM/máy thật: cần admin (VSS) để chụp ổ hệ thống"]
+    fn vm_user_classes_of_logged_in_user() {
         let me = crate::profile::current_user_sid().unwrap();
         let user = crate::profile::list_profiles()
             .unwrap()
@@ -5426,7 +5477,10 @@ mod tests {
         )
         .unwrap();
         let uc = user_class_sources_from_snapshot(&user, Some(&snap)).unwrap();
-        assert!(uc._temp.is_some(), "phải là bản chép từ bản chụp");
+        assert!(
+            uc._temp.is_none(),
+            "user đang đăng nhập phải đọc HKEY_USERS\\<SID>_Classes (phiên chạy test chưa nạp hive lớp?)"
+        );
         assert!(!uc.sources().is_empty());
         assert!(
             uc.sources()
@@ -5437,5 +5491,53 @@ mod tests {
         collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
         drop(uc);
         drop(snap);
+        assert!(hive_copies_left().is_empty());
+    }
+
+    /// (b) User **đã từng đăng nhập rồi đăng xuất** (`TOS_VM_SIGNED_OUT_USER=<tên tài khoản>`; không phải tài khoản chỉ
+    /// tạo bằng `CreateProfile`), có bản chụp VSS: chép `UsrClass.dat` từ bản chụp rồi nạp. Đọc được, hoặc `Err` sạch:
+    /// không để lại bản chép, không nạp hive lớp vào `HKEY_USERS`.
+    ///
+    /// Kỳ vọng tạm do lỗi `RegLoadAppKeyW` 1009 với hive nhiều security descriptor. Khi việc sửa đường nạp hive chung
+    /// (làn W) gộp, đổi thành: đọc được.
+    #[test]
+    #[ignore = "chỉ chạy trên máy thật: cần admin (VSS) và tài khoản đã đăng nhập rồi đăng xuất (TOS_VM_SIGNED_OUT_USER)"]
+    fn vm_user_classes_of_signed_out_user() {
+        let account = std::env::var("TOS_VM_SIGNED_OUT_USER")
+            .expect("đặt TOS_VM_SIGNED_OUT_USER=<tên tài khoản đã đăng nhập rồi đăng xuất>");
+        let user = profile_of(&account);
+        let hku = RegKey::predef(winreg::enums::HKEY_USERS);
+        let classes = format!("{}_Classes", user.sid.0);
+        assert!(
+            hku.open_subkey_with_flags(&classes, KEY_READ).is_err(),
+            "tài khoản phải đăng xuất (hive lớp chưa nạp)"
+        );
+        assert!(
+            Path::new(&user.profile_dir).join(USR_CLASS_DAT).is_file(),
+            "tài khoản phải từng đăng nhập (có UsrClass.dat)"
+        );
+        let snap = crate::vss::Snapshot::create_with(
+            &[Path::new(&user.profile_dir)],
+            &crate::vss::SnapshotOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        match user_class_sources_from_snapshot(&user, Some(&snap)) {
+            Ok(uc) => {
+                assert!(uc._temp.is_some(), "phải là bản chép từ bản chụp");
+                assert!(!uc.sources().is_empty());
+                collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
+            }
+            Err(e) => {
+                // TODO(hive-1009): đổi kỳ vọng thành đọc được (kỳ vọng tạm, không phải hành vi mong muốn).
+                eprintln!("không đọc được hive lớp (kỳ vọng tạm, hive-1009): {e}");
+            }
+        }
+        drop(snap);
+        assert!(hive_copies_left().is_empty(), "còn bản chép hive");
+        assert!(
+            hku.open_subkey_with_flags(&classes, KEY_READ).is_err(),
+            "không được nạp hive lớp vào HKEY_USERS"
+        );
     }
 }
