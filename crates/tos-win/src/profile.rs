@@ -421,6 +421,7 @@ impl UserHive {
     }
 
     /// Gốc hive (chỉ đọc). Handle mở từ đây phải đóng trước khi `UserHive` drop (giữ hive/thư mục tạm).
+    #[allow(dead_code)] // C3a bỏ người dùng cuối; giữ lại cho nhánh R-P5-17 (`lane/w-hive-dang-xuat`) đang sửa file này
     pub(crate) fn root(&self) -> &RegKey {
         &self.key
     }

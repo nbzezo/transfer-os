@@ -988,9 +988,20 @@ pub fn apply(
         if stop_at == Some(n) {
             return Err(anyhow::anyhow!("test: dừng giữa lúc áp (mục {n})"));
         }
-        let r = if let Some(r) = tos_core::tier_b::precheck(item, &job.ctx) {
-            // Mục tầng B sai ngữ cảnh hoặc thiếu ngữ cảnh app (ADR 0014; PR C): không gọi applier, không ghi journal. Không vào
-            // `manual_items` (việc làm tay "đăng nhập tài khoản" của R-P2-11 không đúng với nó).
+        let routed = match tos_core::app_apply::route(&job, item) {
+            tos_core::app_apply::Route::Apply => None,
+            tos_core::app_apply::Route::Done(r) => Some(r),
+            // shortcut: tos-cli giữ `Plan.apps` rỗng và không đặt `run_id` (chốt C3), nên `route` không bao giờ hoãn; khi
+            // CLI chọn được app thì nối `app_apply::run_apps` như agent.
+            tos_core::app_apply::Route::Defer => Some(ItemResult {
+                id: item.id,
+                status: ItemStatus::Manual,
+                message: Some(tos_core::tier_b::NOT_SUPPORTED.into()),
+            }),
+        };
+        let r = if let Some(r) = routed {
+            // Mục tầng B (ADR 0014; PR C3a): không gọi applier, không ghi journal. Không vào `manual_items` (việc làm tay
+            // "đăng nhập tài khoản" của R-P2-11 không đúng với nó).
             r
         } else if settings::is_manual(item, &job.ctx) {
             // R-P2-11: không gọi applier, không ghi journal.

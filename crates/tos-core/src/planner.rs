@@ -10,6 +10,7 @@ use tos_model::{
     RunContext, SettingItem, Sid, Tier, UserProfile,
 };
 
+use crate::app_apply::{Components, components};
 use crate::tier_b::{AppInputs, AppPlan, PackageOrigin, plan_apps};
 
 /// Bản dựng thấp nhất được hỗ trợ: Windows 10 22H2.
@@ -137,6 +138,26 @@ pub trait DestProbe {
         let _ = sddl;
         false
     }
+
+    // ---- Vòng áp app chép nguyên khối (ADR 0014 mục 2.10, 6; PR C3a) ----------------------------
+    // Mặc định từ chối: service không đọc được phụ thuộc thì không tạo, phụ thuộc coi như thiếu.
+
+    /// `dependencies` của mục service theo payload (tên service, hay `+Nhóm`). Payload hỏng → `Err`.
+    fn service_dependencies(&self, item: &SettingItem) -> Result<Vec<String>, String> {
+        let _ = item;
+        Err(NOT_PROBED.into())
+    }
+    /// Máy đích đã có service `name` (chỉ đọc, `OpenServiceW`). Lỗi dò → `Err` (nơi gọi coi như thiếu).
+    fn service_exists(&self, name: &str) -> Result<bool, String> {
+        let _ = name;
+        Err(NOT_PROBED.into())
+    }
+    /// Thứ tự tạo của mục `class_registration` (mục 6): type_lib 0, clsid 1, prog_id 2, file_ext 3;
+    /// không đọc được → `None` (xếp sau).
+    fn class_rank(&self, item: &SettingItem) -> Option<u8> {
+        let _ = item;
+        None
+    }
 }
 
 /// Lý do lỗi của các phương thức dò mặc định của [`DestProbe`].
@@ -168,6 +189,9 @@ pub struct Job {
     /// Nguồn gốc gói (ADR 0014 mục 2.9). Planner luôn đặt `PlainFile`; **bên mở gói** đặt lại khi
     /// có bằng chứng (PR C3), không suy từ gói hay thư mục.
     pub origin: PackageOrigin,
+    /// Thông tin mục tầng B của `items` dò qua `DestProbe` (chạy quyền cao, thứ tự class, phụ thuộc
+    /// service; PR C3a): vòng áp theo app (`crate::app_apply`) dùng.
+    pub components: Components,
 }
 
 impl Job {
@@ -353,6 +377,8 @@ pub fn plan_with(
         on_conflict: plan.on_conflict,
         // ADR 0010 mục 2: applier chỉ đọc base64 cũ trong payload khi gói bản 1.
         manifest_version: manifest.schema_version,
+        // ADR 0014 mục 2.2: mã gói vào bản ghi của applier tầng B. `run_id` do bên áp đặt mỗi lần `start`.
+        package_id: manifest.package_id.clone(),
         ..Default::default()
     };
     // Gốc hồ sơ sắp tạo: chỉ để tính chỗ trống, không vào `ctx`.
@@ -844,6 +870,7 @@ pub fn plan_with(
         probe,
     });
     copy_blocked_checks(&app_plans, &mut checks);
+    let components = components(&items, probe);
     let mut checks = checks.0;
     checks.sort_by_key(|c| (c.severity, c.code));
 
@@ -859,6 +886,7 @@ pub fn plan_with(
         estimate_secs: estimate_ms.div_ceil(1000),
         apps: app_plans,
         origin: PackageOrigin::PlainFile,
+        components,
     }
 }
 

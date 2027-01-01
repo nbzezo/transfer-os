@@ -2938,57 +2938,41 @@ fn session_owners_cover_setting_appliers() {
     }
 }
 
-/// Định tuyến mục tầng B trong `apply_job` (ADR 0014; PR C), theo đúng thứ tự ở đó: `tier_b::precheck` trước, rồi
-/// `is_user_setting`. Khi đã có ngữ cảnh app: lối tắt và đăng ký lớp của user đi phiên user (bảng phiên có dòng),
-/// của máy thì agent áp; service và task mang `context = User` (gói lạ) bị chặn `Failed`, không đi phiên; mang
-/// `context = Admin` thì agent áp. Thiếu ngữ cảnh app → `Manual`, không đi đâu.
+/// Mục tầng B trong `apply_job` (ADR 0014; PR C3a; định tuyến đầy đủ ở `tos_core::app_apply`): lối tắt và đăng ký lớp
+/// của user đi phiên user (bảng phiên có dòng), của máy thì agent áp; service và task mang `context = User` (gói lạ) bị
+/// chặn `Failed`, không đi phiên; mang `context = Admin` thì agent áp.
 #[test]
 fn tier_b_items_route_by_context() {
-    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED, precheck};
-    let app = tos_model::ApplyContext {
-        run_id: "0123456789abcdef0123456789abcdef".into(),
-        install_dir: Some(r"c:\program files\acme".into()),
-        ..Default::default()
-    };
-    let none = tos_model::ApplyContext::default();
+    use tos_core::tier_b::{ADMIN_ONLY_IN_USER, wrong_context};
     for (kind, name) in [
         (SettingKind::Shortcut, "shortcut"),
         (SettingKind::ClassRegistration, "class_registration"),
     ] {
         let user = setting(1, RunContext::User, kind, "x");
-        assert!(precheck(&user, &app).is_none(), "{kind:?}");
+        assert!(wrong_context(&user).is_none(), "{kind:?}");
         assert!(is_user_setting(&user), "{kind:?}");
         assert!(SESSION_OWNERS.iter().any(|&(o, _)| o == name), "{name}");
+        assert!(TIER_B_SESSION.contains(&format!("session:{name}").as_str()));
         let machine = setting(2, RunContext::Admin, kind, "x");
-        assert!(precheck(&machine, &app).is_none(), "{kind:?}");
         assert!(!is_user_setting(&machine), "{kind:?}");
-        for item in [&user, &machine] {
-            let r = precheck(item, &none).unwrap();
-            assert_eq!(
-                (r.status, r.message.as_deref()),
-                (ItemStatus::Manual, Some(NOT_SUPPORTED))
-            );
-        }
     }
     for kind in [SettingKind::Service, SettingKind::ScheduledTask] {
         let user = setting(3, RunContext::User, kind, "x");
-        for ctx in [&app, &none] {
-            let r = precheck(&user, ctx).expect("chặn trước khi đi phiên");
-            assert_eq!(
-                (r.id, r.status, r.message.as_deref()),
-                (ItemId(3), ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER))
-            );
-        }
+        let r = wrong_context(&user).expect("chặn trước khi đi phiên");
+        assert_eq!(
+            (r.id, r.status, r.message.as_deref()),
+            (ItemId(3), ItemStatus::Failed, Some(ADMIN_ONLY_IN_USER))
+        );
         let admin = setting(4, RunContext::Admin, kind, "x");
-        assert!(precheck(&admin, &app).is_none(), "{kind:?}");
+        assert!(wrong_context(&admin).is_none(), "{kind:?}");
         assert!(!is_user_setting(&admin), "{kind:?}");
     }
 }
 
-/// Mục tầng B qua vòng áp thật (`apply_job`, ADR 0014; PR C): khi lõi chưa dựng ngữ cảnh app, mọi mục 4 loại thành
-/// `Manual`, service mang `context = User` (gói tự dựng) thành `Failed`; không mục nào tới applier (mục không có applier
+/// Mục tầng B qua vòng áp thật (`apply_job`, ADR 0014; PR C3a): app không chép nguyên khối (hay lõi chưa có mã lần
+/// chạy), mọi mục 4 loại thành `Manual`, service mang `context = User` (gói tự dựng) thành `Failed`; không mục nào tới applier (mục không có applier
 /// sẽ ra `Failed` "chưa áp được"), không phát `UserTask` dù GUI của đúng user đang nối, không ghi bước journal cài đặt.
-/// Bỏ `tier_b::precheck` hay đặt nó sau `is_user_setting` thì test đỏ.
+/// Bỏ `app_apply::route` hay đặt nó sau `is_user_setting` thì test đỏ.
 #[test]
 fn tier_b_items_are_blocked_in_apply_job() {
     use tos_core::tier_b::{ADMIN_ONLY_IN_USER, NOT_SUPPORTED};
@@ -4477,5 +4461,113 @@ fn new_data_dir_is_created_by_real_fs() {
     );
     for c in tos_core::DATA_CHILDREN {
         assert!(l.root.join("data").join(c).is_dir(), "{c}");
+    }
+}
+
+/// Chốt C3: bước tầng B của user hoàn tác qua phiên mà lỗi (không có GUI của đúng user, GUI trả lỗi, phiên đóng giữa
+/// chừng, lệnh dừng) → `UndoBlocked` giữ đúng `install_dir` của bản ghi, lý do không kèm SID; bước phiên loại khác giữ
+/// lỗi cũ.
+#[test]
+fn tier_b_session_undo_errors_keep_install_dir() {
+    let tasks = Mutex::new(Tasks {
+        open: BTreeMap::new(),
+        next: 0,
+        backups: None,
+    });
+    let emit: Emit = Arc::new(|_| {});
+    let ctrl = Control::default();
+    let user = Sid(NEW.into());
+    let dir = r"C:\Program Files\Acme";
+    let step = |owner: &str| JournalEntry {
+        owner: owner.into(),
+        user: Some(user.clone()),
+        action: JournalAction::Setting {
+            kind: SettingKind::Shortcut,
+            name: "x".into(),
+            undo: serde_json::json!({ "root": "start_menu", "install_dir": dir }),
+        },
+    };
+    let su = |gui: Option<&'static Sid>, name: &'static str| SessionUndo {
+        name,
+        owner: "shortcut",
+        tasks: &tasks,
+        emit: &emit,
+        gui_user: gui,
+        ctrl: &ctrl,
+    };
+    let blocked = |r: Result<(), ModelError>| match r {
+        Err(ModelError::UndoBlocked { reason, keep }) => {
+            assert!(!reason.contains(NEW), "{reason}");
+            assert_eq!(keep, vec![PathBuf::from(dir)]);
+        }
+        other => panic!("cần UndoBlocked, có {other:?}"),
+    };
+    // Không có GUI của user đó.
+    blocked(su(None, "session:shortcut").undo(&step("session:shortcut")));
+    blocked(su(None, "session:class_registration").undo(&step("session:class_registration")));
+    // Loại khác: lỗi cũ (kèm tài khoản), không giữ gì.
+    assert!(matches!(
+        su(None, "session:certificate").undo(&step("session:certificate")),
+        Err(ModelError::Other(_))
+    ));
+    static GUI: std::sync::LazyLock<Sid> = std::sync::LazyLock::new(|| Sid(NEW.into()));
+    // GUI trả lỗi; phiên đóng giữa chừng (task đóng, không kết quả).
+    for answer in [Some("lỗi applier giả"), None] {
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                loop {
+                    let mut t = lock(&tasks);
+                    if let Some(id) = t.open.keys().next().copied() {
+                        let task = t.close(id).unwrap();
+                        if let Some(m) = answer {
+                            task.reply
+                                .unwrap()
+                                .send(UserTaskOutcome::Failed { message: m.into() })
+                                .unwrap();
+                        }
+                        break;
+                    }
+                    drop(t);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            blocked(su(Some(&GUI), "session:shortcut").undo(&step("session:shortcut")));
+        });
+    }
+    // Lệnh dừng.
+    ctrl.cancel.store(true, Ordering::Release);
+    blocked(su(Some(&GUI), "session:class_registration").undo(&step("session:class_registration")));
+    assert!(lock(&tasks).open.is_empty());
+}
+
+/// Chốt C3: bước tầng B của user thiếu `install_dir` (hay rỗng) → journal hỏng, không hoàn tác gì; loại khác không xét.
+#[test]
+fn tier_b_session_step_without_install_dir_is_broken() {
+    let step = |owner: &str, undo: serde_json::Value| JournalEntry {
+        owner: owner.into(),
+        user: None,
+        action: JournalAction::Setting {
+            kind: SettingKind::Shortcut,
+            name: "x".into(),
+            undo,
+        },
+    };
+    let ok = step(
+        "session:shortcut",
+        serde_json::json!({ "install_dir": r"C:\A" }),
+    );
+    assert!(!broken_session_step(std::slice::from_ref(&ok)));
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({ "install_dir": "" }),
+    ] {
+        for owner in TIER_B_SESSION {
+            assert!(broken_session_step(&[ok.clone(), step(owner, bad.clone())]));
+        }
+        assert!(!broken_session_step(&[step(
+            "session:certificate",
+            bad.clone()
+        )]));
+        assert!(!broken_session_step(&[step("shortcut", bad)]));
     }
 }

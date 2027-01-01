@@ -763,6 +763,10 @@ pub struct ClassKeyUndo {
     pub marker: String,
     pub key: String,
     pub values: Vec<ClassUndoValue>,
+    /// Thư mục cài của app (như bản ghi sở hữu gốc): hoàn tác qua phiên user lỗi thì lõi giữ thư mục này
+    /// (ADR 0014 mục 2.4; C3). Bản ghi cũ không có trường → rỗng.
+    #[serde(default)]
+    pub install_dir: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -788,6 +792,10 @@ pub struct ClassGuard {
 #[serde(deny_unknown_fields)]
 pub struct ClassAdded {
     pub added: (ClassScope, ClassView, String, String, String),
+    /// Thư mục cài của app (như bản ghi sở hữu gốc): hoàn tác qua phiên user lỗi thì lõi giữ thư mục này
+    /// (ADR 0014 mục 2.4; C3). Bản ghi cũ không có trường → rỗng.
+    #[serde(default)]
+    pub install_dir: String,
 }
 
 impl fmt::Debug for ClassAdded {
@@ -806,6 +814,10 @@ impl fmt::Debug for ClassAdded {
 #[serde(deny_unknown_fields)]
 pub struct ClassAddedKey {
     pub added_key: (ClassScope, ClassView, String),
+    /// Thư mục cài của app (như bản ghi sở hữu gốc): hoàn tác qua phiên user lỗi thì lõi giữ thư mục này
+    /// (ADR 0014 mục 2.4; C3). Bản ghi cũ không có trường → rỗng.
+    #[serde(default)]
+    pub install_dir: String,
 }
 
 /// Một bản ghi journal của `class_registration`, phân biệt theo trường.
@@ -1102,10 +1114,13 @@ fn exists(base: &RegKey, root: &str, view: ClassView) -> io::Result<Option<RegKe
 ///   `HKEY_USERS\<SID>_Classes` **mở thẳng** (chỗ applier thật sự ghi qua liên kết), không đi theo liên
 ///   kết; liên kết khác → `Ok(true)`.
 /// - `User`, hive chưa nạp: ProfileList không có khóa của SID → `Ok(false)` (chưa có hồ sơ, tạo lúc
-///   áp); có thì `Software\Classes` trong **bản chép** của `NTUSER.DAT` (không nạp file gốc).
+///   áp); có hồ sơ → dò trên **bản chép** `UsrClass.dat` của hồ sơ ([`user_class_sources_from_snapshot`]
+///   không bản chụp; `native` ở gốc hive, `wow64_32` dưới `Wow6432Node`). Class của user nằm ở
+///   `UsrClass.dat`, không ở `NTUSER.DAT\Software\Classes`. Không nạp được bản chép (thiếu tệp, lỗi
+///   1009 của `RegLoadAppKeyW`, R-P5-17) → `Err` (planner chặn chép, fail-closed).
 ///
-/// Không có → `Ok(false)`; lỗi khác (mở `HKEY_USERS`, đọc ProfileList, không có `ProfileImagePath`,
-/// chép/nạp hive) → `Err`.
+/// Không có → `Ok(false)`; lỗi khác (mở `HKEY_USERS`, đọc ProfileList, không có `ProfileImagePath`)
+/// → `Err`.
 pub fn root_exists(
     scope: ClassScope,
     view: ClassView,
@@ -1139,20 +1154,35 @@ pub fn root_exists(
     if let Some(found) = loaded_user_root_exists(&RegKey::predef(HKEY_USERS), sid, root, view)? {
         return Ok(found);
     }
-    let dir = match crate::profile::profile_state(sid).map_err(io::Error::other)? {
-        None => return Ok(false),
+    match crate::profile::profile_state(sid).map_err(io::Error::other)? {
+        None => Ok(false),
         Some(crate::profile::ProfileEntry { path: None }) => {
-            return Err(invalid("ProfileList không ghi thư mục hồ sơ"));
+            Err(invalid("ProfileList không ghi thư mục hồ sơ"))
         }
-        Some(crate::profile::ProfileEntry { path: Some(p) }) => p,
+        Some(crate::profile::ProfileEntry { path: Some(dir) }) => {
+            let user = tos_model::UserProfile {
+                sid: sid.clone(),
+                account: String::new(),
+                profile_dir: dir,
+                is_domain: false,
+            };
+            let classes =
+                user_class_sources_from_snapshot(&user, None).map_err(io::Error::other)?;
+            root_in_sources(classes.sources(), root, view)
+        }
+    }
+}
+
+/// Gốc `root` có trong gốc Classes của một hive nạp riêng (`user_class_sources`): nhánh `view`; hive không có
+/// `Wow6432Node` → không có gốc 32 bit. Hive nạp riêng không có chuyển hướng WOW64 nên đi khóa như nhánh gốc.
+fn root_in_sources(sources: &[ClassSource], root: &str, view: ClassView) -> io::Result<bool> {
+    let Some(src) = sources.iter().find(|s| s.view == view) else {
+        return Ok(false);
     };
-    let hive = crate::profile::UserHive::load_copy(&std::path::Path::new(&dir).join("NTUSER.DAT"))
-        .map_err(io::Error::other)?;
-    found(walk_nolink(
-        hive.root(),
-        &format!(r"{USER_CLASSES}\{root}"),
-        view,
-    )?)
+    Ok(match walk_nolink(&src.key, root, ClassView::Native)? {
+        Walk::Missing => false,
+        Walk::Link | Walk::Found(_) => true,
+    })
 }
 
 /// Nhánh user **đang đăng nhập** của [`root_exists`] dưới `hku` (thật: `HKEY_USERS`; test: khóa tạm).
@@ -1673,6 +1703,7 @@ fn add_open_with(
     reg: &ClassRegistry,
     p: &ClassPayload,
     user: Option<&Sid>,
+    install_dir: &str,
     sink: &mut Sink<'_>,
     hooks: &Hooks<'_>,
 ) -> Result<ClassApplyOutcome, ModelError> {
@@ -1714,6 +1745,7 @@ fn add_open_with(
         None => {
             sink(ClassRecord::AddedKey(ClassAddedKey {
                 added_key: (p.scope, p.view, root.to_string()),
+                install_dir: install_dir.to_string(),
             }))?;
             if hooks.hit(Step::AddedKeyRecorded) {
                 return Ok(crashed());
@@ -1735,6 +1767,7 @@ fn add_open_with(
                 name.clone(),
                 String::new(),
             ),
+            install_dir: install_dir.to_string(),
         }))?;
         if hooks.hit(Step::AddedRecorded(i)) {
             return Ok(crashed());
@@ -1836,7 +1869,7 @@ fn apply_inner(
     if let Some((found, key)) = existing {
         if p.class == ClassKind::FileExt {
             return if found == p.scope {
-                add_open_with(reg, p, user, sink, hooks)
+                add_open_with(reg, p, user, env.install_dir, sink, hooks)
             } else {
                 Ok(outcome(
                     ItemStatus::Skipped,
@@ -1912,6 +1945,7 @@ fn apply_inner(
                     data: data.clone(),
                 })
                 .collect(),
+            install_dir: env.install_dir.to_string(),
         }))?;
         if hooks.hit(Step::KeyRecorded(i)) {
             return Ok(crashed());
@@ -3330,6 +3364,7 @@ mod tests {
                 name: String::new(),
                 data: format!(r#""C:\x.exe" {SECRET}"#),
             }],
+            install_dir: String::new(),
         });
         assert!(!format!("{rec:?}").contains("test-secret"));
         let added = ClassRecord::Added(ClassAdded {
@@ -3340,6 +3375,7 @@ mod tests {
                 "Acme.Doc".into(),
                 "test-secret".into(),
             ),
+            install_dir: String::new(),
         });
         assert!(!format!("{added:?}").contains("test-secret"));
         let built = BuiltKey {
@@ -3713,6 +3749,7 @@ mod tests {
                 name: "Acme.Doc".into(),
                 data: String::new(),
             }],
+            install_dir: r"c:\program files\acme".into(),
         });
         let guard = ClassRecord::Guard(ClassGuard {
             guard: ClassGuardTarget {
@@ -3730,9 +3767,11 @@ mod tests {
                 "Acme.Doc".into(),
                 String::new(),
             ),
+            install_dir: r"c:\program files\acme".into(),
         });
         let added_key = ClassRecord::AddedKey(ClassAddedKey {
             added_key: (ClassScope::Machine, ClassView::Native, ".acme".into()),
+            install_dir: r"c:\program files\acme".into(),
         });
         let forms = [
             (
@@ -3743,7 +3782,7 @@ mod tests {
             (
                 &k,
                 json!({"scope":"user","view":"native","root":".acme","marker":marker,"key":"OpenWithProgids",
-                       "values":[{"name":"Acme.Doc","data":""}]}),
+                       "values":[{"name":"Acme.Doc","data":""}],"install_dir":"c:\\program files\\acme"}),
             ),
             (
                 &guard,
@@ -3752,16 +3791,37 @@ mod tests {
             ),
             (
                 &added,
-                json!({"added":["user","native",".acme","Acme.Doc",""]}),
+                json!({"added":["user","native",".acme","Acme.Doc",""],
+                       "install_dir":"c:\\program files\\acme"}),
             ),
             (
                 &added_key,
-                json!({"added_key":["machine","native",".acme"]}),
+                json!({"added_key":["machine","native",".acme"],
+                       "install_dir":"c:\\program files\\acme"}),
             ),
         ];
         for (r, j) in forms {
             assert_eq!(serde_json::to_value(r).unwrap(), j);
             assert_eq!(&serde_json::from_value::<ClassRecord>(j).unwrap(), r);
+            r.validate().unwrap();
+        }
+        // Bản ghi trước C3 (không có `install_dir`) vẫn đọc được, trường rỗng; lõi coi bước phiên user thiếu thư mục
+        // cài là journal hỏng (không hoàn tác gì).
+        let old = [
+            json!({"scope":"user","view":"native","root":".acme","marker":marker,"key":"OpenWithProgids",
+                   "values":[]}),
+            json!({"added":["user","native",".acme","Acme.Doc",""]}),
+            json!({"added_key":["user","native",".acme"]}),
+        ];
+        for j in old {
+            let r = serde_json::from_value::<ClassRecord>(j.clone()).unwrap();
+            let dir = match &r {
+                ClassRecord::Key(k) => &k.install_dir,
+                ClassRecord::Added(a) => &a.install_dir,
+                ClassRecord::AddedKey(a) => &a.install_dir,
+                other => panic!("{other:?} từ {j}"),
+            };
+            assert!(dir.is_empty(), "{j}");
             r.validate().unwrap();
         }
         let ClassRecord::Owner(o) = &owner else {
@@ -3795,12 +3855,15 @@ mod tests {
                     "Acme.Doc".into(),
                     String::new(),
                 ),
+                install_dir: String::new(),
             }),
             ClassRecord::AddedKey(ClassAddedKey {
                 added_key: (ClassScope::Machine, ClassView::Native, "Acme.Doc".into()),
+                install_dir: String::new(),
             }),
             ClassRecord::AddedKey(ClassAddedKey {
                 added_key: (ClassScope::Machine, ClassView::Wow32, ".acme".into()),
+                install_dir: String::new(),
             }),
         ];
         let f = fix();
@@ -4497,6 +4560,22 @@ mod tests {
             None
         );
 
+        // Nhánh bản chép `UsrClass.dat` (gốc hive giả): nhánh gốc, `Wow6432Node`, liên kết → có.
+        tk.key(r"Usr\.acme");
+        let usr = tk.key("Usr");
+        let one = user_class_sources(sid.clone(), usr.open_subkey("").unwrap()).unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(root_in_sources(&one, ".acme", ClassView::Native).unwrap());
+        assert!(!root_in_sources(&one, ".khac", ClassView::Native).unwrap());
+        assert!(!root_in_sources(&one, r"CLSID\{A}", ClassView::Wow32).unwrap());
+        tk.key(r"Usr\Wow6432Node\CLSID\{A}");
+        let _ulnk = make_link(&usr, ".lnk", &target).unwrap();
+        let two = user_class_sources(sid.clone(), usr.open_subkey("").unwrap()).unwrap();
+        assert!(root_in_sources(&two, r"CLSID\{A}", ClassView::Wow32).unwrap());
+        assert!(!root_in_sources(&two, r"CLSID\{A}", ClassView::Native).unwrap());
+        assert!(!root_in_sources(&two, ".acme", ClassView::Wow32).unwrap());
+        assert!(root_in_sources(&two, ".lnk", ClassView::Native).unwrap());
+
         for bad in ["", r"CLSID\", r"\x"] {
             assert!(root_exists(ClassScope::Machine, ClassView::Native, bad, None).is_err());
         }
@@ -4520,6 +4599,21 @@ mod tests {
             assert!(!u(&me).unwrap());
         }
         assert!(!u(&Sid("S-1-5-21-1-2-3-987654".into())).unwrap());
+        // User có hồ sơ mà hive chưa nạp → dò trên bản chép `UsrClass.dat`: tên ngẫu nhiên không có, hay `Err` khi
+        // không nạp được bản chép (không quyền admin, lỗi 1009); không bao giờ "có". Máy chạy test có thể không có
+        // user như vậy.
+        let hku = RegKey::predef(HKEY_USERS);
+        let offline = crate::profile::list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.user.sid)
+            .find(|s| crate::profile::is_user_sid(&s.0) && hku.open_subkey(&s.0).is_err());
+        match offline {
+            Some(sid) => assert!(!u(&sid).unwrap_or(false)),
+            None => {
+                eprintln!("BỎ QUA ca user chưa đăng nhập: máy này không có hồ sơ nào chưa nạp hive")
+            }
+        }
     }
 
     #[test]

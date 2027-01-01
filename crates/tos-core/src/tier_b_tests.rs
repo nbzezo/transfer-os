@@ -41,80 +41,24 @@ fn app_ctx() -> ApplyContext {
     }
 }
 
+/// Service, task mang `context = User` (gói tự dựng): `Failed`; lối tắt, đăng ký lớp của user và mọi
+/// mục `Admin` không bị chặn ở bước này (định tuyến đầy đủ: `app_apply_tests`).
 #[test]
-fn not_ready_makes_all_four_kinds_manual_without_app_context() {
-    let kinds = [
-        SettingKind::Service,
-        SettingKind::ScheduledTask,
-        SettingKind::Shortcut,
-        SettingKind::ClassRegistration,
-    ];
-    for (n, kind) in kinds.into_iter().enumerate() {
-        let item = setting(n as u64, kind, "x");
-        for ctx in [
-            ApplyContext::default(),
-            ApplyContext {
-                run_id: String::new(),
-                ..app_ctx()
-            },
-            ApplyContext {
-                install_dir: None,
-                ..app_ctx()
-            },
-        ] {
-            let r = not_ready(&item, &ctx).expect("tầng B thiếu ngữ cảnh");
-            assert_eq!(r.id, item.id);
-            assert_eq!(r.status, ItemStatus::Manual);
-            assert_eq!(r.message.as_deref(), Some(NOT_SUPPORTED));
-        }
-        assert!(not_ready(&item, &app_ctx()).is_none(), "{kind:?}");
-    }
-}
-
-/// Service, task mang `context = User` (gói tự dựng): `Failed`, kể cả khi đủ ngữ cảnh app, trước
-/// `not_ready`; lối tắt, đăng ký lớp của user và mọi mục `Admin` không bị chặn ở bước này.
-#[test]
-fn precheck_fails_user_context_services_and_tasks() {
+fn wrong_context_fails_user_context_services_and_tasks() {
     for kind in [SettingKind::Service, SettingKind::ScheduledTask] {
         let mut item = setting(9, kind, "x");
         item.context = RunContext::User;
-        for ctx in [app_ctx(), ApplyContext::default()] {
-            let r = precheck(&item, &ctx).unwrap();
-            assert_eq!(r.status, ItemStatus::Failed);
-            assert_eq!(r.message.as_deref(), Some(ADMIN_ONLY_IN_USER));
-        }
+        let r = wrong_context(&item).unwrap();
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert_eq!(r.message.as_deref(), Some(ADMIN_ONLY_IN_USER));
         item.context = RunContext::Admin;
         assert!(wrong_context(&item).is_none());
-        assert!(precheck(&item, &app_ctx()).is_none());
     }
     for kind in [SettingKind::Shortcut, SettingKind::ClassRegistration] {
         let mut item = setting(9, kind, "x");
         item.context = RunContext::User;
         assert!(wrong_context(&item).is_none());
-        assert!(precheck(&item, &app_ctx()).is_none());
-        assert_eq!(
-            precheck(&item, &ApplyContext::default()).unwrap().status,
-            ItemStatus::Manual
-        );
     }
-}
-
-#[test]
-fn not_ready_ignores_other_items() {
-    let wifi = setting(1, SettingKind::WifiProfile, "Nhà");
-    assert!(not_ready(&wifi, &ApplyContext::default()).is_none());
-    let dir = Item {
-        kind: ItemKind::Directory(tos_model::DirItem {
-            path: tos_model::LogicalPath {
-                root: tos_model::PathRoot::ProgramFiles,
-                rel: "Acme".into(),
-            },
-            attributes: 0,
-            sddl: None,
-        }),
-        ..wifi
-    };
-    assert!(not_ready(&dir, &ApplyContext::default()).is_none());
 }
 
 #[test]

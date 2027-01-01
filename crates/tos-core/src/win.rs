@@ -274,6 +274,35 @@ impl DestProbe for WinProbe {
     fn sddl_secure(&self, sddl: &str) -> bool {
         guard::sddl_secure(sddl)
     }
+
+    fn service_dependencies(&self, item: &SettingItem) -> Result<Vec<String>, String> {
+        use serde::Deserialize as _;
+        use tos_win::settings::service;
+        let p = service::ServicePayload::deserialize(&item.payload)
+            .map_err(|_| "mục cài đặt hỏng".to_string())?;
+        Ok(p.dependencies)
+    }
+
+    /// Nhóm (`+Nhóm`) không dò: `Err`, coi như thiếu (fail-closed).
+    fn service_exists(&self, name: &str) -> Result<bool, String> {
+        use tos_win::settings::service;
+        if name.starts_with('+') {
+            return Err("không dò nhóm dịch vụ".into());
+        }
+        service::Scm::exists(&service::Win32Scm, name).map_err(|e| e.to_string())
+    }
+
+    fn class_rank(&self, item: &SettingItem) -> Option<u8> {
+        use serde::Deserialize as _;
+        use tos_win::settings::classes::{ClassKind, ClassPayload};
+        let p = ClassPayload::deserialize(&item.payload).ok()?;
+        Some(match p.class {
+            ClassKind::TypeLib => 0,
+            ClassKind::Clsid => 1,
+            ClassKind::ProgId => 2,
+            ClassKind::FileExt => 3,
+        })
+    }
 }
 
 /// Gộp khóa Uninstall cho [`WinProbe::uninstall_names`] (ADR 0014 mục 7): HKLM nhánh gốc, WOW6432Node,
@@ -419,8 +448,7 @@ impl TreeCache {
 /// Bốn applier tầng B (ADR 0014; PR C): service, task, đăng ký lớp dùng chung một [`TreeCache`]
 /// mới của lần gọi này; lối tắt không kiểm ACL. Đăng ký lớp ghi mục user vào HKCU của phiên
 /// (`ClassApplier::new`): mục user chỉ áp trong phiên user đích (GUI), hoàn tác qua phiên đó.
-/// Nơi gọi chặn mục tầng B thiếu ngữ cảnh app bằng [`crate::tier_b::not_ready`] trước khi tra
-/// applier.
+/// Nơi gọi định tuyến mục tầng B bằng [`crate::app_apply::route`] trước khi tra applier.
 pub fn setting_appliers() -> Vec<Box<dyn tos_model::Applier>> {
     setting_appliers_with(Arc::new(program_tree_secure))
 }
@@ -470,6 +498,12 @@ pub fn app_appliers() -> Vec<Box<dyn tos_model::Applier>> {
 /// gọi cảnh báo bằng `crate::signed_in_warnings`. Lỗi đọc → coi như đang đăng nhập (không âm thầm bỏ cảnh báo).
 pub fn user_signed_in(sid: &tos_model::Sid) -> bool {
     tos_win::regkey::user_signed_in(sid).unwrap_or(true)
+}
+
+/// ACL cây chương trình `install_dir` đạt (ADR 0014 mục 2.10), kiểm **mới** ngay trước pha bật của một app
+/// (`tos_win::settings::guard::program_tree_secure`, không cache). Lỗi → không đạt.
+pub fn tree_secure_now(install_dir: &Path) -> bool {
+    guard::program_tree_secure(install_dir).is_ok_and(|v| v.secure)
 }
 
 /// Gỡ hive `HKEY_USERS\TransferOS-<SID>` còn sót do lần áp/hoàn tác trước chết giữa chừng (còn nạp thì user đó đăng
