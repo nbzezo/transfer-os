@@ -325,9 +325,23 @@ pub(crate) fn snapshot(root: &RegKey, entries: &[RegEntry]) -> io::Result<Vec<Re
         .collect()
 }
 
-/// Ghi từng mục: `Some` → đặt value (tạo khóa nếu thiếu), `None` → xóa value. Lặp lại được.
+/// Khóa `path` dưới `root`, hay một cấp cha, là liên kết registry → lỗi. User thường đặt được liên kết trong hive của
+/// mình; tiến trình admin ghi theo nó là ghi ra ngoài hive (kể cả `HKLM`).
+/// shortcut: kiểm rồi mới ghi, user đang đăng nhập còn đổi được ở giữa; cần chặn cả ca đó thì mở từng cấp như `regkey`.
+pub(crate) fn refuse_link(root: &RegKey, path: &str) -> io::Result<()> {
+    use super::classes::{ClassView, Walk, walk_nolink};
+    match walk_nolink(root, path, ClassView::Native)? {
+        Walk::Link => Err(io::Error::other(
+            "khóa là liên kết registry, không ghi theo liên kết",
+        )),
+        Walk::Missing | Walk::Found(_) => Ok(()),
+    }
+}
+
+/// Ghi từng mục: `Some` → đặt value (tạo khóa nếu thiếu), `None` → xóa value. Lặp lại được. Khóa là liên kết → lỗi.
 pub(crate) fn write_entries(root: &RegKey, entries: &[RegEntry]) -> io::Result<()> {
     for e in entries {
+        refuse_link(root, &e.key)?;
         match &e.value {
             Some(v) => {
                 let (k, _) = root.create_subkey_with_flags(&e.key, KEY_READ | KEY_WRITE)?;
@@ -384,7 +398,7 @@ impl UserRegistry {
     pub(crate) fn machine() -> Self {
         Self {
             session: RegKey::predef(HKEY_CURRENT_USER),
-            hives: UserHives::Machine,
+            hives: UserHives::machine(),
             to_target_hive: false,
         }
     }
@@ -595,6 +609,29 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::TestKey;
     use super::*;
+
+    /// User đích cài liên kết trong hive của mình: không ghi, không xóa theo liên kết.
+    #[test]
+    fn write_entries_refuses_registry_links() {
+        let tk = TestKey::new("common-link");
+        write_raw(&tk.key(r"Target\Sub"), "V", &RawValue::dword(1)).unwrap();
+        let target = format!(r"{}\Target", tk.0);
+        if crate::regkey::tests::make_link(&tk, "Link", &target).is_none() {
+            return;
+        }
+        for value in [Some(RawValue::dword(2)), None] {
+            let e = RegEntry {
+                key: r"Link\Sub".into(),
+                name: "V".into(),
+                value,
+            };
+            assert!(write_entries(&tk.key(""), &[e]).is_err());
+        }
+        assert_eq!(
+            read_raw(&tk.key(r"Target\Sub"), "V").unwrap(),
+            Some(RawValue::dword(1))
+        );
+    }
 
     #[test]
     fn raw_values_roundtrip_and_hide_data() {

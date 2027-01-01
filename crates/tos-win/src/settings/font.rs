@@ -38,8 +38,8 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::{RegKey, RegValue};
 
 use super::common::{
-    Blob, RawValue, UserRegistry, collected, decode, delete_value, encode, read_raw, setting_of,
-    target_user, to_result, undo_of, write_raw,
+    Blob, RawValue, UserRegistry, collected, decode, delete_value, encode, read_raw, refuse_link,
+    setting_of, target_user, to_result, undo_of, write_raw,
 };
 use super::space::{drive_of, user_folder_drive, windows_drive};
 use super::stream::{self, DataSource, Digest, StageOutcome, data_source, reborrow, stage};
@@ -620,6 +620,12 @@ impl Applier for FontApplier {
     }
 
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        self.user.hives.finish(self.undo_inner(entry))
+    }
+}
+
+impl FontApplier {
+    fn undo_inner(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let (name, undo) = undo_of(entry, SettingKind::Font)?;
         let undo: FontUndo = decode(undo, &format!("hoàn tác font \"{name}\""))?;
         let registered = PathBuf::from(&undo.registered_path);
@@ -628,6 +634,7 @@ impl Applier for FontApplier {
             (&self.machine.root, &self.machine.key)
         } else {
             hive = self.user.for_undo(entry)?;
+            refuse_link(&hive, &self.user_key).ctx("mở danh sách font")?;
             (&hive, &self.user_key)
         };
         match root.open_subkey_with_flags(key_path, KEY_READ | KEY_WRITE) {
@@ -911,7 +918,7 @@ mod tests {
                 user: UserRegistry {
                     to_target_hive: false,
                     session: self.tk.key("session"),
-                    hives: UserHives::Fake(
+                    hives: UserHives::fake(
                         [(
                             Sid(TARGET.into()),
                             FakeHive::Loaded(format!(r"{}\session", self.tk.0)),

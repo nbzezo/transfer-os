@@ -525,7 +525,7 @@ Không có trong bảng (bị từ chối): `TreatAs`, `AutoConvertTo`, `InprocH
   được một gốc như thế tham chiếu. Không bao giờ thu `UserChoice`.
 - Nguồn `scope = user` (P5-1b): user không đăng nhập đọc bản chép `UsrClass.dat` từ bản chụp (ADR 0018 mục 4). **Ngoại
   lệ đọc sống:** user đang đăng nhập đọc thẳng `HKEY_USERS\<SID>_Classes`, chỉ đọc, mở mọi cấp không theo liên kết
-  registry, lệch thời điểm với bản chụp; vì bản chép từ bản chụp của hive đang nạp bị `RegLoadAppKeyW` từ chối (1009).
+  registry, lệch thời điểm với bản chụp (không cần chép và nạp thêm một bản).
   Không đọc được đăng ký lớp của một user (kể cả gặp liên kết) → hạ các app cài theo user đó khỏi chép nguyên khối
   (fail-closed).
 

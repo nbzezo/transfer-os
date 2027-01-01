@@ -516,10 +516,17 @@ impl Applier for ProxyApplier {
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
-        to_result(item, self.apply_inner(item, ctx, journal))
+        let r = self.apply_inner(item, ctx, journal);
+        to_result(item, self.reg.hives.finish(r))
     }
 
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        self.reg.hives.finish(self.undo_inner(entry))
+    }
+}
+
+impl ProxyApplier {
+    fn undo_inner(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let (_, undo) = undo_of(entry, SettingKind::Proxy)?;
         match decode::<ProxyUndo>(undo, "hoàn tác proxy")? {
             ProxyUndo::WinHttp { previous } => {
@@ -632,7 +639,7 @@ mod tests {
             reg: UserRegistry {
                 to_target_hive: false,
                 session: tk.key("hkcu"),
-                hives: UserHives::Fake(
+                hives: UserHives::fake(
                     [(
                         Sid(TARGET.into()),
                         FakeHive::Loaded(format!(r"{}\hkcu", tk.0)),
@@ -793,7 +800,7 @@ mod tests {
         let mut a = applier(&tk, &fake);
         // Tiến trình admin: HKCU của nó là `<tạm>\hkcu`; hive của SID đích ở `<tạm>\target`.
         a.reg.to_target_hive = true;
-        a.reg.hives = UserHives::Fake(
+        a.reg.hives = UserHives::fake(
             [(
                 Sid(TARGET.into()),
                 FakeHive::Loaded(format!(r"{}\target", tk.0)),

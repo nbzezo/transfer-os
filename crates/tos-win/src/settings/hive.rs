@@ -4,24 +4,33 @@
 //! thể chạy ở nơi khác (agent quyền SYSTEM/admin, phiên user khác), nên phải ghi đúng hive của
 //! `JournalEntry::user`, không phải HKCU của tiến trình đang chạy:
 //! - user đang đăng nhập (hive đã nạp): `HKEY_USERS\<SID>`;
-//! - chưa nạp: `NTUSER.DAT` của SID theo `ProfileList`, nạp bằng `RegLoadAppKeyW` (hive riêng
-//!   của tiến trình, ghi thẳng vào file, không cần tên trong `HKEY_USERS` hay
-//!   `SeRestorePrivilege`); nhân tự gỡ khi khóa đóng, kể cả khi tiến trình chết giữa chừng.
+//! - chưa nạp: `NTUSER.DAT` của SID theo `ProfileList`, nạp bằng `RegLoadKeyW` ([`UserHive`]).
+//!   Không dùng `RegLoadAppKeyW`: nó từ chối (1009) hive của tài khoản đã đăng nhập tương tác (xem `hive_copy`).
 //!
-//! Gỡ hive: mọi handle khóa con mở từ khóa gốc phải đóng trước khóa gốc (drop theo thứ tự).
+//! Gỡ hive: mọi handle khóa con mở từ khóa gốc phải đóng trước. Applier kết thúc mỗi lần áp/hoàn
+//! tác bằng [`UserHives::finish`]: còn nạp thì user đích đăng nhập sẽ bị hồ sơ tạm.
 
 use std::io;
+use std::sync::{Mutex, PoisonError};
 #[cfg(test)]
 use std::{collections::BTreeMap, path::PathBuf};
 
-use tos_model::Sid;
+use tos_model::{ModelError, Sid};
 use winreg::RegKey;
 use winreg::enums::{HKEY_USERS, KEY_READ, KEY_WRITE};
 
 use crate::{Ctx, Result, WinError};
 
-/// Nơi tìm hive của user theo SID. Test thay bằng khóa tạm hoặc file hive giả.
-pub(crate) enum UserHives {
+/// Hive của user theo SID.
+pub(crate) struct UserHives {
+    source: HiveSource,
+    /// Hive [`UserHives::open`] đang giữ cho một lần áp/hoàn tác, tới [`UserHives::finish`]: gỡ được khi applier đã đóng
+    /// mọi khóa con, và lỗi gỡ thành lỗi của mục.
+    held: Mutex<Option<(Sid, UserHive)>>,
+}
+
+/// Nơi tìm hive. Test thay bằng khóa tạm hoặc file hive giả.
+enum HiveSource {
     Machine,
     #[cfg(test)]
     Fake(BTreeMap<Sid, FakeHive>),
@@ -31,53 +40,79 @@ pub(crate) enum UserHives {
 pub(crate) enum FakeHive {
     /// "Đã nạp": khóa con của `HKEY_CURRENT_USER` (thường dưới `Software\TransferOS-test\…`).
     Loaded(String),
-    /// "Chưa nạp": file hive tạo bằng `RegKey::load_app_key`.
+    /// "Chưa nạp", không cần admin: file hive tạo và nạp bằng `RegLoadAppKeyW` (thay cho đường thật ở `Ntuser`).
     File(PathBuf),
-    /// "Chưa nạp", đường thật của [`UserHives::open_for_write`]: file hive nạp bằng `RegLoadKeyW` (cần admin).
+    /// "Chưa nạp", đường thật: file hive nạp bằng `RegLoadKeyW` (cần admin).
     Ntuser(PathBuf),
 }
 
 impl UserHives {
-    /// Khóa gốc hive của `sid`, quyền đọc + ghi. Hive nạp riêng được gỡ khi khóa trả về drop.
+    fn new(source: HiveSource) -> Self {
+        Self {
+            source,
+            held: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn machine() -> Self {
+        Self::new(HiveSource::Machine)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake(map: BTreeMap<Sid, FakeHive>) -> Self {
+        Self::new(HiveSource::Fake(map))
+    }
+
+    /// Khóa gốc hive của `sid`, quyền đọc + ghi: handle riêng của hive đang giữ (nạp nếu chưa giữ). Nơi gọi phải
+    /// [`UserHives::finish`] khi xong mục và đã đóng mọi khóa mở từ đây.
     /// SID không có dạng SID user (`.DEFAULT`, `S-1-5-18`, `…_Classes`, có `\`) → lỗi: chuỗi
     /// trong journal/manifest không được dẫn tới hive khác.
     pub(crate) fn open(&self, sid: &Sid) -> Result<RegKey> {
-        super::common::check_sid(sid).map_err(|e| WinError::Invalid(e.to_string()))?;
-        let what = format!("mở registry của user {}", sid.0);
-        match self {
-            Self::Machine => match RegKey::predef(HKEY_USERS)
-                .open_subkey_with_flags(&sid.0, KEY_READ | KEY_WRITE)
-            {
-                Ok(key) => Ok(key),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let dir = crate::profile::profile_dir(sid).ok_or_else(|| {
-                        WinError::Invalid(format!(
-                            "không tìm thấy hồ sơ của user {} trên máy này",
-                            sid.0
-                        ))
-                    })?;
-                    load_file(&std::path::Path::new(&dir).join("NTUSER.DAT")).ctx(what)
-                }
-                Err(e) => Err(e).ctx(what),
-            },
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let hive = match held.take() {
+            Some((s, h)) if s == *sid => h,
+            _ => self.open_for_write(sid)?,
+        };
+        let key = hive
+            .key()
+            .open_subkey_with_flags("", KEY_READ | KEY_WRITE)
+            .ctx(format!("mở registry của user {}", sid.0));
+        *held = Some((sid.clone(), hive));
+        key
+    }
+
+    /// Windows đang nạp hồ sơ của `sid` (đang đăng nhập), nên có cả hive lớp `UsrClass.dat`.
+    pub(crate) fn signed_in(&self, sid: &Sid) -> Result<bool> {
+        match &self.source {
+            HiveSource::Machine => user_signed_in(sid),
             #[cfg(test)]
-            Self::Fake(map) => match map.get(sid) {
-                Some(FakeHive::Loaded(path)) => RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-                    .create_subkey_with_flags(path, KEY_READ | KEY_WRITE)
-                    .map(|(k, _)| k)
-                    .ctx(what),
-                Some(FakeHive::File(path) | FakeHive::Ntuser(path)) => load_file(path).ctx(what),
-                None => Err(WinError::Invalid(format!(
-                    "không tìm thấy hồ sơ của user {}",
-                    sid.0
-                ))),
-            },
+            HiveSource::Fake(map) => Ok(!matches!(map.get(sid), Some(FakeHive::Ntuser(_)))),
         }
     }
-}
 
-fn load_file(path: &std::path::Path) -> io::Result<RegKey> {
-    RegKey::load_app_key_with_flags(path, KEY_READ | KEY_WRITE, 0)
+    /// Gỡ hive đang giữ sau một lần áp/hoàn tác có kết quả `r`. Lỗi gỡ → lỗi của lần đó, kể cả khi `r` là `Ok`.
+    pub(crate) fn finish<T>(
+        &self,
+        r: std::result::Result<T, ModelError>,
+    ) -> std::result::Result<T, ModelError> {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(Err(u)) = held.map(|(_, hive)| hive.close()) else {
+            return r;
+        };
+        let failed = |m: &str| crate::regkey::unload_failed(m, &u);
+        Err(match r {
+            Ok(_) => ModelError::Other(failed("đã xử lý xong mục này")),
+            Err(ModelError::UndoBlocked { reason, keep }) => ModelError::UndoBlocked {
+                reason: failed(&reason),
+                keep,
+            },
+            Err(e) => ModelError::Other(failed(&e.to_string())),
+        })
+    }
 }
 
 /// Tiền tố tên hive nạp tạm dưới `HKEY_USERS` ([`UserHives::open_for_write`]). Nạp, gỡ và dọn cùng dùng
@@ -125,10 +160,10 @@ pub fn unload_stale_hives() -> usize {
     done
 }
 
-/// Hive của user đích mở để ghi khóa registry của app (P4-3): `HKEY_USERS\<SID>` khi user đang đăng nhập, không thì
+/// Hive của user đích mở để ghi: `HKEY_USERS\<SID>` khi user đang đăng nhập, không thì
 /// `NTUSER.DAT` nạp bằng `RegLoadKeyW` vào `HKEY_USERS\TransferOS-<SID>` (hive thường: khóa mới kế thừa ACL khóa cha
-/// trong hive của user, đặt được quyền từng khóa; `RegLoadAppKeyW` thì không, và từ chối hive có nhiều bộ mô tả bảo
-/// mật như `NTUSER.DAT` thật). Hive tự nạp được gỡ bằng [`UserHive::close`] (lỗi gỡ → lỗi) hoặc khi drop (cố gỡ, ghi log).
+/// trong hive của user, đặt được quyền từng khóa; `RegLoadAppKeyW` thì không, và từ chối `NTUSER.DAT` thật, xem
+/// `hive_copy`). Hive tự nạp được gỡ bằng [`UserHive::close`] (lỗi gỡ → lỗi) hoặc khi drop (cố gỡ, ghi log).
 pub(crate) struct UserHive {
     key: Option<RegKey>,
     /// Tên dưới `HKEY_USERS` khi hive do hàm này nạp; `None` khi user đang đăng nhập (Windows quản lý hive).
@@ -167,13 +202,13 @@ impl Drop for UserHive {
 }
 
 impl UserHives {
-    /// Như [`UserHives::open`] nhưng nạp `NTUSER.DAT` bằng `RegLoadKeyW` (cần `SeBackupPrivilege`,
+    /// Hive của `sid` do nơi gọi tự giữ và gỡ. Chưa nạp thì nạp bằng `RegLoadKeyW` (cần `SeBackupPrivilege`,
     /// `SeRestorePrivilege`), xem [`UserHive`].
     pub(crate) fn open_for_write(&self, sid: &Sid) -> Result<UserHive> {
         super::common::check_sid(sid).map_err(|e| WinError::Invalid(e.to_string()))?;
         let what = format!("mở registry của user {}", sid.0);
-        let ntuser = match self {
-            Self::Machine => match RegKey::predef(HKEY_USERS)
+        let ntuser = match &self.source {
+            HiveSource::Machine => match RegKey::predef(HKEY_USERS)
                 .open_subkey_with_flags(&sid.0, KEY_READ | KEY_WRITE)
             {
                 Ok(key) => return Ok(signed_in(key)),
@@ -189,9 +224,17 @@ impl UserHives {
                 Err(e) => return Err(e).ctx(what),
             },
             #[cfg(test)]
-            Self::Fake(map) => match map.get(sid) {
-                Some(FakeHive::Loaded(_) | FakeHive::File(_)) => {
-                    return self.open(sid).map(signed_in);
+            HiveSource::Fake(map) => match map.get(sid) {
+                Some(FakeHive::Loaded(path)) => {
+                    return RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                        .create_subkey_with_flags(path, KEY_READ | KEY_WRITE)
+                        .map(|(k, _)| signed_in(k))
+                        .ctx(what);
+                }
+                Some(FakeHive::File(path)) => {
+                    return RegKey::load_app_key_with_flags(path, KEY_READ | KEY_WRITE, 0)
+                        .map(signed_in)
+                        .ctx(what);
                 }
                 Some(FakeHive::Ntuser(path)) => path.clone(),
                 None => {
@@ -226,8 +269,6 @@ pub fn user_signed_in(sid: &Sid) -> Result<bool> {
 
 /// `RegLoadKeyW(HKEY_USERS, TransferOS-<SID>, file)`. Tên đó còn nạp từ lần trước (tiến trình chết giữa chừng) → gỡ trước.
 fn load_into_users(sid: &Sid, file: &std::path::Path) -> io::Result<UserHive> {
-    use windows::Win32::System::Registry::{HKEY_USERS as HKU, RegLoadKeyW};
-    use windows::core::HSTRING;
     crate::privilege::enable_privileges(&[crate::privilege::BACKUP, crate::privilege::RESTORE])
         .map_err(io::Error::other)?;
     check_hive_file(sid, file).map_err(io::Error::other)?;
@@ -235,17 +276,7 @@ fn load_into_users(sid: &Sid, file: &std::path::Path) -> io::Result<UserHive> {
     if RegKey::predef(HKEY_USERS).open_subkey(&name).is_ok() {
         unload(&name).map_err(io::Error::other)?;
     }
-    // SAFETY: HKU is a predefined key; both HSTRINGs are NUL-terminated and outlive the call.
-    let rc = unsafe {
-        RegLoadKeyW(
-            HKU,
-            &HSTRING::from(name.as_str()),
-            &HSTRING::from(file.as_os_str()),
-        )
-    };
-    if rc.is_err() {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
+    load_key(&name, file)?;
     let mut hive = UserHive {
         key: None,
         loaded: Some(name.clone()),
@@ -329,8 +360,20 @@ pub(crate) fn check_hive_file(sid: &Sid, file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// `RegLoadKeyW(HKEY_USERS, name, file)`. Cần `SeBackupPrivilege` và `SeRestorePrivilege` đang bật.
+pub(crate) fn load_key(name: &str, file: &std::path::Path) -> io::Result<()> {
+    use windows::Win32::System::Registry::{HKEY_USERS as HKU, RegLoadKeyW};
+    use windows::core::HSTRING;
+    // SAFETY: HKU is a predefined key; both HSTRINGs are NUL-terminated and outlive the call.
+    let rc = unsafe { RegLoadKeyW(HKU, &HSTRING::from(name), &HSTRING::from(file.as_os_str())) };
+    if rc.is_err() {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+    Ok(())
+}
+
 /// `RegUnLoadKeyW`; vài lần thử khi khóa con vừa đóng còn giữ hive.
-fn unload(name: &str) -> Result<()> {
+pub(crate) fn unload(name: &str) -> Result<()> {
     use windows::Win32::System::Registry::{HKEY_USERS as HKU, RegUnLoadKeyW};
     use windows::core::HSTRING;
     let mut last = windows::Win32::Foundation::ERROR_SUCCESS;
@@ -356,12 +399,13 @@ mod tests {
         let path = dir.0.join("NTUSER.DAT");
         drop(RegKey::load_app_key(&path, false).unwrap());
         let sid = Sid("S-1-5-21-7-7-7-1001".into());
-        let hives = UserHives::Fake([(sid.clone(), FakeHive::File(path.clone()))].into());
+        let hives = UserHives::fake([(sid.clone(), FakeHive::File(path.clone()))].into());
         {
             let root = hives.open(&sid).unwrap();
             let (k, _) = root.create_subkey("Environment").unwrap();
             k.set_value("X", &"1").unwrap();
         }
+        hives.finish(Ok(())).unwrap();
         // Đã gỡ: đổi tên được file hive (đang nạp thì bị khóa).
         let moved = dir.0.join("moved.DAT");
         std::fs::rename(&path, &moved).unwrap();
@@ -461,5 +505,54 @@ mod tests {
         }
         // Không có hive nào của Transfer OS đang nạp: không gỡ gì (không cần admin).
         assert_eq!(unload_stale_hives(), 0);
+    }
+    /// Đường thật (`RegLoadKeyW`): mở hai lần trong một mục dùng chung một hive; `finish` gỡ. Khóa con còn mở → gỡ lỗi →
+    /// mục thành lỗi dù đã ghi xong, giữ nguyên loại `UndoBlocked`; `unload_stale_hives` gỡ phần sót.
+    #[test]
+    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
+    fn hive_admin_open_shares_one_mount_and_failed_unload_is_an_error() {
+        let dir = TempDir::new("tos-test-hive-finish").unwrap();
+        let file = dir.0.join("NTUSER.DAT");
+        let sid = Sid("S-1-5-21-7-7-7-1005".into());
+        crate::regkey::tests::save_signed_in_hive(&file, &sid.0, &["Software"]);
+        let hives = UserHives::fake([(sid.clone(), FakeHive::Ntuser(file.clone()))].into());
+        let mounted = || {
+            RegKey::predef(HKEY_USERS)
+                .open_subkey(loaded_name(&sid))
+                .is_ok()
+        };
+        let a = hives.open(&sid).unwrap();
+        let b = hives.open(&sid).unwrap();
+        a.set_value("X", &"1").unwrap();
+        assert_eq!(b.get_value::<String, _>("X").unwrap(), "1");
+        drop((a, b));
+        assert!(mounted());
+        hives.finish(Ok(())).unwrap();
+        assert!(!mounted());
+
+        let held = hives.open(&sid).unwrap();
+        let e = hives.finish(Ok(())).unwrap_err().to_string();
+        assert!(e.contains("không gỡ được hồ sơ registry"), "{e}");
+        drop(held);
+        assert_eq!(unload_stale_hives(), 1);
+
+        let held = hives.open(&sid).unwrap();
+        let blocked = ModelError::UndoBlocked {
+            reason: "giữ thư mục cài".into(),
+            keep: vec!["C:\\App".into()],
+        };
+        match hives.finish::<()>(Err(blocked)).unwrap_err() {
+            ModelError::UndoBlocked { reason, keep } => {
+                assert!(
+                    reason.starts_with("giữ thư mục cài; không gỡ được"),
+                    "{reason}"
+                );
+                assert_eq!(keep.len(), 1);
+            }
+            other => panic!("{other}"),
+        }
+        drop(held);
+        assert_eq!(unload_stale_hives(), 1);
+        assert!(!mounted());
     }
 }

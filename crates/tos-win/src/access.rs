@@ -79,7 +79,7 @@ fn duplicate_for_check(token: &OwnedHandle) -> Result<UserToken> {
 
 /// Thôi mạo danh khi ra khỏi phạm vi, kể cả khi lỗi hay panic. Không thôi được thì luồng sẽ chạy
 /// tiếp dưới danh tính của user: dừng cả tiến trình thay vì làm tiếp.
-struct RevertGuard;
+pub(crate) struct RevertGuard;
 
 impl Drop for RevertGuard {
     fn drop(&mut self) {

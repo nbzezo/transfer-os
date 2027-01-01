@@ -74,7 +74,10 @@
         @{ Name = 'launch::tests::public_launch_in_user_session'; Source = 'crates/tos-win/src/launch.rs'
             Why = 'cần phiên user tương tác không elevated (launch_check từ chối token admin)'; Where = 'V-A7' }
         @{ Name = 'settings::classes::tests::vm_user_classes_of_signed_out_user'; Source = 'crates/tos-win/src/settings/classes.rs'
-            Why = 'cần admin (VSS) và tài khoản đã đăng nhập rồi đăng xuất (TOS_VM_SIGNED_OUT_USER=<tên>). Đọc được hoặc Err sạch: kỳ vọng tạm do lỗi RegLoadAppKeyW 1009 với hive nhiều security descriptor; khi việc sửa đường nạp hive chung (làn W) gộp, đổi thành: đọc được (TODO(hive-1009))'
+            Why = 'cần admin (VSS) và tài khoản đã đăng nhập tương tác (không phải qua ssh) rồi đăng xuất (TOS_VM_SIGNED_OUT_USER=<tên>). Đọc được cả UsrClass.dat và NTUSER.DAT, xong không còn hive nạp hay bản chép (R-P5-17)'
+            Where = 'máy thật (T14s)' }
+        @{ Name = 'settings::env::tests::vm_env_applies_and_undoes_for_signed_out_user'; Source = 'crates/tos-win/src/settings/env.rs'
+            Why = 'cần admin và tài khoản đã đăng nhập tương tác (không phải qua ssh) rồi đăng xuất (TOS_VM_SIGNED_OUT_USER=<tên>): áp, hoàn tác vào NTUSER.DAT thật (R-P5-17)'
             Where = 'máy thật (T14s)' }
     )
 }

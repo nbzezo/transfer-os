@@ -1,8 +1,17 @@
 //! Bản chép hive của user không đăng nhập (ADR 0018 mục 4: ngoại lệ tạm trên máy nguồn).
 //!
-//! `NTUSER.DAT` của user không đăng nhập được chép (kèm `.LOG1`/`.LOG2`) vào `%TEMP%` rồi nạp bằng
-//! `RegLoadAppKeyW` (`profile::UserHive::load_copy`, `regkey::SourceHive::user`). File chứa bí mật
-//! của user khác, nên:
+//! `NTUSER.DAT` (hay `UsrClass.dat`) của user không đăng nhập được chép (kèm `.LOG1`/`.LOG2`) vào `%TEMP%` rồi nạp
+//! bằng [`HiveCopy::load`] (`profile::UserHive::load_copy`, `regkey::SourceHive::user`,
+//! `settings::classes::user_class_sources_from_snapshot`):
+//!
+//! - `RegLoadAppKeyW` trước: hive riêng của tiến trình, nhân tự gỡ. Hàm này từ chối (1009) hive có khóa không cấp quyền cho
+//!   người gọi; `NTUSER.DAT` của tài khoản đã đăng nhập tương tác có một khóa như vậy
+//!   (`…\SystemCertificates\Root\ProtectedRoots`, quản trị viên không có quyền; đo trên T14s, R-P5-17);
+//! - bị từ chối vậy thì `RegLoadKeyW` bản chép vào `HKEY_USERS\TransferOS-copy-…` (cần admin). SeRestore chỉ bật trên
+//!   token của luồng trong lúc nạp và gỡ. Gỡ khi drop; tiến trình chết giữa chừng thì lần chạy sau gỡ
+//!   (`unload_stale_copies`), khởi động lại máy cũng hết.
+//!
+//! File chứa bí mật của user khác, nên:
 //!
 //! - **Tên** `tos-hive-<pid>-<32 hex ngẫu nhiên>`: giữ PID để phần dọn nhận ra bản chép của tiến
 //!   trình đã chết; phần ngẫu nhiên làm tên không đoán trước được.
@@ -35,7 +44,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Once;
 
-use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    ERROR_BADDB, ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows::Win32::Storage::FileSystem::{
@@ -44,13 +55,16 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use winreg::RegKey;
+use winreg::enums::{HKEY_USERS, KEY_READ};
 
 use crate::nofollow::{
     New, Open, Remove, create_child_secure, delete_opened, list_children, open_child, remove_child,
 };
+use crate::settings::hive::{load_key, unload};
 use crate::walk::{REPARSE, SHARE_ALL};
 use crate::{Ctx, LocalMem, Result, WinError};
 
@@ -60,6 +74,8 @@ pub(crate) const PREFIX: &str = "tos-hive-";
 const RANDOM_BYTES: usize = 16;
 /// Tên file hive trong thư mục chép.
 const HIVE_FILE: &str = "NTUSER.DAT";
+/// Tiền tố tên bản chép nạp dưới `HKEY_USERS`. Không phải SID nên `settings::hive::stale_sid` không nhận.
+const MOUNT_PREFIX: &str = "TransferOS-copy-";
 /// SID nhóm Administrators.
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// Chia sẻ của handle thư mục chép: không chia sẻ xóa, để không ai đổi tên hay xóa thư mục.
@@ -87,7 +103,11 @@ impl HiveCopy {
     /// thể đang mở). Lỗi → không để lại gì.
     pub(crate) fn of(ntuser: &Path) -> Result<Self> {
         static CLEANUP: Once = Once::new();
-        CLEANUP.call_once(remove_stale_copies);
+        // Gỡ hive sót trước: còn nạp thì file trong thư mục sót không xóa được.
+        CLEANUP.call_once(|| {
+            unload_stale_copies();
+            remove_stale_copies();
+        });
         Self::of_in(ntuser, &std::env::temp_dir(), &admin_sid()?)
     }
 
@@ -107,15 +127,45 @@ impl HiveCopy {
         Ok(copy)
     }
 
-    /// Thư mục chép (test kiểm đã xóa sau Drop).
-    #[cfg(test)]
-    pub(crate) fn dir_path(&self) -> &Path {
-        &self.path
+    /// Đường dẫn file hive đã chép. Không log.
+    fn hive_path(&self) -> PathBuf {
+        self.path.join(HIVE_FILE)
     }
 
-    /// Đường dẫn file hive đã chép, để nạp bằng `RegLoadAppKeyW`. Không log.
-    pub(crate) fn hive_path(&self) -> PathBuf {
-        self.path.join(HIVE_FILE)
+    /// Nạp bản chép, trả khóa gốc chỉ đọc và phần giữ bản chép. Mọi handle khóa phải đóng **trước** khi [`LoadedCopy`]
+    /// drop (xem đầu module).
+    pub(crate) fn load(self) -> io::Result<(LoadedCopy, RegKey)> {
+        match RegKey::load_app_key_with_flags(self.hive_path(), KEY_READ, 0) {
+            Ok(key) => Ok((
+                LoadedCopy {
+                    mount: None,
+                    _copy: self,
+                },
+                key,
+            )),
+            Err(e) if e.raw_os_error() == Some(ERROR_BADDB.0 as i32) => self.mount(e),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Nạp bản chép vào `HKEY_USERS` bằng `RegLoadKeyW`. Không bật được quyền (không phải admin) → lỗi `refused` của
+    /// `RegLoadAppKeyW`.
+    fn mount(self, refused: io::Error) -> io::Result<(LoadedCopy, RegKey)> {
+        let name = mount_name().map_err(io::Error::other)?;
+        match with_hive_privileges(|| Ok(load_key(&name, &self.hive_path()))) {
+            Ok(loaded) => loaded?,
+            Err(e) => {
+                tracing::warn!(error = %e, "hive copy needs admin to load");
+                return Err(refused);
+            }
+        }
+        // Từ đây lỗi nào cũng gỡ (drop).
+        let loaded = LoadedCopy {
+            mount: Some(name.clone()),
+            _copy: self,
+        };
+        let key = RegKey::predef(HKEY_USERS).open_subkey_with_flags(&name, KEY_READ)?;
+        Ok((loaded, key))
     }
 
     fn create_in(parent: &Path, pid: u32, admin: &str) -> Result<Self> {
@@ -165,6 +215,92 @@ impl HiveCopy {
 impl Drop for HiveCopy {
     fn drop(&mut self) {
         remove_dir_by_handle(&self.dir);
+    }
+}
+
+/// Bản chép đang nạp ([`HiveCopy::load`]). Drop: gỡ khỏi `HKEY_USERS` (nếu đã nạp ở đó) rồi xóa bản chép.
+#[derive(Debug)]
+pub(crate) struct LoadedCopy {
+    /// Tên dưới `HKEY_USERS`; `None` khi là hive riêng của tiến trình.
+    mount: Option<String>,
+    _copy: HiveCopy,
+}
+
+impl LoadedCopy {
+    /// Thư mục chép (test kiểm đã xóa sau Drop).
+    #[cfg(test)]
+    pub(crate) fn dir_path(&self) -> &Path {
+        &self._copy.path
+    }
+
+    /// Tên dưới `HKEY_USERS` (test kiểm đã gỡ sau Drop).
+    #[cfg(test)]
+    pub(crate) fn mount_name(&self) -> Option<&str> {
+        self.mount.as_deref()
+    }
+}
+
+impl Drop for LoadedCopy {
+    fn drop(&mut self) {
+        if let Some(name) = self.mount.take()
+            && let Err(e) = with_hive_privileges(|| unload(&name))
+        {
+            // Bản chép trong `%TEMP%` cũng chưa xóa được; lần chạy sau gỡ và xóa.
+            tracing::warn!(error = %e, "unload hive copy failed");
+        }
+    }
+}
+
+/// Quyền cho `RegLoadKeyW`/`RegUnLoadKeyW` chỉ trong `f`: máy nguồn không bật SeRestore trên token tiến trình.
+fn with_hive_privileges<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    crate::privilege::with_thread_privileges(
+        &[crate::privilege::BACKUP, crate::privilege::RESTORE],
+        f,
+    )
+}
+
+/// `TransferOS-copy-<pid>-<lúc tiến trình khởi động, 16 hex>-<32 hex ngẫu nhiên>`.
+fn mount_name() -> Result<String> {
+    // SAFETY: returns a pseudo-handle that needs no closing.
+    let started = crate::pipe::creation_time(unsafe { GetCurrentProcess() })?;
+    Ok(format!(
+        "{MOUNT_PREFIX}{}-{started:016x}-{}",
+        std::process::id(),
+        crate::pipe::random_hex(RANDOM_BYTES)?
+    ))
+}
+
+/// Ngược của [`mount_name`]: PID và lúc khởi động của tiến trình đã nạp; tên khác mẫu → `None`, không bao giờ gỡ.
+fn mount_owner(name: &str) -> Option<(u32, u64)> {
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let (pid, rest) = name.strip_prefix(MOUNT_PREFIX)?.split_once('-')?;
+    let (started, random) = rest.split_once('-')?;
+    if !pid.bytes().all(|b| b.is_ascii_digit())
+        || !hex(started, 16)
+        || !hex(random, RANDOM_BYTES * 2)
+    {
+        return None;
+    }
+    Some((pid.parse().ok()?, u64::from_str_radix(started, 16).ok()?))
+}
+
+/// Gỡ bản chép còn nạp dưới `HKEY_USERS` của tiến trình đã chết: PID không còn, hoặc nay là tiến trình khác (lúc khởi
+/// động không khớp tên). Không xác định được → giữ nguyên. Lỗi bỏ qua (ghi warn).
+fn unload_stale_copies() {
+    // Lấy hết tên trước: gỡ trong lúc liệt kê làm lệch chỉ số, bỏ sót tên sau.
+    let names: Vec<String> = RegKey::predef(HKEY_USERS)
+        .enum_keys()
+        .filter_map(|k| k.ok())
+        .collect();
+    for name in names {
+        let stale = mount_owner(&name).is_some_and(|(pid, at)| match process(pid) {
+            Process::Gone => true,
+            Process::Running { started } => started != at,
+            Process::Unknown => false,
+        });
+        if stale && let Err(e) = with_hive_privileges(|| unload(&name)) {
+            tracing::warn!(error = %e, "unload stale hive copy failed");
+        }
     }
 }
 
@@ -805,5 +941,91 @@ mod tests {
             !d.exists(),
             "đối chứng: chủ sở hữu Administrators phải được dọn"
         );
+    }
+    /// Tên bản chép nạp dưới `HKEY_USERS`: đọc ngược được PID và lúc khởi động; tên khác mẫu (SID user thật, hive đích
+    /// `TransferOS-<SID>`, tên lệch) không bao giờ bị coi là của mình.
+    #[test]
+    fn mount_names_round_trip_and_reject_others() {
+        let name = mount_name().unwrap();
+        let (pid, at) = mount_owner(&name).unwrap();
+        assert_eq!(pid, std::process::id());
+        assert_eq!(process(pid), Process::Running { started: at });
+        let rnd = "0123456789abcdef0123456789abcdef";
+        assert!(mount_owner(&format!("TransferOS-copy-7-01dbffffffffffff-{rnd}")).is_some());
+        for bad in [
+            "S-1-5-21-1-2-3-1001".to_string(),
+            "S-1-5-21-1-2-3-1001_Classes".into(),
+            ".DEFAULT".into(),
+            "TransferOS-S-1-5-21-1-2-3-1001".into(),
+            "TransferOS-copy-".into(),
+            format!("TransferOS-copy-7-{rnd}"),
+            format!("TransferOS-copy--01dbffffffffffff-{rnd}"),
+            format!("TransferOS-copy-+7-01dbffffffffffff-{rnd}"),
+            format!("TransferOS-copy-7-1dbffffffffffff-{rnd}"),
+            format!("TransferOS-copy-7-01dbffffffffffff-{rnd}0"),
+            format!("TransferOS-copy-4294967296-01dbffffffffffff-{rnd}"),
+            format!("transferos-copy-7-01dbffffffffffff-{rnd}"),
+        ] {
+            assert_eq!(mount_owner(&bad), None, "{bad}");
+        }
+    }
+
+    fn mounted(name: &str) -> bool {
+        RegKey::predef(HKEY_USERS).open_subkey(name).is_ok()
+    }
+
+    /// R-P5-17: hive như của tài khoản đã đăng nhập (`RegLoadAppKeyW` từ chối, 1009) đọc được; file gốc không đổi; drop
+    /// thì hết dưới `HKEY_USERS` và hết bản chép, kể cả khi khóa con vừa đóng.
+    #[test]
+    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
+    fn hive_admin_signed_in_hive_is_read_and_unloaded() {
+        let dir = TempDir::new("tos-test-hive-sd").unwrap();
+        let file = dir.0.join("NTUSER.DAT");
+        crate::regkey::tests::save_signed_in_hive(&file, "S-1-5-21-7-7-7-1002", &[r"Software\App"]);
+        let before = fs::read(&file).unwrap();
+        // Như máy nguồn: token tiến trình không bật hai quyền này lúc nạp và gỡ.
+        crate::privilege::tests::disable_on_process(&[
+            crate::privilege::BACKUP,
+            crate::privilege::RESTORE,
+        ]);
+        let (loaded, key) = HiveCopy::of(&file).unwrap().load().unwrap();
+        let name = loaded
+            .mount_name()
+            .expect("nạp dưới HKEY_USERS")
+            .to_string();
+        let temp = loaded.dir_path().to_path_buf();
+        assert!(mounted(&name));
+        assert!(
+            key.open_subkey_with_flags(r"Software\App", KEY_READ)
+                .is_ok()
+        );
+        drop(key);
+        drop(loaded);
+        assert!(!mounted(&name), "hive còn nạp");
+        assert!(!temp.exists(), "bản chép còn");
+        assert_eq!(fs::read(&file).unwrap(), before, "hive gốc bị ghi");
+    }
+
+    /// Dọn bản chép còn nạp: tiến trình đã chết, hoặc PID nay là tiến trình khác → gỡ; của tiến trình đang chạy → giữ.
+    #[test]
+    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
+    fn hive_admin_stale_mounts_are_unloaded_live_ones_kept() {
+        let dir = TempDir::new("tos-test-hive-stale").unwrap();
+        let live = mount_name().unwrap();
+        let (me, at) = mount_owner(&live).unwrap();
+        let rnd = crate::pipe::random_hex(RANDOM_BYTES).unwrap();
+        let dead = format!("{MOUNT_PREFIX}{}-{at:016x}-{rnd}", dead_pid());
+        let reused = format!("{MOUNT_PREFIX}{me}-{:016x}-{rnd}", at - 1);
+        for (i, name) in [&live, &dead, &reused].into_iter().enumerate() {
+            let file = dir.0.join(format!("{i}.DAT"));
+            crate::regkey::tests::save_signed_in_hive(&file, "S-1-5-21-7-7-7-1002", &["Software"]);
+            load_key(name, &file).unwrap();
+        }
+        unload_stale_copies();
+        let left = [&live, &dead, &reused].map(|n| mounted(n));
+        for name in [&live, &dead, &reused] {
+            let _ = unload(name);
+        }
+        assert_eq!(left, [true, false, false]);
     }
 }
