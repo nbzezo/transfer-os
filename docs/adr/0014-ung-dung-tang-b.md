@@ -413,6 +413,11 @@ Pha `Activate` (mục 2.10): `enabled = true` ở máy nguồn và task còn `So
 đa 30 giây; còn instance → `UndoBlocked` loại "còn chạy"; rỗng → `DeleteTask`. Bản ghi thư mục: thư mục còn,
 rỗng và do lần chạy này tạo (có bản ghi) → `DeleteFolder`; còn task → giữ.
 
+**Đo V-A4.2 (T14s, 2027-01-01, quan sát một lần):** `IRegisteredTask` lấy trước đó làm việc theo đường dẫn, không theo
+đối tượng: task cùng đường dẫn bị xóa rồi đăng ký lại thì lệnh trên đối tượng cũ (`Enabled = $false`, `Stop(0)`) tác động
+lên task mới. Applier vì vậy đọc lại `Source` sau mỗi lệnh ghi; task bị thay ngay trước một lệnh ghi vẫn nhận lệnh đó
+(R-P5-19).
+
 ### 5. `shortcut`
 
 `SettingItem.name` = đường dẫn tương đối trong vị trí, ví dụ `Acme\Acme.lnk`.

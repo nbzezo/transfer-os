@@ -172,6 +172,9 @@ Chạy phần tự động trước: mỗi nhóm tự khôi phục checkpoint. P
 - **Mong đợi:** không có đạt/hỏng cố định. Đây là quan sát để Lead-P5 đối chiếu với giả định của `service.rs`
   (`recheck`, `DeleteService` đã đánh dấu xóa → Ok) và `task.rs`.
 - **Hỏng thì:** khác giả định → báo Lead-P5, mở lại P5-2 / P5-3 (làn W).
+- **Kết quả (T14s, 2027-01-01, một lần):** 1: khớp `service.rs` (1072, `DeleteFlag=1`, nhả handle thì mất). 2: lệnh
+  trên đối tượng cũ tác động lên task mới cùng đường dẫn → R-P5-19 (`task.rs` đọc lại dấu sau mỗi lệnh ghi; test máy
+  thật V-A3-19).
 
 ### V-A5 CP-1: mật khẩu không vào lịch sử lệnh của console (cổng phát hành)
 
