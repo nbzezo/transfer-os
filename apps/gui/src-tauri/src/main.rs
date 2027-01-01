@@ -4,6 +4,7 @@
 mod agent;
 #[cfg(windows)]
 mod data_dir;
+mod install_tree;
 mod ui_state;
 mod user_task;
 mod webview2;
@@ -196,6 +197,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             appearance,
+            install_tree::install_trees_of,
             ipc_call,
             ui_state::ui_state_get,
             ui_state::ui_state_set

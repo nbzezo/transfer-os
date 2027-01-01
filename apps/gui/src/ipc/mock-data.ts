@@ -169,6 +169,48 @@ export const MANIFEST: Manifest = {
   ],
 };
 
+/**
+ * `MANIFEST` where MISA SME 2023 (copied whole) brings its install folder: the folder, its exe and a licence key a
+ * rule marks sensitive (ADR 0014 mục 8 bước 3). Tests turn it on with `TREE_SAMPLE` of mock.ts; the
+ * other screens keep the plain sample so their counts stay put.
+ */
+export const TREE_MANIFEST: Manifest = (() => {
+  const misaDir = "MISA Group\\MISA SME.NET 2023";
+  const at = (rel: string) => ({ root: { kind: "program_files_x86" as const }, rel });
+  const first = Math.max(...MANIFEST.items.map((i) => i.id)) + 1;
+  const tree: Item[] = [
+    {
+      id: first,
+      group: "MISA SME 2023",
+      context: "admin",
+      owner: null,
+      kind: { type: "directory", path: at(misaDir), attributes: 16 },
+    },
+    ...["MISA.SME.exe", "license.key"].map((name, n): Item => ({
+      id: first + 1 + n,
+      group: "MISA SME 2023",
+      context: "admin",
+      owner: null,
+      kind: {
+        type: "file",
+        path: at(`${misaDir}\\${name}`),
+        size: name.endsWith(".exe") ? 48_000_000 : 2_048,
+        attributes: 32,
+        created_ft: FT,
+        modified_ft: FT,
+        alt_streams: [],
+      },
+    })),
+  ];
+  return {
+    ...MANIFEST,
+    items: [...MANIFEST.items, ...tree],
+    apps: MANIFEST.apps.map((a) =>
+      a.name === "MISA SME 2023" ? { ...a, components: tree.map((i) => i.id), sensitive: [first + 2] } : a,
+    ),
+  };
+})();
+
 /** Report for `MANIFEST` with everything selected. */
 export function report(packageId: string): Report {
   return {

@@ -1,10 +1,19 @@
 // Mock agent: answers calls and pushes events like tos-agent would, from sample data. No Tauri, no pipe.
-import { IpcFailure, PROTOCOL, type Backend, type Call, type UiState, type UiStateStore } from "./core.ts";
+import {
+  IpcFailure,
+  PROTOCOL,
+  type AppTree,
+  type Backend,
+  type Call,
+  type UiState,
+  type UiStateStore,
+} from "./core.ts";
 import type {
   BaseCandidate,
   Check,
   CheckSeverity,
   ErrorCode,
+  ItemId,
   Event,
   Manifest,
   Phase,
@@ -13,7 +22,7 @@ import type {
   ReceivedPackage,
   Reply,
 } from "./types";
-import { MANIFEST, report } from "./mock-data.ts";
+import { MANIFEST, TREE_MANIFEST, report } from "./mock-data.ts";
 
 const fail = (code: ErrorCode, message: string) => Promise.reject(new IpcFailure({ code, message }));
 
@@ -181,6 +190,41 @@ export interface MockBackend extends Backend {
   setBaseCandidates(list: BaseCandidate[]): void;
 }
 
+/**
+ * sessionStorage key: when set before the page loads, scans bring MISA's install folder with a sensitive licence key
+ * (`TREE_MANIFEST`). The first scan starts as Chọn opens, so a call made later would come too late.
+ */
+export const TREE_SAMPLE = "tos.mock.tree";
+
+/** Stand-in for `INSTALL_TREE_REFUSED` of tos-model, which the real app gets from src-tauri (`install_trees_of`). */
+export const MOCK_TREE_REFUSED = "chưa chọn đủ tệp trong thư mục cài";
+
+/**
+ * Stand-in for `install_trees_of` of src-tauri, for the sample data only: a plain case-insensitive prefix test. The
+ * real app never runs this (src-tauri compares names the NTFS way); the sample has no name that would differ.
+ */
+export function mockInstallTrees(m: Manifest): AppTree[] {
+  const key = (p: { root: { kind: string; value?: string }; rel: string }) =>
+    `${p.root.kind}:${p.root.value ?? ""}:${p.rel.toLowerCase()}`;
+  const pathOf = (i: Manifest["items"][number]) =>
+    i.kind.type === "file" || i.kind.type === "directory" ? i.kind.path : null;
+  return m.apps.flatMap((a) => {
+    if (!a.install_dir) return [];
+    const dir = key(a.install_dir);
+    const tree = m.items.filter((i) => {
+      const p = pathOf(i);
+      return !!p && (key(p) === dir || key(p).startsWith(`${dir}\\`));
+    });
+    const folders = tree.filter((i) => i.kind.type === "directory");
+    const parents = m.items.flatMap((i): [ItemId, ItemId[]][] => {
+      const p = pathOf(i);
+      const ups = p ? folders.filter((d) => d.id !== i.id && key(p).startsWith(`${key(pathOf(d)!)}\\`)) : [];
+      return ups.length ? [[i.id, ups.map((d) => d.id)]] : [];
+    });
+    return [{ app: a.id, items: tree.map((i) => i.id), parents }];
+  });
+}
+
 type Role = "source" | "target";
 /** Agent state by role (ADR 0011 mục 1). */
 type State = "idle" | "scanned" | "sending" | "sent" | "receiving" | "opened" | "applying";
@@ -270,6 +314,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
   let next: NextPackage = {};
   let unlockFailures = 0;
   let candidates: BaseCandidate[] = [];
+  const sample = storage()?.getItem(TREE_SAMPLE) ? TREE_MANIFEST : MANIFEST;
   const exportsSeen: ExportSeen[] = [];
   const importsSeen: ImportSeen[] = [];
   /** Wrong passwords per pre-sync id (lower case), counted apart from the package's own like the agent's. */
@@ -440,7 +485,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           run(["scanning"], 0, MANIFEST.items.length, () => {
             // One scan, one package id: choosing again after sending means scanning again (ADR 0011 mục 1).
             const id = scans++ ? `${MANIFEST.package_id}-${scans}` : MANIFEST.package_id;
-            const m: Manifest = { ...MANIFEST, package_id: id };
+            const m: Manifest = { ...sample, package_id: id };
             manifest = m;
             state = "scanned";
             plan = null;
@@ -548,8 +593,7 @@ export function mockBackend({ tick = 120, steps = 25 } = {}): MockBackend {
           const named = base_dir?.split(/[\\/]/).filter(Boolean).pop()?.toLowerCase();
           if (named === undefined && !next.drive.beside)
             return fail("base_missing", "Không thấy gói nền cạnh gói ở E:\\TransferOS.");
-          if (named !== undefined && named !== p)
-            return fail("base_mismatch", "Gói nền ở thư mục đã chọn không khớp.");
+          if (named !== undefined && named !== p) return fail("base_mismatch", "Gói nền ở thư mục đã chọn không khớp.");
           if (encrypted && next.drive.basePassword !== undefined && next.drive.basePassword !== password) {
             baseWrong.set(p, Math.min((baseWrong.get(p) ?? 0) + 1, MAX_UNLOCK_FAILURES));
             return fail("base_mismatch", "Gói nền không mở được bằng mật khẩu này.");

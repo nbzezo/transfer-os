@@ -360,6 +360,8 @@ fn unticked_sensitive_file_in_tree_is_refused_with_hint() {
         INSTALL_TREE_INCOMPLETE,
         "tích các mục nhạy cảm trong thư mục cài, hoặc đổi ứng dụng sang cài lại"
     );
+    // GUI dò phần này để nêu tên app (apps/gui install_tree.rs): câu giữ nguyên.
+    assert_eq!(INSTALL_TREE_REFUSED, "chưa chọn đủ tệp trong thư mục cài");
 }
 
 /// Thư mục cài `ΑΣ`, mục bỏ chọn viết `ας\a.dll` (sigma cuối từ): cùng thư mục với NTFS → phải `Err`.
