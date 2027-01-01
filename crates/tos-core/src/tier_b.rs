@@ -2,20 +2,17 @@
 //! `class_registration`, **phía lõi trên máy đích** (áp, pha bật). Khác `tos_apps::tier_b` (phía máy
 //! nguồn: gắn thành phần vào app, P5-1). Khung của PR C, thuần (không chạm máy, mọi nền):
 //!
-//! - [`precheck`]: chặn trước khi tra applier, gồm [`wrong_context`] (service/task mang
-//!   `context = User`: gói không hợp lệ, `Failed`, không gửi phiên user) rồi [`not_ready`].
-//! - [`not_ready`]: mặc định từ chối. Khi lõi chưa dựng được ngữ cảnh app của mục (thư mục cài,
-//!   mã lần chạy), mục tầng B thành `Manual`, không gọi applier, không ghi journal, không gửi sang
-//!   GUI (ADR 0014 "Chia việc cài đặt": "từ PR M tới PR C lõi coi mọi mục của 4 loại mới là
-//!   `Manual`"). Đây chỉ là chặn khi thiếu ngữ cảnh; nguồn gốc gói (mục 2.9), cổng `install_tree`
-//!   (mục 8 bước 3) và chặn chép (mục 7) là các cổng riêng, làm sau.
-//! - Pha bật (mục 2.10): [`activation_order`], [`may_activate_app`], [`run_activate`],
-//!   [`merge_activate`]. Pha bật chỉ **sửa** `ItemResult` của pha tạo (không thêm dòng), không ghi
-//!   journal. Quyết định bật được chốt **một lần cho cả app** trước lần bật đầu tiên
-//!   ([`may_activate_app`], kiểm ACL cây chương trình mới đúng một lần); [`run_activate`] chỉ nhận
-//!   quyết định đã chốt. Chưa nối vào vòng áp: cần gom mục theo app (phần sau của PR C).
+//! - [`wrong_context`]: service/task mang `context = User` (gói không hợp lệ, `Failed`, không gửi
+//!   phiên user).
+//! - Pha bật (mục 2.10): [`activation_order`], [`may_activate_app`], [`activate_one`],
+//!   [`run_activate`], [`merge_activate`]. Pha bật chỉ **sửa** `ItemResult` của pha tạo (không thêm
+//!   dòng), không ghi journal. Quyết định bật được chốt **một lần cho cả app** trước lần bật đầu
+//!   tiên ([`may_activate_app`], kiểm ACL cây chương trình mới đúng một lần).
 //! - Kế hoạch theo app trên máy đích (PR C2): [`PackageOrigin`], [`AppPlan`], [`plan_apps`] (chặn
-//!   chép mục 7, chặn phần chạy quyền cao theo ACL từ máy nguồn mục 2.2a). Vòng áp dùng chúng ở C3.
+//!   chép mục 7, chặn phần chạy quyền cao theo ACL từ máy nguồn mục 2.2a).
+//!
+//! Vòng áp theo app (định tuyến, cổng `install_tree`, lịch hai pha, chạy thử, `AppResult`) ở
+//! [`crate::app_apply`] (PR C3a).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -30,7 +27,8 @@ use crate::planner::{
     DestProbe, TargetMachine, TargetUser, UninstallName, arch_name, target_sid_of,
 };
 
-/// Câu của mục tầng B khi lõi chưa dựng được ngữ cảnh app ([`not_ready`]).
+/// Câu của mục tầng B không thuộc app chép nguyên khối nào (hay lõi chưa có mã lần chạy):
+/// `crate::app_apply::route`.
 pub const NOT_SUPPORTED: &str = "làm tay: bản Transfer OS này chưa tạo lại được thành phần này của \
      ứng dụng (dịch vụ, tác vụ, lối tắt, đăng ký lớp); cài lại ứng dụng trên máy mới";
 
@@ -61,27 +59,6 @@ pub fn wrong_context(item: &Item) -> Option<ItemResult> {
         id: item.id,
         status: ItemStatus::Failed,
         message: Some(ADMIN_ONLY_IN_USER.into()),
-    })
-}
-
-/// Chặn mục tầng B trước khi tra applier hay gửi phiên user: [`wrong_context`] rồi [`not_ready`].
-/// `Some` → kết quả cuối của mục; nơi gọi không gọi applier, không ghi journal, không mở việc phiên
-/// user.
-pub fn precheck(item: &Item, ctx: &ApplyContext) -> Option<ItemResult> {
-    wrong_context(item).or_else(|| not_ready(item, ctx))
-}
-
-/// Mục tầng B mà `ctx` chưa có ngữ cảnh app (`install_dir` hoặc `run_id`) → `Manual`
-/// [`NOT_SUPPORTED`]; nơi gọi không gọi applier, không ghi journal, không mở việc phiên user.
-/// Mục khác → `None`.
-pub fn not_ready(item: &Item, ctx: &ApplyContext) -> Option<ItemResult> {
-    if !is_tier_b(&item.kind) || (ctx.install_dir.is_some() && !ctx.run_id.is_empty()) {
-        return None;
-    }
-    Some(ItemResult {
-        id: item.id,
-        status: ItemStatus::Manual,
-        message: Some(NOT_SUPPORTED.into()),
     })
 }
 
@@ -218,28 +195,33 @@ pub fn run_activate(
 ) {
     for i in activation_order(items, results) {
         let item = &items[i];
-        let outcome = ready.get(&i).map(|ctx| {
-            let mut ctx = ctx.clone();
-            ctx.phase = ApplyPhase::Activate;
-            let failed = |m: &str| ItemResult {
-                id: item.id,
-                status: ItemStatus::Failed,
-                message: Some(m.into()),
-            };
-            match appliers.iter().find(|a| a.can_apply(&item.kind)) {
-                None => failed("không có bộ áp dụng cho pha bật"),
-                Some(a) => {
-                    let mut journal = NoJournal::default();
-                    let r = a.apply(item, None, &ctx, &mut journal);
-                    if journal.tried {
-                        failed("bộ áp dụng ghi journal ở pha bật")
-                    } else {
-                        r
-                    }
-                }
-            }
-        });
+        let outcome = ready.get(&i).map(|ctx| activate_one(appliers, item, ctx));
         results[i] = merge_activate(item, &results[i], outcome.as_ref());
+    }
+}
+
+/// Pha bật của một mục (chưa gộp): applier nhận mục với `ctx.phase = Activate`, journal từ chối mọi
+/// lần ghi. Không có applier hoặc applier đã thử ghi journal → `Failed`. Nơi gọi gộp bằng
+/// [`merge_activate`].
+pub fn activate_one(appliers: &[&dyn Applier], item: &Item, ctx: &ApplyContext) -> ItemResult {
+    let mut ctx = ctx.clone();
+    ctx.phase = ApplyPhase::Activate;
+    let failed = |m: &str| ItemResult {
+        id: item.id,
+        status: ItemStatus::Failed,
+        message: Some(m.into()),
+    };
+    match appliers.iter().find(|a| a.can_apply(&item.kind)) {
+        None => failed("không có bộ áp dụng cho pha bật"),
+        Some(a) => {
+            let mut journal = NoJournal::default();
+            let r = a.apply(item, None, &ctx, &mut journal);
+            if journal.tried {
+                failed("bộ áp dụng ghi journal ở pha bật")
+            } else {
+                r
+            }
+        }
     }
 }
 

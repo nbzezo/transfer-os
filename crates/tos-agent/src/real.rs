@@ -95,6 +95,17 @@ impl Machine for WinMachine {
         tos_core::win::unload_stale_hives();
     }
 
+    fn tree_secure(&self, install_dir: &std::path::Path) -> bool {
+        tos_core::win::tree_secure_now(install_dir)
+    }
+
+    /// 16 byte ngẫu nhiên của hệ điều hành (như mã gói); lỗi → `None` (mục tầng B thành việc làm tay).
+    fn new_run_id(&self) -> Option<String> {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).ok()?;
+        Some(b.iter().map(|x| format!("{x:02x}")).collect())
+    }
+
     fn fill_setting_space(
         &self,
         target: &mut TargetMachine,

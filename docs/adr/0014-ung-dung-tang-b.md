@@ -310,8 +310,10 @@ pha bật.
 
 **Phụ thuộc.** Lõi dựng đồ thị `dependencies` giữa các service trong gói, sắp topo cho cả hai pha (tạo và bật phụ thuộc
 trước). Có chu trình → mọi service trong chu trình `Failed`. Phụ thuộc không có trên máy đích và không có trong gói, hoặc
-có trong gói nhưng bị bỏ chọn, `Failed`, `Manual` hay xung đột → service phụ thuộc thành `Manual`, không tạo. Task được bật
-sau mọi service của app.
+có trong gói nhưng bị bỏ chọn, `Failed`, `Manual` hay xung đột → service phụ thuộc thành `Manual`, không tạo. **Ngoại lệ**
+(PR C3a, Lead-P5 chốt): phụ thuộc đã có sẵn trên máy đích (dò chỉ đọc, `OpenServiceW`) thì service vẫn được tạo và bật,
+kể cả khi bản trong gói bị bỏ chọn; dò lỗi, hay phụ thuộc là nhóm (`+Nhóm`), coi như thiếu. Đồ thị và thứ tự topo là
+**chung cho cả gói** (xuyên app), không theo từng app. Task được bật sau mọi service của app.
 
 ### 3. `service`
 
@@ -642,7 +644,7 @@ liệt kê tên và lý do. Lúc chạy app bị chặn: `AppResult.outcome = Ma
      → `scheduled_task` → `shortcut`;
   5. pha `Activate` (mục 2.10): service (topo) → task, chỉ khi điều kiện bật thỏa;
   6. kiểm sau chép (mục 9).
-  Mỗi mục áp một lần dù thuộc nhiều app.
+  Mỗi mục áp một lần dù thuộc nhiều app, với ngữ cảnh của app `CopyWhole` đầu tiên trong `Job.apps` có mục đó (PR C3a).
 - `AppOutcome` (ADR 0013) thêm `Copied` và `CopiedPartly`. Tổng hợp theo thành phần thực thi của app:
   - `CopiedPartly` khi cổng bước 3 đóng, hoặc có thành phần thực thi `Failed` hoặc `Manual` (service tài khoản user, task
     `password`, ACL yếu, xung đột, chưa bật…; mỗi mục `Manual` đã có `ManualTask` riêng);

@@ -222,6 +222,10 @@ pub struct ShortcutUndo {
     pub path: String,
     pub temp: String,
     pub blake3: String,
+    /// Thư mục cài của app (như bản ghi sở hữu gốc): hoàn tác qua phiên user lỗi thì lõi giữ thư mục này
+    /// (ADR 0014 mục 2.4; C3). Bản ghi cũ không có trường → rỗng.
+    #[serde(default)]
+    pub install_dir: String,
 }
 
 /// Bản ghi một thư mục cha applier tạo (ghi trước khi tạo): `{"root":"…","dir":"Acme"}`.
@@ -230,6 +234,10 @@ pub struct ShortcutUndo {
 pub struct ShortcutDirUndo {
     pub root: String,
     pub dir: String,
+    /// Thư mục cài của app (như bản ghi sở hữu gốc): hoàn tác qua phiên user lỗi thì lõi giữ thư mục này
+    /// (ADR 0014 mục 2.4; C3). Bản ghi cũ không có trường → rỗng.
+    #[serde(default)]
+    pub install_dir: String,
 }
 
 /// Một bản ghi journal của shortcut, phân biệt theo trường (`path`/`dir`).
@@ -1294,6 +1302,7 @@ fn apply_inner<L: LinkShell + ?Sized>(
         sink.record(ShortcutRecord::Dir(ShortcutDirUndo {
             root: root_s.clone(),
             dir: dir_rel,
+            install_dir: env.install_dir.to_string(),
         }))?;
         if hooks.hit(Step::DirRecorded(i)) {
             return Ok(outcome(ItemStatus::Failed, "dừng giả".into()));
@@ -1341,6 +1350,7 @@ fn apply_inner<L: LinkShell + ?Sized>(
         path: rel.clone(),
         temp: temp_rel,
         blake3,
+        install_dir: env.install_dir.to_string(),
     }))?;
     if hooks.hit(Step::FileRecorded) {
         return Ok(outcome(ItemStatus::Failed, "dừng giả".into()));
@@ -1966,19 +1976,38 @@ mod tests {
             path: r"Acme\Acme.lnk".into(),
             temp: format!(r"Acme\~tos-{RUN}.lnk.tmp"),
             blake3: "ab".repeat(32),
+            install_dir: r"C:\Program Files\Acme".into(),
         });
         let dir = ShortcutRecord::Dir(ShortcutDirUndo {
             root: root.into(),
             dir: "Acme".into(),
+            install_dir: r"C:\Program Files\Acme".into(),
         });
         let jf = serde_json::to_value(&file).unwrap();
         assert_eq!(
             jf,
             json!({"root": root, "path": r"Acme\Acme.lnk",
-                   "temp": format!(r"Acme\~tos-{RUN}.lnk.tmp"), "blake3": "ab".repeat(32)})
+                   "temp": format!(r"Acme\~tos-{RUN}.lnk.tmp"), "blake3": "ab".repeat(32),
+                   "install_dir": r"C:\Program Files\Acme"})
         );
         let jd = serde_json::to_value(&dir).unwrap();
-        assert_eq!(jd, json!({"root": root, "dir": "Acme"}));
+        assert_eq!(
+            jd,
+            json!({"root": root, "dir": "Acme", "install_dir": r"C:\Program Files\Acme"})
+        );
+        // Bản ghi trước C3 (không có `install_dir`) vẫn đọc được, trường rỗng.
+        let old_file = json!({"root": root, "path": r"Acme\Acme.lnk",
+                              "temp": format!(r"Acme\~tos-{RUN}.lnk.tmp"), "blake3": "ab".repeat(32)});
+        match serde_json::from_value::<ShortcutRecord>(old_file).unwrap() {
+            ShortcutRecord::File(u) => assert!(u.install_dir.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        match serde_json::from_value::<ShortcutRecord>(json!({"root": root, "dir": "Acme"}))
+            .unwrap()
+        {
+            ShortcutRecord::Dir(d) => assert!(d.install_dir.is_empty()),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(serde_json::from_value::<ShortcutRecord>(jf).unwrap(), file);
         assert_eq!(serde_json::from_value::<ShortcutRecord>(jd).unwrap(), dir);
         file.validate().unwrap();

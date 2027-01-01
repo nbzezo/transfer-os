@@ -4,6 +4,9 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod agent_log;
+pub mod app_apply;
+#[cfg(test)]
+mod app_apply_tests;
 mod applier;
 #[cfg(test)]
 mod applier_tests;

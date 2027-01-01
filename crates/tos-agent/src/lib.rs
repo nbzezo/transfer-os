@@ -20,18 +20,21 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tos_core::app_apply::{self, AppHooks, LaunchRun, Route};
 use tos_core::received::{Apply, BaseLock, DriveError, NoApply, NoDrive, ReceivedStore, Removal};
+use tos_core::tier_b::{AppPlan, PackageOrigin};
 use tos_core::{
     DestProbe, FileApplier, FileJournal, FsOps, Job, ProfileApplier, ProfileOps, TargetMachine,
 };
 use tos_ipc::{
-    Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind, PROTOCOL_VERSION, Phase,
-    Progress, Reply, Request, Response, Role, Secret, StartOptions, StreamFile, TargetInfo,
-    UnpairReason, UserOp, UserTaskOutcome,
+    AppApplyContext, Call, DriveSpace, ErrorCode, Event, Frame, IpcError, LinkKind,
+    PROTOCOL_VERSION, Phase, Progress, Reply, Request, Response, Role, Secret, StartOptions,
+    StreamFile, TargetInfo, UnpairReason, UserOp, UserTaskOutcome,
 };
 use tos_model::{
-    Applier, Item, ItemData, ItemKind, ItemResult, ItemStatus, Journal, JournalAction,
-    JournalEntry, Manifest, ModelError, Plan, Report, RunContext, Sid,
+    Applier, ApplyContext, InstallScope, Item, ItemData, ItemId, ItemKind, ItemResult, ItemStatus,
+    Journal, JournalAction, JournalEntry, LAUNCH_TIMEOUT_SECS, Manifest, ModelError, Plan, Report,
+    RunContext, Sid,
 };
 use tos_package::{
     Completeness, Encryption, PackageKey, PackageReader, Password, Pin, UnlockError, Unlocked,
@@ -67,6 +70,16 @@ pub trait Machine: Send + Sync + 'static {
     /// User đích đang đăng nhập (máy thật: `tos_core::win::user_signed_in`, lỗi đọc coi như đang đăng nhập).
     fn user_signed_in(&self, _sid: &Sid) -> bool {
         false
+    }
+    /// ACL cây chương trình của app đạt, kiểm **mới** ngay trước pha bật (ADR 0014 mục 2.10; máy thật:
+    /// `tos_core::win::tree_secure_now`). Mặc định không đạt: service/task của app không được bật.
+    fn tree_secure(&self, _install_dir: &Path) -> bool {
+        false
+    }
+    /// Mã lần chạy (32 hex chữ thường, ADR 0014 mục 2.2) cho một lần áp. Mặc định `None`: lõi không dựng ngữ cảnh app,
+    /// mọi mục tầng B thành việc làm tay.
+    fn new_run_id(&self) -> Option<String> {
+        None
     }
     /// Gỡ hive `NTUSER.DAT` còn nạp ở `HKEY_USERS\TransferOS-<SID>` từ lần chạy trước bị chết giữa chừng (máy thật:
     /// `tos_core::win::unload_stale_hives`). Gọi một lần trong [`Agent::new`].
@@ -514,7 +527,61 @@ impl Applier for SessionUndo<'_> {
         }
     }
 
+    /// Bước tầng B của user (lối tắt, đăng ký lớp; chốt C3): **mọi** lỗi thành `UndoBlocked` giữ thư mục cài của bản
+    /// ghi, để lõi không xóa tệp chương trình mà lối tắt hay đăng ký lớp còn trỏ vào; journal chưa xong, hoàn tác lại
+    /// được. Lý do không kèm SID.
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        let result = self.undo_in_session(entry);
+        let Some(dir) = TIER_B_SESSION
+            .contains(&self.name)
+            .then(|| session_install_dir(entry))
+            .flatten()
+        else {
+            return result;
+        };
+        result.map_err(|e| ModelError::UndoBlocked {
+            reason: match e {
+                ModelError::Other(m) if m.starts_with(NEED_LOGIN) => {
+                    "cần đăng nhập tài khoản của người dùng đó rồi mở Transfer OS và hoàn tác lại"
+                        .into()
+                }
+                ModelError::Other(m) => m,
+                e => e.to_string(),
+            },
+            keep: vec![PathBuf::from(dir)],
+        })
+    }
+}
+
+/// Owner journal của bước tầng B ghi trong phiên user (chốt C3): bản ghi mang `install_dir`.
+const TIER_B_SESSION: &[&str] = &["session:shortcut", "session:class_registration"];
+
+const NEED_LOGIN: &str = "cần đăng nhập tài khoản ";
+
+/// `install_dir` (khác rỗng) của bản ghi tầng B do GUI ghi.
+fn session_install_dir(entry: &JournalEntry) -> Option<&str> {
+    match &entry.action {
+        JournalAction::Setting { undo, .. } => undo
+            .get("install_dir")
+            .and_then(|v| v.as_str())
+            .filter(|d| !d.is_empty()),
+        _ => None,
+    }
+}
+
+/// Bước tầng B của phiên user thiếu `install_dir` (chốt C3): không hoàn tác gì cả, vì không biết thư mục nào phải giữ.
+fn broken_session_step(entries: &[JournalEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| TIER_B_SESSION.contains(&e.owner.as_str()) && session_install_dir(e).is_none())
+}
+
+/// Dòng báo khi journal có bước tầng B hỏng; không hoàn tác bước nào.
+const BROKEN_JOURNAL: &str = "Journal hỏng: một bước lối tắt hay đăng ký lớp của người dùng không ghi thư mục cài của \
+     ứng dụng, nên Transfer OS không hoàn tác gì để khỏi xóa nhầm tệp chương trình. Lần chuyển này vẫn giữ nguyên.";
+
+impl SessionUndo<'_> {
+    fn undo_in_session(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let Some(user) = entry.user.as_ref() else {
             return Err(ModelError::Other(
                 "bước phiên user không ghi tài khoản; không hoàn tác được".into(),
@@ -522,7 +589,7 @@ impl Applier for SessionUndo<'_> {
         };
         if self.gui_user != Some(user) {
             return Err(ModelError::Other(format!(
-                "cần đăng nhập tài khoản {} rồi mở Transfer OS và hoàn tác lại để hoàn tác cài \
+                "{NEED_LOGIN}{} rồi mở Transfer OS và hoàn tác lại để hoàn tác cài \
                  đặt của tài khoản này",
                 user.0
             )));
@@ -2096,6 +2163,7 @@ impl Agent {
             package_id.to_string(),
         );
         let (tasks, gui_user) = (self.tasks.clone(), self.gui_user.clone());
+        let journal_slot = self.journal.clone();
         let store = self.store();
         self.accepted = false;
         self.spawn(move |ctrl| {
@@ -2118,6 +2186,15 @@ impl Agent {
             let mut appliers: Vec<&dyn Applier> = vec![&files, &profiles];
             appliers.extend(session.iter().map(|a| a as &dyn Applier));
             appliers.extend(settings.iter().map(|a| a.as_ref()));
+            // Chốt C3: kiểm cả journal trước bước đầu tiên; hỏng thì không hoàn tác gì, journal mở nguyên để xem lại.
+            if broken_session_step(journal.entries()) {
+                *journal_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                emit(Event::Warning {
+                    message: BROKEN_JOURNAL.into(),
+                });
+                emit(Event::Finished { package_id: id });
+                return;
+            }
             let failures = journal
                 .rollback(&appliers)
                 .unwrap_or_else(|e| vec![e.to_string()]);
@@ -2457,9 +2534,17 @@ fn apply_job(
         Option<BaseLock>,
     ),
     manifest: Manifest,
-    job: Job,
+    mut job: Job,
     ctrl: &Control,
 ) {
+    // ADR 0014 mục 2.2, 2.9 (PR C3a): mã lần chạy mới mỗi lần áp; nguồn gốc theo cách gói vừa được mở lại (gói có mật
+    // khẩu hay gói rõ), không suy từ gói hay thư mục. Chưa có bằng chứng ghép đôi (C3b) nên không bao giờ `Paired`.
+    job.ctx.run_id = ctx.machine.new_run_id().unwrap_or_default();
+    job.origin = if reader.encrypted() {
+        PackageOrigin::EncryptedFile
+    } else {
+        PackageOrigin::PlainFile
+    };
     let finish = |emit: &Emit| {
         emit(Event::Finished {
             package_id: id.to_string(),
@@ -2472,7 +2557,7 @@ fn apply_job(
     let t0 = Instant::now();
     let total_items = job.items.len() as u64;
     let mut done_bytes = 0u64;
-    let mut results = Vec::with_capacity(job.items.len());
+    let mut results: BTreeMap<ItemId, ItemResult> = BTreeMap::new();
     let mut last = Instant::now();
     for (n, item) in job.items.iter().enumerate() {
         while ctrl.paused.load(Ordering::Acquire) && !ctrl.cancel.load(Ordering::Acquire) {
@@ -2486,34 +2571,40 @@ fn apply_job(
             });
             break;
         }
-        let r = if let Some(r) = tos_core::tier_b::precheck(item, &job.ctx) {
-            // Mục tầng B sai ngữ cảnh hoặc thiếu ngữ cảnh app (ADR 0014; PR C): không applier, không journal, không gửi
-            // GUI.
-            r
-        } else if is_user_setting(item) {
+        let r = match app_apply::route(&job, item) {
+            // Mục tầng B (ADR 0014; PR C3a): áp theo app sau vòng này (`run_apps`).
+            Route::Defer => None,
+            // Sai ngữ cảnh, app bị chặn, phần chạy quyền cao không được tạo: không applier, không journal, không gửi GUI.
+            Route::Done(r) => Some(r),
             // Không giữ khóa journal: GUI ghi journal qua `journal_record` trong lúc áp.
-            user_item(&ctx, &mut reader, item, &job, ctrl)
-        } else if manual_registry_key(item, &job) {
-            ItemResult {
+            Route::Apply if is_user_setting(item) => {
+                Some(user_item(&ctx, &mut reader, item, &job, ctrl, None))
+            }
+            Route::Apply if manual_registry_key(item, &job) => Some(ItemResult {
                 id: item.id,
                 status: ItemStatus::Manual,
                 message: Some(MANUAL_REGISTRY_KEY.into()),
-            }
-        } else {
-            let mut guard = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
-            match guard.as_mut() {
-                Some(journal) => apply_item(&files, &settings, &mut reader, item, &job, journal),
-                None => ItemResult {
-                    id: item.id,
-                    status: ItemStatus::Failed,
-                    message: Some("journal không còn mở".into()),
-                },
+            }),
+            Route::Apply => {
+                let mut guard = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
+                Some(match guard.as_mut() {
+                    Some(journal) => {
+                        apply_item(&files, &settings, &mut reader, item, &job.ctx, journal)
+                    }
+                    None => ItemResult {
+                        id: item.id,
+                        status: ItemStatus::Failed,
+                        message: Some("journal không còn mở".into()),
+                    },
+                })
             }
         };
         if let ItemKind::File(f) = &item.kind {
             done_bytes = done_bytes.saturating_add(f.size);
         }
-        results.push(r);
+        if let Some(r) = r {
+            results.insert(item.id, r);
+        }
         if last.elapsed() >= Duration::from_millis(500) || n + 1 == job.items.len() {
             last = Instant::now();
             let secs = t0.elapsed().as_secs().max(1);
@@ -2528,17 +2619,35 @@ fn apply_job(
             }));
         }
     }
+    // ADR 0014 mục 8 bước 3–6: mục tầng B theo app (cổng cây cài, tạo, bật, chạy thử); dừng thì không chạy bước nào.
+    let apps = {
+        let mut hooks = AgentApps {
+            ctx: &ctx,
+            reader: &mut reader,
+            settings: &settings,
+            job: &job,
+            ctrl,
+        };
+        app_apply::run_apps(&job, &manifest, &mut results, &mut hooks)
+    };
+    // Kết quả theo thứ tự `Job.items`; mục chưa chạy (dừng giữa chừng) không có dòng.
+    let results: Vec<ItemResult> = job
+        .items
+        .iter()
+        .filter_map(|i| results.remove(&i.id))
+        .collect();
     let cancelled = ctrl.cancel.load(Ordering::Acquire);
     let all_ok = !cancelled && results.iter().all(|r| r.status != ItemStatus::Failed);
     // P4-9: mục Outlook đã chép → việc làm tay chung (không email/máy chủ).
-    let manual_tasks = tos_core::outlook::manual_tasks(&job.items, &results);
+    let mut manual_tasks = tos_core::outlook::manual_tasks(&job.items, &results);
+    manual_tasks.extend(apps.manual_tasks);
     let report = Report {
         package_id: id.to_string(),
         started_unix: started,
         finished_unix: unix_now(),
         results,
         manual_tasks,
-        apps: vec![],
+        apps: apps.apps,
     };
     if let Err(e) = tos_core::write_report(&ctx.reports.join(id), &report, &manifest) {
         (ctx.emit)(Event::Warning {
@@ -2587,19 +2696,19 @@ fn apply_item<S: tos_package::PackageSource>(
     settings: &[Box<dyn Applier>],
     reader: &mut PackageReader<S>,
     item: &Item,
-    job: &Job,
+    ctx: &ApplyContext,
     journal: &mut FileJournal,
 ) -> ItemResult {
     match &item.kind {
         ItemKind::File(_) | ItemKind::Directory(_) => match reader.item_data(item.id) {
-            Some(mut data) => files.apply(item, Some(&mut data), &job.ctx, journal),
-            None => files.apply(item, None, &job.ctx, journal),
+            Some(mut data) => files.apply(item, Some(&mut data), ctx, journal),
+            None => files.apply(item, None, ctx, journal),
         },
         // Mục có luồng (font, VPN): dữ liệu đọc từ gói (ADR 0010 mục 5).
         _ => match settings.iter().find(|a| a.can_apply(&item.kind)) {
             Some(a) => match reader.item_data(item.id) {
-                Some(mut data) => a.apply(item, Some(&mut data), &job.ctx, journal),
-                None => a.apply(item, None, &job.ctx, journal),
+                Some(mut data) => a.apply(item, Some(&mut data), ctx, journal),
+                None => a.apply(item, None, ctx, journal),
             },
             None => ItemResult {
                 id: item.id,
@@ -2631,13 +2740,15 @@ const TASK_POLL: Duration = Duration::from_millis(50);
 
 /// Mục cài đặt của user (ADR 0007 mục 4, ADR 0010 mục 6): user đích phải là user của GUI; giải
 /// luồng ra staging, mở `UserTask { Apply }`, chờ `UserTaskDone` (hoặc lệnh dừng). File staging
-/// được dọn khi hàm trả về, trên mọi đường.
+/// được dọn khi hàm trả về, trên mọi đường. `app`: ngữ cảnh app của mục tầng B (ADR 0014 mục 9), đặt giống nhau ở
+/// task lưu và sự kiện phát đi.
 fn user_item<S: tos_package::PackageSource>(
     ctx: &Ctx,
     reader: &mut PackageReader<S>,
     item: &Item,
     job: &Job,
     ctrl: &Control,
+    app: Option<AppApplyContext>,
 ) -> ItemResult {
     let result = |status, message: &str| ItemResult {
         id: item.id,
@@ -2693,7 +2804,7 @@ fn user_item<S: tos_package::PackageSource>(
                     item: Box::new(item.clone()),
                     data_file: None,
                     stream_files: stream_files.clone(),
-                    app: None,
+                    app: app.clone(),
                 },
                 backups: 0,
                 reserved: Vec::new(),
@@ -2708,7 +2819,7 @@ fn user_item<S: tos_package::PackageSource>(
             item: Box::new(item.clone()),
             data_file: None,
             stream_files,
-            app: None,
+            app,
         },
     });
     let outcome = loop {
@@ -2732,6 +2843,97 @@ fn user_item<S: tos_package::PackageSource>(
         },
         Some(_) => result(ItemStatus::Failed, "giao diện trả kết quả không khớp mục"),
         None => result(ItemStatus::Failed, "đã dừng trước khi áp xong mục này"),
+    }
+}
+
+/// Việc chạm máy của vòng áp theo app (`tos_core::app_apply::run_apps`, ADR 0014 mục 8, 9).
+struct AgentApps<'a, S: tos_package::PackageSource> {
+    ctx: &'a Ctx,
+    reader: &'a mut PackageReader<S>,
+    settings: &'a [Box<dyn Applier>],
+    job: &'a Job,
+    ctrl: &'a Control,
+}
+
+impl<S: tos_package::PackageSource> AppHooks for AgentApps<'_, S> {
+    fn cancelled(&self) -> bool {
+        self.ctrl.cancel.load(Ordering::Acquire)
+    }
+
+    /// Mục của user (lối tắt, đăng ký lớp theo user) chỉ áp trong phiên của chính user đó, kèm ngữ cảnh app; không bao
+    /// giờ áp bằng quyền admin vào hive của user (`target_hives`). Mục admin: applier của máy, ghi journal.
+    fn create(&mut self, item: &Item, app: &ApplyContext) -> ItemResult {
+        if is_user_setting(item) {
+            let app = AppApplyContext {
+                package_id: app.package_id.clone(),
+                run_id: app.run_id.clone(),
+                app_files: app.app_files.iter().cloned().collect(),
+                install_dir: app.install_dir.clone().unwrap_or_default(),
+            };
+            return user_item(self.ctx, self.reader, item, self.job, self.ctrl, Some(app));
+        }
+        let mut guard = self.ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_mut() {
+            Some(journal) => {
+                let files = FileApplier::new(self.ctx.machine.fs());
+                apply_item(&files, self.settings, self.reader, item, app, journal)
+            }
+            None => ItemResult {
+                id: item.id,
+                status: ItemStatus::Failed,
+                message: Some("journal không còn mở".into()),
+            },
+        }
+    }
+
+    fn activate(&mut self, item: &Item, app: &ApplyContext) -> ItemResult {
+        let appliers: Vec<&dyn Applier> = self.settings.iter().map(|a| a.as_ref()).collect();
+        tos_core::tier_b::activate_one(&appliers, item, app)
+    }
+
+    fn tree_secure(&mut self, install_dir: &Path) -> bool {
+        self.ctx.machine.tree_secure(install_dir)
+    }
+
+    /// Chạy thử trong phiên GUI (ADR 0014 mục 9): app cài theo user → user đích (đã ánh xạ) phải là user của GUI; app
+    /// cài cho máy → user của GUI. Không có phiên phù hợp hay GUI không trả kết quả chạy thử → việc làm tay "Mở thử".
+    fn launch(&mut self, app: &AppPlan, exe: &Path) -> LaunchRun {
+        let manual = || LaunchRun::Manual(app_apply::launch_manual(app.app, &app.name));
+        let Some(user) = self.ctx.gui_user.clone() else {
+            return manual();
+        };
+        if let Some(InstallScope::User(src)) = &app.scope
+            && self.job.ctx.sid_map.get(src) != Some(&user)
+        {
+            return manual();
+        }
+        let (tx, rx) = mpsc::channel();
+        let task_id = open_task(
+            &self.ctx.tasks,
+            &self.ctx.emit,
+            user,
+            UserOp::LaunchCheck {
+                app: app.app,
+                exe: exe.to_string_lossy().into_owned(),
+                timeout_secs: LAUNCH_TIMEOUT_SECS,
+            },
+            Some(tx),
+        );
+        let outcome = loop {
+            match rx.recv_timeout(TASK_POLL) {
+                Ok(o) => break Some(o),
+                Err(mpsc::RecvTimeoutError::Timeout) if !self.cancelled() => {}
+                Err(_) => break None,
+            }
+        };
+        match outcome {
+            Some(UserTaskOutcome::Launched(o)) => LaunchRun::Ran(o),
+            Some(_) => manual(),
+            None => {
+                lock(&self.ctx.tasks).close(task_id);
+                LaunchRun::NotRun
+            }
+        }
     }
 }
 
