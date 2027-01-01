@@ -59,6 +59,8 @@
         # đã đăng xuất là test làm tay vm_user_classes_of_signed_out_user (Manual).
         @{ Id = 'V-A3-18'; Binary = 'lib/tos_win'; Name = 'settings::classes::tests::vm_user_classes_of_logged_in_user'
             Source = 'crates/tos-win/src/settings/classes.rs'; Reopen = 'P5-1b (làn C)' }
+        @{ Id = 'V-A3-19'; Binary = 'lib/tos_win'; Name = 'settings::task::tests::real_replaced_task_is_detected_after_write'
+            Source = 'crates/tos-win/src/settings/task.rs'; Reopen = 'R-P5-19 (làn W)' }
     )
     Manual = @(
         @{ Name = 'settings::printer::tests::connects_and_undoes_real_printer'; Source = 'crates/tos-win/src/settings/printer.rs'
