@@ -291,6 +291,18 @@ pub fn walk(dir: &Path, root: &LogicalPath, excludes: &Exclusions) -> Result<Wal
     Ok(walk)
 }
 
+/// Kiểm gốc đúng như [`walk`] làm trước khi duyệt ([`check_root`]): `dir` và mọi thư mục cha dưới điểm gắn volume
+/// không là reparse point (junction, symlink) hay thư mục đám mây. Cho bên gọi tự liệt kê một cây trên bản chụp (đếm
+/// mục, tìm tệp) mà không đi ra ngoài bản chụp qua liên kết (P5-1b). Lỗi có đường dẫn: bên gọi không log nguyên văn.
+pub fn check_walk_root(dir: &Path) -> Result<()> {
+    check_root(&verbatim(dir)?)
+}
+
+/// Thuộc tính (lấy từ dữ liệu liệt kê thư mục) của mục mà [`walk`] không đi vào: reparse point hay đám mây/HSM.
+pub fn is_link_or_cloud(attributes: u32) -> bool {
+    attributes & (REPARSE | CLOUD_ATTRS) != 0
+}
+
 /// Gốc và mọi thư mục cha dưới điểm gắn volume không được là reparse point hay thư mục đám mây:
 /// junction có thể dẫn ra ngoài bản chụp (về ổ thật), liệt kê thư mục OneDrive có thể kích tải
 /// (ghi lên máy nguồn). `symlink_metadata` mở với `FILE_FLAG_OPEN_REPARSE_POINT`, không đi theo.

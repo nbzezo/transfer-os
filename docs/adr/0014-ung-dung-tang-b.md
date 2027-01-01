@@ -523,6 +523,11 @@ Không có trong bảng (bị từ chối): `TreatAs`, `AutoConvertTo`, `InprocH
   x64) hoặc ARM64/ARM64EC/x64 (máy ARM64: client x64 giả lập dùng view native). Không khớp → `Skipped` kèm lý do.
 - Collector chỉ thu gốc mà P5-1 chứng minh thuộc app: có giá trị `path` trỏ vào thư mục cài, hoặc là ProgID/CLSID/TypeLib
   được một gốc như thế tham chiếu. Không bao giờ thu `UserChoice`.
+- Nguồn `scope = user` (P5-1b): user không đăng nhập đọc bản chép `UsrClass.dat` từ bản chụp (ADR 0018 mục 4). **Ngoại
+  lệ đọc sống:** user đang đăng nhập đọc thẳng `HKEY_USERS\<SID>_Classes`, chỉ đọc, mở mọi cấp không theo liên kết
+  registry, lệch thời điểm với bản chụp; vì bản chép từ bản chụp của hive đang nạp bị `RegLoadAppKeyW` từ chối (1009).
+  Không đọc được đăng ký lớp của một user (kể cả gặp liên kết) → hạ các app cài theo user đó khỏi chép nguyên khối
+  (fail-closed).
 
 Applier, **gốc chưa có** (mọi `class`):
 1. Gốc đã có ở phạm vi đang ghi hoặc phạm vi có hiệu lực hơn (`machine`: HKLM; `user`: HKCU **và** HKLM, để đăng ký user

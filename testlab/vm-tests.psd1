@@ -53,6 +53,12 @@
             Source = 'crates/tos-win/src/settings/shortcut.rs'; Reopen = 'P5-1 (làn W)' }
         @{ Id = 'V-A3-16'; Binary = 'lib/tos_win'; Name = 'settings::classes::tests::real_hklm_registration_32_and_64'
             Source = 'crates/tos-win/src/settings/classes.rs'; Reopen = 'P5-1 (làn W)' }
+        @{ Id = 'V-A3-17'; Binary = 'lib/tos_core'; Name = 'source::tests::vm_prepare_builds_copy_whole_app'
+            Source = 'crates/tos-core/src/source.rs'; Reopen = 'P5-1b (làn C)' }
+        # V-A3-18: user đang đăng nhập (user chạy test, cần hive lớp đã nạp) đọc HKEY_USERS\<SID>_Classes. Trường hợp user
+        # đã đăng xuất là test làm tay vm_user_classes_of_signed_out_user (Manual).
+        @{ Id = 'V-A3-18'; Binary = 'lib/tos_win'; Name = 'settings::classes::tests::vm_user_classes_of_logged_in_user'
+            Source = 'crates/tos-win/src/settings/classes.rs'; Reopen = 'P5-1b (làn C)' }
     )
     Manual = @(
         @{ Name = 'settings::printer::tests::connects_and_undoes_real_printer'; Source = 'crates/tos-win/src/settings/printer.rs'
@@ -67,5 +73,8 @@
             Why = 'cần phiên user tương tác không elevated (launch_check từ chối token admin)'; Where = 'V-A7' }
         @{ Name = 'launch::tests::public_launch_in_user_session'; Source = 'crates/tos-win/src/launch.rs'
             Why = 'cần phiên user tương tác không elevated (launch_check từ chối token admin)'; Where = 'V-A7' }
+        @{ Name = 'settings::classes::tests::vm_user_classes_of_signed_out_user'; Source = 'crates/tos-win/src/settings/classes.rs'
+            Why = 'cần admin (VSS) và tài khoản đã đăng nhập rồi đăng xuất (TOS_VM_SIGNED_OUT_USER=<tên>). Đọc được hoặc Err sạch: kỳ vọng tạm do lỗi RegLoadAppKeyW 1009 với hive nhiều security descriptor; khi việc sửa đường nạp hive chung (làn W) gộp, đổi thành: đọc được (TODO(hive-1009))'
+            Where = 'máy thật (T14s)' }
     )
 }

@@ -1108,6 +1108,16 @@ pub const LOSS_WARNINGS: [&str; 5] = [
 /// khác theo thứ tự, nên khi quy tắc đã đủ `MAX_APP_NOTES` câu thì câu cuối của quy tắc bị bỏ để dành chỗ.
 fn cap_notes<'a>(all: impl Iterator<Item = &'a String>) -> Vec<String> {
     const _: () = assert!(LOSS_WARNINGS.len() < MAX_APP_NOTES);
+    cap_notes_with(all, |_| false)
+}
+
+/// [`cap_notes`] cho ghi chú thêm **sau** `build_apps` (P5-1b, `tos-core`: thiếu đăng ký lớp, mục đọc lỗi khi đóng gói,
+/// thành phần phải tạo lại bằng tay): câu có `also_loss` đúng cũng là câu báo mất dữ liệu, giữ như [`LOSS_WARNINGS`].
+/// Bên gọi bảo đảm tổng số loại câu báo mất dữ liệu không vượt `MAX_APP_NOTES`; nếu vượt, giữ các câu đứng trước.
+pub fn cap_notes_with<'a>(
+    all: impl Iterator<Item = &'a String>,
+    also_loss: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut uniq: Vec<String> = Vec::new();
     for n in all {
         let n = clip_note(n);
@@ -1115,11 +1125,13 @@ fn cap_notes<'a>(all: impl Iterator<Item = &'a String>) -> Vec<String> {
             uniq.push(n);
         }
     }
-    let is_warning = |n: &String| LOSS_WARNINGS.contains(&n.as_str());
-    let mut room = MAX_APP_NOTES - uniq.iter().filter(|n| is_warning(n)).count();
+    let is_warning = |n: &String| LOSS_WARNINGS.contains(&n.as_str()) || also_loss(n);
+    let mut warnings = 0usize;
+    let mut room = MAX_APP_NOTES.saturating_sub(uniq.iter().filter(|n| is_warning(n)).count());
     uniq.retain(|n| {
         if is_warning(n) {
-            return true;
+            warnings += 1;
+            return warnings <= MAX_APP_NOTES;
         }
         let keep = room > 0;
         room = room.saturating_sub(1);

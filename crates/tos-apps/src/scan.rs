@@ -1119,8 +1119,8 @@ pub fn scan(
 }
 
 /// Như [`scan`] nhưng tiêm runner cho winget (test dùng runner giả). File tạm nằm trong
-/// `%TEMP%\TransferOS-export` ([`tos_win::apps::ExportDir`]); file sót của lần chạy trước bị dọn
-/// trước. winget chạy song song với đọc registry.
+/// `%TEMP%\TransferOS-export` ([`tos_win::apps::ExportDir`]), chỉ tạo khi có winget để chạy; file sót của lần
+/// chạy trước bị dọn trước. winget chạy song song với đọc registry.
 #[cfg(windows)]
 pub fn scan_with(
     users: &[tos_model::UserProfile],
@@ -1129,28 +1129,53 @@ pub fn scan_with(
     runner: &dyn CommandRunner,
     winget_timeout: Duration,
 ) -> Result<ScanResult, ScanError> {
+    scan_in(
+        users,
+        excluded,
+        winget,
+        runner,
+        winget_timeout,
+        &std::env::temp_dir(),
+    )
+}
+
+/// [`scan_with`] với thư mục gốc của file tạm `temp_root` (test tiêm thư mục tạm riêng).
+#[cfg(windows)]
+fn scan_in(
+    users: &[tos_model::UserProfile],
+    excluded: &Path,
+    winget: Option<&Path>,
+    runner: &dyn CommandRunner,
+    winget_timeout: Duration,
+    temp_root: &Path,
+) -> Result<ScanResult, ScanError> {
     let excluded = Excluded::load(excluded)?;
     let mut early = Vec::new();
-    let files = match tos_win::apps::ExportDir::open(&std::env::temp_dir()) {
-        Ok(dir) => {
+    // ADR 0018 mục 3: không có winget (hay đường không tuyệt đối) thì không tạo thư mục tạm nào trên máy nguồn.
+    let files = winget.filter(|p| p.is_absolute()).map(|_| {
+        tos_win::apps::ExportDir::open(temp_root).map(|dir| {
             let (_, failed) = dir.cleanup();
             if failed > 0 {
                 early.push(format!(
                     "Còn {failed} file tạm cũ của winget chưa xóa được."
                 ));
             }
-            Some(WinExportFiles(dir))
-        }
-        Err(_) => None,
-    };
+            WinExportFiles(dir)
+        })
+    });
     let (inv, mut winget) = std::thread::scope(|s| {
         let winget = s.spawn(|| match &files {
-            Some(files) => winget_installed(winget, runner, files, winget_timeout),
-            None => WingetScan {
+            Some(Ok(files)) => winget_installed(winget, runner, files, winget_timeout),
+            Some(Err(_)) => WingetScan {
                 ids: BTreeSet::new(),
                 warnings: vec![format!(
                     "Không tạo được thư mục tạm cho winget. {SKIP_WINGET}"
                 )],
+            },
+            // Như `winget_installed` khi không có winget.
+            None => WingetScan {
+                ids: BTreeSet::new(),
+                warnings: vec![NO_WINGET.into()],
             },
         });
         let inv = read_inventory(users);
@@ -1172,6 +1197,49 @@ pub fn scan_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lead chính đọc #241 (ADR 0018 mục 3): không có winget (hay đường không tuyệt đối) → không tạo thư mục file tạm
+    /// nào, không chạy gì, vẫn cảnh báo `NO_WINGET`. Có winget → thư mục tạm được tạo dưới gốc tiêm.
+    #[cfg(windows)]
+    #[test]
+    fn no_winget_creates_no_temp_dir() {
+        struct NeverRun;
+        impl CommandRunner for NeverRun {
+            fn run(&self, _: &Path, _: &[OsString], _: Duration) -> io::Result<RunStatus> {
+                panic!("không được chạy gì khi không có winget")
+            }
+        }
+        struct Tmp(PathBuf);
+        impl Drop for Tmp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            Tmp(std::env::temp_dir()
+                .join(format!("tos-apps-no-export-{}-{nanos}", std::process::id())));
+        let root = tmp.0.join("temp");
+        std::fs::create_dir_all(&root).unwrap();
+        let excluded = tmp.0.join("excluded.json");
+        std::fs::write(&excluded, b"[]").unwrap();
+        for winget in [None, Some(Path::new(r"winget.exe"))] {
+            let r = scan_in(
+                &[],
+                &excluded,
+                winget,
+                &NeverRun,
+                Duration::from_secs(1),
+                &root,
+            )
+            .unwrap();
+            assert!(r.warnings.iter().any(|w| w == NO_WINGET), "{winget:?}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{winget:?}");
+        }
+    }
 
     #[test]
     fn wildcard_matching() {

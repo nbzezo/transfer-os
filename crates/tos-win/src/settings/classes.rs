@@ -2327,14 +2327,17 @@ pub struct ClassSource {
 }
 
 /// `HKLM\SOFTWARE\Classes` của máy đang chạy (máy nguồn chỉ đọc), hai nhánh (`KEY_WOW64_64KEY`,
-/// `KEY_WOW64_32KEY`).
+/// `KEY_WOW64_32KEY`). Mở từng cấp không theo liên kết; một cấp là liên kết → `Err`.
 pub fn machine_class_sources() -> crate::Result<Vec<ClassSource>> {
     [ClassView::Native, ClassView::Wow32]
         .into_iter()
         .map(|view| {
-            let key = RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey_with_flags(MACHINE_CLASSES, KEY_READ | view.flag())
-                .map_err(|e| crate::WinError::Invalid(format!("mở HKLM Classes: {e}")))?;
+            let key = open_source_nolink(
+                &RegKey::predef(HKEY_LOCAL_MACHINE),
+                MACHINE_CLASSES,
+                view,
+                "HKLM Classes",
+            )?;
             Ok(ClassSource {
                 scope: ClassScope::Machine,
                 view,
@@ -2345,25 +2348,179 @@ pub fn machine_class_sources() -> crate::Result<Vec<ClassSource>> {
         .collect()
 }
 
+/// Mở nguồn `path` dưới `base` từng cấp không theo liên kết (`walk_nolink`): thiếu, là liên kết hay lỗi → `Err`
+/// (câu cố định với `what`, không đường dẫn).
+fn open_source_nolink(
+    base: &RegKey,
+    path: &str,
+    view: ClassView,
+    what: &str,
+) -> crate::Result<RegKey> {
+    match walk_nolink(base, path, view) {
+        Ok(Walk::Found(k)) => Ok(k),
+        Ok(Walk::Link) => Err(crate::WinError::Invalid(format!(
+            "{what} là liên kết registry, không đọc"
+        ))),
+        Ok(Walk::Missing) => Err(crate::WinError::Invalid(format!("không có {what}"))),
+        Err(source) => Err(crate::WinError::Io {
+            what: format!("mở {what}"),
+            source,
+        }),
+    }
+}
+
 /// Gốc Classes của user từ bản chụp: `classes_root` là gốc hive `UsrClass.dat` (nạp chỉ đọc bởi
-/// bên gọi). Nhánh 32 bit của hive nạp riêng là khóa `Wow6432Node` (không có chuyển hướng WOW64).
-pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> Vec<ClassSource> {
-    let wow = classes_root
-        .open_subkey_with_flags("Wow6432Node", KEY_READ)
-        .ok()
-        .map(|key| ClassSource {
-            scope: ClassScope::User,
-            view: ClassView::Wow32,
-            owner: Some(owner.clone()),
-            key,
-        });
+/// bên gọi). Nhánh 32 bit của hive nạp riêng là khóa `Wow6432Node` (không có chuyển hướng WOW64),
+/// mở không theo liên kết: không có → chỉ nhánh gốc; là liên kết hay mở lỗi → `Err` (bên gọi coi đăng ký lớp của
+/// user là không đọc được: hạ app cài theo user, ghi chú "thiếu đăng ký lớp").
+pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> crate::Result<Vec<ClassSource>> {
+    let wow = match walk_nolink(&classes_root, "Wow6432Node", ClassView::Native) {
+        Ok(Walk::Found(k)) => Some(k),
+        Ok(Walk::Missing) => None,
+        Ok(Walk::Link) => {
+            return Err(crate::WinError::Invalid(
+                "nhánh Wow6432Node của lớp user là liên kết registry, không đọc".into(),
+            ));
+        }
+        Err(source) => {
+            return Err(crate::WinError::Io {
+                what: "mở nhánh Wow6432Node của lớp user".into(),
+                source,
+            });
+        }
+    }
+    .map(|key| ClassSource {
+        scope: ClassScope::User,
+        view: ClassView::Wow32,
+        owner: Some(owner.clone()),
+        key,
+    });
     let native = ClassSource {
         scope: ClassScope::User,
         view: ClassView::Native,
         owner: Some(owner),
         key: classes_root,
     };
-    std::iter::once(native).chain(wow).collect()
+    Ok(std::iter::once(native).chain(wow).collect())
+}
+
+/// Vị trí hive lớp của user (`UsrClass.dat`), tính từ thư mục hồ sơ.
+pub const USR_CLASS_DAT: &str = r"AppData\Local\Microsoft\Windows\UsrClass.dat";
+
+/// Đăng ký lớp của một user nguồn (`UsrClass.dat`) mở **chỉ đọc** cho [`collect_classes`] (P5-1b), giữ hive nạp tới khi
+/// drop. Drop: đóng mọi khóa (gỡ hive riêng của tiến trình) rồi xóa bản chép.
+pub struct UserClasses {
+    // Thứ tự trường = thứ tự drop: đóng khóa (gỡ hive) trước, rồi mới xóa thư mục tạm.
+    sources: Vec<ClassSource>,
+    _temp: Option<crate::hive_copy::HiveCopy>,
+}
+
+impl UserClasses {
+    /// Gốc Classes của user (nhánh gốc và `Wow6432Node` nếu có), `scope = user`, chủ là SID của user.
+    pub fn sources(&self) -> &[ClassSource] {
+        &self.sources
+    }
+}
+
+/// Mở đăng ký lớp của `user`, chỉ đọc:
+/// - user đang đăng nhập (`HKEY_USERS\<SID>_Classes` đã nạp): đọc thẳng khóa đó, **kể cả khi có `snapshot`** (ngoại lệ
+///   đọc sống, như danh sách `HKCU\Software`: hive đang nạp bị khóa, bản chép từ bản chụp thường bị `RegLoadAppKeyW`
+///   từ chối, xem dưới);
+/// - không thì, có `snapshot`: chép `UsrClass.dat` (kèm `.LOG1`/`.LOG2`) **từ bản chụp** ra thư mục tạm riêng
+///   (`HiveCopy`, ADR 0018 mục 4, như `NTUSER.DAT` của `profile::UserHive`) rồi nạp bản chép bằng `RegLoadAppKeyW`;
+///   thư mục cha hay tệp là liên kết → `Err` ([`check_snapshot_hive`]);
+/// - không có bản chụp (test): bản chép của file thật.
+///
+/// User không đăng nhập: `RegLoadAppKeyW` có thể từ chối hive của tài khoản đã từng đăng nhập (lỗi 1009, hive có nhiều
+/// security descriptor) → `Err`, bên gọi hạ app cài theo user đó (fail-closed); chờ việc sửa đường nạp hive chung (làn W).
+///
+/// Không ghi gì vào máy nguồn. Đọc file của user khác cần admin (`SeBackupPrivilege`). Lỗi không kèm đường dẫn bản chép.
+pub fn user_class_sources_from_snapshot(
+    user: &tos_model::UserProfile,
+    snapshot: Option<&crate::vss::Snapshot>,
+) -> crate::Result<UserClasses> {
+    if !crate::profile::is_user_sid(&user.sid.0) {
+        return Err(crate::WinError::Invalid("SID không phải của user".into()));
+    }
+    // Hive lớp đã nạp (user đang đăng nhập): mở không theo liên kết; là liên kết → `Err` (hạ app user).
+    match walk_nolink(
+        &RegKey::predef(winreg::enums::HKEY_USERS),
+        &format!("{}_Classes", user.sid.0),
+        ClassView::Native,
+    ) {
+        Ok(Walk::Found(root)) => {
+            return Ok(UserClasses {
+                sources: user_class_sources(user.sid.clone(), root)?,
+                _temp: None,
+            });
+        }
+        Ok(Walk::Link) => {
+            return Err(crate::WinError::Invalid(
+                "hive lớp của user là liên kết registry, không đọc".into(),
+            ));
+        }
+        // Chưa nạp (hay không mở được): đọc bản chép như user không đăng nhập.
+        Ok(Walk::Missing) | Err(_) => {}
+    }
+    let file = Path::new(&user.profile_dir).join(USR_CLASS_DAT);
+    let at = match snapshot {
+        Some(s) => {
+            let at = s.map(&file)?;
+            check_snapshot_hive(&at)?;
+            at
+        }
+        None => file,
+    };
+    let temp = crate::hive_copy::HiveCopy::of(&at)?;
+    let root =
+        RegKey::load_app_key_with_flags(temp.hive_path(), KEY_READ, 0).map_err(|source| {
+            crate::WinError::Io {
+                what: "nạp hive lớp của user".into(),
+                source,
+            }
+        })?;
+    Ok(UserClasses {
+        sources: user_class_sources(user.sid.clone(), root)?,
+        _temp: Some(temp),
+    })
+}
+
+/// `Snapshot::map` chỉ đổi tiền tố còn `HiveCopy::of` mở theo liên kết: thư mục cha (cả chuỗi cha, như gốc của `walk`)
+/// hay tệp hive (`UsrClass.dat`, và `.LOG1`/`.LOG2` nếu có) là liên kết hay đám mây thì có thể đọc ra ổ sống → `Err`
+/// trước khi chép. Thuộc tính đọc bằng `symlink_metadata` (không đi theo liên kết).
+fn check_snapshot_hive(at: &Path) -> crate::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let parent = at
+        .parent()
+        .ok_or_else(|| crate::WinError::Invalid("hive lớp của user không có thư mục cha".into()))?;
+    crate::walk::check_walk_root(parent)?;
+    let log = |ext: &str| {
+        let mut p = at.as_os_str().to_owned();
+        p.push(ext);
+        PathBuf::from(p)
+    };
+    for (p, required) in [
+        (at.to_path_buf(), true),
+        (log(".LOG1"), false),
+        (log(".LOG2"), false),
+    ] {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if crate::walk::is_link_or_cloud(m.file_attributes()) => {
+                return Err(crate::WinError::Invalid(
+                    "hive lớp của user là liên kết hoặc tệp đám mây, không đọc".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if !required && e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::WinError::Invalid(format!(
+                    "không mở được hive lớp của user ({:?})",
+                    e.kind()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Lý do không thu một gốc (đếm, không kèm nội dung).
@@ -2383,6 +2540,8 @@ pub enum ClassSkip {
     NotApp,
     /// Quá trần duyệt.
     WalkLimit,
+    /// Gốc hay khóa con là khóa liên kết registry: không đi theo (có thể trỏ sang hive của user khác).
+    Link,
 }
 
 /// Một mục thu được.
@@ -2422,8 +2581,10 @@ fn read_key_values(key: &RegKey) -> io::Result<Vec<(String, RegValue<'static>)>>
 }
 
 /// Đọc cây dưới gốc (≤ [`MAX_ROOT_KEYS`] khóa, sâu ≤ [`MAX_ROOT_DEPTH`]); thứ tự cha trước con.
+/// Khóa con mở không theo liên kết; có khóa con là liên kết → bỏ cả gốc (`Link`).
 fn read_tree(
     key: &RegKey,
+    view: ClassView,
     prefix: &str,
     depth: usize,
     out: &mut Vec<(String, Vec<(String, RegValue<'static>)>)>,
@@ -2440,15 +2601,17 @@ fn read_tree(
         .collect::<io::Result<_>>()
         .map_err(|_| ClassSkip::Unreadable)?;
     for name in names {
-        let child = key
-            .open_subkey_with_flags(&name, KEY_READ)
-            .map_err(|_| ClassSkip::Unreadable)?;
+        let child = match walk_nolink(key, &name, view) {
+            Ok(Walk::Found(k)) => k,
+            Ok(Walk::Link) => return Err(ClassSkip::Link),
+            _ => return Err(ClassSkip::Unreadable),
+        };
         let path = if prefix.is_empty() {
             name
         } else {
             format!(r"{prefix}\{name}")
         };
-        read_tree(&child, &path, depth + 1, out)?;
+        read_tree(&child, view, &path, depth + 1, out)?;
     }
     Ok(())
 }
@@ -2610,11 +2773,10 @@ fn convert_root(
 /// Các gốc ứng viên của một nguồn: `(loại, tên gốc)`.
 fn candidates(src: &ClassSource) -> Result<Vec<(ClassKind, String)>, ClassSkip> {
     let mut out = Vec::new();
-    let sub = |parent: &str, class: ClassKind, out: &mut Vec<(ClassKind, String)>| match src
-        .key
-        .open_subkey_with_flags(parent, KEY_READ)
-    {
-        Ok(k) => {
+    let sub = |parent: &str, class: ClassKind, out: &mut Vec<(ClassKind, String)>| match walk_nolink(
+        &src.key, parent, src.view,
+    ) {
+        Ok(Walk::Found(k)) => {
             for name in k.enum_keys() {
                 let name = name.map_err(|_| ClassSkip::Unreadable)?;
                 if is_guid(&name) {
@@ -2623,7 +2785,9 @@ fn candidates(src: &ClassSource) -> Result<Vec<(ClassKind, String)>, ClassSkip> 
             }
             Ok(())
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(Walk::Missing) => Ok(()),
+        // Cả nhánh `CLSID`/`TypeLib` là liên kết: bỏ cả nguồn (không đi theo).
+        Ok(Walk::Link) => Err(ClassSkip::Link),
         Err(_) => Err(ClassSkip::Unreadable),
     };
     sub("CLSID", ClassKind::Clsid, &mut out)?;
@@ -2692,15 +2856,20 @@ pub fn collect_classes(
         // (loại, tên gốc chữ thường) → đã đổi.
         let mut conv: BTreeMap<String, Converted> = BTreeMap::new();
         for (class, root) in cands {
-            let key = match src.key.open_subkey_with_flags(&root, KEY_READ) {
-                Ok(k) => k,
-                Err(_) => {
+            // Không theo liên kết registry (gốc của user có thể trỏ sang hive của user khác): bỏ gốc.
+            let key = match walk_nolink(&src.key, &root, src.view) {
+                Ok(Walk::Found(k)) => k,
+                Ok(Walk::Link) => {
+                    out.skip(ClassSkip::Link);
+                    continue;
+                }
+                _ => {
                     out.skip(ClassSkip::Unreadable);
                     continue;
                 }
             };
             let mut tree = Vec::new();
-            let r = read_tree(&key, "", 0, &mut tree)
+            let r = read_tree(&key, src.view, "", 0, &mut tree)
                 .and_then(|()| convert_root(src, class, &root, tree, install_dirs, source_roots));
             match r {
                 Ok(c) => {
@@ -5168,6 +5337,104 @@ mod tests {
         assert!(none.items.is_empty());
     }
 
+    /// Soát #241 lần 5: thu đăng ký lớp không đi theo liên kết registry. Hive "user A" có gốc CLSID là liên kết, một
+    /// khóa con là liên kết và `Wow6432Node` là liên kết, cả ba trỏ sang khóa của "user B": dữ liệu của B không được đọc,
+    /// không gắn owner của A; gốc thật của A vẫn thu bình thường.
+    #[test]
+    fn collect_never_follows_registry_links() {
+        let tk = TestKey::new("classes-nolink");
+        let me = crate::profile::current_user_sid().unwrap();
+        let acme = r"C:\Program Files\Acme";
+        let g = |n: u8| format!("{{000000{n:02}-0000-0000-0000-000000000000}}");
+        let set = |path: &str, value: &str| {
+            tk.key(path).set_value("", &value).unwrap();
+        };
+        // Dữ liệu của "user B".
+        set(
+            &format!(r"B\CLSID\{}\InprocServer32", g(11)),
+            &format!(r"{acme}\b.dll"),
+        );
+        set(
+            &format!(r"B\CLSID\{}\InprocServer32", g(12)),
+            &format!(r"{acme}\b.dll"),
+        );
+        set(
+            &format!(r"B\Wow6432Node\CLSID\{}\InprocServer32", g(13)),
+            &format!(r"{acme}\b.dll"),
+        );
+        // Gốc thật của "user A".
+        let a1 = format!(r"CLSID\{}", g(1));
+        set(
+            &format!(r"A\{a1}\InprocServer32"),
+            &format!(r"{acme}\a.dll"),
+        );
+        tk.key(&format!(r"A\CLSID\{}", g(2)));
+        let b = |p: String| format!(r"\REGISTRY\USER\{me}\{}\B\{p}", tk.0);
+        let a_clsid = tk.key(r"A\CLSID");
+        let a2 = tk.key(&format!(r"A\CLSID\{}", g(2)));
+        let a = tk.key("A");
+        // Guard khai báo sau `tk`: drop trước, xóa liên kết trước khi xóa đệ quy khóa tạm.
+        let Some(_root_link) = make_link(&a_clsid, &g(11), &b(format!(r"CLSID\{}", g(11)))) else {
+            // CI phải tạo được liên kết: không để test bảo mật lặng lẽ xanh.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI không tạo được liên kết registry"
+            );
+            return;
+        };
+        let _child_link = make_link(
+            &a2,
+            "InprocServer32",
+            &b(format!(r"CLSID\{}\InprocServer32", g(12))),
+        )
+        .unwrap();
+        let owner = Sid(SRC_SID.into());
+        let sources = user_class_sources(owner.clone(), tk.key("A")).unwrap();
+        assert_eq!(sources.len(), 1, "không có Wow6432Node: chỉ nhánh gốc");
+        let got = collect_classes(
+            &sources,
+            &[PathBuf::from(acme)],
+            &[(PathRoot::ProgramFiles, PathBuf::from(r"C:\Program Files"))],
+        )
+        .unwrap();
+        let names: Vec<&str> = got.items.iter().map(|i| i.item.name.as_str()).collect();
+        assert_eq!(names, [a1.as_str()], "{:?}", got.skipped);
+        assert!(got.items.iter().all(|i| i.owner == Some(owner.clone())));
+        assert!(
+            !got.items
+                .iter()
+                .any(|i| i.item.payload.to_string().contains("b.dll")),
+            "dữ liệu của B bị đọc"
+        );
+        assert_eq!(
+            got.skipped.get(&ClassSkip::Link),
+            Some(&2),
+            "{:?}",
+            got.skipped
+        );
+        // Soát lần 6: `Wow6432Node` là liên kết → cả nguồn của user lỗi (hạ app user), không lặng lẽ bỏ nhánh.
+        let _wow_link = make_link(&a, "Wow6432Node", &b("Wow6432Node".into())).unwrap();
+        assert!(user_class_sources(owner, tk.key("A")).is_err());
+        // Chính gốc nguồn là liên kết → từ chối.
+        let _src_link = make_link(&tk.key(""), "SrcLink", &b("CLSID".into())).unwrap();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let at = format!(r"{}\SrcLink", tk.0);
+        assert!(open_source_nolink(&hkcu, &at, ClassView::Native, "nguồn thử").is_err());
+        let real = format!(r"{}\A", tk.0);
+        assert!(open_source_nolink(&hkcu, &real, ClassView::Native, "nguồn thử").is_ok());
+    }
+
+    /// `HKLM\SOFTWARE\Classes` mở được không theo liên kết ở cả hai nhánh (máy thật không có liên kết trên đường này).
+    #[test]
+    fn machine_class_sources_open_without_links() {
+        let s = machine_class_sources().unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(
+            s.iter()
+                .all(|c| c.scope == ClassScope::Machine && c.owner.is_none())
+        );
+    }
+
     #[test]
     fn string_points_into_handles_icons_resources_and_commands() {
         let dir = r"C:\Program Files\Acme";
@@ -5225,5 +5492,238 @@ mod tests {
             let base = reg.open_machine(view, KEY_READ).unwrap();
             assert!(exists(&base, &p.root, view).unwrap().is_none());
         }
+    }
+
+    /// `UsrClass.dat` của user không đăng nhập (SID giả, không có `HKEY_USERS\<SID>_Classes`), không bản chụp: nạp bản
+    /// chép chỉ đọc, gốc `scope = user` có chủ; drop xóa bản chép; file gốc không đổi một byte. Không có file → lỗi.
+    #[test]
+    fn user_classes_from_hive_copy_read_only() {
+        let dir = TempDir::new("tos-test-usrclass").unwrap();
+        let file = dir.0.join(USR_CLASS_DAT);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        {
+            let hive = RegKey::load_app_key(&file, false).unwrap();
+            hive.create_subkey(r".acme").unwrap();
+            hive.create_subkey(r"Wow6432Node\CLSID").unwrap();
+        }
+        let before = fs::read(&file).unwrap();
+        let user = tos_model::UserProfile {
+            sid: Sid("S-1-5-21-1-2-3-1001".into()),
+            account: r"MAY\an".into(),
+            profile_dir: dir.0.to_string_lossy().into_owned(),
+            is_domain: false,
+        };
+        let uc = user_class_sources_from_snapshot(&user, None).unwrap();
+        let temp = uc._temp.as_ref().unwrap().dir_path().to_path_buf();
+        let s = uc.sources();
+        assert_eq!(s.len(), 2);
+        assert!(
+            s.iter()
+                .all(|c| c.scope == ClassScope::User && c.owner == Some(user.sid.clone()))
+        );
+        assert_eq!(s[0].view, ClassView::Native);
+        assert_eq!(s[1].view, ClassView::Wow32);
+        assert!(s[0].key.open_subkey_with_flags(".acme", KEY_READ).is_ok());
+        drop(uc);
+        assert!(!temp.exists(), "chưa xóa bản chép");
+        assert_eq!(fs::read(&file).unwrap(), before, "hive gốc bị ghi");
+        let gone = tos_model::UserProfile {
+            profile_dir: dir.0.join("khong-co").to_string_lossy().into_owned(),
+            ..user.clone()
+        };
+        assert!(user_class_sources_from_snapshot(&gone, None).is_err());
+        let bad = tos_model::UserProfile {
+            sid: Sid("S-1-5-18".into()),
+            ..user
+        };
+        assert!(user_class_sources_from_snapshot(&bad, None).is_err());
+    }
+
+    /// Hive lớp của user không nạp được (tệp hỏng; trên máy thật: `RegLoadAppKeyW` 1009 với hive của tài khoản đã từng
+    /// đăng nhập): `Err` có lý do cố định, không panic, không để lại bản chép.
+    #[test]
+    fn corrupt_user_hive_is_err() {
+        let dir = TempDir::new("tos-test-usrclass-bad").unwrap();
+        let file = dir.0.join(USR_CLASS_DAT);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![0u8; 8192]).unwrap();
+        let user = tos_model::UserProfile {
+            sid: Sid("S-1-5-21-1-2-3-1002".into()),
+            account: r"MAY\binh".into(),
+            profile_dir: dir.0.to_string_lossy().into_owned(),
+            is_domain: false,
+        };
+        let Err(e) = user_class_sources_from_snapshot(&user, None) else {
+            panic!("hive hỏng phải lỗi");
+        };
+        assert!(is_hive_load_err(&e), "{e}");
+    }
+
+    /// Soát #241 lần 4: cổng trước `HiveCopy::of` ở nhánh bản chụp. `AppData\Local` của hồ sơ là junction (về đường
+    /// tuyệt đối khác) → `Err` (đi nhánh "không đọc được lớp của user", không chép gì); `.LOG1` là liên kết → `Err`;
+    /// cây thật, không có `.LOG*` → `Ok`.
+    #[test]
+    fn snapshot_hive_behind_junction_refused() {
+        let dir = TempDir::new("tos-test-usrclass-j").unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "mklink /J lỗi");
+        };
+        // Hồ sơ thật: hive dưới `AppData\Local\Microsoft\Windows`.
+        let real = dir.0.join("real");
+        let hive = real.join(USR_CLASS_DAT);
+        fs::create_dir_all(hive.parent().unwrap()).unwrap();
+        fs::write(&hive, b"x").unwrap();
+        assert!(check_snapshot_hive(&hive).is_ok());
+        // Hồ sơ có `AppData\Local` là junction trỏ sang `Local` của hồ sơ thật.
+        let prof = dir.0.join("prof");
+        fs::create_dir_all(prof.join("AppData")).unwrap();
+        junction(&prof.join(r"AppData\Local"), &real.join(r"AppData\Local"));
+        let via = prof.join(USR_CLASS_DAT);
+        assert!(via.is_file(), "junction phải dẫn tới hive");
+        assert!(check_snapshot_hive(&via).is_err());
+        assert!(check_snapshot_hive(&real.join(r"AppData\khong-co.dat")).is_err());
+        let elsewhere = dir.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let mut log1 = hive.as_os_str().to_owned();
+        log1.push(".LOG1");
+        junction(Path::new(&log1), &elsewhere);
+        assert!(check_snapshot_hive(&hive).is_err());
+    }
+
+    /// Lỗi của bước nạp hive (`RegLoadAppKeyW`), nhận theo mã: `ERROR_BADDB` (1009) và nhóm lỗi hive hỏng. Lỗi ánh
+    /// xạ bản chụp hay chép hive không có các mã này.
+    fn is_hive_load_err(e: &crate::WinError) -> bool {
+        use windows::Win32::Foundation::{
+            ERROR_BADDB, ERROR_NOT_REGISTRY_FILE, ERROR_REGISTRY_CORRUPT, ERROR_REGISTRY_IO_FAILED,
+        };
+        let crate::WinError::Io { source, .. } = e else {
+            return false;
+        };
+        [
+            ERROR_BADDB,
+            ERROR_REGISTRY_CORRUPT,
+            ERROR_REGISTRY_IO_FAILED,
+            ERROR_NOT_REGISTRY_FILE,
+        ]
+        .iter()
+        .any(|c| source.raw_os_error() == Some(c.0 as i32))
+    }
+
+    /// Thư mục `HiveCopy` của tiến trình này còn trong `%TEMP%` (test VM chạy một luồng: không đua với test khác).
+    fn hive_copies_left() -> Vec<std::ffi::OsString> {
+        let head = format!("{}{}-", crate::hive_copy::PREFIX, std::process::id());
+        fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .filter(|n| n.to_string_lossy().starts_with(&head))
+            .collect()
+    }
+
+    /// Hồ sơ của tài khoản `account` (phần sau `\`, không phân biệt hoa thường).
+    fn profile_of(account: &str) -> tos_model::UserProfile {
+        crate::profile::list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.user)
+            .find(|u| {
+                u.account
+                    .rsplit('\\')
+                    .next()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(account))
+            })
+            .unwrap_or_else(|| panic!("không có hồ sơ của {account}"))
+    }
+
+    /// (a) User **đang đăng nhập** (user chạy test), có bản chụp VSS: đọc thẳng `HKEY_USERS\<SID>_Classes` (không chép
+    /// hive), có gốc Classes, liệt kê được; không để lại bản chép.
+    #[test]
+    #[ignore = "chỉ chạy trên VM/máy thật: cần admin (VSS) để chụp ổ hệ thống"]
+    fn vm_user_classes_of_logged_in_user() {
+        let me = crate::profile::current_user_sid().unwrap();
+        let user = crate::profile::list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.user)
+            .find(|u| u.sid.0 == me)
+            .unwrap();
+        let snap = crate::vss::Snapshot::create_with(
+            &[Path::new(&user.profile_dir)],
+            &crate::vss::SnapshotOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let uc = user_class_sources_from_snapshot(&user, Some(&snap)).unwrap();
+        assert!(
+            uc._temp.is_none(),
+            "user đang đăng nhập phải đọc HKEY_USERS\\<SID>_Classes (phiên chạy test chưa nạp hive lớp?)"
+        );
+        assert!(!uc.sources().is_empty());
+        assert!(
+            uc.sources()
+                .iter()
+                .all(|c| c.owner.as_ref() == Some(&user.sid))
+        );
+        // Đọc được: liệt kê gốc (đuôi tệp, CLSID...) không lỗi.
+        collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
+        drop(uc);
+        drop(snap);
+        assert!(hive_copies_left().is_empty());
+    }
+
+    /// (b) User **đã từng đăng nhập rồi đăng xuất** (`TOS_VM_SIGNED_OUT_USER=<tên tài khoản>`; không phải tài khoản chỉ
+    /// tạo bằng `CreateProfile`), có bản chụp VSS: chép `UsrClass.dat` từ bản chụp rồi nạp. Đọc được, hoặc `Err` sạch:
+    /// không để lại bản chép, không nạp hive lớp vào `HKEY_USERS`.
+    ///
+    /// Kỳ vọng tạm do lỗi `RegLoadAppKeyW` 1009 với hive nhiều security descriptor. Khi việc sửa đường nạp hive chung
+    /// (làn W) gộp, đổi thành: đọc được.
+    #[test]
+    #[ignore = "chỉ chạy trên máy thật: cần admin (VSS) và tài khoản đã đăng nhập rồi đăng xuất (TOS_VM_SIGNED_OUT_USER)"]
+    fn vm_user_classes_of_signed_out_user() {
+        let account = std::env::var("TOS_VM_SIGNED_OUT_USER")
+            .expect("đặt TOS_VM_SIGNED_OUT_USER=<tên tài khoản đã đăng nhập rồi đăng xuất>");
+        let user = profile_of(&account);
+        let hku = RegKey::predef(winreg::enums::HKEY_USERS);
+        let classes = format!("{}_Classes", user.sid.0);
+        assert!(
+            hku.open_subkey_with_flags(&classes, KEY_READ).is_err(),
+            "tài khoản phải đăng xuất (hive lớp chưa nạp)"
+        );
+        assert!(
+            Path::new(&user.profile_dir).join(USR_CLASS_DAT).is_file(),
+            "tài khoản phải từng đăng nhập (có UsrClass.dat)"
+        );
+        let snap = crate::vss::Snapshot::create_with(
+            &[Path::new(&user.profile_dir)],
+            &crate::vss::SnapshotOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        match user_class_sources_from_snapshot(&user, Some(&snap)) {
+            Ok(uc) => {
+                assert!(uc._temp.is_some(), "phải là bản chép từ bản chụp");
+                assert!(!uc.sources().is_empty());
+                collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
+            }
+            // TODO(hive-1009): đổi kỳ vọng thành đọc được (kỳ vọng tạm, không phải hành vi mong muốn).
+            Err(e) if is_hive_load_err(&e) => {
+                eprintln!("không đọc được hive lớp (kỳ vọng tạm, hive-1009): {e}");
+            }
+            // Lỗi ánh xạ bản chụp, liên kết hay chép hive: trượt.
+            Err(e) => panic!("lỗi ngoài nhóm lỗi nạp hive: {e}"),
+        }
+        drop(snap);
+        assert!(hive_copies_left().is_empty(), "còn bản chép hive");
+        assert!(
+            hku.open_subkey_with_flags(&classes, KEY_READ).is_err(),
+            "không được nạp hive lớp vào HKEY_USERS"
+        );
     }
 }
