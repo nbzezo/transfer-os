@@ -705,6 +705,12 @@ impl Applier for PersonalizationApplier {
     }
 
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
+        self.reg.hives.finish(self.undo_inner(entry))
+    }
+}
+
+impl PersonalizationApplier {
+    fn undo_inner(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let (_, undo) = undo_of(entry, SettingKind::Personalization)?;
         let undo: PersonalizationUndo = decode(undo, "hoàn tác hình nền và màu")?;
         let bad_transcoded = undo.transcoded.as_ref().is_some_and(|t| {
@@ -953,7 +959,7 @@ mod tests {
                 reg: UserRegistry {
                     to_target_hive: false,
                     session: self.tk.key("session"),
-                    hives: UserHives::Fake(
+                    hives: UserHives::fake(
                         [(
                             Sid(TARGET.into()),
                             FakeHive::Loaded(format!(r"{}\session", self.tk.0)),

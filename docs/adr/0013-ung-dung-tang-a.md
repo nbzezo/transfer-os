@@ -552,11 +552,14 @@ Hai danh sách tách riêng, đều là hằng công khai trong `regkey.rs`:
   cấu trúc, không phân biệt hoa thường, cả đường qua `HKEY_LOCAL_MACHINE`); không mở, không `RegSaveKeyEx`. Mục bị từ chối
   không vào manifest, ghi một cảnh báo không kèm đường dẫn.
 
-**Hive của user đích khi áp `RegistryKey`** (P4-3b, lead chính chốt 2026-12-11): user đang đăng nhập thì ghi `HKEY_USERS\<SID>`;
-không thì `NTUSER.DAT` nạp bằng `RegLoadKeyW` tại `HKEY_USERS\TransferOS-<SID>` (không dùng `RegLoadAppKeyW`: từ chối hive có
-nhiều bộ mô tả bảo mật và không cho đặt quyền khóa) và gỡ ngay sau mục đó (lỗi gỡ → `Failed`). Tiến trình chết giữa chừng thì
+**Hive của user đích khi áp `RegistryKey`** (P4-3b, lead chính chốt 2026-12-11; từ 2027-01-01 cho mọi cài đặt của user và
+hoàn tác, R-P5-17): user đang đăng nhập thì ghi `HKEY_USERS\<SID>`;
+không thì `NTUSER.DAT` nạp bằng `RegLoadKeyW` tại `HKEY_USERS\TransferOS-<SID>` (không dùng `RegLoadAppKeyW`: từ chối `NTUSER.DAT`
+của tài khoản đã đăng nhập, ADR 0018 mục 4, và không cho đặt quyền khóa) và gỡ ngay sau mục đó (lỗi gỡ → `Failed`). Tiến trình chết giữa chừng thì
 hive còn nạp, user đó đăng nhập sẽ bị hồ sơ tạm: agent (lúc khởi tạo) và `tos-cli` (đầu lần áp, hoàn tác) gỡ mọi tên đúng mẫu
-`TransferOS-<SID>` còn sót (`tos_win::regkey::unload_stale_hives`).
+`TransferOS-<SID>` còn sót (`tos_win::regkey::unload_stale_hives`). Hive nạp kiểu này cho phép liên kết registry trỏ ra
+ngoài hive, nên khóa là liên kết thì từ chối ghi. Đăng ký lớp của user (ADR 0014) chỉ áp, hoàn tác khi user đó **đang đăng
+nhập**: lớp nằm ở `UsrClass.dat`, không ở `NTUSER.DAT`; chưa đăng nhập → `Failed`/`UndoBlocked`, giữ thư mục cài.
 
 Test bắt buộc ở làn M: JSON `InstallScope` đúng hai dạng tag kề; `check_apps` từ chối từng ràng buộc mục 1; gói schema 2
 cũ (thiếu mọi trường mới, có `winget_id`) đọc được và qua `tos_package::validate`; `narrowed` bỏ chọn một mục `guessed`

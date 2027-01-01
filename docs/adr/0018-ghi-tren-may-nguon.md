@@ -67,7 +67,7 @@ trước khi biết vai (mở GUI, `hello`, khởi động agent), vì lúc đó
 | 1 | `%ProgramData%\TransferOS\staging\` (tạo, DACL, xóa run cũ) | agent, khởi động | Có, nếu `TransferOS\` đã có (máy từng làm đích); máy sạch thì không (`open_root` không tạo gốc) | **Mở trễ theo vai** (mục 2) |
 | 2 | `%LOCALAPPDATA%\com.transferos.gui\EBWebView` (+ Session Storage) | GUI/WebView2, khởi động | Có | **Ngoại lệ hẹp** (mục 1) |
 | 3 | Bản chụp VSS (vùng shadow trong System Volume Information) | agent: `Scan` (giữ tới khi gửi/xuất xong); CLI: `export`, `send` (`tos-cli scan` không chụp) | Có | **Ngoại lệ** (ADR 0002): cần để đọc file đang mở. Không bền (`VSS_CTX_BACKUP`), xóa khi xong; đường WMI có journal ShadowID đang tắt. Làn C xét chụp lúc `start`/`export_to` thay vì lúc `scan` để giữ bản chụp ngắn hơn (việc sau, không chặn). |
-| 4 | `%TEMP%\tos-hive-<pid>-<n>\NTUSER.DAT` (+ `.LOG1/.LOG2`): bản chép hive của user không đăng nhập để nạp bằng `RegLoadAppKeyW`; cả bản chép `UsrClass.dat` (+ `.LOG1/.LOG2`) của user không đăng nhập (P5-1b, đăng ký lớp của app) | tos-win (`list_profiles`, collector cài đặt, `user_class_sources_from_snapshot`) qua agent, CLI: scan/export/send; **và trước khi biết vai**: `TargetInfo`, `Preflight` gọi `detect_target → list_profiles → UserHive::open` (GUI có thể gọi trước ghép đôi); kèm dọn bản chép sót | Có | **Ngoại lệ tạm**, kèm điều kiện (mục 4); về lâu dài **bỏ** bằng cách đọc hive offline thẳng từ bản chụp (làn W) |
+| 4 | `%TEMP%\tos-hive-<pid>-<n>\NTUSER.DAT` (+ `.LOG1/.LOG2`): bản chép hive của user không đăng nhập để nạp bằng `RegLoadAppKeyW`, hoặc `RegLoadKeyW` dưới `HKEY_USERS\TransferOS-copy-…` khi hàm đó từ chối (mục 4); cả bản chép `UsrClass.dat` (+ `.LOG1/.LOG2`) của user không đăng nhập (P5-1b, đăng ký lớp của app) | tos-win (`list_profiles`, collector cài đặt, `user_class_sources_from_snapshot`) qua agent, CLI: scan/export/send; **và trước khi biết vai**: `TargetInfo`, `Preflight` gọi `detect_target → list_profiles → UserHive::open` (GUI có thể gọi trước ghép đôi); kèm dọn bản chép sót | Có | **Ngoại lệ tạm**, kèm điều kiện (mục 4); về lâu dài **bỏ** bằng cách đọc hive offline thẳng từ bản chụp (làn W) |
 | 5 | Gói xuất ra thư mục (`chunks\`, `received.jsonl`, `*.tmp`, `tos-export.log`) | CLI, agent: export | Không, khi là ổ rời. Ổ hệ thống và ổ đang chụp bị chặn; **ổ trong khác** (ví dụ `D:`) CLI chỉ cảnh báo, agent không cảnh báo | **Giữ**, siết ổ trong (mục 5) |
 | 6 | Gói xuất vào thư mục OneDrive/Google Drive (P6-3, chưa nối ở máy nguồn) | agent, CLI: export qua đám mây | Chưa | **Ngoại lệ có điều kiện** (mục 6) |
 | 7 | MRU của hộp chọn thư mục (HKCU `ComDlg32`) | Windows, khi GUI mở hộp chọn | Có | **Ngoại lệ của hệ điều hành**: không tránh được khi dùng hộp chọn chuẩn; không chứa dữ liệu chuyển |
@@ -89,8 +89,20 @@ trong khi file chứa bí mật của user khác (hive HKCU). Cho tới khi có 
   reparse point.
 - DACL đặt lúc tạo thư mục: Administrators + SYSTEM, không kế thừa từ cha, ACE **kế thừa xuống file và thư mục con**
   (OI|CI), để `NTUSER.DAT`, `.LOG1`, `.LOG2` do `copy_raw` (`File::create_new`) tạo ra nhận đúng DACL đó, không nhận DACL
-  mặc định của token. Agent và CLI vai nguồn chạy elevated nên đọc và `RegLoadAppKeyW` không bị ảnh hưởng; đây là ACL
+  mặc định của token. Agent và CLI vai nguồn chạy elevated nên đọc và nạp không bị ảnh hưởng; đây là ACL
   của file, không đổi ACL khóa bên trong hive.
+- **Nạp bản chép** (sửa 2027-01-01, R-P5-17): `RegLoadAppKeyW` trước (hive riêng của tiến trình, nhân tự gỡ). Hàm này
+  từ chối (lỗi 1009) hive có khóa không cấp quyền cho người gọi. `NTUSER.DAT` của tài khoản đã đăng nhập tương tác có
+  một khóa như vậy, `Software\Microsoft\SystemCertificates\Root\ProtectedRoots` (1 trong 602 khóa đo trên T14s; nhiều bộ mô
+  tả bảo mật khác nhau thì không bị từ chối). Riêng lỗi đó thì nạp **bản chép** bằng `RegLoadKeyW` vào `HKEY_USERS\TransferOS-copy-<pid>-<lúc tiến trình khởi động>-<32 hex
+  ngẫu nhiên>`. Đây vẫn là ngoại lệ hẹp, không đụng hive thật:
+  - chỉ bản chép trong `%TEMP%`, không bao giờ nạp file gốc; mở chỉ đọc; khóa con mở từng cấp không theo liên kết
+    registry (dưới `HKEY_USERS`, liên kết trong hồ sơ một user trỏ được sang hive của user khác);
+  - `SeBackupPrivilege` và `SeRestorePrivilege` chỉ bật trên token của **luồng**, trong đúng lời gọi nạp hay gỡ; token
+    tiến trình của máy nguồn không có `SeRestore`;
+  - gỡ trước khi xóa bản chép. Tiến trình chết giữa chừng: lần chạy sau gỡ các tên đúng mẫu mà PID không còn sống hoặc
+    nay là tiến trình khác (không xác định được thì giữ), rồi mới xóa thư mục sót; khởi động lại máy cũng hết. Tên không
+    phải SID nên không ảnh hưởng lần đăng nhập của user nào.
 - Xóa khi xong (Drop, như hôm nay). Dọn bản sót lúc chạy sau: PID trong tên không còn sống **hoặc** tiến trình mang PID đó
   khởi động sau thời điểm tạo thư mục (PID bị dùng lại); chủ sở hữu thư mục phải là Administrators/tài khoản đang chạy;
   xóa theo handle, không theo reparse point.

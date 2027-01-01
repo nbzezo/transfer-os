@@ -26,15 +26,13 @@
 //! - HKCU của user cho `RegistryKey` (`SourceHive::user`: `HKEY_USERS\<SID>` hay bản chép `NTUSER.DAT` thật, C5);
 //! - danh sách `HKCU\Software` cho heuristic (`UserHive::open_with`: hive đã nạp, hay bản chép, bản chụp khi
 //!   `NTUSER.DAT` bị giữ). Chấp nhận vì danh sách chỉ dùng để **đoán** quy tắc, mục đoán mặc định không được chọn;
-//! - đăng ký lớp của user **đang đăng nhập** (`HKEY_USERS\<SID>_Classes`): hive đang nạp bị khóa, bản chép từ bản chụp
-//!   thường bị `RegLoadAppKeyW` từ chối.
+//! - đăng ký lớp của user **đang đăng nhập** (`HKEY_USERS\<SID>_Classes`): hive đang nạp bị khóa.
 //!
 //! Không bao giờ đọc HKCU của tiến trình này thay cho user khác.
 //!
 //! **Thiếu đăng ký lớp của user** (không mở được `UsrClass.dat`): `components_in` vẫn trả kết quả HKLM và của user mở
 //! được; app cài theo user đó bị hạ khỏi `CopyWhole` ([`WinAppSource::walk_install`] từ chối cây, [`apply_class_gaps`]
 //! đặt lý do [`REASON_USER_CLASSES_UNREADABLE`]); app cài cho cả máy giữ nguyên, thêm [`NOTE_USER_CLASSES_MISSING`].
-//! User không đăng nhập: `RegLoadAppKeyW` có thể từ chối hive (1009) → hạ app user, chờ việc sửa đường nạp hive chung.
 //!
 //! **Chưa làm:** `TaskCollection` chưa trả task bị bỏ vì lý do khác ngoài quá lớn (C8): các task đó chỉ có trong log của
 //! collector.
@@ -2108,7 +2106,7 @@ pub(crate) mod tests {
     }
 
     /// `WinAppSource::walk_install`: app cài theo user mà `UsrClass.dat` của user không mở được (không có file; tệp có
-    /// mà nạp lỗi, như `RegLoadAppKeyW` 1009 trên máy thật; SID giả không nạp) → từ chối duyệt, ghi nhận thư mục, không
+    /// mà hỏng; SID giả không nạp) → từ chối duyệt, ghi nhận thư mục, không
     /// panic; app cài cho cả máy duyệt bình thường.
     #[test]
     fn walk_install_refuses_user_app_without_classes() {

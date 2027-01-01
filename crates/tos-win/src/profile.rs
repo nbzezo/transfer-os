@@ -30,7 +30,8 @@ use windows::core::{HSTRING, PWSTR};
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
 use winreg::{RegKey, RegValue};
 
-use crate::hive_copy::HiveCopy;
+use crate::hive_copy::{HiveCopy, LoadedCopy};
+use crate::settings::classes::{ClassView, Walk, walk_nolink};
 use crate::vss::Snapshot;
 use crate::walk::{OPEN_FLAGS, REPARSE, SHARE_ALL};
 use crate::{Ctx, LocalMem, Result, WinError};
@@ -328,7 +329,7 @@ pub(crate) unsafe fn sid_string(sid: PSID) -> Result<String> {
 pub struct UserHive {
     // Thứ tự trường = thứ tự drop: đóng khóa (gỡ hive) trước, rồi mới xóa thư mục tạm.
     key: RegKey,
-    _temp: Option<HiveCopy>,
+    _temp: Option<LoadedCopy>,
     source: HiveSource,
 }
 
@@ -431,16 +432,14 @@ impl UserHive {
     }
 
     /// Chép hive (kèm `.LOG1`/`.LOG2`) ra thư mục tạm (`hive_copy`: tên ngẫu nhiên, chỉ
-    /// Administrators + SYSTEM, ADR 0018 mục 4) rồi nạp bản chép bằng `RegLoadAppKeyW`:
+    /// Administrators + SYSTEM, ADR 0018 mục 4) rồi nạp bản chép ([`HiveCopy::load`]):
     /// - không ghi gì vào hive thật của máy nguồn (nạp hive có ghi header/log vào file);
-    /// - không cần tên khóa tạm trong `HKEY_USERS`: hive riêng của tiến trình, nhân tự gỡ khi
-    ///   khóa đóng, kể cả khi tiến trình chết giữa chừng;
-    /// - drop: đóng khóa rồi xóa thư mục tạm.
+    /// - drop: đóng khóa, gỡ hive rồi xóa thư mục tạm.
     ///
     /// Đọc `NTUSER.DAT` của user khác cần quyền admin (bật `SeBackupPrivilege` để qua ACL).
     pub fn load_copy(ntuser: &Path) -> Result<Self> {
-        let temp = HiveCopy::of(ntuser)?;
-        let key = RegKey::load_app_key_with_flags(temp.hive_path(), KEY_READ, 0)
+        let (temp, key) = HiveCopy::of(ntuser)?
+            .load()
             .ctx(format!("nạp hive {}", ntuser.display()))?;
         Ok(Self {
             key,
@@ -449,19 +448,26 @@ impl UserHive {
         })
     }
 
+    /// Khóa con `subkey`, chỉ đọc, từng cấp **không theo liên kết registry**: dưới `HKEY_USERS`, liên kết trong hồ sơ của
+    /// user này trỏ được sang hive của user khác. Không có → `NotFound`; gặp liên kết → lỗi khác.
+    fn open_sub(&self, subkey: &str) -> io::Result<RegKey> {
+        match walk_nolink(&self.key, subkey, ClassView::Native)? {
+            Walk::Found(k) => Ok(k),
+            Walk::Missing => Err(io::ErrorKind::NotFound.into()),
+            Walk::Link => Err(io::Error::other("khóa là liên kết registry, không đọc")),
+        }
+    }
+
     /// Giá trị chuỗi (`REG_SZ`/`REG_EXPAND_SZ`, không mở rộng biến) dưới khóa con `subkey`.
     /// Chỉ trả dữ liệu, không trả handle: handle khóa con sống lâu hơn `UserHive` sẽ giữ hive
     /// đang nạp, thư mục tạm không xóa được.
     pub fn get_string(&self, subkey: &str, value: &str) -> Option<String> {
-        self.key
-            .open_subkey_with_flags(subkey, KEY_READ)
-            .and_then(|k| k.get_value(value))
-            .ok()
+        self.open_sub(subkey).and_then(|k| k.get_value(value)).ok()
     }
 
     /// Mọi value (tên, dữ liệu thô) dưới khóa con `subkey`; khóa không có → rỗng.
     pub fn values(&self, subkey: &str) -> io::Result<Vec<(String, RegValue<'static>)>> {
-        match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+        match self.open_sub(subkey) {
             Ok(k) => k
                 .enum_values()
                 .map(|r| {
@@ -485,7 +491,7 @@ impl UserHive {
     /// Đúng một value `name` dưới khóa con `subkey`, không liệt kê value nào khác của khóa (P4-9: đọc hồ sơ Outlook
     /// mà không chạm value mật khẩu). Khóa hoặc value không có → `None`.
     pub fn value(&self, subkey: &str, name: &str) -> io::Result<Option<HiveValue>> {
-        let key = match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+        let key = match self.open_sub(subkey) {
             Ok(k) => k,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -506,7 +512,7 @@ impl UserHive {
 
     /// Như [`UserHive::subkeys`] nhưng báo lỗi: khóa không có → rỗng; không mở được hay lỗi khi liệt kê → `Err`.
     pub fn try_subkeys(&self, subkey: &str) -> io::Result<Vec<String>> {
-        match self.key.open_subkey_with_flags(subkey, KEY_READ) {
+        match self.open_sub(subkey) {
             Ok(k) => k.enum_keys().collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -515,8 +521,7 @@ impl UserHive {
 
     /// Tên các khóa con trực tiếp của `subkey`; khóa không có hoặc lỗi đọc → rỗng.
     pub fn subkeys(&self, subkey: &str) -> Vec<String> {
-        self.key
-            .open_subkey_with_flags(subkey, KEY_READ)
+        self.open_sub(subkey)
             .map(|k| k.enum_keys().filter_map(|r| r.ok()).collect())
             .unwrap_or_default()
     }
@@ -1454,5 +1459,30 @@ mod tests {
         assert!(!Path::new(&path).exists());
         // Chạy lại sau khi đã xóa: Ok.
         delete_profile(&sid, &path, &dir_id).unwrap();
+    }
+    /// Khóa là liên kết registry (trỏ được sang hive của user khác) không được đọc qua, kể cả ở cấp giữa.
+    #[test]
+    fn registry_links_in_the_hive_are_not_followed() {
+        let tk = crate::settings::common::testing::TestKey::new("profile-link");
+        tk.key(r"Target\Sub").set_value("Secret", &"x").unwrap();
+        let target = format!(r"{}\Target", tk.0);
+        if crate::regkey::tests::make_link(&tk, "Link", &target).is_none() {
+            return;
+        }
+        let hive = UserHive {
+            key: tk.key(""),
+            _temp: None,
+            source: HiveSource::Loaded,
+        };
+        assert_eq!(
+            hive.get_string(r"Target\Sub", "Secret").as_deref(),
+            Some("x")
+        );
+        assert_eq!(hive.get_string(r"Link\Sub", "Secret"), None);
+        assert!(hive.values(r"Link\Sub").is_err());
+        assert!(hive.value(r"Link\Sub", "Secret").is_err());
+        assert!(hive.try_subkeys("Link").is_err());
+        assert!(hive.subkeys("Link").is_empty());
+        assert!(hive.values("khong-co").unwrap().is_empty());
     }
 }

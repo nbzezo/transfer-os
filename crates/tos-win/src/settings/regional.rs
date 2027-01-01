@@ -739,10 +739,17 @@ impl Applier for RegionalApplier {
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
-        to_result(item, self.apply_inner(item, ctx, journal))
+        let r = self.apply_inner(item, ctx, journal);
+        to_result(item, self.reg.hives.finish(r))
     }
 
     fn undo(&self, entry: &JournalEntry) -> std::result::Result<(), ModelError> {
+        self.reg.hives.finish(self.undo_inner(entry))
+    }
+}
+
+impl RegionalApplier {
+    fn undo_inner(&self, entry: &JournalEntry) -> std::result::Result<(), ModelError> {
         let (_, undo) = undo_of(entry, SettingKind::Regional)?;
         match decode::<RegionalUndo>(undo, "hoàn tác vùng và ngôn ngữ")? {
             RegionalUndo::User { values } => {
@@ -968,7 +975,7 @@ mod tests {
                 reg: UserRegistry {
                     to_target_hive: false,
                     session: self.tk.key("session"),
-                    hives: UserHives::Fake(
+                    hives: UserHives::fake(
                         [(
                             Sid(TARGET.into()),
                             FakeHive::Loaded(format!(r"{}\session", self.tk.0)),

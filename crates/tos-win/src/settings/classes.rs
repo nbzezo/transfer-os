@@ -904,6 +904,19 @@ impl ClassRegistry {
             .open_subkey_with_flags(&self.machine_path, access | view.flag())
     }
 
+    /// Lớp của user nằm ở `UsrClass.dat`, Windows chỉ nạp khi user đăng nhập; `Software\Classes` trong `NTUSER.DAT` không
+    /// phải nơi đó. Chưa đăng nhập → lỗi, không ghi nhầm chỗ hay báo nhầm là không còn gì để hoàn tác.
+    fn need_signed_in(&self, user: &Sid) -> Result<(), String> {
+        match self.users.hives.signed_in(user) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "user {} chưa đăng nhập; hãy đăng nhập tài khoản đó rồi chạy lại",
+                user.0
+            )),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Gốc Classes để áp ở phạm vi `scope`.
     fn open_apply(
         &self,
@@ -918,6 +931,9 @@ impl ClassRegistry {
         match scope {
             ClassScope::Machine => self.open_machine(view, access).map_err(what),
             ClassScope::User => {
+                if let (true, Some(sid)) = (self.users.to_target_hive, user) {
+                    self.need_signed_in(sid).map_err(ModelError::Other)?;
+                }
                 let root = self.users.for_apply(user)?;
                 root.open_subkey_with_flags(&self.user_path, access | view.flag())
                     .map_err(what)
@@ -937,6 +953,7 @@ impl ClassRegistry {
             ClassScope::Machine => self.open_machine(view, access).map_err(|e| os_code(&e)),
             ClassScope::User => {
                 let sid = user.ok_or_else(|| "thiếu SID user đích".to_string())?;
+                self.need_signed_in(sid)?;
                 let hive = self.users.hives.open(sid).map_err(|e| e.to_string())?;
                 hive.open_subkey_with_flags(&self.user_path, access | view.flag())
                     .map_err(|e| os_code(&e))
@@ -1102,7 +1119,8 @@ fn exists(base: &RegKey, root: &str, view: ClassView) -> io::Result<Option<RegKe
 ///   `HKEY_USERS\<SID>_Classes` **mở thẳng** (chỗ applier thật sự ghi qua liên kết), không đi theo liên
 ///   kết; liên kết khác → `Ok(true)`.
 /// - `User`, hive chưa nạp: ProfileList không có khóa của SID → `Ok(false)` (chưa có hồ sơ, tạo lúc
-///   áp); có thì `Software\Classes` trong **bản chép** của `NTUSER.DAT` (không nạp file gốc).
+///   áp); có thì **bản chép** (không nạp file gốc) của `UsrClass.dat` (nơi Windows giữ lớp của user; không có
+///   file thì bỏ qua) và `Software\Classes` của `NTUSER.DAT`.
 ///
 /// Không có → `Ok(false)`; lỗi khác (mở `HKEY_USERS`, đọc ProfileList, không có `ProfileImagePath`,
 /// chép/nạp hive) → `Err`.
@@ -1146,8 +1164,16 @@ pub fn root_exists(
         }
         Some(crate::profile::ProfileEntry { path: Some(p) }) => p,
     };
-    let hive = crate::profile::UserHive::load_copy(&std::path::Path::new(&dir).join("NTUSER.DAT"))
-        .map_err(io::Error::other)?;
+    let load = |rel: &str| {
+        crate::profile::UserHive::load_copy(&Path::new(&dir).join(rel)).map_err(io::Error::other)
+    };
+    match std::fs::symlink_metadata(Path::new(&dir).join(USR_CLASS_DAT)) {
+        Ok(_) if found(walk_nolink(load(USR_CLASS_DAT)?.root(), root, view)?)? => return Ok(true),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let hive = load("NTUSER.DAT")?;
     found(walk_nolink(
         hive.root(),
         &format!(r"{USER_CLASSES}\{root}"),
@@ -1197,7 +1223,7 @@ fn loaded_user_root_exists(
 }
 
 /// Kết quả đi `path` từng cấp không theo liên kết.
-enum Walk {
+pub(crate) enum Walk {
     /// Một cấp không có.
     Missing,
     /// Một cấp là khóa liên kết (có giá trị `REG_LINK`).
@@ -1208,7 +1234,7 @@ enum Walk {
 
 /// Mở `path` dưới `base` từng cấp bằng `REG_OPTION_OPEN_LINK`, `KEY_READ`; dừng ở cấp đầu tiên không
 /// có hay là liên kết. Lỗi khác → `Err`.
-fn walk_nolink(base: &RegKey, path: &str, view: ClassView) -> io::Result<Walk> {
+pub(crate) fn walk_nolink(base: &RegKey, path: &str, view: ClassView) -> io::Result<Walk> {
     let mut cur: Option<RegKey> = None;
     for c in path.split('\\') {
         let parent = cur.as_ref().unwrap_or(base);
@@ -2284,7 +2310,8 @@ impl Applier for ClassApplier {
         ctx: &ApplyContext,
         journal: &mut dyn Journal,
     ) -> ItemResult {
-        let r = to_result(item, self.apply_inner(item, ctx, journal));
+        let r = self.apply_inner(item, ctx, journal);
+        let r = to_result(item, self.reg.users.hives.finish(r));
         let name = match &item.kind {
             ItemKind::Setting(s) => s.name.as_str(),
             _ => "",
@@ -2302,13 +2329,14 @@ impl Applier for ClassApplier {
     fn undo(&self, entry: &JournalEntry) -> Result<(), ModelError> {
         let (_, undo) = undo_of(entry, SettingKind::ClassRegistration)?;
         let rec: ClassRecord = decode(undo, "hoàn tác đăng ký lớp")?;
-        undo_class(&self.reg, &rec, entry.user.as_ref()).map_err(|e| match e {
+        let r = undo_class(&self.reg, &rec, entry.user.as_ref()).map_err(|e| match e {
             ClassUndoError::Blocked { reason, keep } => ModelError::UndoBlocked {
                 reason,
                 keep: vec![keep],
             },
             ClassUndoError::Invalid(e) => e,
-        })
+        });
+        self.reg.users.hives.finish(r)
     }
 }
 
@@ -2408,11 +2436,11 @@ pub fn user_class_sources(owner: Sid, classes_root: RegKey) -> crate::Result<Vec
 pub const USR_CLASS_DAT: &str = r"AppData\Local\Microsoft\Windows\UsrClass.dat";
 
 /// Đăng ký lớp của một user nguồn (`UsrClass.dat`) mở **chỉ đọc** cho [`collect_classes`] (P5-1b), giữ hive nạp tới khi
-/// drop. Drop: đóng mọi khóa (gỡ hive riêng của tiến trình) rồi xóa bản chép.
+/// drop. Drop: đóng mọi khóa, gỡ hive rồi xóa bản chép.
 pub struct UserClasses {
-    // Thứ tự trường = thứ tự drop: đóng khóa (gỡ hive) trước, rồi mới xóa thư mục tạm.
+    // Thứ tự trường = thứ tự drop: đóng khóa trước, rồi mới gỡ hive và xóa thư mục tạm.
     sources: Vec<ClassSource>,
-    _temp: Option<crate::hive_copy::HiveCopy>,
+    _temp: Option<crate::hive_copy::LoadedCopy>,
 }
 
 impl UserClasses {
@@ -2424,15 +2452,11 @@ impl UserClasses {
 
 /// Mở đăng ký lớp của `user`, chỉ đọc:
 /// - user đang đăng nhập (`HKEY_USERS\<SID>_Classes` đã nạp): đọc thẳng khóa đó, **kể cả khi có `snapshot`** (ngoại lệ
-///   đọc sống, như danh sách `HKCU\Software`: hive đang nạp bị khóa, bản chép từ bản chụp thường bị `RegLoadAppKeyW`
-///   từ chối, xem dưới);
+///   đọc sống, như danh sách `HKCU\Software`: hive đang nạp bị khóa);
 /// - không thì, có `snapshot`: chép `UsrClass.dat` (kèm `.LOG1`/`.LOG2`) **từ bản chụp** ra thư mục tạm riêng
-///   (`HiveCopy`, ADR 0018 mục 4, như `NTUSER.DAT` của `profile::UserHive`) rồi nạp bản chép bằng `RegLoadAppKeyW`;
+///   (`HiveCopy`, ADR 0018 mục 4, như `NTUSER.DAT` của `profile::UserHive`) rồi nạp bản chép (`HiveCopy::load`);
 ///   thư mục cha hay tệp là liên kết → `Err` ([`check_snapshot_hive`]);
 /// - không có bản chụp (test): bản chép của file thật.
-///
-/// User không đăng nhập: `RegLoadAppKeyW` có thể từ chối hive của tài khoản đã từng đăng nhập (lỗi 1009, hive có nhiều
-/// security descriptor) → `Err`, bên gọi hạ app cài theo user đó (fail-closed); chờ việc sửa đường nạp hive chung (làn W).
 ///
 /// Không ghi gì vào máy nguồn. Đọc file của user khác cần admin (`SeBackupPrivilege`). Lỗi không kèm đường dẫn bản chép.
 pub fn user_class_sources_from_snapshot(
@@ -2471,13 +2495,11 @@ pub fn user_class_sources_from_snapshot(
         }
         None => file,
     };
-    let temp = crate::hive_copy::HiveCopy::of(&at)?;
-    let root =
-        RegKey::load_app_key_with_flags(temp.hive_path(), KEY_READ, 0).map_err(|source| {
-            crate::WinError::Io {
-                what: "nạp hive lớp của user".into(),
-                source,
-            }
+    let (temp, root) = crate::hive_copy::HiveCopy::of(&at)?
+        .load()
+        .map_err(|source| crate::WinError::Io {
+            what: "nạp hive lớp của user".into(),
+            source,
         })?;
     Ok(UserClasses {
         sources: user_class_sources(user.sid.clone(), root)?,
@@ -3055,7 +3077,7 @@ mod tests {
             machine_path: format!(r"{}\M", tk.0),
             users: UserRegistry {
                 session: tk.key("U"),
-                hives: UserHives::Fake(BTreeMap::from([(
+                hives: UserHives::fake(BTreeMap::from([(
                     Sid(SID.into()),
                     FakeHive::Loaded(format!(r"{}\U", tk.0)),
                 )])),
@@ -5078,6 +5100,52 @@ mod tests {
         }
     }
 
+    /// User đích chưa đăng nhập: lớp nằm ở `UsrClass.dat` chưa nạp, không ở `NTUSER.DAT`. Áp → `Failed`, hoàn tác →
+    /// `UndoBlocked` giữ thư mục cài; không nạp `NTUSER.DAT` (nạp thì test này cần admin), không báo nhầm là xong.
+    #[test]
+    fn user_classes_need_the_target_user_signed_in() {
+        let f = fix();
+        let reg = ClassRegistry {
+            machine: RegKey::predef(HKEY_CURRENT_USER),
+            machine_path: f.reg.machine_path.clone(),
+            users: UserRegistry {
+                session: f.tk.key("U"),
+                hives: UserHives::fake(BTreeMap::from([(
+                    Sid(SID.into()),
+                    FakeHive::Ntuser(f.tmp.0.join("NTUSER.DAT")),
+                )])),
+                to_target_hive: true,
+            },
+            user_path: "Classes".into(),
+        };
+        let a = ClassApplier::with_parts(reg, Box::new(secure), X64);
+        let mut ctx = f.ctx.clone();
+        ctx.sid_map.insert(Sid(SRC_SID.into()), Sid(SID.into()));
+        let p = clsid(ClassScope::User, ClassView::Native, "acme.dll");
+        let mut j = RecJournal::new(String::new);
+        let r = a.apply(&item(&p, Some(SRC_SID)), None, &ctx, &mut j);
+        assert_eq!(r.status, ItemStatus::Failed);
+        assert!(r.message.unwrap().contains("chưa đăng nhập"));
+        assert!(j.entries.is_empty());
+        let (_, recs) = f.apply(&p);
+        let entry = JournalEntry {
+            owner: NAME.into(),
+            user: Some(Sid(SID.into())),
+            action: JournalAction::Setting {
+                kind: SettingKind::ClassRegistration,
+                name: p.root.clone(),
+                undo: encode(&recs[0].0).unwrap(),
+            },
+        };
+        match a.undo(&entry).unwrap_err() {
+            ModelError::UndoBlocked { reason, keep } => {
+                assert!(reason.contains("chưa đăng nhập"), "{reason}");
+                assert_eq!(keep, [PathBuf::from(&f.install_dir)]);
+            }
+            other => panic!("{other}"),
+        }
+    }
+
     #[test]
     fn applier_records_target_user_and_undoes() {
         let f = fix();
@@ -5086,7 +5154,7 @@ mod tests {
             machine_path: f.reg.machine_path.clone(),
             users: UserRegistry {
                 session: f.tk.key("U"),
-                hives: UserHives::Fake(BTreeMap::from([(
+                hives: UserHives::fake(BTreeMap::from([(
                     Sid(SID.into()),
                     FakeHive::Loaded(format!(r"{}\U", f.tk.0)),
                 )])),
@@ -5539,8 +5607,7 @@ mod tests {
         assert!(user_class_sources_from_snapshot(&bad, None).is_err());
     }
 
-    /// Hive lớp của user không nạp được (tệp hỏng; trên máy thật: `RegLoadAppKeyW` 1009 với hive của tài khoản đã từng
-    /// đăng nhập): `Err` có lý do cố định, không panic, không để lại bản chép.
+    /// Hive lớp của user không nạp được (tệp hỏng): `Err` có lý do cố định, không panic, không để lại bản chép.
     #[test]
     fn corrupt_user_hive_is_err() {
         let dir = TempDir::new("tos-test-usrclass-bad").unwrap();
@@ -5598,7 +5665,7 @@ mod tests {
         assert!(check_snapshot_hive(&hive).is_err());
     }
 
-    /// Lỗi của bước nạp hive (`RegLoadAppKeyW`), nhận theo mã: `ERROR_BADDB` (1009) và nhóm lỗi hive hỏng. Lỗi ánh
+    /// Lỗi của bước nạp hive, nhận theo mã: `ERROR_BADDB` (1009) và nhóm lỗi hive hỏng. Lỗi ánh
     /// xạ bản chụp hay chép hive không có các mã này.
     fn is_hive_load_err(e: &crate::WinError) -> bool {
         use windows::Win32::Foundation::{
@@ -5679,11 +5746,8 @@ mod tests {
     }
 
     /// (b) User **đã từng đăng nhập rồi đăng xuất** (`TOS_VM_SIGNED_OUT_USER=<tên tài khoản>`; không phải tài khoản chỉ
-    /// tạo bằng `CreateProfile`), có bản chụp VSS: chép `UsrClass.dat` từ bản chụp rồi nạp. Đọc được, hoặc `Err` sạch:
-    /// không để lại bản chép, không nạp hive lớp vào `HKEY_USERS`.
-    ///
-    /// Kỳ vọng tạm do lỗi `RegLoadAppKeyW` 1009 với hive nhiều security descriptor. Khi việc sửa đường nạp hive chung
-    /// (làn W) gộp, đổi thành: đọc được.
+    /// tạo bằng `CreateProfile`), có bản chụp VSS: chép `UsrClass.dat` từ bản chụp rồi nạp. Đọc được; drop xong không còn
+    /// bản chép, không còn hive nào của mình dưới `HKEY_USERS`. Cả `NTUSER.DAT` (R-P5-17).
     #[test]
     #[ignore = "chỉ chạy trên máy thật: cần admin (VSS) và tài khoản đã đăng nhập rồi đăng xuất (TOS_VM_SIGNED_OUT_USER)"]
     fn vm_user_classes_of_signed_out_user() {
@@ -5706,20 +5770,40 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        match user_class_sources_from_snapshot(&user, Some(&snap)) {
-            Ok(uc) => {
-                assert!(uc._temp.is_some(), "phải là bản chép từ bản chụp");
-                assert!(!uc.sources().is_empty());
-                collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
-            }
-            // TODO(hive-1009): đổi kỳ vọng thành đọc được (kỳ vọng tạm, không phải hành vi mong muốn).
-            Err(e) if is_hive_load_err(&e) => {
-                eprintln!("không đọc được hive lớp (kỳ vọng tạm, hive-1009): {e}");
-            }
-            // Lỗi ánh xạ bản chụp, liên kết hay chép hive: trượt.
-            Err(e) => panic!("lỗi ngoài nhóm lỗi nạp hive: {e}"),
-        }
+        let uc = user_class_sources_from_snapshot(&user, Some(&snap)).unwrap();
+        let temp = uc._temp.as_ref().expect("phải là bản chép từ bản chụp");
+        eprintln!(
+            "hive lớp nạp dưới HKEY_USERS: {}",
+            temp.mount_name().is_some()
+        );
+        assert!(!uc.sources().is_empty());
+        collect_classes(uc.sources(), &[PathBuf::from(r"C:\khong-co-app")], &[]).unwrap();
+        drop(uc);
+        let hive = crate::profile::UserHive::open_with(&user, Some(&snap)).unwrap();
+        assert!(!hive.try_subkeys("Software").unwrap().is_empty());
+        let in_ntuser = match walk_nolink(hive.root(), USER_CLASSES, ClassView::Native).unwrap() {
+            Walk::Missing => "không có",
+            Walk::Link => "là liên kết",
+            Walk::Found(_) => "là khóa thường",
+        };
+        eprintln!("Software\\Classes trong NTUSER.DAT: {in_ntuser}");
+        drop(hive);
+        assert!(
+            !root_exists(
+                ClassScope::User,
+                ClassView::Native,
+                ".tos-khong-co-7f3a9c2e",
+                Some(&user.sid)
+            )
+            .unwrap()
+        );
         drop(snap);
+        let ours: Vec<String> = hku
+            .enum_keys()
+            .filter_map(|k| k.ok())
+            .filter(|n| n.starts_with("TransferOS-"))
+            .collect();
+        assert!(ours.is_empty(), "còn hive nạp: {ours:?}");
         assert!(hive_copies_left().is_empty(), "còn bản chép hive");
         assert!(
             hku.open_subkey_with_flags(&classes, KEY_READ).is_err(),

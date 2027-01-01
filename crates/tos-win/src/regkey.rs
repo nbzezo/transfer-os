@@ -4,7 +4,7 @@
 //! - **Thu** (máy nguồn, chỉ đọc): [`collect_key_tree`] đọc một khóa và mọi khóa con, mỗi khóa
 //!   một `RegistryItem` (đường dẫn đầy đủ dưới hive, value thô đúng kiểu `RegData`, SDDL chủ sở
 //!   hữu/nhóm/DACL như file). Hive của user đọc qua [`SourceHive::user`]: `HKEY_USERS\<SID>` nếu
-//!   user đang đăng nhập, không thì bản chép `NTUSER.DAT` nạp bằng `RegLoadAppKeyW`.
+//!   user đang đăng nhập, không thì bản chép `NTUSER.DAT` (`hive_copy`).
 //!   Không đi theo liên kết registry: mọi khóa mở bằng `REG_OPTION_OPEN_LINK`, khóa là liên kết
 //!   thì bỏ + cảnh báo. Trần độ sâu, số khóa, tổng byte value ([`Limits`]): vượt thì dừng phần
 //!   đó + cảnh báo tiếng Việt, không lỗi cả lượt. Khóa không có → rỗng. Danh sách cấm **đọc**
@@ -81,7 +81,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS};
 
-use crate::hive_copy::HiveCopy;
+use crate::hive_copy::{HiveCopy, LoadedCopy};
 use crate::settings::common::check_sid;
 use crate::settings::env::rewrite_paths;
 use crate::settings::hive::{UserHive, UserHives};
@@ -1196,7 +1196,7 @@ pub struct SourceHive {
     /// `HKEY_USERS\<SID>_Classes` (đích của liên kết `Software\Classes`), khi user đang đăng nhập.
     classes: Option<RegKey>,
     hive: RegHive,
-    _temp: Option<HiveCopy>,
+    _temp: Option<LoadedCopy>,
 }
 
 impl SourceHive {
@@ -1211,8 +1211,8 @@ impl SourceHive {
     }
 
     /// HKCU của `user`: `HKEY_USERS\<SID>` nếu đang đăng nhập, không thì chép `NTUSER.DAT`
-    /// (kèm `.LOG1`/`.LOG2`) ra thư mục tạm và nạp bản chép bằng `RegLoadAppKeyW` như
-    /// `profile::UserHive` (không ghi gì vào hive thật). User khác cần admin + `SeBackupPrivilege`.
+    /// (kèm `.LOG1`/`.LOG2`) ra thư mục tạm và nạp bản chép như `profile::UserHive`
+    /// ([`HiveCopy::load`], không ghi gì vào hive thật). User khác cần admin + `SeBackupPrivilege`.
     pub fn user(user: &UserProfile) -> Result<Self> {
         check_sid(&user.sid).map_err(|e| WinError::Invalid(e.to_string()))?;
         let hive = RegHive::User(user.sid.clone());
@@ -1230,8 +1230,8 @@ impl SourceHive {
         }
         let ntuser = Path::new(&user.profile_dir).join("NTUSER.DAT");
         // Cùng chỗ chép với `profile::UserHive` (ADR 0018 mục 4).
-        let temp = HiveCopy::of(&ntuser)?;
-        let root = RegKey::load_app_key_with_flags(temp.hive_path(), winreg::enums::KEY_READ, 0)
+        let (temp, root) = HiveCopy::of(&ntuser)?
+            .load()
             .ctx(format!("nạp hive {}", ntuser.display()))?;
         Ok(Self {
             root,
@@ -1516,7 +1516,7 @@ impl RegistryApplier {
     pub fn new() -> Self {
         Self {
             machine: RegKey::predef(HKEY_LOCAL_MACHINE),
-            hives: UserHives::Machine,
+            hives: UserHives::machine(),
         }
     }
 
@@ -1942,7 +1942,7 @@ fn write_values(key: &Key, writes: &[&Wanted], here: &str) -> std::result::Resul
 }
 
 /// Thông điệp khi không gỡ được hive `NTUSER.DAT` đã nạp: mục thành `Failed`.
-fn unload_failed(message: &str, e: &WinError) -> String {
+pub(crate) fn unload_failed(message: &str, e: &WinError) -> String {
     format!(
         "{message}; không gỡ được hồ sơ registry của user đích ({e}): khởi động lại máy trước khi user đó đăng nhập, \
          rồi hoàn tác hoặc kiểm tra lại mục này"
@@ -1961,7 +1961,7 @@ pub fn unload_stale_hives() -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::TempDir;
     use crate::settings::common::testing::{RecJournal, TestKey};
@@ -2516,7 +2516,7 @@ mod tests {
 
         // Xóa nguồn rồi áp lại từ RegistryItem ("HKLM" của applier = HKCU của test).
         hkcu().delete_subkey_all(&key).unwrap();
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let ctx = ApplyContext {
             path_rewrites: vec![(r"C:\Users\old".into(), r"C:\Users\new".into())],
             ..Default::default()
@@ -2588,7 +2588,7 @@ mod tests {
         let tk = TestKey::new("regkey-parents");
         tk.key("");
         let key = format!(r"{}\Vendor\Suite\App", tk.0);
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let r = reg(
             RegHive::LocalMachine,
             &key,
@@ -2615,7 +2615,7 @@ mod tests {
 
     #[test]
     fn blocked_and_broken_items_fail_without_touching_registry() {
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let mut journal = RecJournal::new(String::new);
         let ctx = ApplyContext::default();
         for key in [
@@ -2672,7 +2672,7 @@ mod tests {
     fn applies_user_key_into_target_sid_hive_and_undoes_there() {
         let tk = TestKey::new("regkey-user");
         let target_root = format!(r"{}\target-hive", tk.0);
-        let hives = UserHives::Fake(BTreeMap::from([(
+        let hives = UserHives::fake(BTreeMap::from([(
             Sid(TARGET.into()),
             FakeHive::Loaded(target_root.clone()),
         )]));
@@ -2722,7 +2722,7 @@ mod tests {
         let tk = TestKey::new("regkey-nopriv");
         put(&tk.key("App"), "V", 4, &1u32.to_le_bytes());
         let key = format!(r"{}\App", tk.0);
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let r = reg(
             RegHive::LocalMachine,
             &key,
@@ -2747,7 +2747,7 @@ mod tests {
         let tk = TestKey::new("regkey-skip");
         put(&tk.key("App"), "V", 4, &1u32.to_le_bytes());
         let key = format!(r"{}\App", tk.0);
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let r = reg(
             RegHive::LocalMachine,
             &key,
@@ -2773,7 +2773,7 @@ mod tests {
         put(&tk.key(r"App\Sub\Policies"), "P", 4, &7u32.to_le_bytes());
         let key = format!(r"{}\App", tk.0);
         let policies = format!(r"{key}\Sub\Policies");
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let r = reg(
             RegHive::LocalMachine,
             &key,
@@ -2946,7 +2946,7 @@ mod tests {
 
     /// Tạo khóa liên kết `<tạm>\<name>` trỏ tới `target` (đường dẫn dưới HKCU). `None` nếu Windows
     /// không cho tạo.
-    fn make_link(tk: &TestKey, name: &str, target: &str) -> Option<()> {
+    pub(crate) fn make_link(tk: &TestKey, name: &str, target: &str) -> Option<()> {
         use windows::Win32::System::Registry::{
             KEY_ALL_ACCESS, KEY_CREATE_LINK, REG_OPTION_CREATE_LINK, REG_OPTION_VOLATILE,
         };
@@ -3023,7 +3023,7 @@ mod tests {
         .unwrap();
         assert!(direct.items.is_empty() && !direct.warnings.is_empty());
         // Áp qua liên kết: từ chối, không ghi journal.
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let r = reg(
             RegHive::LocalMachine,
             &format!(r"{app}\Link\X"),
@@ -3143,7 +3143,7 @@ mod tests {
         let machine = hkcu()
             .open_subkey_with_flags(&tk.0, winreg::enums::KEY_ALL_ACCESS)
             .unwrap();
-        let applier = RegistryApplier::with_roots(machine, UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(machine, UserHives::fake(BTreeMap::new()));
         overwrite_then_undo(&applier, &tk.0, RegHive::LocalMachine);
     }
 
@@ -3153,7 +3153,7 @@ mod tests {
     fn regkey_admin_user_hive_overwrite_then_undo() {
         let tk = TestKey::new("regkey-admin-user");
         let root = format!(r"{}\hive", tk.0);
-        let hives = UserHives::Fake(BTreeMap::from([(
+        let hives = UserHives::fake(BTreeMap::from([(
             Sid(TARGET.into()),
             FakeHive::Loaded(root.clone()),
         )]));
@@ -3178,7 +3178,7 @@ mod tests {
         let machine = hkcu()
             .open_subkey_with_flags(&tk.0, winreg::enums::KEY_ALL_ACCESS)
             .unwrap();
-        let applier = RegistryApplier::with_roots(machine, UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(machine, UserHives::fake(BTreeMap::new()));
         let ctx = ApplyContext::default();
         let read_v = |rel: &str| -> u32 {
             hkcu()
@@ -3288,7 +3288,7 @@ mod tests {
     fn user_key_without_checked_mapping_fails_untouched() {
         let tk = TestKey::new("regkey-unmapped");
         let target_root = format!(r"{}\hive", tk.0);
-        let hives = UserHives::Fake(BTreeMap::from([(
+        let hives = UserHives::fake(BTreeMap::from([(
             Sid(TARGET.into()),
             FakeHive::Loaded(target_root.clone()),
         )]));
@@ -3308,7 +3308,7 @@ mod tests {
         assert!(journal.entries.is_empty());
         assert!(!exists(&format!(r"{target_root}\Software")));
         // Cùng SID (tài khoản domain, `sid_map` trống) mà có gốc hồ sơ: ghi vào hive của chính SID đó.
-        let same = UserHives::Fake(BTreeMap::from([(
+        let same = UserHives::fake(BTreeMap::from([(
             Sid(SOURCE.into()),
             FakeHive::Loaded(target_root.clone()),
         )]));
@@ -3329,7 +3329,7 @@ mod tests {
     #[test]
     fn user_hive_load_failure_fails_untouched() {
         let dir = TempDir::new("tos-test-regkey-noload").unwrap();
-        let hives = UserHives::Fake(BTreeMap::from([(
+        let hives = UserHives::fake(BTreeMap::from([(
             Sid(TARGET.into()),
             FakeHive::Ntuser(dir.0.join("NTUSER.DAT")),
         )]));
@@ -3357,7 +3357,7 @@ mod tests {
         let tk = TestKey::new("regkey-user-acl");
         let target_root = format!(r"{}\hive", tk.0);
         tk.key(r"hive\Software");
-        let hives = UserHives::Fake(BTreeMap::from([(
+        let hives = UserHives::fake(BTreeMap::from([(
             Sid(TARGET.into()),
             FakeHive::Loaded(target_root.clone()),
         )]));
@@ -3409,7 +3409,7 @@ mod tests {
         // Chỉ đọc cho mọi người: tạo khóa con bị từ chối (chủ khóa vẫn đổi lại được DACL khi dọn).
         set_key_sddl(&Key::borrow(&locked), "D:P(A;;KR;;;WD)", true).unwrap();
         drop(locked);
-        let applier = RegistryApplier::with_roots(hkcu(), UserHives::Fake(BTreeMap::new()));
+        let applier = RegistryApplier::with_roots(hkcu(), UserHives::fake(BTreeMap::new()));
         let r = reg(
             RegHive::LocalMachine,
             &format!(r"{}\Locked\New\Deep", tk.0),
@@ -3438,15 +3438,15 @@ mod tests {
         set_key_sddl(&Key::borrow(&k), "D:(A;;KA;;;WD)", true).unwrap();
     }
 
-    /// Điều kiện 2, 3 trên đường thật: `NTUSER.DAT` nhiều bộ mô tả bảo mật (gốc DACL riêng, khóa con kế thừa) nạp bằng
-    /// `RegLoadKeyW`; khóa mới kế thừa quyền toàn phần của SID user đích, không mang SID/DACL máy cũ; hive được gỡ
-    /// sau khi áp (đổi tên file được) và sau khi hoàn tác.
-    #[test]
-    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
-    fn regkey_admin_ntuser_new_key_inherits_target_acl_and_unloads() {
+    const PROTECTED_ROOTS: &str = r"Software\Microsoft\SystemCertificates\Root\ProtectedRoots";
+
+    /// File hive `file` như `NTUSER.DAT` của tài khoản `sid` đã đăng nhập tương tác: gốc DACL riêng, khóa con `keys` kế
+    /// thừa, và `ProtectedRoots` không cấp quyền cho quản trị viên nên `RegLoadAppKeyW` từ chối (1009); chủ sở hữu `sid`.
+    /// Cần admin.
+    pub(crate) fn save_signed_in_hive(file: &Path, sid: &str, keys: &[&str]) {
         crate::privilege::enable_privileges(&[crate::privilege::BACKUP, crate::privilege::RESTORE])
             .unwrap();
-        let tk = TestKey::new("regkey-admin-ntuser");
+        let tk = TestKey::new("signed-in-hive");
         drop(tk.key(""));
         // `TestKey::key` mở với KEY_READ | KEY_WRITE (không có WRITE_DAC): đặt DACL cần mở lại với WRITE_DAC.
         let root = hkcu()
@@ -3454,32 +3454,53 @@ mod tests {
             .unwrap();
         set_key_sddl(
             &Key::borrow(&root),
-            &format!("D:P(A;OICI;KA;;;{TARGET})(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)"),
+            &format!("D:P(A;OICI;KA;;;{sid})(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)"),
             true,
         )
         .unwrap();
-        drop(root);
-        drop(tk.key("Software"));
-        let dir = TempDir::new("tos-test-regkey-ntuser").unwrap();
-        let file = dir.0.join("NTUSER.DAT");
-        {
-            let root = hkcu().open_subkey(&tk.0).unwrap();
-            // SAFETY: handle is open; path HSTRING NUL-terminated and alive; default security.
-            win(unsafe {
-                RegSaveKeyExW(
-                    HKEY(root.raw_handle()),
-                    &HSTRING::from(file.as_os_str()),
-                    None,
-                    REG_LATEST_FORMAT,
-                )
-            })
-            .unwrap();
+        for k in keys {
+            drop(tk.key(k));
         }
+        drop(tk.key(PROTECTED_ROOTS));
+        let locked = hkcu()
+            .open_subkey_with_flags(format!(r"{}\{PROTECTED_ROOTS}", tk.0), WRITE_DAC.0)
+            .unwrap();
+        let locked_sddl = format!("D:P(A;CI;KA;;;SY)(A;CI;KR;;;{sid})");
+        set_key_sddl(&Key::borrow(&locked), &locked_sddl, true).unwrap();
+        // SAFETY: handle is open; path HSTRING NUL-terminated and alive; default security.
+        win(unsafe {
+            RegSaveKeyExW(
+                HKEY(root.raw_handle()),
+                &HSTRING::from(file.as_os_str()),
+                None,
+                REG_LATEST_FORMAT,
+            )
+        })
+        .unwrap();
+        // Mở lại quyền để `TestKey` xóa được.
+        set_key_sddl(&Key::borrow(&locked), "D:(A;;KA;;;WD)", true).unwrap();
         // Như hồ sơ thật: `NTUSER.DAT` thuộc user đích (`check_hive_file` đòi chủ là user đích, SYSTEM hoặc
         // Administrators; chủ mặc định của file vừa lưu tùy cấu hình máy CI). Đặt chủ tùy ý cần SeRestorePrivilege (đã bật).
-        crate::backup::set_sddl(&file, &format!("O:{TARGET}")).unwrap();
+        crate::backup::set_sddl(file, &format!("O:{sid}")).unwrap();
+        let refused = RegKey::load_app_key_with_flags(file, KEY_READ.0, 0).unwrap_err();
+        assert_eq!(
+            refused.raw_os_error(),
+            Some(1009),
+            "hive mẫu phải bị từ chối"
+        );
+    }
+
+    /// Điều kiện 2, 3 trên đường thật: `NTUSER.DAT` như của tài khoản đã đăng nhập (gốc DACL riêng, khóa con kế thừa) nạp bằng
+    /// `RegLoadKeyW`; khóa mới kế thừa quyền toàn phần của SID user đích, không mang SID/DACL máy cũ; hive được gỡ
+    /// sau khi áp (đổi tên file được) và sau khi hoàn tác.
+    #[test]
+    #[ignore = "cần quyền Administrator (SeBackupPrivilege, SeRestorePrivilege)"]
+    fn regkey_admin_ntuser_new_key_inherits_target_acl_and_unloads() {
+        let dir = TempDir::new("tos-test-regkey-ntuser").unwrap();
+        let file = dir.0.join("NTUSER.DAT");
+        save_signed_in_hive(&file, TARGET, &["Software"]);
         let hives = || {
-            UserHives::Fake(BTreeMap::from([(
+            UserHives::fake(BTreeMap::from([(
                 Sid(TARGET.into()),
                 FakeHive::Ntuser(file.clone()),
             )]))
