@@ -2901,7 +2901,8 @@ mod tests {
         /// Thao tác COM lỗi (`get`, `set_enabled`, `stop`, `delete`).
         fail: Option<&'static str>,
         /// Ngay sau bước này (`open1`..`open3` = sau lần đọc thứ mấy, `set_enabled`, `stop`), task
-        /// bị xóa và bên khác tạo task cùng đường dẫn (dấu khác, đang tắt) với chương trình này.
+        /// bị xóa và bên khác tạo task cùng đường dẫn (dấu khác, đang tắt) với chương trình này;
+        /// chương trình rỗng → chỉ xóa, không tạo gì.
         swap_after: Option<(&'static str, String)>,
         /// Số lần `open` đã gọi (để `swap_after` áp đúng lần đọc).
         opens: Cell<u32>,
@@ -2975,6 +2976,10 @@ mod tests {
                 && *s == step
             {
                 assert_eq!(path, TASK);
+                if exe.is_empty() {
+                    self.tasks.borrow_mut().remove(TASK);
+                    return;
+                }
                 self.foreign(exe, "", "");
                 // Task mới đang tắt: thấy ngay nếu bị bật nhầm.
                 self.tasks.borrow_mut().get_mut(TASK).unwrap().enabled = false;
@@ -4432,6 +4437,105 @@ mod tests {
         let r = a.apply(&it, None, &app_ctx(ApplyPhase::Activate), &mut j);
         assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
         assert!(!b_of(&a, &into).enabled, "B không bị bật");
+    }
+
+    /// Task biến mất ngay sau một lệnh ghi (bên khác xóa): lần đọc lại thấy không còn → pha bật
+    /// `Failed`, hoàn tác `Ok` và không gửi lệnh ghi nào nữa.
+    #[test]
+    fn task_gone_after_write_stops_further_writes() {
+        let it = task_item(&payload());
+        let l = log();
+        let a = task_applier(Fake::new(&l));
+        let mut j = TaskJournal::default();
+        a.apply(&it, None, &app_ctx(ApplyPhase::Create), &mut j);
+        let a = TaskApplier::with_store(
+            Fake {
+                swap_after: Some(("set_enabled", String::new())),
+                opens: Cell::new(0),
+                ..a.store
+            },
+            a.tree,
+        );
+        l.borrow_mut().clear();
+        let r = a.apply(&it, None, &app_ctx(ApplyPhase::Activate), &mut j);
+        assert_eq!(r.status, ItemStatus::Failed, "{:?}", r.message);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("không còn tác vụ này"), "{msg}");
+        assert_eq!(*l.borrow(), vec![format!("set_enabled {TASK} true")]);
+
+        for (step, expected) in [
+            ("set_enabled", vec![format!("set_enabled {TASK} false")]),
+            (
+                "stop",
+                vec![format!("set_enabled {TASK} false"), format!("stop {TASK}")],
+            ),
+        ] {
+            let l = log();
+            let a = task_applier(Fake::new(&l));
+            let mut j = TaskJournal::default();
+            a.apply(&it, None, &app_ctx(ApplyPhase::Create), &mut j);
+            let a = TaskApplier::with_store(
+                Fake {
+                    swap_after: Some((step, String::new())),
+                    opens: Cell::new(0),
+                    ..a.store
+                },
+                a.tree,
+            );
+            l.borrow_mut().clear();
+            a.undo(&j.entries[1]).unwrap();
+            assert!(a.store.task(TASK).is_none());
+            assert_eq!(*l.borrow(), expected, "{step}: không dừng/xóa thêm");
+        }
+    }
+
+    /// Chạy lại hoàn tác sau `Blocked` "bị thay": lần mở đầu gặp B (dấu khác) → quy tắc lúc mở
+    /// (ADR 0014 mục 4): B không trỏ vào thư mục cài → `Ok`; trỏ vào → vẫn `UndoBlocked`. Không
+    /// lần nào ghi lên B.
+    #[test]
+    fn undo_rerun_after_replaced_follows_open_rule() {
+        let it = task_item(&payload());
+        for (exe, blocked) in [
+            (r"C:\Tools\x.exe", false),
+            (r"D:\Apps\Acme\update.exe", true),
+        ] {
+            let l = log();
+            let a = task_applier(Fake::new(&l));
+            let mut j = TaskJournal::default();
+            a.apply(&it, None, &app_ctx(ApplyPhase::Create), &mut j);
+            let a = TaskApplier::with_store(
+                Fake {
+                    swap_after: Some(("stop", exe.to_string())),
+                    opens: Cell::new(0),
+                    ..a.store
+                },
+                a.tree,
+            );
+            assert_undo_blocked(a.undo(&j.entries[1]));
+            let a = TaskApplier::with_store(
+                Fake {
+                    swap_after: None,
+                    ..a.store
+                },
+                a.tree,
+            );
+            l.borrow_mut().clear();
+            let r = a.undo(&j.entries[1]);
+            if blocked {
+                match r {
+                    Err(ModelError::UndoBlocked { reason, .. }) => {
+                        assert!(reason.contains("trỏ vào thư mục cài"), "{reason}");
+                    }
+                    other => panic!("{exe}: cần UndoBlocked, có {other:?}"),
+                }
+            } else {
+                r.unwrap();
+            }
+            let b = a.store.task(TASK).expect("B còn");
+            assert_eq!((b.source.as_str(), b.exec[0].path.as_str()), ("Acme", exe));
+            assert!(!b.enabled, "B không bị bật");
+            assert!(l.borrow().is_empty(), "{exe}: không ghi lên B");
+        }
     }
 
     /// Giới hạn còn lại (`shortcut:` trong `undo_with`): `DeleteTask` chỉ nhận đường dẫn, nên nếu

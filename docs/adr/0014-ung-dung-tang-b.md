@@ -416,7 +416,12 @@ rỗng và do lần chạy này tạo (có bản ghi) → `DeleteFolder`; còn t
 **Đo V-A4.2 (T14s, 2027-01-01, quan sát một lần):** `IRegisteredTask` lấy trước đó làm việc theo đường dẫn, không theo
 đối tượng: task cùng đường dẫn bị xóa rồi đăng ký lại thì lệnh trên đối tượng cũ (`Enabled = $false`, `Stop(0)`) tác động
 lên task mới. Applier vì vậy đọc lại `Source` sau mỗi lệnh ghi; task bị thay ngay trước một lệnh ghi vẫn nhận lệnh đó
-(R-P5-19).
+(R-P5-19). Ngoại lệ của quy tắc `Source` khác marker ở trên, trong `undo`:
+- khác ngay lúc mở (trước mọi lệnh ghi) → xét thư mục cài như trên: không trỏ vào → `Ok`, trỏ vào → `UndoBlocked`;
+- khác ở lần đọc lại sau `put_Enabled(FALSE)` hay `Stop` → luôn `UndoBlocked`, không ghi tiếp, vì lệnh vừa gửi có thể
+  đã rơi vào task mới. Chạy lại hoàn tác thì lần mở đầu theo quy tắc lúc mở. Task không còn ở lần đọc lại → `Ok`.
+
+Pha `Activate`: đọc lại sau `put_Enabled(TRUE)`; `Source` khác hoặc task không còn → `Failed`.
 
 ### 5. `shortcut`
 
